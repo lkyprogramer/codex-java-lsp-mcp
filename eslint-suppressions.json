@@ -69,7 +69,7 @@
   },
   "src/agent-router/framework/mybatis-adapter.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 4
+      "count": 2
     },
     "complexity": {
       "count": 1
@@ -656,7 +656,7 @@
       "count": 1
     },
     "complexity": {
-      "count": 3
+      "count": 2
     },
     "max-params": {
       "count": 5
@@ -697,10 +697,7 @@
   },
   "src/java-index/ast-extractor.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 10
-    },
-    "complexity": {
-      "count": 1
+      "count": 8
     }
   },
   "src/java-index/builder/incremental.test.ts": {
@@ -738,7 +735,7 @@
   },
   "src/java-index/edge-builder.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 11
+      "count": 8
     },
     "max-params": {
       "count": 1

@@ -198,6 +198,54 @@ test("an unqualified same-owner call produces SAME_OWNER_NAME_ARITY at 0.92 conf
   assert.equal(edge!.resolution.kind, "SAME_OWNER_NAME_ARITY");
 });
 
+test("inherited overloads bind to the exact argument type across owners and receiver forms", async () => {
+  const backend = await createJavaParserBackend();
+  const raw = extractFromRawSource(backend, `package check;
+    class Parent {
+      void m(String value) {}
+      void same(String value) {}
+      private void hidden(String value) {}
+    }
+    class Middle extends Parent {
+      void m(Object value) {}
+      @Override void same(java.lang.String value) {}
+      void hidden(Object value) {}
+      void local() { m("文字"); }
+      void direct() { hidden("文字"); }
+    }
+    class Child extends Middle {
+      void inherited() { m("文字"); }
+      void explicitSuper(String value) { super.m(value); }
+      void override() { same("文字"); }
+      void unknown() { m(null); }
+    }
+    class Use {
+      void qualified(Middle receiver, String value) { receiver.m(value); }
+      void wide(Child receiver, Object value) { receiver.m(value); }
+    }
+    class Generic<T> { void take(T value) {} }
+    class Specific extends Generic<String> {
+      @Override void take(String value) {}
+      void genericOverride() { take("文字"); }
+    }`, "src/main/java/check/Child.java");
+  const registry = buildTypeRegistryView(raw.types, raw.methods);
+  const resolver = new JavaNameResolver(registry);
+  const resolved = resolveFileRefs(raw, resolver, registry);
+  const edges = buildStaticEdges(resolved, buildTypeRegistryView(resolved.types, resolved.methods), resolver);
+  const calls = new Map(edges.filter(edge => edge.kind === "CALLS").map(edge => [edge.fromId, edge.toId]));
+  const bindings: Record<string, string | null> = {};
+  for (const method of resolved.methods.filter(method => method.bodyRange && method.callSites.length)) {
+    const target = resolved.methods.find(candidate => candidate.methodId === calls.get(method.methodId));
+    const owner = resolved.types.find(type => type.typeId === target?.ownerTypeId);
+    bindings[method.name] = target && owner ? `${owner.simpleName}.${target.signatureKey}` : null;
+  }
+  assert.deepEqual(bindings, {
+    local: "Parent.m(String)", direct: "Middle.hidden(Object)", inherited: "Parent.m(String)",
+    explicitSuper: "Parent.m(String)", override: "Middle.same(java.lang.String)", unknown: null,
+    qualified: "Parent.m(String)", wide: "Middle.m(Object)", genericOverride: "Specific.take(String)"
+  });
+});
+
 test("an inherited method call produces SUPER_CHAIN_NAME_ARITY at 0.85 confidence", async () => {
   const backend = await createJavaParserBackend();
   const source = [

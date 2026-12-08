@@ -9,6 +9,8 @@ import {ensureSchema} from "../java-index/sql/schema.js";
 import {logicalDigest,exportLogical,diffLogical} from "../java-index/sql/logical-export.js";
 import {runSqlColdBuild} from "./cold-build.js";
 import {applyBuilderJob} from "./incremental.js";
+import {changedExportIds} from "./incremental-dependencies.js";
+import {readBundle} from "../java-index/sql/rows.js";
 
 test("delta-body-edit-is-local-and-df-equals-full", async()=>{
  const repo=await mkdtemp(path.join(tmpdir(),"pipeline-"));const db=openIndexDb(":memory:"),full=openIndexDb(":memory:");ensureSchema(db);ensureSchema(full);
@@ -429,6 +431,134 @@ test("member additions, owner modifiers and import-only changes keep dependent g
  await write("p/Holder","package p; import b.Peer; public class Holder { public Peer value(Peer p) { return p; } }");
  const imports=await delta("p/Holder");assert.ok((imports.resolve.closure?.references??0)>=1,"import rebinding still propagates the changed resolved declaration");
  }finally{close(db);await rm(repo,{recursive:true,force:true});}
+});
+
+test("ancestor overload edits rebuild static calls on unchanged declared receivers", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "pipeline-inherited-calls-"));
+  const db = openIndexDb(":memory:");
+  const relative = (name: string) => `src/main/java/${name}.java`;
+  const write = (name: string, source: string) => writeFile(path.join(repo, relative(name)), source);
+  const assertCalls = (index: IndexDatabase, expected: number) => {
+    const row = index.prepare(`SELECT count(*) AS count FROM edge e JOIN sym k ON k.id = e.kind_sym
+      JOIN file f ON f.id = e.file_id WHERE f.path = ? AND k.text = 'CALLS'`).get(relative("Use"));
+    assert.equal(row?.count, expected);
+  };
+  const base = (overload = "") => `class Base { int value(int n) { return n; } ${overload} }`;
+  try {
+    await mkdir(path.join(repo, "src/main/java"), { recursive: true });
+    await write("Base", base());
+    await write("Mid", "class Mid extends Base {}");
+    await write("Child", "class Child extends Mid { int value() { return 0; } }");
+    await write("Use", "class Use { int run(Child receiver) { return receiver.value(1); } }");
+    await write("Unrelated", "class Unrelated { int run(Child receiver) { return receiver.value(); } }");
+    ensureSchema(db);
+    await runSqlColdBuild({ repoRoot: repo, db });
+    assertCalls(db, 1);
+
+    for (const [overload, count] of [["int value(String text) { return 0; }", 0], ["", 1]] as const) {
+      await write("Base", base(overload));
+      const result = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "refresh", changed: [relative("Base")] } });
+      assert.equal(result.ok, true, result.error);
+      assert.equal(result.stages?.mode, "delta");
+      const full = openIndexDb(":memory:");
+      try {
+        ensureSchema(full);
+        await runSqlColdBuild({ repoRoot: repo, db: full });
+        assertCalls(full, count);
+        assertCalls(db, count);
+        assertIndexInvariants(db);
+        assert.equal(logicalDigest(db).digest, logicalDigest(full).digest,
+          JSON.stringify(diffLogical(exportLogical(db), exportLogical(full))));
+      } finally {
+        close(full);
+      }
+      assert.equal(result.stages?.resolve.closure?.["receiver-calls"], 1, "only the caller using the changed method is added");
+    }
+  } finally {
+    close(db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("varargs and array declarations dispatch to the same override across full and delta builds", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "pipeline-varargs-override-"));
+  const db = openIndexDb(":memory:");
+  const relativePath = "src/main/java/Calls.java";
+  const source = (parameter: string) => `class Port { public void send(String... values) {} }
+    class Impl extends Port { public void send(${parameter} values) {} }
+    class Calls { void run(Port receiver, String[] values) { receiver.send(values); } }`;
+  try {
+    await mkdir(path.dirname(path.join(repo, relativePath)), { recursive: true });
+    await writeFile(path.join(repo, relativePath), source("String[]"));
+    ensureSchema(db);
+    await runSqlColdBuild({ repoRoot: repo, db });
+    const dispatch = db.prepare("SELECT count(*) AS count FROM kg_edge JOIN sym ON sym.id = kg_edge.kind_sym WHERE sym.text = 'DISPATCHES_TO'");
+    assert.equal(dispatch.get()?.count, 1);
+    await writeFile(path.join(repo, relativePath), source("String[][]"));
+    const result = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "refresh", changed: [relativePath] } });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(dispatch.get()?.count, 0);
+  } finally {
+    close(db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("overload parameter changes wake callers with no prior static call edge", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "pipeline-parameter-rebind-"));
+  const db = openIndexDb(":memory:");
+  const relative = (name: string) => `src/main/java/${name}.java`;
+  const write = async (name: string, source: string) => {
+    const file = path.join(repo, relative(name));
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, source);
+  };
+  const calls = (index: IndexDatabase) => index.prepare(`SELECT count(*) AS count FROM edge e
+    JOIN sym k ON k.id = e.kind_sym JOIN file f ON f.id = e.file_id
+    WHERE f.path = ? AND k.text = 'CALLS'`).get(relative("Use"))?.count;
+  const api = (pkg: string, typeArguments = "<String>") => `import ${pkg}.Peer;
+    class Api {
+      int select(Peer p) { return 1; } int select(String s) { return 2; }
+      int lookup(java.util.List${typeArguments} items) { return 1; } int lookup(String s) { return 2; }
+    }`;
+  try {
+    await write("a/Peer", "package a; public class Peer {}");
+    await write("b/Peer", "package b; public class Peer {}");
+    await write("Api", api("a"));
+    await write("Use", `class Use {
+      int run(Api receiver, b.Peer peer) { return receiver.select(peer); }
+      int lookup(Api receiver, java.util.List items) { return receiver.lookup(items); }
+    }`);
+    ensureSchema(db);
+    await runSqlColdBuild({ repoRoot: repo, db });
+    assert.equal(calls(db), 0);
+
+    for (const [source, expected] of [[api("b"), 1], [api("b", ""), 2]] as const) {
+      const before = readBundle(db, relative("Api"));
+      await write("Api", source);
+      const result = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "refresh", changed: [relative("Api")] } });
+      assert.equal(result.ok, true, result.error);
+      assert.equal(result.stages?.mode, "delta");
+      const full = openIndexDb(":memory:");
+      try {
+        ensureSchema(full);
+        await runSqlColdBuild({ repoRoot: repo, db: full });
+        const changed = changedExportIds(before, readBundle(full, relative("Api")));
+        assert.equal(changed.oldIds.length, 1, "only the changed method's resolved declaration moves");
+        assert.deepEqual(changed.newIds, changed.oldIds, "the method keeps its existing erased key");
+        assert.equal(calls(full), expected);
+        assert.equal(calls(db), expected);
+        assertIndexInvariants(db);
+        assert.equal(logicalDigest(db).digest, logicalDigest(full).digest,
+          JSON.stringify(diffLogical(exportLogical(db), exportLogical(full))));
+      } finally {
+        close(full);
+      }
+    }
+  } finally {
+    close(db);
+    await rm(repo, { recursive: true, force: true });
+  }
 });
 
 test("refresh uses the full census source roots and ignored directory rules",async()=>{

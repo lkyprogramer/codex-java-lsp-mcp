@@ -73,6 +73,13 @@ test("java_impact tools/list teaches auto-skip and the required/java_symbol retr
   const session = await connect(application, "schema");
   try {
     const listed = await session.client.listTools();
+    const status = listed.tools.find(tool => tool.name === "java_status");
+    const instructions = session.client.getInstructions() ?? "";
+    assert.match(instructions, /NOT_STARTED.*static query/);
+    assert.match(instructions, /rg --files/);
+    assert.match(instructions, /classpath:/);
+    assert.match(instructions, /incoming callers.*owner type.*call expressions.*overload/);
+    assert.match(status?.description ?? "", /NOT_STARTED.*static query/);
     const impact = listed.tools.find(tool => tool.name === "java_impact");
     const symbol = listed.tools.find(tool => tool.name === "java_symbol");
     assert.equal(impact?.description, JAVA_IMPACT_TOOL_DESCRIPTION);
@@ -498,7 +505,23 @@ test("MAC11 public symbol freezes STALE labels, suppresses misses, then converge
 test("MAC13 public symbolId survives an unrelated publish, misses after a signature change, and never guesses", { timeout: 120000 }, async () => {
   const base = await realpath(await mkdtemp(path.join(tmpdir(), "ilv2-public-identity-")));
   const root = path.join(base, "repo");
+  const callerFile = "src/main/java/com/acme/NotifyClient.java";
+  const callerLine = 104;
   const files: Record<string, string> = {
+    "src/main/java/com/acme/NotifyService.java":
+      "package com.acme; public class NotifyService { public void send(int n) {} public void send(String text) {} }\n",
+    [callerFile]: [
+      "package com.acme;",
+      "public class NotifyClient {",
+      "  private NotifyService notifier;",
+      "  void dispatch() {",
+      ...Array<string>(callerLine - 5).fill(""),
+      '    String note = "提醒😀"; notifier.send(',
+      '      "body");',
+      ...Array<string>(240).fill(""),
+      "  }",
+      "}"
+    ].join("\n"),
     "src/main/java/com/acme/Orders.java": "package com.acme; public class Orders { public void place(int n) {} public void place(String s) {} public void ship() {}"
       + " public void fill(String[] a) {} public void fill(String[][] a) {} public void log(String... lines) {}"
       + " public <T extends Number> void pick(T value) {} public void nest(Orders.Line line) {} public static class Line {} }\n",
@@ -610,6 +633,30 @@ test("MAC13 public symbolId survives an unrelated publish, misses after a signat
       const picked = await ok("java_impact", { symbol, verbosity: "compact" });
       assert.equal(picked.status, undefined, `${symbol}: ${JSON.stringify(picked).slice(0, 300)}`);
     }
+    const callerAnchor = await ok("java_impact", {
+      symbol: "com.acme.NotifyService#send(String)", semanticPolicy: "fast", verbosity: "compact"
+    });
+    const callerContexts = callerAnchor.contexts as Array<{ path: string; spans: Array<{ s: number; e: number }> }>;
+    assert.equal((callerAnchor.semantic as { used: boolean }).used, false);
+    assert.ok(callerContexts.find(context => context.path === callerFile)?.spans
+      .some(span => span.s <= callerLine && span.e >= callerLine + 1), JSON.stringify(callerContexts));
+    const switchOverload = await ok("java_impact", {
+      symbol: "com.acme.NotifyService#send(int)", semanticPolicy: "fast", verbosity: "compact"
+    });
+    const otherContexts = switchOverload.contexts as typeof callerContexts;
+    assert.ok(otherContexts.some(context => context.path === callerFile), JSON.stringify(otherContexts));
+    assert.equal(otherContexts.find(context => context.path === callerFile)?.spans
+      .some(span => span.s <= callerLine && span.e >= callerLine + 1), false);
+    const callerDiagnostic = await ok("java_impact", {
+      symbol: "com.acme.NotifyService#send(String)", semanticPolicy: "fast", verbosity: "diagnostic"
+    });
+    const callerFiles = callerDiagnostic.files as Array<{ id: string; path: string }>;
+    const callerReadPlan = callerDiagnostic.readPlan as Array<{ fileId: string; ranges: Array<{ startLine: number; endLine: number }> }>;
+    const callerFileId = callerFiles.find(file => file.path === callerFile)?.id;
+    assert.ok(callerReadPlan.find(item => item.fileId === callerFileId)?.ranges
+      .some(range => range.startLine <= callerLine && range.endLine >= callerLine + 1), JSON.stringify(callerReadPlan));
+    assert.doesNotMatch(JSON.stringify([callerAnchor, callerDiagnostic]), /declaredMethodId/);
+
     const noOverload = await ok("java_impact", { symbol: "com.acme.Orders#place(long)" });
     assert.equal(noOverload.status, "NOT_FOUND");
     assert.match(String(noOverload.hint), /none has this parameter list/);

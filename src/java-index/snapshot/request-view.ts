@@ -18,7 +18,7 @@ import type {
   ContextGraphResult,
   GraphDigest,
   GraphReachable,
-  IndexedReadRangeResult,
+  IndexedReadRangeRequest, IndexedReadRangeResult,
   IndexedReference,
   JavaFileBundle,
   JavaIndexStatus,
@@ -340,8 +340,8 @@ export class SnapshotJavaIndexClient implements JavaIndexClientApi {
   async queryTypeReferencers(typeId: string, edgeKinds: StaticEdgeKind[], limit: number, options?: JavaIndexRequestOptions): Promise<IndexedReference[]> {
     return this.run({ op: "typeReferencers", args: { typeId, edgeKinds, limit } }, options);
   }
-  async queryCallers(methodId: string, limit: number, options?: JavaIndexRequestOptions): Promise<IndexedReference[]> {
-    return this.run({ op: "callers", args: { methodId, limit } }, options);
+  async queryCallers(methodId: string, limit: number, options?: JavaIndexRequestOptions, callSitesOnly?: boolean): Promise<IndexedReference[]> {
+    return this.run({ op: "callers", args: { methodId, limit, callSitesOnly } }, options);
   }
   async queryCallees(methodId: string, limit: number, options?: JavaIndexRequestOptions): Promise<IndexedReference[]> {
     return this.run({ op: "callees", args: { methodId, limit } }, options);
@@ -398,10 +398,10 @@ export class SnapshotJavaIndexClient implements JavaIndexClientApi {
     }
   }
   /** Preview: live bytes are served only when their hash equals the held snapshot's; otherwise an explicit gap. */
-  async queryReadRanges(requests: Array<{ file: string; positions: Array<{ line: number; column: number }> }>, options?: JavaIndexRequestOptions): Promise<IndexedReadRangeResult[]> {
+  async queryReadRanges(requests: IndexedReadRangeRequest[], options?: JavaIndexRequestOptions): Promise<IndexedReadRangeResult[]> {
     if (requests.length === 0) return [];
     return this.run({ op: "readRanges", args: { repoRoot: this.repoRoot, requests: requests.map(request => ({
-      file: request.file, relativePath: this.toRelative(request.file) ?? request.file.replaceAll("\\", "/"), positions: request.positions })) } }, options);
+      ...request, relativePath: this.toRelative(request.file) ?? request.file.replaceAll("\\", "/") })) } }, options);
   }
   async queryMyBatisResource(relativePath: string, options?: JavaIndexRequestOptions): Promise<MyBatisMapperResourceFacts | undefined> {
     return this.run({ op: "myBatisResource", args: { relativePath: this.toRelative(relativePath) ?? relativePath } }, options);

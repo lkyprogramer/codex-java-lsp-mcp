@@ -10,7 +10,7 @@ import type {
 } from "./index-types.js";
 import type { SourceRange } from "../runtime/source-range.js";
 import { javaEdgeId, javaParameterId } from "./stable-id.js";
-import { JavaNameResolver, locationOfFile, type JavaResolutionContext, type TypeRegistryView } from "./name-resolver.js";
+import { JavaNameResolver, locationOfFile, resolvedTypeIdentity, type JavaResolutionContext, type TypeRegistryView } from "./name-resolver.js";
 
 // Confidence keys on strategy name, not resolution state - EXTERNAL/QUALIFIED
 // and RESOLVED_REPO/QUALIFIED both read the same QUALIFIED entry. JAVA_LANG
@@ -198,46 +198,91 @@ function repoEdgeTarget(ref: JavaTypeRef): EdgeTarget | undefined {
   return undefined;
 }
 
-function arityOf(method: JavaMethodFacts): number {
-  return method.parameters.length;
+type InvocationSite = JavaMethodFacts["callSites"][number];
+type LookupOwner = { type: JavaTypeFacts; via?: TypeResolutionStrategy; packageInherited: boolean };
+type MethodCandidate = { method: JavaMethodFacts; owner: LookupOwner };
+
+function packageOfType(type: JavaTypeFacts): string | undefined {
+  const name = type.fqn;
+  return name?.slice(0, Math.max(0, name.lastIndexOf(".")));
 }
 
-// Walks extends/implements (only RESOLVED_REPO links; EXTERNAL/AMBIGUOUS
-// supertypes terminate that branch) depth-first, closest ancestor first.
-// `visited` is shared across the whole walk (not per-branch) both to guard
-// against a cycle in a partially-indexed repo and to skip re-examining a
-// supertype reached via a second path (e.g. a diamond, D implements X, Y,
-// both extending Base) - since Base's candidate set for a given name+arity
-// is the same regardless of which branch reached it first, re-checking it
-// via the other branch can only repeat work, never change the answer.
-function walkSuperChain(
-  type: JavaTypeFacts,
-  name: string,
-  arity: number,
-  registry: TypeRegistryView,
-  visited: Set<string>
-): { method: JavaMethodFacts; typeStrategy: TypeResolutionStrategy } | undefined {
-  for (const ref of [...type.extends, ...type.implements]) {
-    if (ref.resolution.state !== "RESOLVED_REPO") continue;
-    const superTypeId = ref.resolution.typeId;
-    if (visited.has(superTypeId)) continue;
-    visited.add(superTypeId);
-
-    const candidates = (registry.methodsByOwnerTypeId.get(superTypeId, name) ?? []).filter(
-      m => m.name === name && arityOf(m) === arity
-    );
-    if (candidates.length === 1) {
-      return { method: candidates[0]!, typeStrategy: ref.resolution.strategy };
+/** Reuse each receiver's hierarchy across the calls in one file and guard diamonds and cycles. */
+function invocationHierarchy(registry: TypeRegistryView) {
+  const cache = new Map<string, LookupOwner[]>();
+  return (typeId: string): readonly LookupOwner[] => {
+    const previous = cache.get(typeId);
+    if (previous) return previous;
+    const root = registry.byId.get(typeId);
+    if (!root) return [];
+    const owners: LookupOwner[] = [{ type: root, packageInherited: true }];
+    const seen = new Set([typeId]);
+    for (const parent of owners) {
+      for (const ref of [...parent.type.extends, ...parent.type.implements]) {
+        if (ref.resolution.state !== "RESOLVED_REPO" || seen.has(ref.resolution.typeId)) continue;
+        const type = registry.byId.get(ref.resolution.typeId);
+        if (!type) continue;
+        seen.add(type.typeId);
+        owners.push({ type, via: ref.resolution.strategy,
+          packageInherited: parent.packageInherited && packageOfType(type) === packageOfType(parent.type) });
+      }
     }
-    if (candidates.length > 1) continue; // ambiguous at this level; do not pick arbitrarily, do not descend further on this branch
+    cache.set(typeId, owners);
+    return owners;
+  };
+}
 
-    const superType = registry.byId.get(superTypeId);
-    if (superType) {
-      const deeper = walkSuperChain(superType, name, arity, registry, visited);
-      if (deeper) return deeper;
-    }
+type InvocationHierarchy = ReturnType<typeof invocationHierarchy>;
+
+function sameParameterType(left: JavaTypeRef, right: JavaTypeRef): boolean {
+  const id = resolvedTypeIdentity(left);
+  return id !== undefined && id === resolvedTypeIdentity(right) && left.arrayDepth === right.arrayDepth;
+}
+
+function selectOverload(candidates: MethodCandidate[], site: InvocationSite, hierarchy: InvocationHierarchy): MethodCandidate | undefined {
+  if (candidates.length < 2) return candidates[0];
+  const first = candidates[0];
+  const sameSignature = candidates.every(candidate => candidate.method.parameters.every((param, i) =>
+    sameParameterType(param.type, first.method.parameters[i].type)));
+  let matches = candidates;
+  if (!sameSignature) {
+    const unproven = candidates.filter(candidate => candidate.method.parameters.some(param =>
+      !resolvedTypeIdentity(param.type) || param.type.typeArguments.length > 0));
+    matches = candidates.filter(candidate => candidate.method.parameters.every((param, i) => {
+      const arg = site.argumentTypeHints[i];
+      return arg && !arg.typeArguments.length && !param.type.typeArguments.length && sameParameterType(param.type, arg);
+    }));
+    // An exact concrete override still wins over a generic ancestor. For competing
+    // declarations on other branches we would need type substitution to prove it.
+    if (unproven.length) matches = matches.filter(candidate => unproven.every(other =>
+      candidate.owner.type.typeId !== other.owner.type.typeId &&
+      hierarchy(candidate.owner.type.typeId).some(owner => owner.type.typeId === other.owner.type.typeId)));
   }
-  return undefined;
+  if (matches.length < 2) return matches[0];
+  // A class declaration takes precedence over interface defaults with the same signature.
+  // Among interface declarations, incomparable owners cannot identify a unique declaration.
+  const classes = matches.filter(candidate => candidate.owner.type.kind !== "interface");
+  const peers = classes.length ? classes : matches;
+  return peers.find(candidate => peers.every(other => candidate === other ||
+    candidate.owner.type.typeId !== other.owner.type.typeId &&
+    hierarchy(candidate.owner.type.typeId).some(owner => owner.type.typeId === other.owner.type.typeId)));
+}
+
+function callableMember(candidate: MethodCandidate, caller: JavaTypeFacts, receiverId: string,
+  superCall: boolean, hierarchy: InvocationHierarchy): boolean {
+  const { method, owner } = candidate;
+  const inherited = superCall || owner.via !== undefined;
+  if (method.modifiers.includes("private")) {
+    return !inherited && (owner.type.typeId === caller.typeId ||
+      (caller.fqn !== undefined && caller.fqn.split("$")[0] === owner.type.fqn?.split("$")[0]));
+  }
+  if (owner.type.kind === "interface") return !inherited || !method.modifiers.includes("static");
+  if (method.modifiers.includes("public")) return true;
+  const samePackage = owner.type.fileId === caller.fileId ||
+    (packageOfType(caller) !== undefined && packageOfType(caller) === packageOfType(owner.type));
+  if (!method.modifiers.includes("protected")) return samePackage && owner.packageInherited;
+  return samePackage || (hierarchy(caller.typeId).some(item => item.type.typeId === owner.type.typeId) &&
+    (superCall || hierarchy(receiverId).some(item => item.type.typeId === caller.typeId)));
 }
 
 type CallEdgeResolution = {
@@ -248,12 +293,56 @@ type CallEdgeResolution = {
   typeStrategy?: TypeResolutionStrategy;
 };
 
+type InvocationReceiver = { typeId: string; declared?: TypeResolutionStrategy; superType?: TypeResolutionStrategy };
+
+function invocationReceiver(site: InvocationSite, caller: JavaTypeFacts): InvocationReceiver | undefined {
+  if (site.receiverText === "super") {
+    const parent = caller.extends[0]?.resolution;
+    return parent?.state === "RESOLVED_REPO" ? { typeId: parent.typeId, superType: parent.strategy } : undefined;
+  }
+  const declared = site.receiverDeclaredType?.resolution;
+  if (declared) return declared.state === "RESOLVED_REPO" ? { typeId: declared.typeId, declared: declared.strategy } : undefined;
+  if (site.receiverText && site.receiverText !== "this") return undefined;
+  return { typeId: caller.typeId };
+}
+
+function invocationEdge(hit: MethodCandidate, receiver: InvocationReceiver): CallEdgeResolution {
+  const inherited = hit.owner.via ?? receiver.superType;
+  const base = { toId: hit.method.methodId, kind: "CALLS" as const };
+  if (receiver.declared === "WILDCARD_IMPORT" || receiver.declared === "REPO_UNIQUE_SIMPLE_NAME") {
+    return { ...base, confidence: STRATEGY_CONFIDENCE[receiver.declared] * 0.9, typeStrategy: receiver.declared,
+      resolutionKind: inherited ? "SUPER_CHAIN_NAME_ARITY" : "DECLARED_RECEIVER_NAME_ARITY" };
+  }
+  if (inherited) return { ...base, confidence: 0.85, resolutionKind: "SUPER_CHAIN_NAME_ARITY", typeStrategy: inherited };
+  if (receiver.declared) return { ...base, confidence: 0.9, resolutionKind: "DECLARED_RECEIVER_NAME_ARITY", typeStrategy: receiver.declared };
+  return { ...base, confidence: 0.92, resolutionKind: "SAME_OWNER_NAME_ARITY" };
+}
+
+function resolveInvocation(site: InvocationSite, callerId: string, registry: TypeRegistryView, hierarchy: InvocationHierarchy): CallEdgeResolution | undefined {
+  const caller = registry.byId.get(callerId);
+  if (!caller) return undefined;
+  const receiver = invocationReceiver(site, caller);
+  if (!receiver) return undefined;
+  const candidates: MethodCandidate[] = [];
+  for (const owner of hierarchy(receiver.typeId)) {
+    const members = registry.methodsByOwnerTypeId.get(owner.type.typeId, site.name) ?? [];
+    for (const member of members) {
+      if (member.constructor || member.name !== site.name || member.parameters.length !== site.arity) continue;
+      const candidate = { method: member, owner };
+      if (callableMember(candidate, caller, receiver.typeId, Boolean(receiver.superType), hierarchy)) candidates.push(candidate);
+    }
+  }
+  const hit = selectOverload(candidates, site, hierarchy);
+  return hit ? invocationEdge(hit, receiver) : undefined;
+}
+
 function resolveCallSite(
   callSite: JavaMethodFacts["callSites"][number],
   method: JavaMethodFacts,
   methodContext: JavaResolutionContext,
   registry: TypeRegistryView,
-  resolver: JavaNameResolver
+  resolver: JavaNameResolver,
+  hierarchy: InvocationHierarchy
 ): CallEdgeResolution | undefined {
   if (callSite.kind === "CONSTRUCTOR_INVOCATION") {
     const target = repoEdgeTarget(resolver.resolveTypeText(callSite.name, methodContext));
@@ -279,60 +368,7 @@ function resolveCallSite(
     };
   }
 
-  // An explicit super receiver bypasses same-owner lookup and runtime
-  // dispatch. Syntax extraction keeps the receiver text even without a
-  // declared receiver type; treating it as unqualified would bind an override.
-  if (callSite.receiverText === "super") {
-    const owner = registry.byId.get(method.ownerTypeId);
-    if (!owner) return undefined;
-    const match = walkSuperChain(owner, callSite.name, callSite.arity, registry, new Set([method.ownerTypeId]));
-    if (!match) return undefined;
-    return { toId: match.method.methodId, kind: "CALLS", confidence: 0.85,
-      resolutionKind: "SUPER_CHAIN_NAME_ARITY", typeStrategy: match.typeStrategy };
-  }
-
-  // METHOD_INVOCATION
-  if (callSite.receiverDeclaredType) {
-    if (callSite.receiverDeclaredType.resolution.state !== "RESOLVED_REPO") return undefined;
-    const ownerTypeId = callSite.receiverDeclaredType.resolution.typeId;
-    const ownerStrategy = callSite.receiverDeclaredType.resolution.strategy;
-    const candidates = (registry.methodsByOwnerTypeId.get(ownerTypeId, callSite.name) ?? []).filter(
-      m => m.name === callSite.name && arityOf(m) === callSite.arity
-    );
-    if (candidates.length !== 1) return undefined;
-    const receiverConfidence = STRATEGY_CONFIDENCE[ownerStrategy];
-    // A cleanly resolved receiver (explicit import/same package/enclosing/
-    // qualified/java.lang) yields the flat "unique receiver declared type
-    // call" confidence; a receiver only found via a wildcard-import or
-    // repo-unique-simple-name fallback carries that lower confidence
-    // through instead, per architecture V3 Task 18 Step 5's
-    // "wildcard/global-fallback receiver: resolution confidence x 0.90".
-    const confidence = ownerStrategy === "WILDCARD_IMPORT" || ownerStrategy === "REPO_UNIQUE_SIMPLE_NAME"
-      ? receiverConfidence * 0.9
-      : 0.9;
-    return { toId: candidates[0]!.methodId, kind: "CALLS", confidence, resolutionKind: "DECLARED_RECEIVER_NAME_ARITY", typeStrategy: ownerStrategy };
-  }
-
-  // Unqualified call: same owner first, per architecture's priority order.
-  const sameOwnerCandidates = (registry.methodsByOwnerTypeId.get(method.ownerTypeId, callSite.name) ?? []).filter(
-    m => m.name === callSite.name && arityOf(m) === callSite.arity
-  );
-  if (sameOwnerCandidates.length === 1) {
-    return { toId: sameOwnerCandidates[0]!.methodId, kind: "CALLS", confidence: 0.92, resolutionKind: "SAME_OWNER_NAME_ARITY" };
-  }
-  if (sameOwnerCandidates.length > 1) return undefined; // ambiguous overload in the same owner - never pick arbitrarily
-
-  const ownerType = registry.byId.get(method.ownerTypeId);
-  if (!ownerType) return undefined;
-  const superMatch = walkSuperChain(ownerType, callSite.name, callSite.arity, registry, new Set([method.ownerTypeId]));
-  if (!superMatch) return undefined;
-  return {
-    toId: superMatch.method.methodId,
-    kind: "CALLS",
-    confidence: 0.85,
-    resolutionKind: "SUPER_CHAIN_NAME_ARITY",
-    typeStrategy: superMatch.typeStrategy
-  };
+  return resolveInvocation(callSite, method.ownerTypeId, registry, hierarchy);
 }
 
 // Precondition: `registry` must already include `bundle`'s own types (same
@@ -345,6 +381,7 @@ export function buildStaticEdges(
 ): StaticEdge[] {
   resolver = resolver.forFile();
   const edges: StaticEdge[] = [];
+  const hierarchy = invocationHierarchy(registry);
   const sourceFile = bundle.file.relativePath;
   const generation = bundle.file.generation;
   const typesById = new Map(bundle.types.map(t => [t.typeId, t]));
@@ -434,7 +471,7 @@ export function buildStaticEdges(
     annotationEdges(method.methodId, method.annotations, methodCtx);
 
     for (const callSite of method.callSites) {
-      const resolved = resolveCallSite(callSite, method, methodCtx, registry, resolver);
+      const resolved = resolveCallSite(callSite, method, methodCtx, registry, resolver, hierarchy);
       if (resolved) {
         pushEdge(method.methodId, resolved.toId, resolved.kind, resolved.confidence, callSite.range, resolved.resolutionKind, resolved.typeStrategy);
       }

@@ -3,6 +3,7 @@
 // pos: N2a-01. No pointer analysis; ambiguous overloads emit no edge.
 import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts, StaticEdge } from "../java-index/index-types.js";
 import type { FactsReader } from "../java-index/facts-reader.js";
+import { resolvedTypeIdentity } from "../java-index/name-resolver.js";
 import type { GraphSink } from "./graph-fragment.js";
 import { knowledgeEdgeId } from "./entity-id.js";
 import type { EdgeKind } from "./edge-kinds.js";
@@ -36,27 +37,18 @@ function possibleOverride(base: JavaMethodFacts, candidate: JavaMethodFacts): bo
   return base.parameters.every((parameter, index) => {
     const other = candidate.parameters[index];
     if (!other) return false;
-    if (dimensionsOf(parameter) !== dimensionsOf(other)) return false;
-    const left = identity(parameter.type);
-    const right = identity(other.type);
+    if (parameter.type.arrayDepth !== other.type.arrayDepth) return false;
+    const left = resolvedTypeIdentity(parameter.type);
+    const right = resolvedTypeIdentity(other.type);
     return left === undefined || right === undefined || left === right;
   });
-}
-
-const dimensionsOf = (parameter: JavaMethodFacts["parameters"][number]): number => parameter.type.arrayDepth + Number(parameter.varargs);
-
-function identity(ref: JavaMethodFacts["parameters"][number]["type"]): string | undefined {
-  if (ref.resolution.state === "RESOLVED_REPO") return `repo:${ref.resolution.typeId}`;
-  if (ref.resolution.state === "EXTERNAL") return `external:${ref.resolution.qualifiedName}`;
-  if (/^(?:boolean|byte|short|int|long|char|float|double)$/.test(ref.simpleName)) return `primitive:${ref.simpleName}`;
-  return undefined;
 }
 
 /** Everything addCallEdges reads from a callee or implementer method: a
  * caller's call kind and DISPATCHES_TO set can only move with this. */
 export function dispatchMethodShape(method: JavaMethodFacts): string {
   return JSON.stringify([method.name, method.constructor, [...method.modifiers].sort(),
-    method.parameters.map(parameter => [identity(parameter.type) ?? null, dimensionsOf(parameter)])]);
+    method.parameters.map(parameter => [resolvedTypeIdentity(parameter.type) ?? null, parameter.type.arrayDepth])]);
 }
 
 /** Everything addCallEdges reads from a callee's owner type. */

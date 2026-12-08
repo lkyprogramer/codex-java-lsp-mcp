@@ -84,6 +84,37 @@ test("directory reading skips day files before the window and counts malformed l
   assert.equal(json.groups[0].operation, "query");
 });
 
+test("stats separates the impact plan return rate from protocol success and legacy unknowns", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "telemetry-stats-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const detail = { tool: "java_impact", elapsedMs: 10, error: false };
+  const rows = [
+    { ...detail, resultKind: "PLAN" },
+    { ...detail, resultKind: "NOT_READY" },
+    { ...detail, resultKind: "AMBIGUOUS" },
+    { ...detail, resultKind: "NOT_FOUND" },
+    { ...detail, resultKind: "REJECTED" },
+    { ...detail, error: true, errorCode: "DEADLINE_EXCEEDED" },
+    detail,
+    { tool: "java_symbol", operation: "query", elapsedMs: 10, ok: true }
+  ];
+  const jsonl = rows.map(row => JSON.stringify({ ts: "2026-11-17T01:00:00Z", ...row })).join("\n");
+  await writeFile(path.join(dir, "impact-20261117.jsonl"), `${jsonl}\n`);
+  await writeFile(path.join(dir, "impact-20261116.jsonl"), `${JSON.stringify({ ts: "2026-11-16T01:00:00Z", ...detail })}\n`);
+  const args = ["--dir", dir, "--since", "1d"];
+  const now = Date.parse("2026-11-17T12:00:00Z");
+  const json = JSON.parse(await runStats([...args, "--json"], now));
+  assert.equal(json.groups[0].okRate, 6 / 7);
+  assert.deepEqual(json.groups[0].planOutcome, { returned: 1, noPlan: 4, errors: 1, unknown: 1, rate: 1 / 6 });
+  assert.deepEqual(json.groups[0].requestDiagnostics.resultKinds, { PLAN: 1, NOT_READY: 1, AMBIGUOUS: 1, NOT_FOUND: 1, REJECTED: 1 });
+  assert.equal(json.groups[1].planOutcome, undefined);
+  const text = await runStats(args, now);
+  assert.match(text, /java_impact\t-\t7\t85\.7\t.*plan%=16\.7\(1\/6\) noPlan=4 errors=1 unknown=1/);
+  const legacy = JSON.parse(await runStats([...args, "--json"], now - DAY));
+  assert.deepEqual(legacy.groups[0].planOutcome, { returned: 0, noPlan: 0, errors: 0, unknown: 1 });
+  assert.match(await runStats(args, now - DAY), /java_impact\t-\t1\t100\.0\t.*plan%=n\/a\(0\/0\) noPlan=0 errors=0 unknown=1/);
+});
+
 test("arguments require an absolute directory and a bounded day window", () => {
   assert.deepEqual(parseStatsArgs(["--dir", "/x"]), { dir: "/x", sinceDays: 7, json: false });
   assert.deepEqual(parseStatsArgs(["--dir", "/x", "--since", "365d", "--json"]), { dir: "/x", sinceDays: 365, json: true });

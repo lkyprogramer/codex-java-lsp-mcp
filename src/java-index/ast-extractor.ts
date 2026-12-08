@@ -1,7 +1,5 @@
 import type { JavaParserBackend, JavaSyntaxNode, JavaSyntaxTree } from "./java-parser-backend.js";
 import type {
-  JavaAnnotationFact,
-  JavaCallSiteFact,
   JavaFieldFacts,
   JavaFileFacts,
   JavaImportFact,
@@ -14,8 +12,13 @@ import type {
   JavaTypeParameterFact,
   JavaTypeRef
 } from "./index-types.js";
-import type { SourceRange } from "../runtime/source-range.js";
 import { javaFieldId, javaFileId, javaMethodId, javaTypeId } from "./stable-id.js";
+
+import { collectCallSites } from "./ast-call-sites.js";
+import {
+  buildParameter, buildTypeRef, countDimensions, extractAnnotations, findChildOfType,
+  parameterTypeNode, rangeOf, simpleNameOf, textOf, TYPE_DECL_TYPES, unknownTypeRef, type EnclosingFrame
+} from "./ast-fact-syntax.js";
 
 export type ExtractJavaInput = {
   repoRoot: string;
@@ -39,16 +42,6 @@ export type ExtractedJavaFile = {
 
 const METHOD_DECL_TYPES = new Set(["method_declaration", "constructor_declaration", "compact_constructor_declaration"]);
 
-const TYPE_DECL_TYPES = new Set([
-  "class_declaration",
-  "interface_declaration",
-  "record_declaration",
-  "enum_declaration",
-  "annotation_type_declaration"
-]);
-
-type EnclosingFrame = { typeId: string; fqn?: string };
-
 type ExtractContext = {
   input: ExtractJavaInput;
   source: string;
@@ -61,8 +54,6 @@ type ExtractContext = {
   methods: JavaMethodFacts[];
   enclosing: EnclosingFrame[];
 };
-
-type Scope = Map<string, JavaTypeRef>;
 
 export function extractJavaFile(input: ExtractJavaInput, backend: JavaParserBackend): ExtractedJavaFile {
   const tree = backend.parse(input.content);
@@ -197,7 +188,7 @@ function extractType(node: JavaSyntaxNode, context: ExtractContext, isLocal: boo
 
   context.types.push(typeFacts);
   context.allTypeIds.push(typeId);
-  context.enclosing.push({ typeId, fqn });
+  context.enclosing.push({ typeId, simpleName, fqn });
 
   if (bodyNode) {
     const memberNodes = bodyNode.namedChildren;
@@ -407,16 +398,9 @@ function buildMethod(
     ? buildTypeRef(typeNode, context.source)
     : undefined;
 
-  const callSites: JavaCallSiteFact[] = [];
-  const localTypes: JavaTypeRef[] = [];
-  if (bodyNode) {
-    const scope: Scope = new Map();
-    for (const parameter of parameters) scope.set(parameter.name, parameter.type);
-    for (const field of context.fields) {
-      if (field.ownerTypeId === ownerTypeId) scope.set(field.name, field.type);
-    }
-    collectCallSites(bodyNode, context, scope, callSites, localTypes);
-  }
+  const { callSites, localTypes } = bodyNode
+    ? collectCallSites(bodyNode, context, ownerTypeId, parameters)
+    : { callSites: [], localTypes: [] };
 
   return {
     methodId,
@@ -440,43 +424,6 @@ function buildMethod(
   };
 }
 
-function buildParameter(
-  node: JavaSyntaxNode,
-  source: string
-): { name: string; type: JavaTypeRef; varargs: boolean; annotations: JavaAnnotationFact[]; range: SourceRange } {
-  const modifiersNode = findChildOfType(node, "modifiers");
-  const annotations = extractAnnotations(modifiersNode, source);
-  const typeNode = parameterTypeNode(node);
-  if (node.type === "spread_parameter") {
-    const declaratorNode = findChildOfType(node, "variable_declarator");
-    const nameNode = declaratorNode?.childForFieldName("name") ?? declaratorNode?.namedChildren[0];
-    const name = nameNode ? textOf(nameNode, source) : "";
-    const elementType = typeNode ? buildTypeRef(typeNode, source) : unknownTypeRef(rangeOf(node));
-    return {
-      name,
-      type: { ...elementType, arrayDepth: elementType.arrayDepth + 1 },
-      varargs: true,
-      annotations,
-      range: rangeOf(node)
-    };
-  }
-  const nameNode = node.childForFieldName("name");
-  const name = nameNode ? textOf(nameNode, source) : "";
-  const baseType = typeNode ? buildTypeRef(typeNode, source) : unknownTypeRef(rangeOf(node));
-  const dimensionsNode = node.childForFieldName("dimensions");
-  const extraDepth = dimensionsNode ? countDimensions(dimensionsNode) : 0;
-  const type = extraDepth > 0 ? { ...baseType, arrayDepth: baseType.arrayDepth + extraDepth } : baseType;
-  return { name, type, varargs: false, annotations, range: rangeOf(node) };
-}
-
-function parameterTypeNode(node: JavaSyntaxNode): JavaSyntaxNode | undefined {
-  if (node.type !== "spread_parameter") return node.childForFieldName("type") ?? undefined;
-  // The spread type has no grammar field; it precedes the ellipsis and declarator.
-  return node.namedChildren.find(child =>
-    child.type !== "modifiers" && child.type !== "line_comment" && child.type !== "block_comment"
-  );
-}
-
 function erasedTypeText(type: JavaTypeRef, parameterNode: JavaSyntaxNode, source: string): string {
   let elementNode = parameterTypeNode(parameterNode);
   while (elementNode?.type === "array_type") elementNode = elementNode.childForFieldName("element") ?? undefined;
@@ -496,241 +443,6 @@ function buildTypeParameter(node: JavaSyntaxNode, source: string): JavaTypeParam
   return { name, bounds, range: rangeOf(node) };
 }
 
-function buildTypeRef(node: JavaSyntaxNode, source: string): JavaTypeRef {
-  switch (node.type) {
-    case "type_identifier":
-    case "identifier": {
-      const text = textOf(node, source);
-      return baseRef(text, text, [], 0, rangeOf(node));
-    }
-    case "scoped_type_identifier": {
-      const text = textOf(node, source);
-      return baseRef(text, simpleNameOf(text), [], 0, rangeOf(node));
-    }
-    case "generic_type": {
-      const [baseNode, argsNode] = node.namedChildren;
-      if (!baseNode) {
-        const text = textOf(node, source);
-        return baseRef(text, simpleNameOf(text), [], 0, rangeOf(node));
-      }
-      const base = buildTypeRef(baseNode, source);
-      const typeArguments = argsNode
-        ? argsNode.namedChildren.map(child => buildTypeRef(child, source))
-        : [];
-      return { ...base, text: textOf(node, source), typeArguments, range: rangeOf(node) };
-    }
-    case "array_type": {
-      const elementNode = node.childForFieldName("element");
-      const dimensionsNode = node.childForFieldName("dimensions");
-      const element = elementNode
-        ? buildTypeRef(elementNode, source)
-        : baseRef(textOf(node, source), textOf(node, source), [], 0, rangeOf(node));
-      const extraDepth = dimensionsNode ? countDimensions(dimensionsNode) : 1;
-      return {
-        ...element,
-        text: textOf(node, source),
-        arrayDepth: element.arrayDepth + extraDepth,
-        range: rangeOf(node)
-      };
-    }
-    case "wildcard": {
-      const boundNode = node.namedChildren[0];
-      const hasSuper = node.children.some(c => c.type === "super");
-      const hasExtends = node.children.some(c => c.type === "extends");
-      const base = boundNode ? buildTypeRef(boundNode, source) : baseRef("?", "?", [], 0, rangeOf(node));
-      return {
-        ...base,
-        text: textOf(node, source),
-        wildcard: hasSuper ? "super" : hasExtends ? "extends" : "unbounded",
-        range: rangeOf(node)
-      };
-    }
-    case "integral_type":
-    case "floating_point_type":
-    case "boolean_type": {
-      const text = textOf(node, source);
-      return baseRef(text, text, [], 0, rangeOf(node));
-    }
-    default: {
-      const text = textOf(node, source);
-      return baseRef(text, simpleNameOf(text), [], 0, rangeOf(node));
-    }
-  }
-}
-
-function baseRef(
-  text: string,
-  simpleName: string,
-  typeArguments: JavaTypeRef[],
-  arrayDepth: number,
-  range: SourceRange
-): JavaTypeRef {
-  return { text, simpleName, typeArguments, arrayDepth, resolution: { state: "UNRESOLVED" }, range };
-}
-
-function unknownTypeRef(range: SourceRange): JavaTypeRef {
-  return baseRef("", "", [], 0, range);
-}
-
-/**
- * Walks a method body with an explicit stack: an expression chain (a generated `a + b + ... + z` or
- * builder chain) is as deep as it is long, and a recursive walk would overflow the call stack at a
- * depth that depends on the thread's stack size, so the same file would index differently in a full
- * build (main thread) and an off-thread delta. Tasks run in exactly the recursive walk's order
- * (pre-order, children left to right; a declarator's scope entry before its initializer), so call
- * sites and scope updates are unchanged.
- */
-function collectCallSites(
-  root: JavaSyntaxNode,
-  context: ExtractContext,
-  scope: Scope,
-  callSites: JavaCallSiteFact[],
-  localTypes: JavaTypeRef[]
-): void {
-  type Task = JavaSyntaxNode | (() => void);
-  const stack: Task[] = [root];
-  const then = (tasks: readonly Task[]) => { for (let index = tasks.length - 1; index >= 0; index -= 1) stack.push(tasks[index]!); };
-  while (stack.length > 0) {
-    const task = stack.pop()!;
-    if (typeof task === "function") { task(); continue; }
-    collectCallSitesAt(task, context, scope, callSites, localTypes, then);
-  }
-}
-
-function collectCallSitesAt(
-  node: JavaSyntaxNode,
-  context: ExtractContext,
-  scope: Scope,
-  callSites: JavaCallSiteFact[],
-  localTypes: JavaTypeRef[],
-  then: (tasks: ReadonlyArray<JavaSyntaxNode | (() => void)>) => void
-): void {
-  // A local type's methods own their calls; do not attribute them to the
-  // containing method while walking its body.
-  if (TYPE_DECL_TYPES.has(node.type)) return;
-  switch (node.type) {
-    case "local_variable_declaration": {
-      const typeNode = node.childForFieldName("type");
-      const type = typeNode ? buildTypeRef(typeNode, context.source) : undefined;
-      if (type && !localTypes.some(existing => existing.text === type.text)) {
-        localTypes.push(type);
-      }
-      const next: Array<JavaSyntaxNode | (() => void)> = [];
-      for (const decl of node.namedChildren) {
-        if (decl.type !== "variable_declarator") continue;
-        const nameNode = decl.childForFieldName("name");
-        const name = nameNode ? textOf(nameNode, context.source) : undefined;
-        if (name && type) next.push(() => { scope.set(name, type); });
-        const valueNode = decl.childForFieldName("value");
-        if (valueNode) next.push(valueNode);
-      }
-      then(next);
-      return;
-    }
-    case "method_invocation": {
-      const nameNode = node.childForFieldName("name");
-      const objectNode = node.childForFieldName("object");
-      const argsNode = node.childForFieldName("arguments");
-      const argumentNodes = argsNode ? argumentNodesOf(argsNode) : [];
-      const receiverDeclaredType = objectNode ? receiverTypeOf(objectNode, scope, context) : undefined;
-      callSites.push({
-        kind: "METHOD_INVOCATION",
-        name: nameNode ? textOf(nameNode, context.source) : "",
-        ...(objectNode ? { receiverText: textOf(objectNode, context.source) } : {}),
-        ...(receiverDeclaredType ? { receiverDeclaredType } : {}),
-        arity: argumentNodes.length,
-        argumentTypeHints: argumentNodes.map(arg => argumentTypeHintOf(arg, scope, context)),
-        range: rangeOf(node)
-      });
-      then(objectNode ? [objectNode, ...argumentNodes] : argumentNodes);
-      return;
-    }
-    case "object_creation_expression": {
-      const typeNode = node.childForFieldName("type");
-      const argsNode = node.childForFieldName("arguments");
-      const argumentNodes = argsNode ? argumentNodesOf(argsNode) : [];
-      callSites.push({
-        kind: "CONSTRUCTOR_INVOCATION",
-        name: typeNode ? simpleNameOf(textOf(typeNode, context.source)) : "",
-        arity: argumentNodes.length,
-        argumentTypeHints: argumentNodes.map(arg => argumentTypeHintOf(arg, scope, context)),
-        range: rangeOf(node)
-      });
-      then(argumentNodes);
-      return;
-    }
-    case "method_reference": {
-      const children = node.namedChildren;
-      const objectNode = children[0];
-      const nameNode = children[children.length - 1];
-      const receiverDeclaredType = objectNode ? receiverTypeOf(objectNode, scope, context) : undefined;
-      callSites.push({
-        kind: "METHOD_REFERENCE",
-        name: nameNode ? textOf(nameNode, context.source) : "",
-        ...(objectNode ? { receiverText: textOf(objectNode, context.source) } : {}),
-        ...(receiverDeclaredType ? { receiverDeclaredType } : {}),
-        arity: 0,
-        argumentTypeHints: [],
-        range: rangeOf(node)
-      });
-      return;
-    }
-    default:
-      then(node.namedChildren);
-  }
-}
-
-// Covers parameter, field and local-variable receivers, including `this.x`
-// where x is already present in the member scope. A bare identifier that is
-// not a value in that scope can additionally be an explicitly imported type
-// used for a static call (for example `Converters.map(...)`). Preserve that
-// as a normal type ref and let the resolver apply its existing exact-import
-// rules. Wildcard imports, qualified expression chains and unknown names stay
-// unresolved: this extractor must not infer a type receiver from spelling.
-function receiverTypeOf(node: JavaSyntaxNode, scope: Scope, context: ExtractContext): JavaTypeRef | undefined {
-  if (node.type === "identifier") {
-    const name = textOf(node, context.source);
-    const boundType = scope.get(name);
-    if (boundType) return boundType;
-    const explicitImports = new Set(context.imports
-      .filter(imported => !imported.static && !imported.wildcard)
-      .filter(imported => imported.qualifiedName.slice(imported.qualifiedName.lastIndexOf(".") + 1) === name)
-      .map(imported => imported.qualifiedName));
-    return explicitImports.size === 1 ? buildTypeRef(node, context.source) : undefined;
-  }
-  if (node.type === "field_access") {
-    const object = node.childForFieldName("object");
-    const field = node.childForFieldName("field");
-    if (object?.type === "this" && field) return scope.get(textOf(field, context.source));
-  }
-  return undefined;
-}
-
-// tree-sitter-java counts comments as named children of an argument_list, so
-// a raw `namedChildren` read shifts every argument after a leading/interior
-// comment out of position - both `arity` and argumentTypeHints' positional
-// alignment need this filtered view, not just one of them.
-function argumentNodesOf(argsNode: JavaSyntaxNode): JavaSyntaxNode[] {
-  return argsNode.namedChildren.filter(n => n.type !== "line_comment" && n.type !== "block_comment");
-}
-
-// Only the two syntactic shapes an argument's type can be read off directly,
-// without evaluating expressions: a direct `new T(...)` construction, or an
-// identifier already bound in scope (parameter/field/local variable). Every
-// other argument shape (literals, nested calls, casts, field access chains)
-// stays UNRESOLVED rather than guessed - the same "no guessing" contract
-// `buildTypeRef`'s callers already rely on elsewhere in this file.
-function argumentTypeHintOf(node: JavaSyntaxNode, scope: Scope, context: ExtractContext): JavaTypeRef {
-  if (node.type === "object_creation_expression") {
-    const typeNode = node.childForFieldName("type");
-    return typeNode ? buildTypeRef(typeNode, context.source) : unknownTypeRef(rangeOf(node));
-  }
-  if (node.type === "identifier") {
-    return scope.get(textOf(node, context.source)) ?? unknownTypeRef(rangeOf(node));
-  }
-  return unknownTypeRef(rangeOf(node));
-}
-
 function countErrorNodes(root: JavaSyntaxNode): number {
   // Iterative for the same reason as collectCallSites. A node without hasError has no ERROR or MISSING
   // descendant (a MISSING node itself reports false), so most files skip the walk below the root.
@@ -747,42 +459,6 @@ function countErrorNodes(root: JavaSyntaxNode): number {
 function extractModifiers(modifiersNode: JavaSyntaxNode | undefined): string[] {
   if (!modifiersNode) return [];
   return modifiersNode.children.filter(c => !c.isNamed).map(c => c.type);
-}
-
-function extractAnnotations(modifiersNode: JavaSyntaxNode | undefined, source: string): JavaAnnotationFact[] {
-  if (!modifiersNode) return [];
-  return modifiersNode.namedChildren
-    .filter(c => c.type === "marker_annotation" || c.type === "annotation")
-    .map(c => buildAnnotation(c, source));
-}
-
-function buildAnnotation(node: JavaSyntaxNode, source: string): JavaAnnotationFact {
-  const nameNode = node.childForFieldName("name");
-  const name = nameNode ? textOf(nameNode, source) : textOf(node, source).replace(/^@/, "");
-  const argsNode = node.childForFieldName("arguments");
-  return {
-    name: simpleNameOf(name),
-    ...(name.includes(".") ? { qualifiedName: name } : {}),
-    ...(argsNode ? { argumentsText: textOf(argsNode, source) } : {}),
-    range: rangeOf(node)
-  };
-}
-
-function findChildOfType(node: JavaSyntaxNode, type: string): JavaSyntaxNode | undefined {
-  return node.namedChildren.find(c => c.type === type);
-}
-
-function countDimensions(node: JavaSyntaxNode): number {
-  return node.children.filter(child => child.type === "[").length;
-}
-
-function simpleNameOf(dotted: string): string {
-  const index = dotted.lastIndexOf(".");
-  return index === -1 ? dotted : dotted.slice(index + 1);
-}
-
-function textOf(node: JavaSyntaxNode, source: string): string {
-  return source.slice(node.startIndex, node.endIndex);
 }
 
 const COMMENT_NODE_TYPES = new Set(["comment", "line_comment", "block_comment", "documentation_comment"]);
@@ -847,11 +523,4 @@ function stripCommentMarkers(text: string): string {
   }
   if (trimmed.startsWith("//")) return trimmed.replace(/^\/\/\s?/, "");
   return trimmed;
-}
-
-function rangeOf(node: JavaSyntaxNode): SourceRange {
-  return {
-    start: { line: node.startPosition.row + 1, column: node.startPosition.column + 1 },
-    end: { line: node.endPosition.row + 1, column: node.endPosition.column + 1 }
-  };
 }

@@ -7,7 +7,7 @@ import path from "node:path";
 import { sha256 } from "./ilv2-mac-contracts.mjs";
 import { buildSchedule, convertDataset, readJsonl } from "./ilv2-mac-eval-dataset.mjs";
 import { FIX_TESTS, MOVED_FIX_TEST, evalFixture, removeTree } from "./ilv2-mac-eval-fixture.mjs";
-import { DRIVER_KINDS, SLOT_STATUS, aggregate, materializeCorpus, nearestRank, planQueries, runRetrieval, scoreSlot } from "./ilv2-mac-retrieval-eval.mjs";
+import { DRIVER_KINDS, SLOT_STATUS, aggregate, hasExactImpactAnchor, materializeCorpus, nearestRank, planQueries, runBudgetedSlot, runRetrieval, scoreSlot } from "./ilv2-mac-retrieval-eval.mjs";
 
 const RG = process.env.ILV2_RG_BIN ?? "/opt/homebrew/bin/rg";
 const text = lines => lines.join("\n");
@@ -54,14 +54,14 @@ test("planQueries reads only the marked identifiers of the agent-visible task: a
   assert.deepEqual(planQueries({ taskId: "R", anchors: [], prompt: "Uploading an EmptyFile via FileService.upload returns the wrong type." }).terms, []);
 });
 
-async function fixtureRun(t, { kinds, mutateGold, deadlineMs = 60000, drivers = [{ id: "native", kind: "native-rg/v1", rg: RG }] } = {}) {
+async function fixtureRun(t, { kinds, editCuration, deadlineMs = 60000, drivers = [{ id: "native", kind: "native-rg/v1", rg: RG }] } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "mac10-retrieval-"));
   t.after(() => removeTree(root));
   const fixture = await evalFixture(root);
   const datasetDir = path.join(root, `dataset-${Math.random().toString(36).slice(2)}`);
-  if (mutateGold) {
+  if (editCuration) {
     const curation = JSON.parse(await readFile(fixture.curationFile, "utf8"));
-    mutateGold(curation);
+    editCuration(curation);
     await writeFile(fixture.curationFile, `${JSON.stringify(curation)}\n`);
   }
   const manifest = await convertDataset({ curationFile: fixture.curationFile, inputsFile: fixture.inputsFile, candidateFiles: [fixture.candidatesFile], out: datasetDir });
@@ -103,7 +103,7 @@ test("native-rg end to end: receipts are real reads of the corpus clone with the
 
 test("gold is not an input of the plan or the calls: two golds, identical plans and receipts", async t => {
   const first = await fixtureRun(t);
-  const second = await fixtureRun(t, { mutateGold: curation => {
+  const second = await fixtureRun(t, { editCuration: curation => {
     curation.tasks[1].answer.value.implementations = ["demo.FlatRule"];
     curation.tasks[1].evidence = curation.tasks[1].evidence.slice(0, 1);
   } });
@@ -150,6 +150,92 @@ test("materializeCorpus refuses an overlay or an evidence file that is not the f
     corpus: { ...corpus, hidden: corpus.hidden.map((row, index) => index === 0 ? { ...row, sha256: "0".repeat(64) } : row) } }), /hidden test .* differs from the frozen input/);
 });
 
+test("budgeted paired retrieval uses real rg, static symbol and impact on the same frozen task", { timeout: 300000 }, async t => {
+  const config = { kind: "budgeted-paired/v1", rg: RG, serverJs: path.resolve("dist/server.js"), sourceBudgetBytes: 14336, readyTimeoutMs: 120000 };
+  const drivers = ["A", "B", "C", "D"].map(arm => ({ ...config, id: arm, arm }));
+  const { report, out } = await fixtureRun(t, { drivers, editCuration: curation => {
+    curation.tasks.find(task => task.id === "FX-REPAIR").anchors = ["apply"];
+  } });
+  assert.equal(report.status, "MEASURED", JSON.stringify(report.sessions));
+  const slots = report.slots.filter(slot => slot.taskId === "FX-IMPLS");
+  const byArm = Object.fromEntries(slots.map(slot => [slot.driverId, slot]));
+  assert.deepEqual(Object.keys(byArm).sort(), ["A", "B", "C", "D"]);
+  assert.ok(slots.every(slot => slot.score.recall === 1 && slot.score.firstCorrect.elapsedMs <= slot.score.allRequired.elapsedMs));
+  assert.ok(slots.every(slot => slot.score.bytes <= config.sourceBudgetBytes));
+  const calls = new Map((await readJsonl(path.join(out, "calls.jsonl"))).map(call => [call.slotId, call]));
+  const stages = arm => [...new Set(calls.get(byArm[arm].slotId).receipts.map(item => item.stage))];
+  assert.deepEqual(stages("A"), ["rg", "read"]);
+  assert.deepEqual(stages("B"), ["symbol", "rg", "read"]);
+  assert.deepEqual(stages("C"), ["symbol", "impact", "rg", "read"]);
+  assert.deepEqual(stages("D"), stages("C"), "PriceRule resolves to a unique source declaration");
+  assert.equal(byArm.D.responsesByStage.impact, 1);
+  assert.equal(byArm.B.responsesByStage.impact ?? 0, 0);
+  assert.ok(byArm.C.payloadBytes > byArm.B.payloadBytes);
+  assert.ok(byArm.C.score.duplicates > 0, "repeated windows remain charged");
+  const fuzzy = report.slots.find(slot => slot.driverId === "D" && slot.taskId === "FX-REPAIR");
+  assert.equal(fuzzy.responsesByStage.impact ?? 0, 0);
+  assert.deepEqual(fuzzy.fallbacks, [{ term: "apply", stage: "impact", reason: "NO_EXACT_ANCHOR" }]);
+  assert.deepEqual([...new Set(calls.get(fuzzy.slotId).receipts.map(item => item.stage))], ["symbol", "rg", "read"]);
+});
+
+test("named configuration retrieval finds a path before spending the shared budget on its short terms", { timeout: 300000 }, async t => {
+  const config = { kind: "budgeted-paired/v1", rg: RG, serverJs: path.resolve("dist/server.js"), sourceBudgetBytes: 14336, readyTimeoutMs: 120000 };
+  const drivers = ["D", "E"].map(arm => ({ ...config, id: arm, arm }));
+  const xml = "src/main/resources/demo/OrderMapper.xml";
+  const { report, out } = await fixtureRun(t, { drivers, editCuration: curation => {
+    Object.assign(curation.tasks.find(task => task.id === "FX-IMPLS"), {
+      category: "xml", pinnedDev: true, prompt: "Which statement is declared in the mapper matching `Order*.xml`?",
+      anchors: ["configuration", "Order*.xml"], answer: { slots: { ids: { type: "string-set" } }, value: { ids: ["findTotal"] } },
+      evidence: [{ path: xml, startLine: 2, endLine: 4, why: "The mapper contains the requested statement." }]
+    });
+  } });
+  assert.equal(report.status, "MEASURED", JSON.stringify(report.sessions));
+  const calls = new Map((await readJsonl(path.join(out, "calls.jsonl"))).map(call => [call.slotId, call]));
+  const slot = (taskId, arm) => report.slots.find(s => s.taskId === taskId && s.driverId === arm);
+  const baseline = slot("FX-IMPLS", "D");
+  const named = slot("FX-IMPLS", "E");
+  assert.equal(baseline.score.credited, 0);
+  assert.equal(named.score.recall, 1);
+  const [first] = calls.get(named.slotId).receipts;
+  assert.deepEqual([first.stage, first.path], ["named-file", xml]);
+  assert.ok(named.budget.receivedBytes <= config.sourceBudgetBytes);
+  const content = arm => calls.get(slot("FX-CALLERS", arm).slotId).receipts.map(r => [r.term, r.stage, r.path, r.startLine, r.endLine, r.sha256]);
+  assert.deepEqual(content("E"), content("D"), "an ordinary Java query keeps the same stages and evidence");
+});
+
+test("E/F routes explicit caller questions to call-site windows and preserves unrelated Java receipts", { timeout: 300000 }, async t => {
+  const config = { kind: "budgeted-paired/v1", rg: RG, serverJs: path.resolve("dist/server.js"), sourceBudgetBytes: 14336, readyTimeoutMs: 120000 };
+  const drivers = ["E", "F"].map(arm => ({ ...config, id: arm, arm }));
+  const { report, out } = await fixtureRun(t, { drivers });
+  assert.equal(report.status, "MEASURED", JSON.stringify(report.sessions));
+  const calls = new Map((await readJsonl(path.join(out, "calls.jsonl"))).map(call => [call.slotId, call]));
+  const result = (id, arm) => report.slots.find(slot => slot.taskId === id && slot.driverId === arm);
+  const callers = result("FX-CALLERS", "F");
+  assert.equal(callers.score.recall, 1);
+  const first = calls.get(callers.slotId).receipts[callers.score.firstCorrect.ordinal - 1];
+  assert.equal(first.stage, "caller-window");
+  assert.equal(first.path, "src/main/java/demo/OrderService.java");
+  assert.match(first.text, /Calc\.clamp\(/);
+  assert.ok(callers.responsesByStage["caller-files"] > 0 && callers.responsesByStage["caller-lines"] > 0);
+  assert.ok(callers.score.bytes <= config.sourceBudgetBytes);
+  assert.equal(result("FX-CALLERS", "E").responsesByStage["caller-lines"], undefined);
+  const receipts = arm => calls.get(result("FX-IMPLS", arm).slotId).receipts.map(r => [r.term, r.stage, r.path, r.startLine, r.endLine, r.sha256]);
+  assert.deepEqual(receipts("F"), receipts("E"));
+});
+
+test("automatic impact requires one exact source declaration in a complete fresh result", () => {
+  const declaration = { binding: "source-declaration", matchedBy: ["exact"], declaration: { name: "订单" } };
+  const result = { indexView: { state: "FRESH" }, scopeState: "READY", exact: "match", candidates: [declaration], truncated: false, selectionLimited: false };
+  assert.equal(hasExactImpactAnchor(result), true);
+  for (const change of [
+    { indexView: { state: "STALE" } }, { indexView: undefined }, { scopeState: "PARTIAL" },
+    { exact: "ambiguous" }, { exact: "miss" }, { exact: undefined }, { truncated: true }, { selectionLimited: true },
+    { truncated: undefined }, { selectionLimited: undefined },
+    { candidates: [] }, { candidates: [declaration, declaration] }, { candidates: [{ ...declaration, binding: "ambiguous" }] },
+    { candidates: [{ ...declaration, matchedBy: ["framework"] }] }, { candidates: [{ ...declaration, matchedBy: ["identifier"] }] }
+  ]) assert.equal(hasExactImpactAnchor({ ...result, ...change }), false, JSON.stringify(change));
+});
+
 test("product-mcp: the candidate's static query locates the evidence through its own isolated owner", { timeout: 300000 }, async t => {
   const serverJs = path.resolve("dist/server.js");
   const { report, out } = await fixtureRun(t, { deadlineMs: 120000, drivers: [{ id: "product", kind: "product-mcp/v1", serverJs, readyTimeoutMs: 120000 }] });
@@ -158,4 +244,79 @@ test("product-mcp: the candidate's static query locates the evidence through its
   const received = (await readJsonl(path.join(out, "calls.jsonl"))).map(call => [call.slotId, call.receipts.map(item => `${item.term}:${item.path}:${item.startLine}`)]);
   assert.equal(byTask["FX-IMPLS"].recall, 1, JSON.stringify(received));
   assert.ok(report.sessions["fixture/product"].readyMs > 0);
+});
+
+test("paired source budget charges repeated UTF-8 windows and keeps records received before cutoff", async () => {
+  const item = receipt(1, "A.java", 1, ["界"]);
+  const slot = { slotId: "paired", deadlineMs: 60000 };
+  const plan = { terms: ["A", "B"] };
+  const session = {
+    sourceBudgetBytes: 6,
+    query(term, { delivery }) {
+      delivery.payload("rg", 20);
+      delivery.source("rg", item);
+      delivery.source("read", item);
+      delivery.source("symbol", receipt(2, "B.java", 1, ["x"]));
+    }
+  };
+  const result = await runBudgetedSlot({ slot, plan, session });
+  assert.deepEqual(result.budget, { limitBytes: 6, receivedBytes: 6, blocked: { term: "A", stage: "symbol", bytes: 1, remainingBytes: 0 } });
+  assert.equal(result.payloadBytes, 20);
+  assert.deepEqual(result.responsesByStage, { rg: 1 });
+  assert.equal(result.receipts.length, 2);
+  assert.deepEqual(result.receipts.map(item => item.ordinal), [1, 2]);
+  const required = [{ path: "A.java", startLine: 1, endLine: 1, sha256: sha256("界") }];
+  const score = scoreSlot({ required, receipts: result.receipts, status: result.status });
+  assert.equal(score.firstCorrect.bytesThrough, 3);
+  assert.equal(score.allRequired.bytesThrough, 3);
+  assert.equal(score.duplicates, 1);
+  assert.equal(score.bytes, 6);
+});
+
+test("paired source budget preserves native evidence when the added tool fails", async () => {
+  const slot = { slotId: "paired", deadlineMs: 60000 };
+  const plan = { terms: ["A"] };
+  const session = {
+    sourceBudgetBytes: 3,
+    query(term, { delivery }) {
+      delivery.source("read", receipt(1, "A.java", 1, ["abc"]));
+      delivery.payload("symbol", 70);
+      delivery.fallback("symbol", "TOOL_ERROR");
+      throw new Error("unready");
+    }
+  };
+  const result = await runBudgetedSlot({ slot, plan, session });
+  assert.equal(result.status, SLOT_STATUS.ERROR);
+  assert.equal(result.error, "unready");
+  assert.equal(result.receipts.length, 1);
+  assert.equal(result.budget.receivedBytes, 3);
+  assert.equal(result.payloadByStage.symbol, 70);
+  assert.deepEqual(result.fallbacks, [{ term: "A", stage: "symbol", reason: "TOOL_ERROR" }]);
+});
+
+test("paired retrieval rejects different budgets or missing arms before opening a driver", async t => {
+  const config = { kind: "budgeted-paired/v1", rg: RG, serverJs: path.resolve("dist/server.js"), sourceBudgetBytes: 40 };
+  const drivers = ["A", "B", "C"].map(arm => ({ ...config, id: arm, arm }));
+  await assert.rejects(fixtureRun(t, { drivers: drivers.slice(0, 2) }), /requires A, B and C/);
+  await assert.rejects(fixtureRun(t, { drivers: drivers.map(driver => driver.arm === "C" ? { ...driver, sourceBudgetBytes: 41 } : driver) }), /identical driver settings/);
+  await assert.rejects(fixtureRun(t, { drivers: [...drivers, { ...config, id: "E", arm: "E" }] }), /requires A, B and C/);
+});
+
+test("paired retrieval falls back for every term when the added backend is unavailable", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "mac10-native-fallback-"));
+  t.after(() => removeTree(root));
+  await writeFile(path.join(root, "Queries.java"), "class First {}\nclass Second {}\n");
+  const kind = "budgeted-paired/v1";
+  const driver = DRIVER_KINDS[kind]({ kind, arm: "B", rg: RG, serverJs: path.join(root, "missing", "server.js"), sourceBudgetBytes: 1024 });
+  const session = await driver.open(root, { workDir: root });
+  try {
+    const terms = ["First", "Second"];
+    const result = await runBudgetedSlot({ slot: { slotId: "fallback", deadlineMs: 60000 }, plan: { terms }, session });
+    assert.equal(result.status, SLOT_STATUS.ERROR);
+    assert.match(result.error, /owner entry missing/);
+    assert.deepEqual(result.fallbacks.map(item => item.term), terms);
+    assert.deepEqual(result.receipts.filter(item => item.stage === "rg").map(item => item.term), terms);
+  } finally {
+    await session.close();
+  }
 });

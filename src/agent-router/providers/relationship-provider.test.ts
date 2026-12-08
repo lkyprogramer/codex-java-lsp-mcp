@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { CandidateFile, ImpactOptions, ResolvedAnchor } from "../../agent-types.js";
 import { resolveRoutingPolicy } from "../../routing-policy.js";
-import type { FrameworkFileFacts } from "../../java-index/framework-index-view.js";
+import type { FrameworkFileFacts, FrameworkMethodDeclaration } from "../../java-index/framework-index-view.js";
 import {
   MAX_FACTS_FOR_FILES,
   type JavaMethodFact,
@@ -261,6 +261,69 @@ test("an AST-resolved CALLS edge from the anchor method protects the target decl
   assert.equal(signal!.weight, 120);
   assert.equal(signal!.callDepth, 0);
   assert.equal(signal!.callOrigin, "anchor");
+});
+
+test("an indexed direct call nominates an unlisted declaration at its exact overload position", async t => {
+  const child = "src/main/java/demo/Child.java";
+  const caller = anchor({ absolutePath: `/repo/${child}`, path: child, kind: "method", methodName: "run", line: 4 });
+  const parent = "src/main/java/demo/Parent.java";
+  const middle = candidate("/repo/src/main/java/demo/Middle.java");
+  const method = (methodId: string, relativePath: string, name: string, line: number): FrameworkMethodDeclaration => ({
+    methodId, ownerTypeId: "owner", relativePath, name, constructor: false, annotations: [], parameters: [], callSites: [],
+    range: { start: { line, column: 3 }, end: { line: line + 1, column: 4 } }
+  });
+  const run = method("method:Child#run()", child, "run", caller.line);
+  const selected = method("method:Parent#m(String)", parent, "m", 8);
+  const decoy = method("method:Parent#m(int)", parent, "m", 18);
+  const base = {
+    frameworkFactsFor: async () => frameworkFacts({ methods: [run] }),
+    factsFor: async (file: string) => facts(file),
+    methodAt: async () => ({
+      name: run.name, methodId: run.methodId, line: caller.line, endLine: caller.line + 1, referencedTypes: [], relations: []
+    })
+  };
+  const resolvedCallees = (truncated: boolean) => async (id: string, limit: number) => {
+    assert.equal(id, run.methodId);
+    assert.equal(limit, 16);
+    return { callees: [{
+      sourceId: run.methodId, targetId: selected.methodId, sourceFile: caller.path, sourceModule: caller.module, sourceSet: caller.sourceSet,
+      kind: "CALLS", confidence: 0.98, generation: 0
+    }], truncated };
+  };
+  const callSignals = (result: Awaited<ReturnType<typeof collectRelationshipEvidence>>) =>
+    result.evidence.filter(signal => signal.kind === "CALLS");
+
+  await t.test("only the target ID receives CALLS", async () => {
+    const result = await collectRelationshipEvidence(providerInput(
+      [caller], [middle], [middle], { ...base, resolvedCallees: resolvedCallees(false),
+        declarationsById: async (ids: string[]) => {
+          assert.deepEqual(ids, [selected.methodId]);
+          return { types: [], methods: [decoy, selected], fields: [], missingIds: [], truncated: false };
+        }
+      }
+    ));
+    assert.deepEqual(callSignals(result).map(signal => [signal.candidateFile, signal.positions, signal.callDepth, signal.callOrigin]),
+      [[`/repo/${parent}`, [selected.range.start], 0, "anchor"]]);
+  });
+
+  await t.test("truncated calls cannot introduce a candidate", async () => {
+    let calls = 0;
+    const result = await collectRelationshipEvidence(providerInput(
+      [caller], [], [], { ...base, resolvedCallees: resolvedCallees(true), declarationsById: async () => { calls += 1; } }
+    ));
+    assert.equal(calls, 0);
+    assert.deepEqual(callSignals(result), []);
+  });
+
+  await t.test("declaration lookup cancellation is terminal", async () => {
+    const result = await collectRelationshipEvidence(providerInput(
+      [caller], [], [], { ...base, resolvedCallees: resolvedCallees(false),
+        declarationsById: async () => { throw new JavaIntelligenceError("CANCELLED", "cancelled declaration lookup"); }
+      }
+    ));
+    assert.equal(result.completion, "CANCELLED");
+    assert.deepEqual(callSignals(result), []);
+  });
 });
 
 test("cold re-evaluation nominates one uniquely resolved wildcard-import receiver target without a pre-existing CALLS edge", async () => {

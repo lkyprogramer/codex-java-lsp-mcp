@@ -15,7 +15,7 @@ import type { ResolvedRepo } from "../repo-resolver.js";
 import type { ViewLabels } from "../java-index/snapshot/request-view.js";
 import type { RequestContext } from "../runtime/request-context.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
-import type { IndexPreparation } from "../runtime/index-readiness.js";
+import { indexPreparationStatus, type IndexPreparation } from "../runtime/index-readiness.js";
 import type { ToolContext } from "./context.js";
 import { compact, detailSchema, isDiagnosticDetail } from "./shared.js";
 
@@ -197,6 +197,7 @@ export function javaStatusFromMemory(
 ): Record<string, unknown> {
   const { resolved, context } = state;
   const sessionStatus = context?.session.status();
+  const indexPreparation = state.indexPreparation && indexPreparationStatus(resolved.repoRoot, state.indexPreparation);
   const full = compact({
     ...(sessionStatus ?? { state: "NEW", started: false }),
     repoRoot: resolved.repoRoot,
@@ -208,7 +209,7 @@ export function javaStatusFromMemory(
     lsp: resolved.lsp,
     runtime: context ? "ACTIVE" : "NONE",
     indexView: state.labels,
-    indexPreparation: state.indexPreparation,
+    indexPreparation,
     javaIndex: state.javaIndex,
     note: "Status without start reads memory only; it does not start a workspace index or JDT LS."
   });
@@ -224,7 +225,7 @@ export function javaStatusFromMemory(
     lsp: resolved.lsp,
     runtime: context ? "ACTIVE" : "NONE",
     indexView: summarizeView(state.labels),
-    indexPreparation: state.indexPreparation,
+    indexPreparation,
     javaIndex: state.javaIndex && summarizeJavaIndex(state.javaIndex)
   });
 }

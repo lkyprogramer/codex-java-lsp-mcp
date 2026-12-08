@@ -41,6 +41,7 @@ test("hook advice keeps enabled projects static-first and starts JDT on demand",
   assert.doesNotMatch(advice, /start:true|必须立即/);
   assert.match(advice, /静态查询不需要 JDT/);
   assert.match(advice, /未知位置先用 java_symbol\(operation=query\)/);
+  assert.match(runHook(config, root, "排查 app-release.yml 的配置"), /rg --files/);
   assert.match(advice, /java_impact\(\{symbol:/);
   assert.match(advice, /按需启动 JDT/);
   assert.match(advice, /semanticPolicy=auto/);

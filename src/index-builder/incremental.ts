@@ -2,6 +2,7 @@ import { computeExtractorVersion, computeInputFingerprints, DELTA_DEPTH_META, EX
 import { currentBuildKey } from "../java-index/sql/snapshot-manifest.js";
 import { sqlStage, compatibleDeltaBase, pipelineMetrics, type PipelineMetrics } from "./execution-plan.js";
 import { runSqlColdBuild } from "./cold-build.js";
+import { changedExportIds, dependentPaths, dispatchDependents, resolveHierarchyDependencies, typeChanges, type TypeChange } from "./incremental-dependencies.js";
 import { DELTA_CLOSURE_LIMIT, DELTA_INPUT_LIMIT } from "./build-scheduler.js";
 import { captureSource, type SourceCapture } from "../java-index/source-capture.js";
 import { captureCensus, finishCaptureCensus, type CaptureCensusEntry } from "./capture-census.js";
@@ -11,9 +12,8 @@ import { probeLayout, type LayoutContext } from "../layout-probe.js";
 import { repositoryEntityNames } from "../java-knowledge/persistence-edge-builder.js";
 import { KnowledgeGraphBuilder } from "../java-knowledge/graph-builder.js";
 import { buildStaticEdges, resolveFileRefs, sameResolution } from "../java-index/edge-builder.js";
-import { MAX_DISPATCH, dispatchMethodShape, dispatchTypeShape } from "../java-knowledge/call-resolver.js";
 import { recordsFromBundle } from "../java-index/entity-search.js";
-import type { JavaFileBundle, JavaTypeFacts } from "../java-index/index-types.js";
+import type { JavaFileBundle } from "../java-index/index-types.js";
 import { parseJavaSourceFile } from "../java-index/java-index-file-parse.js";
 import { createJavaParserBackend } from "../java-index/java-parser-backend.js";
 import { parseOffThread } from "./parse-pool.js";
@@ -117,22 +117,6 @@ function statusResult(db: IndexDatabase, id: number, ok: boolean, error?: string
   return { id, ok, indexedGeneration: indexedGenerationOf(db), files: counts.files, ...(error ? { error } : {}) };
 }
 
-function dependentPaths(db: IndexDatabase, ids: readonly string[], exclude: ReadonlySet<string>): string[] {
-  const syms = ids.map(id => symId(db, id)).filter((sym): sym is number => sym !== undefined);
-  if (syms.length === 0) return [];
-  const paths = new Set<string>();
-  for (const chunk of bindChunks(syms, 0)) {
-    const rows = prepareCached(
-      db,
-      `SELECT DISTINCT f.path AS path FROM edge e JOIN file f ON f.id=e.file_id WHERE e.to_sym IN ${inClause(chunk.length)}`
-    ).all(...chunk) as Array<{ path: string }>;
-    for (const row of rows) {
-      if (!exclude.has(row.path)) paths.add(row.path);
-    }
-  }
-  return [...paths];
-}
-
 /** (fqn, path) of every named type a file declares, with its simple name.
  * Local types have no fqn but join the repo-wide simple-name lookups: they
  * count per name (`local:N#count`), as their ids move with every edit. */
@@ -232,43 +216,6 @@ function bindsByRepoWideName(bundle: JavaFileBundle | undefined, name: string): 
   return bundle !== undefined && (visit([bundle.types, bundle.fields, bundle.methods]) || repositoryEntityNames(bundle).includes(name));
 }
 
-/** Files declaring a transitive subtype of `typeIds`, by resolved EXTENDS/IMPLEMENTS static edges. */
-function descendantPaths(db: IndexDatabase, typeIds: readonly string[]): string[] {
-  const kinds = ["EXTENDS", "IMPLEMENTS"].map(kind => symId(db, kind)).filter((sym): sym is number => sym !== undefined);
-  let frontier = typeIds.map(id => symId(db, id)).filter((sym): sym is number => sym !== undefined);
-  if (kinds.length === 0 || frontier.length === 0) return [];
-  const seen = new Set(frontier);
-  const paths = new Set<string>();
-  while (frontier.length > 0) {
-    const next: number[] = [];
-    for (const chunk of bindChunks(frontier, kinds.length)) {
-      const rows = prepareCached(db,
-        `SELECT e.from_sym AS sym, f.path AS path FROM edge e JOIN file f ON f.id=e.file_id
-         WHERE e.to_sym IN ${inClause(chunk.length)} AND e.kind_sym IN ${inClause(kinds.length)}`
-      ).all(...chunk, ...kinds) as Array<{ sym: number | bigint; path: string }>;
-      for (const row of rows) {
-        paths.add(row.path);
-        const sym = Number(row.sym);
-        if (!seen.has(sym)) { seen.add(sym); next.push(sym); }
-      }
-    }
-    frontier = next;
-  }
-  return [...paths];
-}
-
-/** Files with a static edge to a method of `typeId` named in `names` ("*": any of its methods). */
-function callerPaths(db: IndexDatabase, typeId: string, names: ReadonlySet<string> | "*", exclude: ReadonlySet<string>): string[] {
-  const owner = typeof typeId === "string" ? symId(db, typeId) : undefined;
-  if (owner === undefined || names !== "*" && names.size === 0) return [];
-  const paths = new Set<string>();
-  const collect = (rows: Array<{ path: string }>) => { for (const row of rows) if (!exclude.has(row.path)) paths.add(row.path); };
-  const sql = "SELECT DISTINCT f.path AS path FROM method m JOIN edge e ON e.to_sym=m.sym JOIN file f ON f.id=e.file_id WHERE m.owner_sym=?";
-  if (names === "*") collect(prepareCached(db, sql).all(owner) as Array<{ path: string }>);
-  else for (const chunk of bindChunks([...names], 1)) collect(prepareCached(db, `${sql} AND m.name IN ${inClause(chunk.length)}`).all(owner, ...chunk) as Array<{ path: string }>);
-  return [...paths];
-}
-
 /**
  * Mapper files whose XML names (resultType, parameterType, resultMap type) a
  * type whose declarations changed: persistence edges resolve those names by
@@ -301,9 +248,6 @@ function xmlTypeDependentPaths(
   return [...paths];
 }
 
-/** What other files' resolution reads from a declaration: all but its body and positions. */
-const INTERFACE_IGNORED = new Set(["range", "nameRange", "bodyRange", "capturedSignature", "leadingComments", "callSites", "localTypes"]);
-
 /** Re-resolves each file from `raw` (its facts as last written), in order;
  * returns the files whose rows changed. */
 function resolveFacts(db: IndexDatabase, relativePaths: readonly string[], raw: (relativePath: string) => JavaFileBundle | undefined): Set<string> {
@@ -326,64 +270,6 @@ function resolveFacts(db: IndexDatabase, relativePaths: readonly string[], raw: 
   return moved;
 }
 
-/** `star`/`names`: the type's resolved interface moved (all of it, or these
- * members). `dispatchStar`/`dispatchNames`: the part addCallEdges reads. */
-type TypeChange = {
-  star: boolean;
-  names: Set<string>;
-  dispatchStar: boolean;
-  dispatchNames: Set<string>;
-  parentsBefore: Set<string>;
-  parentsAfter: Set<string>;
-};
-const TYPE_IGNORED = new Set([...INTERFACE_IGNORED, "methodIds", "fieldIds"]);
-const shapeOf = (value: unknown, ignored: ReadonlySet<string>): string => JSON.stringify(value, (key, item) => ignored.has(key) ? undefined : item);
-const repoParents = (type: JavaTypeFacts | undefined): Set<string> =>
-  new Set((type ? [...type.extends, ...type.implements] : []).flatMap(ref => ref.resolution.state === "RESOLVED_REPO" ? [ref.resolution.typeId] : []));
-
-/**
- * The declared types whose resolved interface differs between two versions
- * of one file: `star` when the type itself changed (added, removed,
- * modifiers, supertypes), otherwise the names of its changed members; the
- * dispatch fields keep only what call edges read (dispatchMethodShape).
- */
-function typeChanges(before: JavaFileBundle | undefined, after: JavaFileBundle | undefined): Map<string, TypeChange> {
-  const pairs = new Map<string, [JavaTypeFacts | undefined, JavaTypeFacts | undefined]>();
-  for (const type of before?.types ?? []) pairs.set(type.typeId, [type, undefined]);
-  for (const type of after?.types ?? []) pairs.set(type.typeId, [pairs.get(type.typeId)?.[0], type]);
-  const changes = new Map<string, TypeChange>();
-  const changeOf = (typeId: string, star: boolean): TypeChange => {
-    const found = changes.get(typeId);
-    if (found) { found.star ||= star; return found; }
-    const [left, right] = pairs.get(typeId) ?? [undefined, undefined];
-    const created = { star, names: new Set<string>(), dispatchStar: false, dispatchNames: new Set<string>(), parentsBefore: repoParents(left), parentsAfter: repoParents(right) };
-    changes.set(typeId, created);
-    return created;
-  };
-  for (const [typeId, [left, right]] of pairs) {
-    if (left && right && shapeOf(left, TYPE_IGNORED) === shapeOf(right, TYPE_IGNORED)) continue;
-    changeOf(typeId, true).dispatchStar ||= !left || !right || dispatchTypeShape(left) !== dispatchTypeShape(right);
-  }
-  type Member = { owner: string; name: string; shape: string; dispatch?: string };
-  const members = (bundle: JavaFileBundle | undefined) => new Map<string, Member>([
-    ...(bundle?.methods ?? []).map(method => [method.methodId, { owner: method.ownerTypeId, name: method.name, shape: shapeOf(method, INTERFACE_IGNORED), dispatch: dispatchMethodShape(method) }] as const),
-    ...(bundle?.fields ?? []).map(field => [field.fieldId, { owner: field.ownerTypeId, name: field.name, shape: shapeOf(field, INTERFACE_IGNORED) }] as const)
-  ]);
-  const left = members(before), right = members(after);
-  for (const id of new Set([...left.keys(), ...right.keys()])) {
-    const was = left.get(id), now = right.get(id);
-    if (was && now && was.shape === now.shape && was.owner === now.owner) continue;
-    const dispatchMoved = was?.dispatch !== now?.dispatch || was?.owner !== now?.owner;
-    for (const member of [was, now]) {
-      if (!member) continue;
-      const change = changeOf(member.owner, false);
-      change.names.add(member.name);
-      if (dispatchMoved && member.dispatch !== undefined) change.dispatchNames.add(member.name);
-    }
-  }
-  return changes;
-}
-
 /** Closure size by the rule that added each file, for the job's metrics and escalation reason. */
 type ClosureLog = Record<string, number>;
 function grow(rewritten: Set<string>, log: ClosureLog, rule: string, paths: Iterable<string>, pending?: Set<string>): void {
@@ -397,6 +283,8 @@ function grow(rewritten: Set<string>, log: ClosureLog, rule: string, paths: Iter
 function closureSummary(rewritten: ReadonlySet<string>, log: ClosureLog): string {
   return `dependency closure ${rewritten.size} > ${DELTA_CLOSURE_LIMIT} files (${Object.entries(log).map(([rule, files]) => `${rule} ${files}`).join(", ")})`;
 }
+
+type ResolvedFileChange = { path: string; before?: JavaFileBundle; after?: JavaFileBundle; changes: Map<string, TypeChange> };
 
 /**
  * Phase-1 resolution to a fixpoint: the transitive subtypes of each declared
@@ -432,7 +320,7 @@ function resolveClosure(
     // `previous` holds published facts this job has since overwritten.
     const rewrote = resolveFacts(db, pending, relativePath => previous.has(relativePath) ? readBundle(db, relativePath) : snapshot.get(relativePath));
     for (const relativePath of rewrote) factsMoved.add(relativePath);
-    const moved: Array<{ path: string; before?: JavaFileBundle; after?: JavaFileBundle; changes: Map<string, TypeChange> }> = [];
+    const moved: ResolvedFileChange[] = [];
     for (const relativePath of removed) moved.push({ path: relativePath, before: previous.get(relativePath), changes: typeChanges(previous.get(relativePath), undefined) });
     for (const relativePath of pending) {
       // Rows this round left alone still hold the snapshot.
@@ -452,9 +340,9 @@ function resolveClosure(
     // built after the fixpoint. Inherited scopes re-enter via hierarchy below.
     const exports = moved.map(item => changedExportIds(item.before, item.after));
     grow(rewritten, log, "references", dependentPaths(db, exports.flatMap(item => [...item.oldIds, ...item.newIds]), new Set([...gone, ...pending])), next);
-    const changedTypes = new Map<string, string>();
-    for (const item of moved) for (const typeId of item.changes.keys()) changedTypes.set(typeId, item.path);
-    grow(rewritten, log, "hierarchy", descendantPaths(db, [...changedTypes.keys()]).filter(relativePath => !gone.has(relativePath)), next);
+    const { changedTypes, hierarchyPaths, receiverPaths } = resolveHierarchyDependencies(db, moved, rewritten, gone);
+    grow(rewritten, log, "hierarchy", hierarchyPaths, next);
+    grow(rewritten, log, "receiver-calls", receiverPaths, next);
     // A file that now extends a type moved in this same round may have
     // resolved before that type did; its new edge is not written yet.
     for (const item of moved) for (const type of item.after?.types ?? []) for (const ref of [...type.extends, ...type.implements]) {
@@ -463,53 +351,6 @@ function resolveClosure(
     if (rewritten.size > DELTA_CLOSURE_LIMIT) throw new DeltaEscalation(closureSummary(rewritten, log));
     pending = [...next].filter(relativePath => !gone.has(relativePath)).sort();
   }
-}
-
-/**
- * Files whose call edges read a method or type that moved (addCallEdges):
- * the call kind and DISPATCHES_TO set of a call read the callee, its owner
- * type, and the methods of the owner's first MAX_DISPATCH direct
- * implementers by typeId. So callers of a changed type's dispatch-relevant
- * members re-graph, and so do callers of each direct supertype that the
- * type joins, leaves or keeps with changed members - only while it ranks
- * among that supertype's first MAX_DISPATCH implementers before or after the
- * job: the first MAX_DISPATCH of a set can only move with a member that
- * ranks there. Run after edges are rebuilt, so implementer sets are final;
- * the job-start sets are those minus joiners plus leavers.
- */
-function dispatchDependents(db: IndexDatabase, changes: ReadonlyArray<Map<string, TypeChange>>, exclude: ReadonlySet<string>): Set<string> {
-  const store = new SqlFactsStore(db, { factsAreImmutable: true });
-  const joined = new Map<string, Set<string>>(), left = new Map<string, Set<string>>();
-  const note = (map: Map<string, Set<string>>, parent: string, typeId: string) => map.set(parent, (map.get(parent) ?? new Set()).add(typeId));
-  for (const fileChanges of changes) for (const [typeId, change] of fileChanges) {
-    for (const parent of change.parentsAfter) if (!change.parentsBefore.has(parent)) note(joined, parent, typeId);
-    for (const parent of change.parentsBefore) if (!change.parentsAfter.has(parent)) note(left, parent, typeId);
-  }
-  const sets = new Map<string, { before: string[]; after: string[] }>();
-  const implementerSets = (parent: string) => {
-    let found = sets.get(parent);
-    if (!found) {
-      const after = store.implementers(parent, Number.POSITIVE_INFINITY).map(type => type.typeId);
-      const joiners = joined.get(parent) ?? new Set<string>();
-      found = { before: [...after.filter(typeId => !joiners.has(typeId)), ...(left.get(parent) ?? [])], after };
-      sets.set(parent, found);
-    }
-    return found;
-  };
-  // addCallEdges orders implementers by JS string comparison of typeIds.
-  const ranks = (members: readonly string[], typeId: string) => members.filter(other => other !== typeId && other < typeId).length < MAX_DISPATCH;
-  const paths = new Set<string>();
-  const callers = (typeId: string, names: ReadonlySet<string> | "*") => { for (const relativePath of callerPaths(db, typeId, names, exclude)) paths.add(relativePath); };
-  for (const fileChanges of changes) for (const [typeId, change] of fileChanges) {
-    callers(typeId, change.dispatchStar ? "*" : change.dispatchNames);
-    for (const parent of new Set([...change.parentsBefore, ...change.parentsAfter])) {
-      const was = change.parentsBefore.has(parent), is = change.parentsAfter.has(parent);
-      const { before, after } = implementerSets(parent);
-      if (!(was && ranks(before, typeId)) && !(is && ranks(after, typeId))) continue;
-      callers(parent, was !== is ? "*" : change.dispatchNames);
-    }
-  }
-  return paths;
 }
 
 /** Call resolution walks other files' inheritance facts. Finish all facts
@@ -661,20 +502,6 @@ async function parseChanged(
   writeBuildProgress(db, { phase: "declare", done: absolutePaths.length, total });
   if(stages) {stages.parse.files+=absolutePaths.length;stages.parse.javaFiles=absolutePaths.length;stages.parse.elapsedMs+=performance.now()-parseStart;}
   return { bundles, missing };
-}
-
-/** Compare the resolved interface of each declaration. Keeping methodIds and
- * fieldIds on its owner invalidates type users when overloads/members appear
- * or vanish, including callers whose ambiguous call has no method edge. */
-function changedExportIds(before: JavaFileBundle | undefined, after: JavaFileBundle | undefined): { oldIds: string[]; newIds: string[] } {
-  const declarations = (bundle: JavaFileBundle | undefined) => new Map([
-    ...(bundle?.types ?? []).map(type => [type.typeId, shapeOf(type, INTERFACE_IGNORED)] as const),
-    ...(bundle?.methods ?? []).map(method => [method.methodId, shapeOf(method, INTERFACE_IGNORED)] as const),
-    ...(bundle?.fields ?? []).map(field => [field.fieldId, shapeOf(field, INTERFACE_IGNORED)] as const)
-  ]);
-  const left = declarations(before), right = declarations(after);
-  const moved = new Set([...left.keys(), ...right.keys()].filter(id => left.get(id) !== right.get(id)));
-  return { oldIds: [...left.keys()].filter(id => moved.has(id)), newIds: [...right.keys()].filter(id => moved.has(id)) };
 }
 
 /** A delta reads each closure file's bundle at several steps; between writes to its rows they read it once. */

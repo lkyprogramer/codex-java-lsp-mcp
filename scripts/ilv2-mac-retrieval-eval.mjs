@@ -4,6 +4,13 @@
 //      driver actually received is recorded with its bytes and hash;
 //   3. score: only now is the private gold parsed. Required evidence is credited when a received range
 //      covers it and the covered text hashes to the gold hash; a listed-but-unread file earns nothing.
+// The budgeted-paired/v1 arms share all settings except id and arm.
+// A uses rg/read. Before rg/read, B queries static symbols, C adds fast impact on the first
+// candidate and D adds it only for a unique, complete exact source declaration. E first
+// reads named configuration resources, then runs D under the same source budget and deadline.
+// F also reads bounded windows at explicit incoming call sites before the ordinary Java queries.
+// Source delivery stops before the first over-budget whole line or window. Match lines and
+// repeated windows are charged; raw tool payload bytes are reported separately.
 // Exit 0: every slot ran to completion and was scored; 1: a slot timed out, failed or is missing;
 // 2: identity, precondition or environment error.
 import { execFile, spawn } from "node:child_process";
@@ -12,11 +19,15 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { cliOptions, contains, isMain, readJson, requireValue, runCli, sha256, writeJson } from "./ilv2-mac-contracts.mjs";
 import { lineRange, readJsonl, verifyDataset } from "./ilv2-mac-eval-dataset.mjs";
+import { isResourceSelector, readNamedResources } from "./ilv2-mac-named-resources.mjs";
+import { callerWindowPlan, readCallerWindows } from "./ilv2-mac-caller-windows.mjs";
 
 const execute = promisify(execFile);
 export const REPORT_SCHEMA = "ilv2-mac10-retrieval-report/v1";
 export const DRIVERS_SCHEMA = "ilv2-mac10-drivers/v1";
+const PAIRED_DRIVER = "budgeted-paired/v1";
 export const PLANNER_VERSION = "anchor-identifier/v2";
+const CALLER_PLANNER = "anchor-identifier/v3";
 export const MAX_TERMS = 6;
 export const SLOT_STATUS = Object.freeze({ COMPLETE: "COMPLETE", TIMEOUT: "TIMEOUT", ERROR: "ERROR", MISSING: "MISSING" });
 const WINDOW_DEFAULT = Object.freeze({ before: 20, after: 60, maxLines: 80 });
@@ -28,12 +39,13 @@ const canonical = value => JSON.stringify(value, (key, item) => item && typeof i
  * the task marks (anchors, then backtick spans) are queried: prose, including the shared answer-format sentence, is
  * not mined, so a pure-symptom task plans nothing and its slot is reported with planTerms 0.
  */
-export function planQueries(task) {
+export function planQueries(task, planner = PLANNER_VERSION) {
   const terms = [];
   const add = term => { if (term && !terms.includes(term) && terms.length < MAX_TERMS) terms.push(term); };
   for (const anchor of task.anchors ?? []) add(anchor);
   for (const match of String(task.prompt ?? "").matchAll(/`([^`\n]{2,64})`/g)) add(match[1].trim());
-  return { taskId: task.taskId, planner: PLANNER_VERSION, terms };
+  const callerWindows = planner === CALLER_PLANNER ? callerWindowPlan(task.prompt, terms) : undefined;
+  return { taskId: task.taskId, planner, terms, ...(callerWindows ? { callerWindows } : {}) };
 }
 
 async function corpusLines(corpusRoot, relativePath) {
@@ -43,9 +55,11 @@ async function corpusLines(corpusRoot, relativePath) {
   requireValue(contains(await realpath(corpusRoot), real), `read escapes corpus: ${relativePath}`);
   return (await readFile(real, "utf8")).split("\n");
 }
+function sourceReceipt(path, startLine, endLine, text) {
+  return { path, startLine, endLine, text, sha256: sha256(text), bytes: Buffer.byteLength(text) };
+}
 function received(relativePath, lines, startLine, endLine) {
-  const text = lines.slice(startLine - 1, endLine).join("\n");
-  return { path: relativePath, startLine, endLine, text, sha256: sha256(text), bytes: Buffer.byteLength(text) };
+  return sourceReceipt(relativePath, startLine, endLine, lines.slice(startLine - 1, endLine).join("\n"));
 }
 /** The one reader both arms share: a bounded line window of a corpus file, as received bytes. */
 export async function readWindow(corpusRoot, relativePath, line, window = WINDOW_DEFAULT) {
@@ -144,21 +158,30 @@ export function nativeRgDriver(config) {
     },
     async open(corpusRoot) {
       return {
-        async query(term, { remainingMs, signal }) {
+        async query(term, { remainingMs, signal, delivery }) {
           const result = await run(config.rg, ["--no-config", "--line-number", "--fixed-strings", "--word-regexp", "--sort", "path", "--max-count", "50",
             "--glob", "*.java", "--glob", "*.xml", "--", term, "."], { cwd: corpusRoot, timeoutMs: Math.max(1, remainingMs()), signal });
+          delivery?.payload("rg", result.bytes);
           requireValue(result.code === 0 || result.code === 1, `rg failed with exit ${result.code}`);
+          if (delivery) requireValue(Buffer.byteLength(result.stdout) === result.bytes, "rg output exceeded the capture limit");
           const hits = new Map();
           for (const line of result.stdout.split("\n").filter(Boolean)) {
             const match = /^\.\/(.+?):(\d+):/.exec(line);
             if (!match) continue;
-            const row = hits.get(match[1]) ?? { count: 0, first: Number(match[2]) };
+            const location = Number(match[2]);
+            if (delivery && !delivery.source("rg", sourceReceipt(match[1], location, location, line.slice(match[0].length)))) break;
+            const row = hits.get(match[1]) ?? { count: 0, first: location };
             row.count += 1;
             hits.set(match[1], row);
           }
           const files = [...hits].sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0])).slice(0, filesPerTerm);
           const receipts = [];
-          for (const [file, row] of files) receipts.push(await readWindow(corpusRoot, file, row.first, window));
+          for (const [file, row] of files) {
+            if (delivery?.stopped()) break;
+            const source = await readWindow(corpusRoot, file, row.first, window);
+            if (delivery) delivery.source("read", source);
+            else receipts.push(source);
+          }
           return { payloadBytes: result.bytes, receipts };
         },
         async close() {}
@@ -183,6 +206,12 @@ async function distDigest(distRoot) {
   return { files: files.length, sha256: sha256(rows.join("\n")) };
 }
 
+export function hasExactImpactAnchor(result) {
+  return result.indexView?.state === "FRESH" && result.scopeState === "READY" && result.exact === "match"
+    && result.truncated === false && result.selectionLimited === false && result.candidates?.length === 1
+    && result.candidates[0].binding === "source-declaration" && result.candidates[0].matchedBy.includes("exact");
+}
+
 /** product-mcp/v1: per term, the candidate's java_symbol static query (a window at each declaration), then
  *  java_impact at the first declaration with the shared reader on every read-plan span. A read-plan entry
  *  without spans, or a span never read, is not received source. */
@@ -202,17 +231,20 @@ export function productMcpDriver(config) {
       const { startOwnerDaemon } = await import("./owner-daemon.mjs");
       const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
       const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
-      const env = { PATH: `/opt/homebrew/bin:${process.env.PATH ?? "/usr/bin:/bin"}`, TMPDIR: workDir, JDTLS_BIN: "/usr/bin/false" };
+      const env = { PATH: `/opt/homebrew/bin:${process.env.PATH ?? "/usr/bin:/bin"}`, TMPDIR: workDir, JDTLS_BIN: "/usr/bin/false",
+        ...(config.kind === PAIRED_DRIVER ? { JAVA_LSP_TELEMETRY: "0" } : {}) };
       const owner = await startOwnerDaemon({ serverJs: config.serverJs, cacheRoot: path.join(workDir, "cache"), env, ephemeralCache: false });
       let client;
       try {
         client = new Client({ name: "ilv2-mac10-retrieval", version: "1.0.0" });
         await client.connect(new StdioClientTransport({ command: process.execPath, args: [config.serverJs], cwd: corpusRoot, env: owner.relayEnv, stderr: "ignore" }));
-        const call = async (name, args, timeoutMs) => {
-          const result = await client.callTool({ name, arguments: args }, undefined, { timeout: Math.max(1, Math.ceil(timeoutMs)), signal });
+        const call = async (name, args, timeoutMs, { onPayload, callSignal = signal } = {}) => {
+          const result = await client.callTool({ name, arguments: args }, undefined, { timeout: Math.max(1, Math.ceil(timeoutMs)), signal: callSignal });
           const text = result.content?.map(part => part.text).join("\n") ?? "";
+          const bytes = Buffer.byteLength(text);
+          onPayload?.(bytes);
           requireValue(!result.isError, `${name} failed: ${text.slice(0, 300)}`);
-          return { value: JSON.parse(text), bytes: Buffer.byteLength(text) };
+          return { value: JSON.parse(text), bytes };
         };
         // The index must be FRESH for this corpus before any slot is timed.
         const started = performance.now();
@@ -227,24 +259,29 @@ export function productMcpDriver(config) {
         const readyMs = performance.now() - started;
         return {
           readyMs,
-          async query(term, { remainingMs }) {
-            const response = await call("java_symbol", { repoRoot: corpusRoot, operation: "query", query: term, limit, preview: "none" }, remainingMs());
-            let payloadBytes = response.bytes;
+          async query(term, { remainingMs, delivery, signal: callSignal, impactPolicy = "always" }) {
             const receipts = [];
+            const toolOptions = stage => ({ callSignal, onPayload: bytes => delivery?.payload(stage, bytes) });
+            const response = await call("java_symbol", { repoRoot: corpusRoot, operation: "query", query: term, limit, preview: "none" }, remainingMs(), toolOptions("symbol"));
+            let payloadBytes = response.bytes;
             const candidates = response.value.candidates ?? [];
-            for (const candidate of candidates) {
-              const located = candidate.evidenceRange ?? { relativePath: candidate.declaration.relativePath, startLine: candidate.declaration.selection.line };
-              receipts.push(await readWindow(corpusRoot, located.relativePath, located.startLine, window));
+            if (delivery) {
+              const { indexView, scopeState } = response.value;
+              const coverage = indexView?.state !== "FRESH" ? indexView?.state ?? "UNKNOWN_INDEX_STATE" : scopeState;
+              if (coverage !== "READY") delivery.fallback("symbol", coverage ?? "UNKNOWN_SCOPE_STATE");
+              else if (!candidates.length) delivery.fallback("symbol", "NO_CANDIDATES");
             }
-            for (const candidate of candidates.slice(0, impactPerTerm)) {
-              if (remainingMs() <= 0) break;
-              const { relativePath, selection } = candidate.declaration;
-              const impact = await call("java_impact", { repoRoot: corpusRoot, file: relativePath, line: selection.line, column: selection.column,
-                mode: "balanced", semanticPolicy: "fast", verbosity: "compact", deadlineMs: Math.max(1, Math.min(15000, Math.floor(remainingMs()))) }, remainingMs());
-              payloadBytes += impact.bytes;
-              for (const context of impact.value.contexts ?? []) {
-                for (const span of context.spans ?? []) receipts.push(await readSpan(corpusRoot, context.path, span.s, span.e, window));
-              }
+            for (const candidate of candidates) {
+              if (delivery?.stopped()) break;
+              const located = candidate.evidenceRange ?? { relativePath: candidate.declaration.relativePath, startLine: candidate.declaration.selection.line };
+              const source = await readWindow(corpusRoot, located.relativePath, located.startLine, window);
+              if (delivery) delivery.source("symbol", source);
+              else receipts.push(source);
+            }
+            if (impactPolicy === "always" || (impactPolicy === "exact" && hasExactImpactAnchor(response.value))) {
+              payloadBytes += await readImpact({ call, corpusRoot, window, receipts }, candidates.slice(0, impactPerTerm), { remainingMs, delivery, toolOptions });
+            } else if (impactPolicy === "exact" && candidates.length && !delivery.stopped()) {
+              delivery.fallback("impact", "NO_EXACT_ANCHOR");
             }
             return { payloadBytes, receipts };
           },
@@ -260,7 +297,175 @@ export function productMcpDriver(config) {
   };
 }
 
-export const DRIVER_KINDS = Object.freeze({ "native-rg/v1": nativeRgDriver, "product-mcp/v1": productMcpDriver });
+async function readImpact({ call, corpusRoot, window, receipts }, candidates, { remainingMs, delivery, toolOptions }) {
+  let payloadBytes = 0;
+  for (const candidate of candidates) {
+    if (remainingMs() <= 0 || delivery?.stopped()) break;
+    const { relativePath, selection } = candidate.declaration;
+    const impact = await call("java_impact", { repoRoot: corpusRoot, file: relativePath, line: selection.line, column: selection.column,
+      mode: "balanced", semanticPolicy: "fast", verbosity: "compact", deadlineMs: Math.max(1, Math.min(15000, Math.floor(remainingMs()))) }, remainingMs(), toolOptions("impact"));
+    payloadBytes += impact.bytes;
+    if (delivery && impact.value.indexView?.state !== "FRESH") {
+      delivery.fallback("impact", impact.value.indexView?.state ?? "UNKNOWN_INDEX_STATE");
+    } else if (delivery && !impact.value.contexts?.length) {
+      delivery.fallback("impact", impact.value.status === "PLAN" ? "NO_CONTEXTS" : impact.value.status ?? "NO_CONTEXTS");
+    }
+    for (const context of impact.value.contexts ?? []) {
+      if (delivery?.stopped()) break;
+      for (const span of context.spans ?? []) {
+        if (delivery?.stopped()) break;
+        const source = await readSpan(corpusRoot, context.path, span.s, span.e, window);
+        if (delivery) delivery.source("impact", source);
+        else receipts.push(source);
+      }
+    }
+  }
+  return payloadBytes;
+}
+
+function budgetedPairedDriver(config) {
+  const native = nativeRgDriver(config);
+  const product = config.arm === "A" ? null : productMcpDriver(config);
+  const impactPolicy = { B: "never", C: "always", D: "exact", E: "exact", F: "exact" }[config.arm];
+  return {
+    async identity() {
+      return { kind: PAIRED_DRIVER, arm: config.arm, sourceBudgetBytes: config.sourceBudgetBytes, native: await native.identity(),
+        ...(product ? { product: await product.identity() } : {}) };
+    },
+    async open(corpusRoot, options) {
+      const rg = await native.open(corpusRoot);
+      let mcp;
+      let setupError;
+      try { mcp = await product?.open(corpusRoot, options); } catch (error) { setupError = error; }
+      return {
+        readyMs: mcp?.readyMs,
+        setupError: setupError ? String(setupError?.message ?? setupError).slice(0, 500) : null,
+        sourceBudgetBytes: config.sourceBudgetBytes,
+        queryResources: config.arm === "E" || config.arm === "F" ? async (selectors, terms, options) => {
+          try {
+            await readNamedResources({ ...options, selectors, terms, corpusRoot, rg: config.rg, run, sourceReceipt,
+              maxLines: config.window?.maxLines ?? WINDOW_DEFAULT.maxLines });
+          } catch (error) {
+            if (options.signal.aborted) throw error;
+            // Keep the path lookup failure visible while allowing the ordinary D queries to deliver evidence.
+            options.delivery.fallback("file-list", "TOOL_ERROR", error);
+          }
+        } : undefined,
+        queryCallers: config.arm === "F" ? (plan, options) => readCallerWindows({
+          ...options, corpusRoot, plan, rg: config.rg, run, window: { ...WINDOW_DEFAULT, ...config.window }, readSpan, sourceReceipt
+        }) : undefined,
+        async query(term, queryOptions) {
+          if (!product) return rg.query(term, queryOptions);
+          // Exercise the additional tool before spending the common source budget on
+          // native windows. Preserve native evidence even when the MCP request fails.
+          try {
+            if (setupError) throw setupError;
+            await mcp.query(term, { ...queryOptions, impactPolicy });
+          } catch (error) {
+            queryOptions.delivery.fallback("mcp", "TOOL_ERROR", error);
+          }
+          if (!queryOptions.delivery.stopped()) await rg.query(term, queryOptions);
+        },
+        async close() {
+          try { await mcp?.close(); } finally { await rg.close(); }
+        }
+      };
+    }
+  };
+}
+
+export const DRIVER_KINDS = Object.freeze({
+  "native-rg/v1": nativeRgDriver, "product-mcp/v1": productMcpDriver, [PAIRED_DRIVER]: budgetedPairedDriver
+});
+
+function validatePairedSchedule(configs, schedule) {
+  if (!configs.some(config => config.kind === PAIRED_DRIVER)) return;
+  const comparable = ({ arm, id, ...config }) => canonical(config);
+  const arms = configs.map(config => config.arm).sort().join(",");
+  requireValue(["A,B,C", "A,B,C,D", "A,B,C,D,E", "A,B,C,D,E,F", "D,E", "E,F"].includes(arms)
+      && configs.every(config => config.kind === PAIRED_DRIVER && comparable(config) === comparable(configs[0]))
+      && new Set(configs.map(config => config.id)).size === configs.length,
+    "budgeted paired evaluation requires A, B and C (optionally followed by D, E and F) or a D/E or E/F pair, with identical driver settings");
+  const { sourceBudgetBytes } = configs[0];
+  requireValue(Number.isSafeInteger(sourceBudgetBytes) && sourceBudgetBytes > 0, "sourceBudgetBytes must be a positive safe integer");
+  const pairs = new Map();
+  for (const slot of schedule) {
+    const key = canonical([slot.corpusId, slot.taskId, slot.repeat]);
+    const pair = pairs.get(key) ?? { deadlineMs: slot.deadlineMs, ids: new Set() };
+    requireValue(!pair.ids.has(slot.driverId) && pair.deadlineMs === slot.deadlineMs && slot.deadlineMs <= 2147483647, "paired slots must share a deadline and have one slot per arm");
+    pair.ids.add(slot.driverId);
+    pairs.set(key, pair);
+  }
+  requireValue([...pairs.values()].every(pair => pair.ids.size === configs.length), "every paired task and repeat requires all configured arms");
+}
+
+export async function runBudgetedSlot({ slot, plan, session, signal }) {
+  const started = performance.now();
+  const remainingMs = () => slot.deadlineMs - (performance.now() - started);
+  const deadline = AbortSignal.timeout(slot.deadlineMs);
+  const callSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const receipts = [];
+  const fallbacks = [];
+  const payloadByStage = {};
+  const responsesByStage = {};
+  let sourceBytes = 0;
+  let budgetBlocked = null;
+  let status = SLOT_STATUS.COMPLETE;
+  let error = null;
+  const steps = plan.terms.map(term => ({ term, query: options => session.query(term, options) }));
+  if (plan.callerWindows && session.queryCallers) {
+    const memberNames = plan.callerWindows.members.map(({ owner, method }) => `${owner}#${method}`);
+    steps.unshift({ term: memberNames.join(", "), query: options => session.queryCallers(plan.callerWindows, options) });
+  }
+  const selectors = session.queryResources ? plan.terms.filter(isResourceSelector) : [];
+  if (selectors.length) {
+    steps.unshift({ term: selectors.join(", "), query: options => session.queryResources(selectors, plan.terms, options) });
+  }
+  for (const { term, query } of steps) {
+    if (budgetBlocked || callSignal.aborted || remainingMs() <= 0) break;
+    const delivery = {
+      remainingBytes: () => session.sourceBudgetBytes - sourceBytes,
+      stopped: () => Boolean(budgetBlocked || callSignal.aborted || remainingMs() <= 0),
+      payload(stage, bytes) {
+        payloadByStage[stage] = (payloadByStage[stage] ?? 0) + bytes;
+        responsesByStage[stage] = (responsesByStage[stage] ?? 0) + 1;
+      },
+      fallback(stage, reason, toolError) {
+        fallbacks.push({ term, stage, reason });
+        if (toolError !== undefined) {
+          status = SLOT_STATUS.ERROR;
+          error ??= String(toolError?.message ?? toolError).slice(0, 300);
+        }
+      },
+      source(stage, receipt) {
+        const atMs = performance.now() - started;
+        if (budgetBlocked || callSignal.aborted || atMs >= slot.deadlineMs) return false;
+        if (receipt.bytes > session.sourceBudgetBytes - sourceBytes) {
+          budgetBlocked = { term, stage, bytes: receipt.bytes, remainingBytes: session.sourceBudgetBytes - sourceBytes };
+          return false;
+        }
+        sourceBytes += receipt.bytes;
+        receipts.push({ ...receipt, ordinal: receipts.length + 1, term, stage, atMs });
+        return true;
+      }
+    };
+    try {
+      await query({ remainingMs, signal: callSignal, delivery });
+    } catch (caught) {
+      error = String(caught?.message ?? caught).slice(0, 300);
+      status = SLOT_STATUS.ERROR;
+      break;
+    }
+  }
+  if (deadline.aborted || remainingMs() <= 0) status = SLOT_STATUS.TIMEOUT;
+  else if (signal?.aborted) {
+    status = SLOT_STATUS.ERROR;
+    error = String(signal.reason?.message ?? "aborted").slice(0, 300);
+  }
+  return { slotId: slot.slotId, status, error, elapsedMs: performance.now() - started,
+    payloadBytes: Object.values(payloadByStage).reduce((sum, bytes) => sum + bytes, 0), receipts,
+    budget: { limitBytes: session.sourceBudgetBytes, receivedBytes: sourceBytes, blocked: budgetBlocked }, payloadByStage, responsesByStage, fallbacks };
+}
 
 /** One slot: the plan's terms in order until done or the deadline; receipts after the deadline are not credited. */
 export async function runSlot({ slot, plan, session, signal }) {
@@ -326,6 +531,7 @@ export async function runRetrieval({ datasetFile, tasksFile, goldFile, scheduleF
   const tasks = new Map(tasksBytes.toString("utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)).map(task => [task.taskId, task]));
   const schedule = scheduleBytes.toString("utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
   requireValue(schedule.length > 0 && new Set(schedule.map(slot => slot.slotId)).size === schedule.length, "schedule needs unique slots");
+  validatePairedSchedule(driversConfig.drivers, schedule);
   const drivers = new Map(driversConfig.drivers.map(config => {
     requireValue(driverKinds[config.kind], `unknown driver kind ${config.kind}`);
     return [config.id, { config, driver: driverKinds[config.kind](config) }];
@@ -336,13 +542,14 @@ export async function runRetrieval({ datasetFile, tasksFile, goldFile, scheduleF
     requireValue(tasks.get(slot.taskId).corpusId === slot.corpusId && Number.isInteger(slot.deadlineMs) && slot.deadlineMs > 0, `schedule slot ${slot.slotId}: corpus or deadline mismatch`);
   }
   await mkdir(out);
-  const plans = new Map([...tasks.values()].map(task => [task.taskId, planQueries(task)]));
+  const planner = driversConfig.drivers.some(config => config.kind === PAIRED_DRIVER && config.arm === "F") ? CALLER_PLANNER : PLANNER_VERSION;
+  const plans = new Map([...tasks.values()].map(task => [task.taskId, planQueries(task, planner)]));
   const planText = [...plans.values()].map(plan => JSON.stringify(plan)).join("\n") + "\n";
   await writeFile(path.join(out, "query-plan.jsonl"), planText);
   const driverIdentities = {};
   for (const [id, { driver }] of drivers) driverIdentities[id] = await driver.identity();
   const identity = { datasetId: manifest.datasetId, datasetDigest: manifest.datasetDigest, split, tasksSha256: sha256(tasksBytes), goldSha256: sha256(goldBytes),
-    scheduleSha256: sha256(scheduleBytes), driversSha256: sha256(driversBytes), driverIdentities, planSha256: sha256(planText), planner: PLANNER_VERSION };
+    scheduleSha256: sha256(scheduleBytes), driversSha256: sha256(driversBytes), driverIdentities, planSha256: sha256(planText), planner };
   await writeJson(path.join(out, "identity.json"), identity);
   // Phase 2.
   const corpusManifest = await readJson(path.join(root, manifest.parts.corpus.file));
@@ -363,7 +570,7 @@ export async function runRetrieval({ datasetFile, tasksFile, goldFile, scheduleF
       let session;
       try {
         session = await drivers.get(driverId).driver.open(corpusRoot, { workDir, signal });
-        sessions[`${corpusId}/${driverId}`] = { readyMs: session.readyMs ?? null, error: null };
+        sessions[`${corpusId}/${driverId}`] = { readyMs: session.readyMs ?? null, error: session.setupError ?? null };
       } catch (error) {
         sessions[`${corpusId}/${driverId}`] = { readyMs: null, error: String(error?.message ?? error).slice(0, 500) };
       }
@@ -371,7 +578,7 @@ export async function runRetrieval({ datasetFile, tasksFile, goldFile, scheduleF
         for (const slot of slots.filter(item => item.driverId === driverId)) {
           signal?.throwIfAborted();
           const result = session
-            ? await runSlot({ slot, plan: plans.get(slot.taskId), session, signal })
+            ? await (session.sourceBudgetBytes === undefined ? runSlot : runBudgetedSlot)({ slot, plan: plans.get(slot.taskId), session, signal })
             : { slotId: slot.slotId, status: SLOT_STATUS.ERROR, error: `driver did not open: ${sessions[`${corpusId}/${driverId}`].error}`, elapsedMs: 0, payloadBytes: 0, receipts: [] };
           results.set(slot.slotId, result);
           await appendFile(callsFile, `${JSON.stringify(result)}\n`);
@@ -386,6 +593,7 @@ export async function runRetrieval({ datasetFile, tasksFile, goldFile, scheduleF
     const required = gold.get(slot.taskId)?.requiredEvidence ?? [];
     return { slotId: slot.slotId, taskId: slot.taskId, corpusId: slot.corpusId, driverId: slot.driverId, repeat: slot.repeat, planTerms: plans.get(slot.taskId).terms.length,
       elapsedMs: result?.elapsedMs ?? null, payloadBytes: result?.payloadBytes ?? 0, error: result?.error ?? null,
+      ...(result?.budget ? { budget: result.budget, payloadByStage: result.payloadByStage, responsesByStage: result.responsesByStage, fallbacks: result.fallbacks } : {}),
       score: scoreSlot({ required, receipts: result?.receipts ?? [], status: result?.status ?? SLOT_STATUS.MISSING }) };
   });
   const complete = scored.every(slot => slot.score.status === SLOT_STATUS.COMPLETE);

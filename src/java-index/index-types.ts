@@ -1,5 +1,5 @@
 import type { ContextContract } from "../context-engine/context-contract.js";
-import type { SourceRange } from "../runtime/source-range.js";
+import type { SourcePosition, SourceRange } from "../runtime/source-range.js";
 import type { MyBatisMapperResourceFacts } from "./mybatis-types.js";
 export type { SourcePosition, SourceRange } from "../runtime/source-range.js";
 
@@ -69,11 +69,9 @@ export type JavaCallSiteFact = {
   arity: number;
   /**
    * One entry per argument, aligned by index with the call's actual argument
-   * list (`argumentTypeHints.length === arity`). An argument whose type
-   * cannot be determined from local syntax (anything but a direct
-   * `new T(...)` or an identifier already in scope as a parameter/field/
-   * local variable) gets an UNRESOLVED placeholder rather than an omitted
-   * slot, so callers can index into this array without losing alignment.
+   * list (`argumentTypeHints.length === arity`). String literals, direct
+   * `new T(...)` expressions and lexically bound identifiers carry type hints.
+   * Expressions with an unknown type keep an UNRESOLVED slot.
    */
   argumentTypeHints: JavaTypeRef[];
   range: SourceRange;
@@ -364,9 +362,19 @@ export type IndexedReadRange = {
   estimatedBytes: number;
 };
 
+export type IndexedReadRangeRequest = {
+  file: string;
+  positions: SourcePosition[];
+  /** Indexed invocation ranges, distinct from the ordinary AST range positions. */
+  callerRanges?: readonly SourceRange[];
+};
+
+export type IndexedCallerReadRange = Omit<IndexedReadRange, "kind" | "kinds">;
+
 export type IndexedReadRangeResult = {
   file: string;
   ranges: IndexedReadRange[];
+  callerRanges?: IndexedCallerReadRange[];
   /** An extreme method is represented by bounded windows instead of a broken body fragment. */
   extremeMethod?: boolean;
   /** Requested anchor lines that no returned range covers (budget trimming); presence means the plan is not complete. */

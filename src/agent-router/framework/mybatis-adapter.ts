@@ -10,6 +10,8 @@
 //      per-type @Mapper check would add a module with no other caller, since namespace-exact-match
 //      (an authoritative, stronger signal) already gates which interfaces earn evidence.
 import path from "node:path";
+import type { ResolvedAnchor } from "../../agent-types.js";
+import { sourceRangeContainsPosition } from "../../runtime/source-range.js";
 import type { EvidenceCompleteness, EvidenceSignal } from "../evidence.js";
 import {
   MAX_FRAMEWORK_MYBATIS_NAMESPACES,
@@ -17,7 +19,7 @@ import {
   type FrameworkMethodDeclaration,
   type FrameworkTypeDeclaration
 } from "../../java-index/framework-index-view.js";
-import type { MyBatisMapperResourceFacts } from "../../java-index/mybatis-types.js";
+import type { MyBatisMapperResourceFacts, MyBatisStatementFact } from "../../java-index/mybatis-types.js";
 import { frameworkEvidenceOriginIds, frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";
 import {
   frameworkBuildMarkerPaths,
@@ -25,7 +27,6 @@ import {
   frameworkRepositoryMarkers,
   frameworkSeedFiles,
   frameworkStatus,
-  rankableFrameworkMethods,
   resolveFrameworkTargets,
   type FrameworkTarget
 } from "./shared.js";
@@ -60,6 +61,7 @@ type ResolvedEvidence = {
   confidence: number;
   detail: string;
   anchorIds: readonly string[];
+  statementReadTarget?: Pick<EvidenceSignal, "candidateNodeId" | "positions">;
 };
 
 /** A raw XML type-name string still needing typesByName resolution against the Java graph. */
@@ -106,6 +108,33 @@ function crossNamespaceResultMapReference(resultMap: string): { namespace: strin
   const separator = resultMap.lastIndexOf(".");
   if (separator <= 0 || separator === resultMap.length - 1) return undefined;
   return { namespace: resultMap.slice(0, separator), id: resultMap.slice(separator + 1) };
+}
+
+function statementMethodEvidence(
+  context: FrameworkAdapterContext,
+  typeContext: TypeContext,
+  targetAbsolutePath: string,
+  statement: MyBatisStatementFact,
+  method: FrameworkMethodDeclaration,
+  methodAnchors: readonly ResolvedAnchor[]
+): ResolvedEvidence | undefined {
+  const sourceFile = typeContext.absolutePath;
+  const directAnchorIds = methodAnchors.filter(anchor =>
+    (anchor.methodName ?? anchor.symbolName) === method.name && sourceRangeContainsPosition(method.range, anchor)
+  ).map(anchor => anchor.id);
+  if (methodAnchors.length > 0 && directAnchorIds.length === 0) return undefined;
+  return {
+    kind: "MYBATIS_STATEMENT_METHOD",
+    sourceFile,
+    targetAbsolutePath,
+    weight: MYBATIS_STATEMENT_METHOD_WEIGHT,
+    confidence: EXACT_MATCH_CONFIDENCE,
+    detail: `${typeContext.type.simpleName}.${statement.id}() statement`,
+    anchorIds: methodAnchors.length > 0 ? directAnchorIds : frameworkEvidenceOriginIds(context, sourceFile, method.range),
+    statementReadTarget: directAnchorIds.length > 0 && statement.range
+      ? { candidateNodeId: statement.statementId, positions: [statement.range.start] }
+      : undefined
+  };
 }
 
 async function collect(context: FrameworkAdapterContext): Promise<FrameworkCollectResult> {
@@ -195,30 +224,19 @@ async function collect(context: FrameworkAdapterContext): Promise<FrameworkColle
       anchorIds: typeContext.anchorIds
     });
 
-    const methodsByName = new Map<string, FrameworkMethodDeclaration[]>();
+    // An undefined value marks an overloaded method. Check all declarations before narrowing to the anchor.
+    const methodsByName = new Map<string, FrameworkMethodDeclaration | undefined>();
     for (const method of typeContext.methods) {
-      const list = methodsByName.get(method.name);
-      if (list) list.push(method);
-      else methodsByName.set(method.name, [method]);
+      methodsByName.set(method.name, methodsByName.has(method.name) ? undefined : method);
     }
-    // Ambiguity (overloaded methods sharing a statement id) is a structural
-    // property of the interface's own signatures, so it is checked against
-    // every declared method - never narrowed to the currently anchored subset.
-    const rankableMethodIds = new Set(rankableFrameworkMethods(context, typeContext.absolutePath, typeContext.methods).map(method => method.methodId));
+    const methodAnchors = context.anchors.filter(anchor =>
+      anchor.absolutePath === typeContext.absolutePath && anchor.kind.toLowerCase() === "method");
 
     for (const statement of resource.statements) {
-      const matches = methodsByName.get(statement.id) ?? [];
-      if (matches.length === 1 && rankableMethodIds.has(matches[0]!.methodId)) {
-        resolvedEvidence.push({
-          kind: "MYBATIS_STATEMENT_METHOD",
-          sourceFile: typeContext.absolutePath,
-          targetAbsolutePath: resourceAbsolutePath,
-          weight: MYBATIS_STATEMENT_METHOD_WEIGHT,
-          confidence: EXACT_MATCH_CONFIDENCE,
-          detail: `${typeContext.type.simpleName}.${statement.id}() statement`,
-          anchorIds: frameworkEvidenceOriginIds(context, typeContext.absolutePath, matches[0]!.range)
-        });
-      }
+      const method = methodsByName.get(statement.id);
+      const matchingStatement = method
+        && statementMethodEvidence(context, typeContext, resourceAbsolutePath, statement, method, methodAnchors);
+      if (matchingStatement) resolvedEvidence.push(matchingStatement);
 
       // Type-kind evidence is tied to the statement/resource itself, not to a
       // specific overloaded method - emitted unconditionally, independent of
@@ -283,6 +301,7 @@ async function collect(context: FrameworkAdapterContext): Promise<FrameworkColle
         weight: item.weight,
         sourceFile: item.sourceFile,
         positions: [],
+        ...item.statementReadTarget,
         providerId: MYBATIS_ADAPTER_ID,
         providerVersion: MYBATIS_ADAPTER_VERSION,
         generation: context.generation,

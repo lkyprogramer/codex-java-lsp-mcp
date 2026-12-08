@@ -1,6 +1,6 @@
 // input: The tool telemetry directory (impact-YYYYMMDD.jsonl written by impact-telemetry.ts) and a window.
 // output: Per tool/operation/backend call counts, success rate, latency percentiles, error codes, index states,
-//         java_impact cold paths (phase evidence) apart from merely slow calls, live JDT use, and token cost over
+//         java_impact plan return rate, cold paths apart from merely slow calls, live JDT use, and token cost over
 //         the calls that reported one; plus the slowest calls; as text or JSON.
 // pos: Read-only owner diagnostics behind `daemonctl.sh stats`. Never touches the daemon or the index.
 import { readdir, readFile } from "node:fs/promises";
@@ -36,6 +36,8 @@ export type GroupStats = {
   p50Ms: number; p95Ms: number; maxMs: number;
   errorCodes: Record<string, number>; indexStates: Record<string, number>;
   requestDiagnostics?: RequestDiagnosticsSummary;
+  /** Impact only. Rate excludes successful calls with an unknown result kind. */
+  planOutcome?: { returned: number; noPlan: number; errors: number; unknown: number; rate?: number };
   /** tokensKnown: calls that reported a cost; tokensP50 is over those only (unknown is not zero). */
   startCalls?: number; coldPath?: number; slow?: number; semanticUsed?: number; tokensKnown?: number; tokensP50?: number;
 };
@@ -132,6 +134,15 @@ function groupStats(rows: TelemetryRow[]): GroupStats {
   };
   const requestDiagnostics = summarizeRequestDiagnostics(rows);
   if (Object.keys(requestDiagnostics).length > 0) stats.requestDiagnostics = requestDiagnostics;
+  if (stats.tool === "java_impact") {
+    const returned = rows.filter(row => row.ok && row.resultKind === "PLAN").length;
+    const unknown = rows.filter(row => row.ok && row.resultKind === undefined).length;
+    const classified = rows.length - unknown;
+    stats.planOutcome = {
+      returned, noPlan: ok - returned - unknown, errors: rows.length - ok, unknown,
+      ...(classified > 0 ? { rate: returned / classified } : {})
+    };
+  }
   const starts = rows.filter(row => row.start === true).length;
   if (starts > 0) stats.startCalls = starts;
   if (rows.some(row => row.coldPath !== undefined)) {
@@ -205,7 +216,9 @@ export function formatSummary(summary: TelemetrySummary): string {
     ["tool", "operation", "calls", "ok%", "p50ms", "p95ms", "maxms", "errors", "indexState", "extra"].join("\t")
   ];
   for (const group of summary.groups) {
+    const plan = group.planOutcome;
     const extra = [
+      plan ? `plan%=${plan.rate === undefined ? "n/a" : (plan.rate * 100).toFixed(1)}(${plan.returned}/${group.calls - plan.unknown}) noPlan=${plan.noPlan} errors=${plan.errors} unknown=${plan.unknown}` : "",
       group.startCalls !== undefined ? `start=${group.startCalls}` : "",
       group.coldPath !== undefined ? `cold=${group.coldPath} slow=${group.slow ?? 0}` : "",
       group.semanticUsed !== undefined ? `jdtUsed=${group.semanticUsed}` : "",

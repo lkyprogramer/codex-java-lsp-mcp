@@ -9,6 +9,7 @@ import { performance } from "node:perf_hooks";
 import test, { after, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { RouterJavaIndex } from "../../agent-router/java-index-router.js";
 import { startBuildProcess } from "../../index-builder/build-process.js";
 import type { BuildAttempt } from "../../index-builder/build-scheduler.js";
 import { probeLayout } from "../../layout-probe.js";
@@ -346,6 +347,74 @@ test("publish-does-not-upgrade-held-view", { timeout: 180_000 }, async t => {
   await until(() => ctx.owner.store.leaseCount(first.snapshotId) === 0 || undefined, "old view released", 5000).catch(() => undefined);
   await ctx.owner.reclaim();
   assert.equal(existsSync(path.join(ctx.owner.store.layout.snapshots, first.snapshotId)), false, "released and superseded: reclaimed");
+});
+
+test("router hydrates retained facts from the held delta snapshot", { timeout: 180_000 }, async t => {
+  const released = deferred<void>();
+  let blockRound = false;
+  const ctx = await setup(t, { faultAt: stage => {
+    if (blockRound && stage.startsWith("round-")) return released.promise;
+  } });
+  const { workspace, binding: first } = await bound(ctx);
+  const previousGeneration = (await request(ctx, ctx.repo, 10_000, view => view.snapshotStatus()).run).indexedGeneration;
+  await edit(ctx, ctx.repo, "src/main/java/a/User.java", text => text.replace("class User {", "class User { int changed;"));
+  await until(() => ctx.owner.store.binding(workspace.workspaceId)?.snapshotId !== first.snapshotId
+    && workspace.trackerStatus() === "FRESH" && !workspace.status().roundInFlight, "unrelated delta publish", 120_000);
+
+  const fresh = await request(ctx, ctx.repo, 10_000, async view => {
+    assert.equal(view.labels.state, "FRESH");
+    const status = await view.snapshotStatus();
+    const client = clientFor(view, status);
+    const router = new RouterJavaIndex(ctx.repo, client);
+    const [bundle] = await client.queryFiles([serviceRel], { budget: view.budget });
+    assert.ok(bundle);
+    assert.equal(bundle.file.generation, previousGeneration);
+    assert.ok(bundle.file.generation < status.indexedGeneration, "delta retained the unedited file row");
+    const facts = await router.withRequestOptions({ budget: view.budget }, () => router.factsForFiles([serviceRel], status.indexedGeneration));
+    assert.equal(facts.items[0]?.state, "FOUND");
+    return { snapshotId: view.snapshotId, generation: status.indexedGeneration };
+  }).run;
+
+  blockRound = true;
+  try {
+    await edit(ctx, ctx.repo, serviceRel, text => text.replace("class OrderService {", "class OrderService {\n  void addedAfterDelta() {}"));
+    await withRequestView({ owner: ctx.owner, budget: DeadlineBudget.fromTimeout(15_000), prepare: false, resolve: async () => ctx.repo,
+      handler: async view => {
+        assert.equal(view.labels.state, "STALE");
+        assert.equal(view.snapshotId, fresh.snapshotId);
+        const router = new RouterJavaIndex(ctx.repo, clientFor(view, await view.snapshotStatus()));
+        await router.withRequestOptions({ budget: view.budget }, async () => {
+          const held = (await router.factsForFiles([serviceRel], fresh.generation)).items[0];
+          assert.ok(held?.state === "FOUND");
+          assert.equal(held.facts.methods.some(method => method.name === "addedAfterDelta"), false);
+        });
+
+        released.resolve();
+        await until(() => ctx.owner.store.binding(workspace.workspaceId)?.snapshotId !== fresh.snapshotId
+          && workspace.trackerStatus() === "FRESH" && !workspace.status().roundInFlight, "next delta publish", 10_000);
+        await router.withRequestOptions({ budget: view.budget }, async () => {
+          const held = (await router.factsForFiles([serviceRel], fresh.generation)).items[0];
+          assert.ok(held?.state === "FOUND");
+          assert.equal(held.facts.methods.some(method => method.name === "addedAfterDelta"), false, "held view cannot read the new snapshot");
+        });
+      }
+    });
+  } finally {
+    released.resolve();
+  }
+
+  await request(ctx, ctx.repo, 10_000, async view => {
+    assert.notEqual(view.snapshotId, fresh.snapshotId);
+    const status = await view.snapshotStatus();
+    const router = new RouterJavaIndex(ctx.repo, clientFor(view, status));
+    await router.withRequestOptions({ budget: view.budget }, async () => {
+      const current = (await router.factsForFiles([serviceRel], status.indexedGeneration)).items[0];
+      assert.ok(current?.state === "FOUND");
+      assert.ok(current.facts.methods.some(method => method.name === "addedAfterDelta"));
+      const wrongGeneration = (await router.factsForFiles([serviceRel], fresh.generation)).items[0];
+      assert.equal(wrongGeneration?.state === "DEGRADED" && wrongGeneration.reason, "GENERATION_MISMATCH");
+    });
+  }).run;
 });
 
 test("symbol-id-survives-unrelated-publish", { timeout: 180_000 }, async t => {

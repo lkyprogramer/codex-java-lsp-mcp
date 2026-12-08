@@ -18,7 +18,7 @@ import type {
   ContextGraphResult,
   GraphDigest,
   GraphReachable,
-  IndexedReadRangeResult,
+  IndexedReadRangeRequest, IndexedReadRangeResult,
   IndexedReference,
   JavaFileBundle,
   JavaTypeFacts,
@@ -56,7 +56,7 @@ export type SnapshotIndexStatus = {
 };
 
 /** Workspace-relative read-range request; `file` is echoed back as the caller sent it. */
-export type ReadRangeRequest = { file: string; relativePath: string; positions: Array<{ line: number; column: number }> };
+export type ReadRangeRequest = IndexedReadRangeRequest & { relativePath: string };
 
 export type QueryOps = {
   status: { args: Record<string, never>; result: SnapshotIndexStatus };
@@ -65,7 +65,7 @@ export type QueryOps = {
   types: { args: { queries: Array<{ typeText: string; scope?: string }> }; result: JavaTypeLookupResult[] };
   implementers: { args: { typeId: string; limit: number }; result: JavaTypeFacts[] };
   typeReferencers: { args: { typeId: string; edgeKinds: StaticEdgeKind[]; limit: number }; result: IndexedReference[] };
-  callers: { args: { methodId: string; limit: number }; result: IndexedReference[] };
+  callers: { args: { methodId: string; limit: number; callSitesOnly?: boolean }; result: IndexedReference[] };
   callees: { args: { methodId: string; limit: number }; result: IndexedReference[] };
   calleesBatch: { args: { methodIds: string[]; limit: number }; result: Array<{ methodId: string; callees: IndexedReference[] }> };
   methodsWithParameterTypes: { args: { typeIds: string[]; limit: number }; result: string[] };
@@ -230,7 +230,7 @@ const OPS: Impl = {
   types: (conn, { queries }) => queries.map(query => withUnresolvedCoverage(conn.store.typeLookup(query.typeText, query.scope), conn.status())),
   implementers: (conn, { typeId, limit }) => conn.store.implementers(typeId, limit),
   typeReferencers: (conn, { typeId, edgeKinds, limit }) => conn.store.typeReferencers(typeId, new Set(edgeKinds), limit),
-  callers: (conn, { methodId, limit }) => conn.store.callers(methodId, limit),
+  callers: (conn, { methodId, limit, callSitesOnly }) => conn.store.callers(methodId, limit, callSitesOnly),
   callees: (conn, { methodId, limit }) => conn.store.callees(methodId, limit),
   calleesBatch: (conn, { methodIds, limit }) => methodIds.map(methodId => ({ methodId, callees: conn.store.callees(methodId, limit) })),
   methodsWithParameterTypes: (conn, { typeIds, limit }) => typeIds.length === 0 ? [] : conn.store.methodsWithParameterTypes(typeIds, limit),
@@ -241,7 +241,7 @@ const OPS: Impl = {
     const source = await verifiedSource(repoRoot, request.relativePath, bundle?.file.contentHash ?? resource?.contentHash);
     // §2.3.6: a live file whose bytes differ from the held snapshot gets no ranges, only an explicit gap.
     if (source.state !== "ok") return { file: request.file, ranges: [], ...(source.state === "changed" ? { sourceChanged: true } : {}) };
-    return { ...readRangesFor(bundle, resource, source.content, request.positions), file: request.file };
+    return { ...readRangesFor(bundle, resource, source.content, request.positions, request.callerRanges), file: request.file };
   })),
   myBatisResource: (conn, { relativePath }) => conn.store.myBatisResource(relativePath),
   myBatisResourcesByNamespace: (conn, { namespaces }) => namespaces.map(namespace => {

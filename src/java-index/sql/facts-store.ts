@@ -20,7 +20,7 @@ import { JavaNameResolver, locationOfFile, type DeclarationLocation, type TypeRe
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { myBatisQualifiedId } from "../mybatis-types.js";
 import { BoundedCache } from "./bounded-cache.js";
-import { bindChunks, inClause, prepareCached, type IndexDatabase } from "./driver.js";
+import { bindChunks, inClause, prepareCached, toSafeInt, type IndexDatabase } from "./driver.js";
 import { decodeFacts, readBundle, STATIC_EDGE_SELECT, staticEdgeFromSqlRow } from "./rows.js";
 import { internSym, symId } from "./sym.js";
 
@@ -283,8 +283,41 @@ export class SqlFactsStore {
     return results.slice(0, limit);
   }
 
-  callers(methodId: string, limit = 80): IndexedReference[] {
-    return this.references("to", methodId, ["CALLS", "METHOD_REFERENCE"], limit);
+  callers(methodId: string, limit = 80, callSitesOnly = false): IndexedReference[] {
+    return callSitesOnly
+      ? this.boundedCallSites(methodId, limit)
+      : this.references("to", methodId, ["CALLS", "METHOD_REFERENCE"], limit);
+  }
+
+  private boundedCallSites(methodId: string, limit: number): IndexedReference[] {
+    const target = symId(this.db, methodId);
+    const kind = symId(this.db, "CALLS");
+    if (target === undefined || kind === undefined || limit <= 0) return [];
+    // The index cursor reads at most limit rowids before joining file metadata.
+    // Sorting the prefix by rowid avoids scanning every caller of a high fan-out method.
+    const sql = `SELECT e.sl, e.sc, e.el, e.ec, e.confidence, e.generation, f.path, f.module, fs.text AS sourceId
+      FROM edge e JOIN file f ON f.id=e.file_id JOIN sym fs ON fs.id=e.from_sym
+      WHERE e.id IN (
+        SELECT id FROM edge INDEXED BY edge_to_kind WHERE to_sym=? AND kind_sym=? ORDER BY id LIMIT ?
+      ) ORDER BY e.id`;
+    const results: IndexedReference[] = [];
+    for (const row of prepareCached(this.db, sql).iterate(target, kind, limit)) {
+      const start = { line: toSafeInt(row.sl), column: toSafeInt(row.sc) };
+      const end = { line: toSafeInt(row.el), column: toSafeInt(row.ec) };
+      if (start.line < 1 || start.column < 1 || end.line < 1 || end.column < 1) continue;
+      results.push({
+        sourceId: String(row.sourceId),
+        targetId: methodId,
+        sourceFile: String(row.path),
+        sourceModule: String(row.module ?? ""),
+        sourceSet: "unknown",
+        kind: "CALLS",
+        confidence: Number(row.confidence),
+        range: { start, end },
+        generation: toSafeInt(row.generation)
+      });
+    }
+    return results;
   }
 
   callees(methodId: string, limit = 80): IndexedReference[] {
