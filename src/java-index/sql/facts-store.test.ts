@@ -15,6 +15,7 @@ import { createJavaParserBackend } from "../java-parser-backend.js";
 import { myBatisQualifiedId, type MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { extractMyBatisMapperFacts } from "../mybatis-xml-extractor.js";
 import { buildTypeRegistryView, JavaNameResolver } from "../name-resolver.js";
+import { javaFileId } from "../stable-id.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
 import { close, openIndexDb, type IndexDatabase } from "./driver.js";
 import { SqlFactsStore } from "./facts-store.js";
@@ -248,6 +249,51 @@ function implementersOfAnyFromStore(store: SqlFactsStore, typeIds: readonly stri
 function typesBySimpleNameOrFqnFromStore(store: SqlFactsStore, simple: string, fqn: string): JavaTypeFacts[] {
   return [...store.iterTypes()].filter(type => type.simpleName === simple || type.fqn === fqn);
 }
+
+test("bounded caller locations do not hydrate files or include method references", async () => {
+  const [sample] = await loadResolvedBundles();
+  assert.ok(sample);
+  const database = openIndexDb(":memory:");
+  try {
+    ensureSchema(database);
+    const targetId = "method:demo.Target#send()";
+    const unrelatedTarget = "method:demo.Target#send(int)";
+    const relativePath = "src/main/java/demo/FanOut.java";
+    const sourceId = "method:demo.FanOut#send()";
+    writeBundle(database, {
+      file: { ...sample.file, fileId: javaFileId(relativePath), relativePath, allTypeIds: [], topLevelTypeIds: [] },
+      types: [],
+      fields: [],
+      methods: [],
+      edges: [120, 104, 151, 200, 201, ...Array.from({ length: 33 }, (_, i) => 300 + i)].map((line, index) => ({
+        edgeId: `synthetic:${line}`,
+        fromId: sourceId,
+        toId: index === 4 ? unrelatedTarget : targetId,
+        kind: index === 0 ? "METHOD_REFERENCE" : "CALLS",
+        confidence: 0.9,
+        generation: 1,
+        range: { start: { line, column: 19 }, end: { line, column: 35 } },
+        sourceFile: relativePath,
+        resolution: { kind: "DECLARED_RECEIVER_NAME_ARITY" }
+      }))
+    });
+
+    const store = new SqlFactsStore(database);
+    assert.deepEqual(store.callers(targetId, 3).map(edge => [edge.kind, edge.range?.start.line]), [
+      ["CALLS", 104], ["METHOD_REFERENCE", 120], ["CALLS", 151]
+    ]);
+    // The projection must use only edge and file metadata, never the encoded Java file facts.
+    database.exec("UPDATE file SET facts=x'00'");
+    assert.deepEqual(store.callers(targetId, 2, true).map(edge => [edge.sourceFile, edge.kind, edge.targetId, edge.range?.start]), [
+      [relativePath, "CALLS", targetId, { line: 104, column: 19 }],
+      [relativePath, "CALLS", targetId, { line: 151, column: 19 }]
+    ]);
+    assert.equal(store.callers(targetId, 32, true).length, 32);
+    assert.deepEqual(store.callers(targetId, 0, true), []);
+  } finally {
+    close(database);
+  }
+});
 
 const REFERENCE_KINDS: StaticEdgeKind[][] = [
   ["IMPLEMENTS"],

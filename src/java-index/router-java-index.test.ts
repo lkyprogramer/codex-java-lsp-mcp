@@ -427,6 +427,19 @@ test("factsForFiles rejects an older generation without regressing or refreshing
   }]);
 });
 
+test("mutable facts reject a file row from an older generation after refresh", async t => {
+  const repoRoot = mkdtempSync(path.join(tmpdir(), "router-old-file-generation-"));
+  t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
+  const file = path.join(repoRoot, "src/main/java/demo/A.java");
+  write(repoRoot, "src/main/java/demo/A.java", "package demo; class A {}\n");
+  const client = new RecordingFactsClient(repoRoot);
+  client.queryFilesImpl = async () => [emptyBundle(repoRoot, file, 1)];
+  const router = new RouterJavaIndex(repoRoot, client as never);
+  const result = await router.factsForFiles([file], 2);
+  assert.equal(client.generation, 2);
+  assert.deepEqual(result.items, [{ inputFile: file, absolutePath: file, state: "DEGRADED", reason: "GENERATION_MISMATCH" }]);
+});
+
 test("factsForFiles never mixes cached facts with a newer generation reached during hydration", async () => {
   const repoRoot = mkdtempSync(path.join(tmpdir(), "router-facts-generation-race-"));
   write(repoRoot, "src/main/java/demo/A.java", "package demo; class A {}\n");

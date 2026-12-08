@@ -9,7 +9,7 @@ import type {
   ContextGraphResult,
   GraphDigest,
   GraphReachable,
-  IndexedReadRangeResult,
+  IndexedReadRangeRequest, IndexedReadRangeResult,
   IndexedReference,
   JavaFileBundle,
   JavaIndexRefreshPriority,
@@ -101,6 +101,8 @@ export type EvidenceSource = { relativePath: string; contentHash: string; startL
 export type EvidenceSourcesResult = { generation: number; anchor?: EvidenceAnchor; sources: EvidenceSource[]; partial: boolean; reasons: string[] };
 
 export interface JavaIndexClientApi {
+  /** Present only when all reads are pinned to this sealed snapshot. */
+  readonly snapshotId?: string;
   open(generation: number, options?: JavaIndexOpenOptions, requestOptions?: JavaIndexRequestOptions): Promise<JavaIndexStatus>;
   status(requestOptions?: JavaIndexRequestOptions): Promise<JavaIndexStatus>;
   refresh(
@@ -129,7 +131,7 @@ export interface JavaIndexClientApi {
     limit: number,
     requestOptions?: JavaIndexRequestOptions
   ): Promise<IndexedReference[]>;
-  queryCallers(methodId: string, limit: number, requestOptions?: JavaIndexRequestOptions): Promise<IndexedReference[]>;
+  queryCallers(methodId: string, limit: number, requestOptions?: JavaIndexRequestOptions, callSitesOnly?: boolean): Promise<IndexedReference[]>;
   queryCallees(methodId: string, limit: number, requestOptions?: JavaIndexRequestOptions): Promise<IndexedReference[]>;
   queryCalleesBatch(
     methodIds: string[],
@@ -139,7 +141,7 @@ export interface JavaIndexClientApi {
   queryMethodsWithParameterTypes(typeIds: string[], limit: number, requestOptions?: JavaIndexRequestOptions): Promise<string[]>;
   queryFiles(files: string[], requestOptions?: JavaIndexRequestOptions): Promise<JavaFileBundle[]>;
   queryReadRanges(
-    requests: Array<{ file: string; positions: Array<{ line: number; column: number }> }>,
+    requests: IndexedReadRangeRequest[],
     requestOptions?: JavaIndexRequestOptions
   ): Promise<IndexedReadRangeResult[]>;
   queryMyBatisResource(relativePath: string, requestOptions?: JavaIndexRequestOptions): Promise<MyBatisMapperResourceFacts | undefined>;

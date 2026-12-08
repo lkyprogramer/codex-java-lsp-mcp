@@ -12,6 +12,7 @@ import {
 } from "../../java-index/router-facts.js";
 import type { EvidenceFamily, EvidenceProvenance, EvidenceSignal, ProviderInput, ProviderOutcome } from "../evidence.js";
 import { JavaIntelligenceError, rethrowIfTerminal, terminalErrorCode } from "../../runtime/intelligence-error.js";
+import { normalizeRepoFile } from "../../repo-layout.js";
 import { candidateFromFacts } from "../candidate-helpers.js";
 import {
   methodRelationDelta,
@@ -102,18 +103,12 @@ type DirectCallCandidate = {
   readonly callOrigin: "anchor" | "implementation" | "helper";
 };
 
-type RelationshipBundleCallees = ReadonlyMap<string, {
-  readonly targets: ReadonlySet<string>;
-  readonly truncated: boolean;
-}>;
-
 type RelationshipFactsBatch = {
   readonly cache: Map<string, JavaSourceFacts | undefined>;
   readonly degradedReasons: readonly string[];
   readonly deadlineExceeded: boolean;
   readonly cancelled: boolean;
   readonly partial: boolean;
-  readonly bundleCallees?: RelationshipBundleCallees;
 };
 
 export async function collectRelationshipEvidence(input: RelationshipProviderInput): Promise<ProviderOutcome> {
@@ -145,8 +140,7 @@ export async function collectRelationshipEvidence(input: RelationshipProviderInp
         evidence.push(...await collectRelationshipEvidenceForAnchor(
           input,
           anchor,
-          batch?.cache,
-          batch?.bundleCallees
+          batch?.cache
         ));
         if (input.budget?.expired()) {
           legacyTerminal = "DEADLINE_EXCEEDED";
@@ -273,8 +267,7 @@ function throwIfRelationshipBudgetExpired(input: RelationshipProviderInput): voi
 async function collectRelationshipEvidenceForAnchor(
   input: RelationshipProviderInput,
   anchor: ResolvedAnchor,
-  preloadedFacts?: Map<string, JavaSourceFacts | undefined>,
-  bundleCallees?: RelationshipBundleCallees
+  preloadedFacts?: Map<string, JavaSourceFacts | undefined>
 ): Promise<EvidenceSignal[]> {
   let anchorFacts: JavaSourceFacts | undefined;
   if (preloadedFacts?.has(anchor.absolutePath)) {
@@ -296,12 +289,17 @@ async function collectRelationshipEvidenceForAnchor(
 
   const evidence: EvidenceSignal[] = [];
   const legacyAnchorFallbackAllowed = preloadedFacts === undefined;
-  const resolvedCallTargets = anchorFacts || legacyAnchorFallbackAllowed
-    ? await resolvedAnchorCallTargets(input, anchor, methodCache, bundleCallees)
-    : new Set<string>();
-  throwIfRelationshipBudgetExpired(input);
   const anchoredFrameworkMethod = await loadAnchoredFrameworkMethod(input, anchor);
   throwIfRelationshipBudgetExpired(input);
+  const resolvedCallTargets = anchorFacts || legacyAnchorFallbackAllowed
+    ? await resolvedAnchorCallTargets(input, anchor, methodCache, anchoredFrameworkMethod?.method.methodId)
+    : new Set<string>();
+  throwIfRelationshipBudgetExpired(input);
+  const indexedCalls = await resolvedCallPositions(input, anchoredFrameworkMethod, resolvedCallTargets);
+  throwIfRelationshipBudgetExpired(input);
+  for (const [absolutePath, positions] of indexedCalls) {
+    pushIfPositive(evidence, input, anchor.id, { absolutePath, positions }, "CALLS", 120, 0, "anchor");
+  }
   const directCallCandidates = await resolvedDirectCallCandidates(input, anchoredFrameworkMethod);
   throwIfRelationshipBudgetExpired(input);
   const implementationCallCandidates = await resolvedImplementationCallCandidates(input, anchoredFrameworkMethod);
@@ -327,17 +325,15 @@ async function collectRelationshipEvidenceForAnchor(
   for (const candidate of candidates.values()) {
     throwIfRelationshipBudgetExpired(input);
     const directCall = callCandidates.get(candidate.absolutePath);
-    if (directCall) {
-      pushIfPositive(evidence, input, anchor.id, candidate, "CALLS", 120, directCall.callDepth, directCall.callOrigin);
-    } else if (resolvedCallTargets.size > 0) {
-      const candidateFacts = await cachedFacts(input.javaIndex, candidate.absolutePath, input.generation, factsCache);
-      if (candidateFacts?.methods.some(method => method.methodId && resolvedCallTargets.has(method.methodId))) {
-        // resolvedCallees is the index's exact edge from the anchored method.
-        // It lacks expression nesting, but it is not an unknown/deep call:
-        // represent it as the direct anchor hop so it retains the same
-        // protected-core eligibility as the AST re-evaluation path.
-        preferResolvedCallPositions(candidate, candidateFacts, resolvedCallTargets);
-        pushIfPositive(evidence, input, anchor.id, candidate, "CALLS", 120, 0, "anchor");
+    if (!indexedCalls.has(candidate.absolutePath)) {
+      if (directCall) {
+        pushIfPositive(evidence, input, anchor.id, candidate, "CALLS", 120, directCall.callDepth, directCall.callOrigin);
+      } else if (resolvedCallTargets.size > 0) {
+        const facts = await cachedFacts(input.javaIndex, candidate.absolutePath, input.generation, factsCache);
+        if (facts?.methods.some(method => method.methodId && resolvedCallTargets.has(method.methodId))) {
+          preferResolvedCallPositions(candidate, facts, resolvedCallTargets);
+          pushIfPositive(evidence, input, anchor.id, candidate, "CALLS", 120, 0, "anchor");
+        }
       }
     }
     if (signatureCandidates.candidates.has(candidate.absolutePath)) {
@@ -1035,42 +1031,51 @@ async function resolvedAnchorCallTargets(
   input: RelationshipProviderInput,
   anchor: ResolvedAnchor,
   methodCache: Map<string, JavaMethodFact | undefined>,
-  bundleCallees?: RelationshipBundleCallees
+  methodId: string | undefined
 ): Promise<ReadonlySet<string>> {
-  const bundled = bundleCallees?.get(anchor.id);
-  if (bundled) {
-    return bundled.truncated ? new Set() : bundled.targets;
-  }
-  if (!input.javaIndex.resolvedCallees || input.budget?.expired()) {
-    return new Set();
-  }
-  const key = `${anchor.absolutePath}:${anchor.line}`;
-  let method = methodCache.get(key);
-  if (!methodCache.has(key)) {
-    try {
-      method = await input.javaIndex.methodAt(anchor.absolutePath, anchor.line, input.generation);
-      methodCache.set(key, method);
-    } catch (error) {
-      rethrowIfTerminal(error);
-      method = undefined;
-      methodCache.set(key, method);
-    }
-  }
-  if (!method?.methodId || input.budget?.expired()) {
-    return new Set();
-  }
+  if (!input.javaIndex.resolvedCallees || input.budget?.expired()) return new Set();
   try {
-    const result = await input.javaIndex.resolvedCallees(method.methodId, 16);
-    if (result.truncated || input.budget?.expired()) {
-      return new Set();
+    if (!methodId) {
+      const key = `${anchor.absolutePath}:${anchor.line}`;
+      const method = await input.javaIndex.methodAt(anchor.absolutePath, anchor.line, input.generation);
+      methodCache.set(key, method);
+      methodId = method?.methodId;
     }
+    if (!methodId || input.budget?.expired()) return new Set();
+    const result = await input.javaIndex.resolvedCallees(methodId, 16);
+    if (result.truncated || input.budget?.expired()) return new Set();
     return new Set(result.callees
-      .filter(edge => edge.kind === "CALLS")
+      .filter(edge => edge.kind === "CALLS" && edge.sourceId === methodId)
       .map(edge => edge.targetId));
   } catch (error) {
     rethrowIfTerminal(error);
+    // Keep earlier candidates when optional indexed call evidence is unavailable.
     return new Set();
   }
+}
+
+async function resolvedCallPositions(
+  input: RelationshipProviderInput,
+  anchored: AnchoredFrameworkMethod | undefined,
+  targetIds: ReadonlySet<string>
+): Promise<Map<string, CandidateFile["positions"]>> {
+  const located = new Map<string, CandidateFile["positions"]>();
+  if (!anchored || targetIds.size === 0) return located;
+  try {
+    const declarations = await input.frameworkIndex.declarationsById([...targetIds]);
+    if (declarations.truncated) return located;
+    for (const method of declarations.methods) {
+      if (!targetIds.has(method.methodId) || method.methodId === anchored.method.methodId) continue;
+      const absolutePath = normalizeRepoFile(input.repoRoot, method.relativePath);
+      const positions = located.get(absolutePath) ?? [];
+      if (positions.length < 8) positions.push(method.range.start);
+      located.set(absolutePath, positions);
+    }
+  } catch (error) {
+    rethrowIfTerminal(error);
+    // Missing declaration facts leave ordinary relationship discovery available.
+  }
+  return located;
 }
 
 async function cachedFacts(
@@ -1097,7 +1102,7 @@ function pushIfPositive(
   evidence: EvidenceSignal[],
   input: ProviderInput,
   anchorId: string,
-  candidate: CandidateFile,
+  candidate: Pick<CandidateFile, "absolutePath" | "positions">,
   kind: string,
   weight: number,
   callDepth?: number,

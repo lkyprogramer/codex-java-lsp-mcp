@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { JavaSourceFacts } from "../java-index/router-facts.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { resolveAnchor } from "./anchor.js";
 
 const range = { start: { line: 1, column: 1 }, end: { line: 1, column: 20 } };
 
-test("anchor foreground warmup prioritizes a referenced interface over an earlier unrelated import", async () => {
+test("anchor foreground warmup prioritizes a referenced interface over an earlier unrelated import", async t => {
   const repoRoot = mkdtempSync(path.join(tmpdir(), "anchor-foreground-priority-"));
   const anchorFile = path.join(repoRoot, "src/main/java/demo/Controller.java");
   mkdirSync(path.dirname(anchorFile), { recursive: true });
@@ -81,30 +82,33 @@ test("anchor foreground warmup prioritizes a referenced interface over an earlie
     async findImplementers(typeName: string) { implementerLookups.push(typeName); return []; }
   };
 
-  const anchor = await resolveAnchor({
+  const request = {
     repoRoot,
     javaIndex: javaIndex as never,
     input: { file: anchorFile, line: 1, column: 22 },
-    requested: "auto",
+    requested: "auto" as const,
     id: "A1",
     primary: true,
     generation: 1
-  });
-
-  await resolveAnchor({
-    repoRoot,
-    javaIndex: javaIndex as never,
-    input: { file: anchorFile, line: 1, column: 22 },
-    requested: "auto",
-    id: "A2",
-    primary: true,
-    generation: 1
-  });
+  };
+  const anchor = await resolveAnchor(request);
+  await resolveAnchor({ ...request, id: "A2" });
 
   assert.equal(anchor.className, "Controller");
   assert.deepEqual(refreshPriorities, [{ priority: "ACTIVE_ANCHOR" }, undefined]);
   assert.deepEqual(definitionLookups, [["demo.UnrelatedPort", "demo.RelatedPort"], ["demo.UnrelatedPort", "demo.RelatedPort"]]);
   assert.deepEqual(implementerLookups, ["demo.RelatedPort", "demo.RelatedPort"]);
+
+  await t.test("cancelled anchor refresh stops the request", async t => {
+    const terminal = new JavaIntelligenceError("CANCELLED", "cancelled during refresh");
+    t.mock.method(javaIndex, "ensureFresh", async () => { throw terminal; });
+    await assert.rejects(resolveAnchor(request), error => error === terminal);
+  });
+  await t.test("an expired implementer lookup stops foreground warmup", async t => {
+    const terminal = new JavaIntelligenceError("DEADLINE_EXCEEDED", "deadline during warmup");
+    t.mock.method(javaIndex, "findImplementers", async () => { throw terminal; });
+    await assert.rejects(resolveAnchor(request), error => error === terminal);
+  });
 });
 
 function interfaceFacts(repoRoot: string, qualifiedName: string): JavaSourceFacts {

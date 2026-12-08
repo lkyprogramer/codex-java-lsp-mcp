@@ -18,7 +18,7 @@ import type {
   ContextGraphResult,
   GraphDigest,
   GraphReachable,
-  IndexedReadRangeResult,
+  IndexedReadRangeRequest, IndexedReadRangeResult,
   IndexedReference,
   JavaFileBundle,
   JavaIndexRefreshPriority,
@@ -138,7 +138,7 @@ export interface RouterIndex {
   ensureFresh(files: string[], generation: number, options?: RouterEnsureFreshOptions): Promise<void>;
   queryAnchor(file: string, line: number, column: number): Promise<AnchorFacts | undefined>;
   queryReadRanges(
-    requests: Array<{ file: string; positions: Array<{ line: number; column: number }> }>,
+    requests: IndexedReadRangeRequest[],
     generation?: number
   ): Promise<IndexedReadRangeResult[]>;
   factsFor(inputFile: string, generation?: number): Promise<JavaSourceFacts>;
@@ -160,6 +160,7 @@ export interface RouterIndex {
    * router surface rather than requiring a framework pack.
    */
   resolvedCallees?(methodId: string, limit?: number): Promise<FrameworkCallees>;
+  queryCallers?(methodId: string, limit: number, callSitesOnly?: boolean): Promise<IndexedReference[]>;
   routerStatus(refresh?: boolean): Promise<RouterIndexStatus>;
   /** Request-local counters plus the last worker status, without issuing a STATUS RPC. */
   localRouterStatus?(): RouterIndexStatus;
@@ -363,7 +364,7 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
   }
 
   async queryReadRanges(
-    requests: Array<{ file: string; positions: Array<{ line: number; column: number }> }>,
+    requests: IndexedReadRangeRequest[],
     generation = this.generation
   ): Promise<IndexedReadRangeResult[]> {
     const files = requests.map(request => normalizeRepoFile(this.repoRoot, request.file));
@@ -448,9 +449,9 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     return this.client.queryEntitySearch(task, limit, this.currentRequestOptions());
   }
 
-  async queryCallers(methodId: string, limit: number) {
+  async queryCallers(methodId: string, limit: number, callSitesOnly?: boolean) {
     await this.ensureOpened(this.generation);
-    return this.client.queryCallers(methodId, limit, this.currentRequestOptions());
+    return this.client.queryCallers(methodId, limit, this.currentRequestOptions(), callSitesOnly);
   }
 
   async queryCallees(methodId: string, limit: number) {
@@ -466,7 +467,6 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
       () => this.client.queryFiles(files, this.currentRequestOptions())
     );
     for (const bundle of bundles) {
-      if (bundle.file.generation !== generation) continue;
       try {
         this.cacheBundle(bundle, generation);
       } catch {
@@ -779,11 +779,10 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
           outcomes.set(absolutePath, incompleteItem(absolutePath));
           continue;
         }
-        if (bundle.file.generation !== generation) {
+        if (!this.cacheBundle(bundle, generation)) {
           outcomes.set(absolutePath, generationMismatchItem(absolutePath));
           continue;
         }
-        this.cacheBundle(bundle, generation);
         if (bundle.file.parseState !== "COMPLETE") {
           outcomes.set(absolutePath, incompleteItem(absolutePath));
           continue;
@@ -814,18 +813,18 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     return outcomes;
   }
 
-  private cacheBundle(bundle: JavaFileBundle, generation: number): void {
+  private cacheBundle(bundle: JavaFileBundle, generation: number): boolean {
+    // A sealed delta can retain rows parsed by an earlier build of the same workspace.
+    const snapshotGeneration = this.client.snapshotId === undefined ? undefined : this.client.localStatus().indexedGeneration;
+    if (snapshotGeneration === undefined
+      ? bundle.file.generation !== generation
+      : generation !== snapshotGeneration || bundle.file.generation > generation) return false;
     const absolutePath = normalizeRepoFile(this.repoRoot, bundle.file.relativePath);
-    this.frameworkFactsByPath.set(absolutePath, {
-      generation,
-      facts: bundleToFrameworkFileFacts(bundle)
-    });
+    this.frameworkFactsByPath.set(absolutePath, { generation, facts: bundleToFrameworkFileFacts(bundle) });
     if (bundle.file.parseState === "COMPLETE") {
-      this.factsByPath.set(absolutePath, {
-        generation,
-        facts: bundleToSourceFacts(this.repoRoot, bundle)
-      });
+      this.factsByPath.set(absolutePath, { generation, facts: bundleToSourceFacts(this.repoRoot, bundle) });
     }
+    return true;
   }
 
   async methodAt(inputFile: string, line: number, generation = this.generation): Promise<JavaMethodFact | undefined> {

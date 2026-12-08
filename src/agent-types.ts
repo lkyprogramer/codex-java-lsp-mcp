@@ -58,6 +58,8 @@ export type ResolvedAnchor = {
   profile: ResolvedImpactProfile;
   symbolName: string;
   methodName?: string;
+  /** Internal JavaIndex identity for a position on the method declaration name. */
+  declaredMethodId?: string;
   className?: string;
   factSource?: "javaIndex" | "fallback";
   kind: string;

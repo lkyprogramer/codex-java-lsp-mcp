@@ -16,7 +16,7 @@ import type {
   ContextGraphResult,
   GraphDigest,
   GraphReachable,
-  IndexedReadRangeResult,
+  IndexedReadRangeRequest, IndexedReadRangeResult,
   IndexedReference,
   JavaFileBundle,
   JavaIndexRefreshPriority,
@@ -218,7 +218,7 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
     return this.db ? this.assembleStatus() : this.lastStatus;
   }
   async queryReadRanges(
-    requests: Array<{ file: string; positions: Array<{ line: number; column: number }> }>,
+    requests: IndexedReadRangeRequest[],
     _requestOptions?: JavaIndexRequestOptions
   ): Promise<IndexedReadRangeResult[]> {
     if (requests.length === 0) return [];
@@ -323,8 +323,8 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
     return this.requireStore().typeReferencers(typeId, new Set(edgeKinds), limit);
   }
 
-  async queryCallers(methodId: string, limit: number): Promise<IndexedReference[]> {
-    return this.requireStore().callers(methodId, limit);
+  async queryCallers(methodId: string, limit: number, _options?: JavaIndexRequestOptions, callSitesOnly?: boolean): Promise<IndexedReference[]> {
+    return this.requireStore().callers(methodId, limit, callSitesOnly);
   }
 
   async queryCallees(methodId: string, limit: number): Promise<IndexedReference[]> {

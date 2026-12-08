@@ -19,6 +19,7 @@ import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { hasProtectedStructuralSignal } from "./ranking-signals.js";
 import { selectWithEvidenceBudget } from "./read-plan-budget.js";
 import { evidenceKeys, hasNovelEvidence as fileHasNovelEvidence } from "./retrieval/evidence-features.js";
+import { appendCallerFallback, locateReadPlanCandidates } from "./retrieval/candidate-positions.js";
 import { buildReadUnits, selectedReadUnits, windowsFromReadUnits } from "./retrieval/read-unit-builder.js";
 import {
   retrievalBudgetFor,
@@ -114,6 +115,7 @@ type BuildReadPlanInput = {
   readonly options: ImpactOptions;
   readonly javaIndex: RouterIndex;
   readonly protectedPaths?: ReadonlySet<string>;
+  readonly callerMethodIds?: readonly string[];
   readonly generation?: number;
 };
 
@@ -214,47 +216,42 @@ export async function buildReadPlan(input: BuildReadPlanInput): Promise<ReadPlan
   const shortlist = shortlistCandidates(input.files, input.options, selectionBudget.maxFiles, protectedPaths);
   let rangeDeadlineGap: string | undefined;
   let rangeResults: IndexedReadRangeResult[] = [];
+  let locatedFiles = shortlist.files;
   if (shortlist.files.length > 0) {
-    // K11: the shortlist dedupes candidate files by path, but a file can carry
-    // several evidence positions (anchor call site plus a helper method that
-    // sits before OR after the caller in the same file). Merging the positions
-    // of every candidate that maps to a shortlisted path keeps the helper's
-    // window position-independent instead of silently dropping it.
-    const shortlistedPaths = new Set(shortlist.files.map(file => file.absolutePath));
-    const positionsByPath = new Map<string, Array<{ line: number; column: number }>>();
-    for (const file of input.files) {
-      if (!shortlistedPaths.has(file.absolutePath)) continue;
-      const list = positionsByPath.get(file.absolutePath) ?? [];
-      for (const position of file.positions) {
-        if (list.some(existing => existing.line === position.line && existing.column === position.column)) continue;
-        list.push(position);
-      }
-      positionsByPath.set(file.absolutePath, list);
-    }
+    const located = await locateReadPlanCandidates({
+      files: input.files,
+      shortlist: shortlist.files,
+      javaIndex: input.javaIndex,
+      callerMethodIds: input.callerMethodIds,
+      isAnchor: file => isAnchor(file, input.options)
+    });
+    locatedFiles = located.files;
     try {
-      rangeResults = await input.javaIndex.queryReadRanges(
-        shortlist.files.map(file => ({
-          file: file.absolutePath,
-          positions: positionsByPath.get(file.absolutePath) ?? file.positions
-        })),
-        input.generation
-      );
+      rangeResults = await input.javaIndex.queryReadRanges(located.requests, input.generation);
     } catch (error) {
       if (!(error instanceof JavaIntelligenceError) || error.code !== "DEADLINE_EXCEEDED") throw error;
       rangeDeadlineGap = "Read-range query exceeded the request deadline; returning a file-only plan.";
     }
   }
-  const windows = materializeWindows(shortlist.files, rangeResults);
+  const windows = materializeWindows(locatedFiles, rangeResults);
   const units = buildReadUnits({
     windows,
     ids: input.ids,
     options: input.options,
     priorityOf: v6ReadPriority
   });
-  const plannerWindows = windowsFromReadUnits(units);
-  const result = selectTokenAwarePlan(plannerWindows, input.ids, input.options, selectionBudget, protectedPaths);
-  const selectedUnits = selectedReadUnits(units, result.selectedPaths);
   const retrievalBudget = retrievalBudgetFor(input.options.mode, selectionBudget);
+  const supplement: ReadPlanSupplement | undefined =
+    input.callerMethodIds?.length && rangeResults.some(entry => entry.callerRanges?.length) ? result => {
+      const isCore = (file: CandidateFile) => bucketOf(file, input.options, protectedPaths) === "core";
+      const selected = units.filter(unit => result.selectedCoordinateRangesByPath.has(unit.absolutePath));
+      const coreFull = selected.filter(unit => isCore(unit.file)).length >= BUCKET_RULES.core.max;
+      const testsFull = selected.filter(unit => unit.sourceSet === "test").length >= retrievalBudget.maxTestUnits;
+      appendCallerFallback(result, units, rangeResults, file =>
+        !isDeferredTest(file, input.options) && (!coreFull || !isCore(file)) && (!testsFull || file.sourceSet !== "test"));
+    } : undefined;
+  const result = selectTokenAwarePlan(windowsFromReadUnits(units), input.ids, input.options, selectionBudget, protectedPaths, supplement);
+  const selectedUnits = selectedReadUnits(units, result.selectedPaths);
   const capGaps = retrievalBudgetOverflowGaps(selectedUnits, retrievalBudget);
   const extraLedger: ClassifiedEvidenceGap[] = [];
   if (capGaps.length > 0) {
@@ -266,7 +263,7 @@ export async function buildReadPlan(input: BuildReadPlanInput): Promise<ReadPlan
     noteGap(extraLedger, "RANGE_MISS", rangeDeadlineGap);
   }
   const { gaps: positionGaps, compactPositionGaps } =
-    uncoveredPositionGaps(shortlist.files, selectedUnits, input.options, protectedPaths);
+    uncoveredPositionGaps(locatedFiles, selectedUnits, input.options, protectedPaths);
   if (positionGaps.length > 0) {
     result.evidenceGaps = [...new Set([...positionGaps, ...result.evidenceGaps])];
     for (const message of positionGaps) noteGap(extraLedger, "RANGE_MISS", message);
@@ -426,12 +423,14 @@ function materializeWindows(files: readonly CandidateFile[], results: readonly I
   });
 }
 
+type ReadPlanSupplement = (plan: Omit<ReadPlanBuildResult, "compactPositionGaps">) => void;
 function selectTokenAwarePlan(
   windows: readonly CandidateWindow[],
   ids: ReadonlyMap<string, string>,
   options: ImpactOptions,
   budget: ReadPlanBudget,
-  protectedPaths: ReadonlySet<string>
+  protectedPaths: ReadonlySet<string>,
+  supplement?: ReadPlanSupplement
 ): Omit<ReadPlanBuildResult, "compactPositionGaps"> {
   const anchors = windows.filter(window => isAnchor(window.file, options));
   const selected: CandidateWindow[] = [];
@@ -440,9 +439,9 @@ function selectTokenAwarePlan(
   const marginalUtilityBySelectedFile: Record<string, number> = {};
   const gapLedger: ClassifiedEvidenceGap[] = [];
   const evidenceGaps: string[] = [];
-  const note = (kind: EvidenceGapKind, message: string): void => {
-    noteGap(gapLedger, kind, message);
-    evidenceGaps.push(message);
+  const note = (kind: EvidenceGapKind, message: string, index = evidenceGaps.length): void => {
+    gapLedger.splice(index, 0, { kind, message });
+    evidenceGaps.splice(index, 0, message);
   };
   let totalBytes = 0;
   let budgetExceededByAnchor = false;
@@ -536,19 +535,7 @@ function selectTokenAwarePlan(
   for (const window of core) {
     if (canAdd(window)) add(window, protectedUtility(window));
   }
-  if (options.anchors.length > 1) {
-    for (const anchor of stableAnchorEntries(options)) {
-      const attributed = core.filter(window => protectedAnchorIds(window.file, options).has(anchor.id));
-      if (attributed.length > 0 && !attributed.some(window => selectedPaths.has(window.file.absolutePath))) {
-        const resolved = anchors.find(({ file }) => anchor.file === file.absolutePath || anchor.file === file.path);
-        note("EVICTED", `Protected core coverage omitted for anchor ${resolved ? gapFilePath(resolved.file) : anchor.id}: read-plan limits.`);
-      }
-    }
-  }
-  if (core.some(window => !selectedPaths.has(window.file.absolutePath))) {
-    note("EVICTED", "Protected core exceeded read-plan limits; lower-value core files were omitted.");
-  }
-
+  let coreGapIndex = evidenceGaps.length;
   const remaining = readableWindows.filter(window => !selectedPaths.has(window.file.absolutePath));
   const nextByMarginalUtility = (
     canSelect: (window: CandidateWindow) => boolean,
@@ -585,7 +572,7 @@ function selectTokenAwarePlan(
     remaining.splice(remaining.indexOf(next.window), 1);
   }
 
-  return {
+  const result = {
     items: selected.map(window => toPlanItem(window, ids, options)),
     selectedPaths: selected.map(window => window.file.absolutePath),
     selectedCoordinateRangesByPath: new Map(selected.map(window => [window.file.absolutePath, window.coordinateRanges])),
@@ -593,10 +580,23 @@ function selectTokenAwarePlan(
     maxReadBytes: budget.maxReadBytes,
     maxFiles: budget.maxFiles,
     budgetExceededByAnchor,
-    evidenceGaps: [...new Set(evidenceGaps)],
-    evidenceGapLedger: uniqueByMessage(gapLedger),
+    evidenceGaps, evidenceGapLedger: gapLedger,
     marginalUtilityBySelectedFile
   };
+  supplement?.(result);
+  if (options.anchors.length > 1) {
+    for (const anchor of stableAnchorEntries(options)) {
+      const attributed = core.filter(window => protectedAnchorIds(window.file, options).has(anchor.id));
+      if (attributed.length > 0 && !attributed.some(window => result.selectedCoordinateRangesByPath.has(window.file.absolutePath))) {
+        const resolved = anchors.find(({ file }) => anchor.file === file.absolutePath || anchor.file === file.path);
+        note("EVICTED", `Protected core coverage omitted for anchor ${resolved ? gapFilePath(resolved.file) : anchor.id}: read-plan limits.`, coreGapIndex++);
+      }
+    }
+  }
+  if (core.some(window => !result.selectedCoordinateRangesByPath.has(window.file.absolutePath))) {
+    note("EVICTED", "Protected core exceeded read-plan limits; lower-value core files were omitted.", coreGapIndex);
+  }
+  return { ...result, evidenceGaps: [...new Set(evidenceGaps)], evidenceGapLedger: uniqueByMessage(gapLedger) };
 }
 
 function toPlanItem(window: CandidateWindow, ids: ReadonlyMap<string, string>, options: ImpactOptions): ReadPlanItemV6 {

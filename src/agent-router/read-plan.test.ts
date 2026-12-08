@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildReadPlan, protectedReadPlanPaths } from "./read-plan.js";
 import type { CandidateFile } from "../agent-types.js";
+import { locateReadPlanCandidates } from "./retrieval/candidate-positions.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 
 function candidate(overrides: Partial<CandidateFile>): CandidateFile {
@@ -111,6 +112,272 @@ test("an indexed direct CALLS edge receives a core slot while an unlocated legac
   });
 
   assert.deepEqual(result.items.map(item => item.fileId), ["F1", "F2"]);
+});
+
+test("the read plan uses bounded exact caller positions only for existing candidates", async () => {
+  const declaration = candidate({ categories: ["target"], reasons: ["target"] });
+  const caller = candidate({ path: "src/main/java/demo/Caller.java", absolutePath: "/repo/src/main/java/demo/Caller.java" });
+  const fallback = candidate({ path: "src/main/java/demo/Fallback.java", absolutePath: "/repo/src/main/java/demo/Fallback.java" });
+  const files = [declaration, caller, fallback];
+  const targetId = "method:demo.GatewayImpl#send(java.lang.String)";
+  const otherId = "method:demo.GatewayImpl#send(int)";
+  const lookupRequests: Array<{ id: string; limit: number; callSitesOnly: boolean | undefined }> = [];
+  const rangeRequests: Array<{ file: string; positions: CandidateFile["positions"]; callerRanges?: unknown }> = [];
+  const edge = (sourceFile: string, line: number, column: number) => ({
+    kind: "CALLS", sourceFile, targetId, range: { start: { line, column }, end: { line, column: column + 3 } }
+  });
+  const positions = Array.from({ length: 9 }, (_, i) => ({ line: 104 + i, column: 19 + i }));
+  const result = await buildReadPlan({
+    files,
+    ids: new Map(files.map((file, index) => [file.absolutePath, `F${index + 1}`])),
+    options: optionsFor(declaration, { mode: "balanced" }),
+    callerMethodIds: [targetId, targetId],
+    javaIndex: {
+      async queryCallers(id: string, limit: number, callSitesOnly?: boolean) {
+        lookupRequests.push({ id, limit, callSitesOnly });
+        return [
+          edge(caller.path ?? "", 104, 19),
+          ...positions.map(({ line, column }) => edge(caller.path ?? "", line, column)),
+          { ...edge(fallback.path ?? "", 150, 3), kind: "METHOD_REFERENCE" },
+          { ...edge(fallback.path ?? "", 151, 5), targetId: otherId },
+          { ...edge(fallback.path ?? "", 152, 5), range: undefined },
+          edge("src/main/java/demo/Unlisted.java", 900, 7)
+        ];
+      },
+      async queryReadRanges(requests: typeof rangeRequests) {
+        rangeRequests.push(...requests);
+        return [];
+      }
+    } as never
+  });
+
+  assert.deepEqual(lookupRequests, [{ id: targetId, limit: 32, callSitesOnly: true }]);
+  assert.deepEqual(rangeRequests, [
+    { file: declaration.absolutePath, positions: declaration.positions },
+    {
+      file: caller.absolutePath, positions: positions.slice(0, 8),
+      callerRanges: positions.slice(0, 8).map(({ line, column }) => edge(caller.path ?? "", line, column).range)
+    },
+    { file: fallback.absolutePath, positions: fallback.positions }
+  ]);
+  assert.deepEqual(caller.positions, [{ line: 1, column: 1 }]);
+  assert.ok(!result.evidenceGaps.some(gap => gap.includes("Anchor lines 1 in") && gap.includes("Caller.java")));
+});
+
+test("only spare file and byte capacity can add one exact caller fragment", async () => {
+  const declaration = candidate({ categories: ["target"], reasons: ["target"], score: 1_000 });
+  const other = candidate({ path: "src/main/java/demo/Other.java", absolutePath: "/repo/src/main/java/demo/Other.java", score: 450 });
+  const caller = candidate({ path: "src/main/java/demo/Caller.java", absolutePath: "/repo/src/main/java/demo/Caller.java", score: 90 });
+  const deferred = candidate({
+    path: "src/test/java/demo/CallerTest.java", absolutePath: "/repo/src/test/java/demo/CallerTest.java", score: 800, sourceSet: "test"
+  });
+  const files = [declaration, other, caller, deferred];
+  const ids = new Map(files.map((file, index) => [file.absolutePath, `F${index + 1}`]));
+  const targetId = "method:demo.GatewayImpl#send()";
+  const callRange = { start: { line: 104, column: 19 }, end: { line: 106, column: 5 } };
+  const fragment = {
+    startLine: 104, endLine: 106, range: { start: { line: 104, column: 1 }, end: { line: 107, column: 1 } }, estimatedBytes: 40
+  };
+  const run = (maxItems: number, maxBytes: number, method: boolean) => buildReadPlan({
+    files, ids,
+    options: optionsFor(declaration, { mode: "balanced", readPlanMaxItems: maxItems, readPlanMaxBytes: maxBytes }),
+    ...(method ? { callerMethodIds: [targetId] } : {}),
+    javaIndex: {
+      async queryCallers() {
+        return [deferred, caller].map(file => ({ kind: "CALLS", sourceFile: file.path, targetId, range: callRange }));
+      },
+      async queryReadRanges(requests: Array<{ file: string; callerRanges?: typeof callRange[] }>) {
+        return requests.map(({ file, callerRanges }) => ({
+          file, ranges: [{ kind: "method", startLine: 1, endLine: 200, range: callRange,
+            estimatedBytes: file === declaration.absolutePath || file === other.absolutePath ? 100 : 500 }],
+          ...(callerRanges?.length ? { callerRanges: [fragment] } : {})
+        }));
+      }
+    } as never
+  });
+  const baseline = await run(3, 240, false);
+  const added = await run(3, 240, true);
+  assert.deepEqual(added.items.slice(0, 2), baseline.items);
+  assert.equal(added.items.length, 3);
+  assert.equal(added.items[2]?.fileId, "F3");
+  assert.deepEqual(added.items[2]?.ranges, [
+    { startLine: 104, endLine: 106, estimatedBytes: 40, reason: "indexed caller lines" }
+  ]);
+  assert.deepEqual(added.selectedCoordinateRangesByPath.get(caller.absolutePath), [fragment.range]);
+  assert.equal(added.totalBytes, 240);
+  assert.ok(!added.evidenceGaps.some(gap => /Anchor lines 104 .*Caller\.java/.test(gap)));
+  for (const [files, bytes] of [[2, 240], [3, 200], [3, 239]]) {
+    const tight = await run(files, bytes, true);
+    assert.deepEqual(tight.items, baseline.items);
+    assert.equal(tight.totalBytes, 200);
+  }
+});
+
+test("caller fallback cannot add a fifth protected core file", async () => {
+  const declaration = candidate({ categories: ["target"], reasons: ["target"], score: 1_000 });
+  const core = Array.from({ length: 5 }, (_, index) => candidate({
+    path: `src/main/java/demo/Core${index}.java`, absolutePath: `/repo/src/main/java/demo/Core${index}.java`, score: 600 - index
+  }));
+  const ordinary = candidate({
+    path: "src/main/java/demo/OrdinaryCaller.java", absolutePath: "/repo/src/main/java/demo/OrdinaryCaller.java", score: 90
+  });
+  const files = [declaration, ...core, ordinary];
+  const ids = new Map(files.map((file, index) => [file.absolutePath, `F${index + 1}`]));
+  const targetId = "method:demo.GatewayImpl#send()";
+  const callRange = { start: { line: 104, column: 19 }, end: { line: 106, column: 5 } };
+  const run = (calls: CandidateFile[]) => buildReadPlan({
+    files, ids,
+    options: optionsFor(declaration, { mode: "balanced", readPlanMaxItems: 6, readPlanMaxBytes: 540 }),
+    protectedPaths: new Set(core.map(file => file.absolutePath)),
+    callerMethodIds: [targetId],
+    javaIndex: {
+      async queryCallers() {
+        return calls.map(file => ({ kind: "CALLS", sourceFile: file.path, targetId, range: callRange }));
+      },
+      async queryReadRanges(requests: Array<{ file: string; callerRanges?: typeof callRange[] }>) {
+        return requests.map(({ file, callerRanges }) => ({
+          file, ranges: [{ kind: "method", startLine: 1, endLine: 200, range: callRange,
+            estimatedBytes: file === ordinary.absolutePath ? 1000 : 100 }],
+          ...(callerRanges?.length ? {
+            callerRanges: [{ startLine: 104, endLine: 106, range: callRange, estimatedBytes: 40 }]
+          } : {})
+        }));
+      }
+    } as never
+  });
+  const expected = ["F1", "F2", "F3", "F4", "F5"];
+  assert.deepEqual((await run(core)).items.map(item => item.fileId), expected);
+  assert.deepEqual((await run([...core, ordinary])).items.map(item => item.fileId), [...expected, "F7"]);
+});
+
+test("caller fallback keeps the planned test-unit cap without blocking a main caller", async () => {
+  const declaration = candidate({ categories: ["target"], reasons: ["target"], score: 1_000 });
+  const tests = ["SelectedTest", "CallerTest"].map((name, index) => candidate({
+    path: `src/test/java/demo/${name}.java`, absolutePath: `/repo/src/test/java/demo/${name}.java`,
+    sourceSet: "test", score: 600 - index, reasons: [name]
+  }));
+  const caller = candidate({
+    path: "src/main/java/demo/Caller.java", absolutePath: "/repo/src/main/java/demo/Caller.java", score: 90
+  });
+  const files = [declaration, ...tests, caller];
+  const ids = new Map(files.map((file, index) => [file.absolutePath, `F${index + 1}`]));
+  const targetId = "method:demo.GatewayImpl#send()";
+  const range = { start: { line: 19, column: 7 }, end: { line: 22, column: 3 } };
+  const run = (includeMainCaller: boolean, includeSecondWholeTest = false) => buildReadPlan({
+    files, ids, callerMethodIds: [targetId],
+    options: optionsFor(declaration, { mode: "balanced", testReadMode: "include", readPlanMaxBytes: 350 }),
+    javaIndex: {
+      async queryCallers() {
+        return [...tests, ...(includeMainCaller ? [caller] : [])].map(file => ({
+          kind: "CALLS", sourceFile: file.path, targetId, range
+        }));
+      },
+      async queryReadRanges(requests: Array<{ file: string; callerRanges?: typeof range[] }>) {
+        return requests.map(({ file, callerRanges }) => ({
+          file, ranges: [{ kind: "method", startLine: 1, endLine: 200, range,
+            estimatedBytes: file === caller.absolutePath || (!includeSecondWholeTest && file === tests[1]?.absolutePath) ? 1000 : 100 }],
+          ...(callerRanges?.length ? { callerRanges: [{ startLine: 19, endLine: 22, range, estimatedBytes: 40 }] } : {})
+        }));
+      }
+    } as never
+  });
+  const one = await run(false);
+  assert.deepEqual(one.items.map(item => item.fileId), ["F1", "F2"]);
+  assert.ok(!one.evidenceGaps.some(gap => gap.includes("maxTestUnits")));
+  assert.deepEqual((await run(true)).items.map(item => item.fileId), ["F1", "F2", "F4"]);
+  const existingOverflow = await run(true, true);
+  assert.deepEqual(existingOverflow.items.map(item => item.fileId), ["F1", "F2", "F3", "F4"]);
+  assert.ok(existingOverflow.evidenceGaps.some(gap => gap.includes("maxTestUnits")));
+});
+
+test("a protected caller recovered by fallback is not reported as evicted", async () => {
+  const declaration = candidate({ categories: ["target"], reasons: ["target"], score: 1_000 });
+  const secondAnchor = candidate({
+    path: "src/main/java/demo/Other.java", absolutePath: "/repo/src/main/java/demo/Other.java",
+    categories: ["target"], reasons: ["target"], score: 1_000
+  });
+  const caller = candidate({
+    path: "src/main/java/demo/Caller.java", absolutePath: "/repo/src/main/java/demo/Caller.java", score: 200,
+    positions: [{ line: 20, column: 1 }],
+    plannerEvidence: [{
+      family: "STATIC_STRUCTURE", kind: "IMPLEMENTS", sourceTarget: `A1:${declaration.absolutePath}->caller`
+    }]
+  });
+  const omitted = candidate({
+    path: "src/main/java/demo/Omitted.java", absolutePath: "/repo/src/main/java/demo/Omitted.java", score: 100,
+    plannerEvidence: [{
+      family: "STATIC_STRUCTURE", kind: "IMPLEMENTS", sourceTarget: `A2:${secondAnchor.absolutePath}->omitted`
+    }]
+  });
+  const targetId = "method:demo.GatewayImpl#send()";
+  const callRange = { start: { line: 104, column: 19 }, end: { line: 106, column: 5 } };
+  const run = (twoAnchors: boolean, omitCore: boolean) => {
+    const files = [declaration, ...(twoAnchors ? [secondAnchor] : []), caller, ...(omitCore ? [omitted] : [])];
+    const ids = new Map(files.map((file, index) => [file.absolutePath, `F${index + 1}`]));
+    return buildReadPlan({
+      files, ids,
+      options: optionsFor(declaration, {
+        ...(twoAnchors ? { anchors: [declaration, secondAnchor].map(file => ({ file: file.absolutePath, line: 1, column: 1 })) } : {}),
+        mode: "balanced", readPlanMaxItems: 3, readPlanMaxBytes: 250
+      }),
+      callerMethodIds: [targetId],
+      javaIndex: {
+        async queryCallers() { return [{ kind: "CALLS", sourceFile: caller.path, targetId, range: callRange }]; },
+        async queryReadRanges(requests: Array<{ file: string; callerRanges?: typeof callRange[] }>) {
+          return requests.map(({ file, callerRanges }) => ({
+            file, ranges: [{ kind: "method", startLine: 1, endLine: 200, range: callRange,
+              estimatedBytes: file === caller.absolutePath || file === omitted.absolutePath ? 500 : 100 }],
+            ...(callerRanges?.length ? {
+              callerRanges: [{ startLine: 104, endLine: 106, range: callRange, estimatedBytes: 40 }]
+            } : {})
+          }));
+        }
+      } as never
+    });
+  };
+  for (const twoAnchors of [false, true]) {
+    const result = await run(twoAnchors, false);
+    assert.ok(result.selectedPaths.includes(caller.absolutePath));
+    assert.deepEqual(result.evidenceGapLedger.filter(gap => gap.kind === "EVICTED"), []);
+    assert.ok(result.evidenceGapLedger.some(gap => gap.kind === "RANGE_MISS" && /Anchor lines 20 .*Caller\.java/.test(gap.message)));
+  }
+  const withOmission = await run(true, true);
+  const evicted = withOmission.evidenceGapLedger.filter(gap => gap.kind === "EVICTED").map(gap => gap.message);
+  assert.equal(evicted.length, 2);
+  assert.ok(evicted.some(gap => gap.includes("demo/Other.java")));
+  assert.ok(!evicted.some(gap => gap.includes("demo/GatewayImpl.java")));
+});
+
+test("caller lookups with an unavailable index preserve concrete existing positions", async () => {
+  const file = candidate({ positions: [{ line: 7, column: 5 }] });
+  const located = await locateReadPlanCandidates({
+    files: [file],
+    shortlist: [file],
+    javaIndex: { async queryCallers() { throw new JavaIntelligenceError("INDEX_PARTIAL", "unavailable"); } },
+    callerMethodIds: ["method:demo.GatewayImpl#send()"],
+    isAnchor: () => false
+  });
+  assert.deepEqual(located, { files: [file], requests: [{ file: file.absolutePath, positions: file.positions }] });
+});
+
+test("the caller query preserves terminal request errors before planning ranges", async () => {
+  const declaration = candidate({ categories: ["target"] });
+  const caller = candidate({ path: "src/main/java/demo/Caller.java", absolutePath: "/repo/src/main/java/demo/Caller.java" });
+  for (const code of ["CANCELLED", "DEADLINE_EXCEEDED"] as const) {
+    const failure = new JavaIntelligenceError(code, "caller lookup stopped");
+    let queriedRanges = false;
+    await assert.rejects(buildReadPlan({
+      files: [declaration, caller],
+      ids: new Map(),
+      options: optionsFor(declaration, { mode: "balanced" }),
+      callerMethodIds: ["method:demo.GatewayImpl#send()"],
+      javaIndex: {
+        async queryCallers() { throw failure; },
+        async queryReadRanges() { queriedRanges = true; return []; }
+      } as never
+    }), error => error === failure);
+    assert.equal(queriedRanges, false);
+  }
 });
 
 test("token-aware read plan keeps its anchor, respects bytes, and makes one shortlisted range query", async () => {

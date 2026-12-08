@@ -16,7 +16,27 @@ test("status summary and diagnostics expose cold-index preparation without probi
   const preparation = { state: "RETRYING" as const, lastError: "capture failed", retryInMs: 5000 };
   for (const detail of [undefined, "diagnostic"] as const) {
     const result = javaStatusFromMemory({ resolved, labels: { state: "NOT_READY" }, indexPreparation: preparation }, { start: false, detail });
-    assert.deepEqual(result.indexPreparation, preparation);
+    const guidance = result.indexPreparation;
+    assert.ok(guidance && typeof guidance === "object" && "instructions" in guidance);
+    const { instructions, ...metadata } = guidance;
+    assert.match(String(instructions), /original tool call/);
+    assert.deepEqual(metadata, {
+      ...preparation, retryAfterMs: 5000,
+      nextAction: { tool: "java_status", arguments: { repoRoot, start: false } }
+    });
+    for (const phase of ["NOT_STARTED", "BUILDING", "SCHEDULED", "UNAVAILABLE"] as const) {
+      const status = javaStatusFromMemory({ resolved, labels: { state: "NOT_READY" }, indexPreparation: { state: phase } }, { start: false, detail });
+      const advice = status.indexPreparation;
+      assert.ok(advice && typeof advice === "object" && "instructions" in advice, phase);
+      if (phase === "BUILDING" || phase === "SCHEDULED") {
+        assert.deepEqual("nextAction" in advice && advice.nextAction, { tool: "java_status", arguments: { repoRoot, start: false } });
+        assert.equal("retryAfterMs" in advice && advice.retryAfterMs, 1000);
+      } else {
+        assert.equal("nextAction" in advice, false);
+        assert.equal("retryAfterMs" in advice, false);
+        assert.match(String(advice.instructions), phase === "NOT_STARTED" ? /java_symbol.*java_impact/ : /unavailable/);
+      }
+    }
     assert.equal(result.repoRoot, repoRoot);
     assert.equal(result.runtime, "NONE");
     assert.deepEqual(result.indexView, { state: "NOT_READY" });

@@ -4,6 +4,8 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { normalizeRepoFile } from "../repo-layout.js";
+import { rethrowIfTerminal } from "../runtime/intelligence-error.js";
+import type { AnchorFacts, SourcePosition } from "../java-index/index-types.js";
 import type { RouterIndex } from "../java-index/router-java-index.js";
 import {
   anchorToSourceFacts,
@@ -33,6 +35,7 @@ export async function resolveAnchor(input: ResolveAnchorInput): Promise<Resolved
   const generation = input.generation ?? 0;
   let facts: JavaSourceFacts;
   let methodName: string | undefined;
+  let declaredMethodId: string | undefined;
   let kind = "Type";
   try {
     await input.javaIndex.ensureFresh(
@@ -44,6 +47,7 @@ export async function resolveAnchor(input: ResolveAnchorInput): Promise<Resolved
     if (anchor) {
       facts = anchorToSourceFacts(input.repoRoot, anchor);
       methodName = anchor.method?.name;
+      declaredMethodId = methodIdAtDeclarationName(anchor, input.input);
       kind = anchor.symbolKind === "METHOD" || anchor.symbolKind === "CONSTRUCTOR"
         ? "Method"
         : anchor.type?.kind || facts.kind || "Type";
@@ -53,7 +57,8 @@ export async function resolveAnchor(input: ResolveAnchorInput): Promise<Resolved
       methodName = method?.name;
       kind = method ? "Method" : facts.kind || "Type";
     }
-  } catch {
+  } catch (error) {
+    rethrowIfTerminal(error);
     // Degraded index: keep impact alive with file/token fallback.
     const token = tokenAtColumn(absolutePath, input.input.line, input.input.column);
     facts = fallbackSourceFacts(input.repoRoot, absolutePath, token);
@@ -67,7 +72,8 @@ export async function resolveAnchor(input: ResolveAnchorInput): Promise<Resolved
   // for zero benefit. Gate on the same synchronous, no-RPC coverage snapshot
   // retryColdImplementers/retryColdExactTypeLookups already use internally.
   if (input.javaIndex.localRouterStatus?.().coverage !== "complete") {
-    await warmForegroundAnchorClosure(input.javaIndex, absolutePath, facts).catch(() => undefined);
+    // Warmup is optional when the index is incomplete.
+    await warmForegroundAnchorClosure(input.javaIndex, absolutePath, facts).catch(rethrowIfTerminal);
   }
 
   const symbolName = tokenAtColumn(absolutePath, input.input.line, input.input.column)
@@ -88,10 +94,19 @@ export async function resolveAnchor(input: ResolveAnchorInput): Promise<Resolved
     profile,
     symbolName,
     methodName,
+    ...(declaredMethodId ? { declaredMethodId } : {}),
     className: facts.typeName,
     factSource: facts.factSource,
     kind
   };
+}
+
+function methodIdAtDeclarationName(anchor: AnchorFacts, position: SourcePosition): string | undefined {
+  const range = anchor.method?.nameRange;
+  // Name selectors use exact 1-based UTF-16 columns, including column 1.
+  if (anchor.symbolKind === "METHOD" && range && position.line === range.start.line
+    && position.column >= range.start.column && position.column < range.end.column) return anchor.symbolId;
+  return undefined;
 }
 
 const MAX_FOREGROUND_ANCHOR_IMPORTS = 16;
@@ -131,7 +146,7 @@ async function warmForegroundAnchorClosure(
     await javaIndex.findImplementers(item.qualifiedName!, 8, anchorFile, {
       typeId: item.typeId,
       hydrate: false
-    }).catch(() => []);
+    });
   }
 }
 

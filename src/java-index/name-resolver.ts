@@ -8,6 +8,14 @@ import type {
   TypeResolutionStrategy
 } from "./index-types.js";
 
+/** Identity of the resolved element type; array dimensions are recorded separately. */
+export function resolvedTypeIdentity(ref: JavaTypeRef): string | undefined {
+  if (ref.resolution.state === "RESOLVED_REPO") return `repo:${ref.resolution.typeId}`;
+  if (ref.resolution.state === "EXTERNAL") return `external:${ref.resolution.qualifiedName}`;
+  if (/^(?:boolean|byte|short|int|long|char|float|double)$/.test(ref.simpleName)) return `primitive:${ref.simpleName}`;
+  return undefined;
+}
+
 /** Where a declaration (or the code referring to one) is compiled. */
 export type DeclarationLocation = {
   module: string;

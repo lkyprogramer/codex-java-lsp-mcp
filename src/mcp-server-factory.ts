@@ -71,7 +71,7 @@ export function createMcpServer(
     name: "codex-java-lsp",
     version: "0.1.0"
   }, {
-    instructions: "java_impact is the compact Java impact plan. Tools are read-only. Default semanticPolicy=auto uses live JDT only for service-profile anchors; pass required or use java_symbol for exact implementations/references. If a tool returns INDEX_NOT_READY, follow nextAction/retryAfterMs and retry the original query once its workspace has a usable snapshot."
+    instructions: "java_impact is the compact Java impact plan. Tools are read-only. Default semanticPolicy=auto uses live JDT only for service-profile anchors; pass required or use java_symbol for exact implementations/references. For incoming callers of a known method, use host rg to find Java files mentioning the owner type, read around matching call expressions within the requested source scope, and verify the receiver and overload. For named configuration files and filename globs, use the host's rg --files, read matching paths in the relevant module, and follow literal classpath: references within that module's resources. With a known repoRoot, run the intended query directly. If java_status reports NOT_STARTED, run the static query now. For a retryable INDEX_NOT_READY, follow retryAfterMs and nextAction, then retry the original query once a snapshot is available."
   });
 
   const registered: string[] = [];
@@ -82,7 +82,7 @@ export function createMcpServer(
 
   register(track("java_status"), {
     title: "Java Status",
-    description: "Return repo, JDT LS, watcher, JavaIndex, and router cache status. start=false is read-only and does not start indexing. For INDEX_NOT_READY, check indexPreparation and retry the original query once indexView.snapshotId exists and state is FRESH or STALE. start=true starts JDT LS.",
+    description: "Return repo, JDT LS, watcher, JavaIndex, and router cache status. start=false is read-only and does not start indexing. On NOT_STARTED, issue the intended static query now. During a build, follow indexPreparation.retryAfterMs and nextAction. start=true starts JDT LS.",
     inputSchema: statusSchema
   }, (args, signal) => javaStatusFor(args, signal));
 

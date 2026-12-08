@@ -140,7 +140,7 @@ launchd Program 直接指向固定 `launcher/dist/native/ilv2-mac`；HTTP entry 
 
 安装先构建并校验候选、完成隔离 smoke 和配置检查，再备份前序状态、停止旧 job、替换完整 bundle/env/plist/current，最后启动并 smoke。`daemonctl.sh rollback-release` 在停服前核验备份，恢复完整 bundle、immutable release、env/plist、稳定入口和 predecessor pointer；cache/state 数据目录保留。首次安装没有完整前序备份时不能执行 release rollback。
 
-控制器还支持 `status`、`start`、`stop`、`restart`、`wait-ready`、`smoke`、`stats`。`stats [--since 7d] [--json]` 只读本地工具遥测，按工具和 operation 汇总调用数、成功率、p50/p95、错误码和索引状态。stdio 是 owner relay，不创建另一套 runtime。HTTP 只绑定 loopback，提供 `/mcp`、`/healthz`、`/readyz`；浏览器 Origin 默认拒绝。不要把 token、业务源码或完整 tool payload 写入公共材料。
+控制器还支持 `status`、`start`、`stop`、`restart`、`wait-ready`、`smoke`、`stats`。`stats [--since 7d] [--json]` 只读本地工具遥测，按工具和 operation 汇总调用数、成功率、p50/p95、错误码和索引状态。对于 `java_impact`，`plan%` 单列实际返回 `PLAN` 的比例。分母计入工具错误和明确无计划的结果，成功但缺少结果类型的旧记录单列为 `unknown`。stdio 是 owner relay，不创建另一套 runtime。HTTP 只绑定 loopback，提供 `/mcp`、`/healthz`、`/readyz`；浏览器 Origin 默认拒绝。不要把 token、业务源码或完整 tool payload 写入公共材料。
 
 定向单测不能替代真实签名、launchd、TCC 和实际安装验收。历史两小时 canary 只覆盖原候选身份。每次验收以对应的结果记录与候选清单为准。
 
@@ -191,7 +191,7 @@ hook 行为：
 - 只校验当前 cwd 是否命中 `lspEnabled=true` 或 Git worktree family 继承。
 - 未启用、冲突、非 Java 语义提示时静默放行。
 - 只追加短提示，不直接启动 JDT LS，不阻断 shell/`rg`。
-- 提示 agent 每次调用显式传 `repoRoot`、直接调用目标工具（不必先调 `java_status`；worktree 嵌在另一个 Maven/Gradle 工程目录下时，先用 `java_status` 核对解析出的 `repoRoot`；静态结果的 `indexView` 标明所用视图与新鲜度）；普通仓库与 Git worktree 都按需启动 JDT。`started=false` 不代表静态查询不可用；未知位置先用 `java_symbol(operation=query)` 定位，或直接 `java_impact({symbol:"Type#method"})`；返回的 `symbolId` 可直接传回，`AMBIGUOUS` 时从候选选 `symbolId`。
+- 提示 agent 每次调用显式传 `repoRoot`、直接调用目标工具（不必先调 `java_status`；worktree 嵌在另一个 Maven/Gradle 工程目录下时，先用 `java_status` 核对解析出的 `repoRoot`；静态结果的 `indexView` 标明所用视图与新鲜度）；普通仓库与 Git worktree 都按需启动 JDT。`started=false` 不代表静态查询不可用；Java 符号的未知位置先用 `java_symbol(operation=query)` 定位，或直接 `java_impact({symbol:"Type#method"})`；返回的 `symbolId` 可直接传回，`AMBIGUOUS` 时从候选选 `symbolId`。
 - 全局 `AGENTS.md` 维护 Java 工具选择与证据核实策略；hook 补充当前仓库提示，具体参数以 MCP schema 为准。
 - 只有 cwd 已启用 **且** prompt 命中 Java 语义词（如 `java` / `Service` / `修复` / `影响面` / `排查`）才注入 `JAVA_LSP_ADVISOR`。纯「接口 / 接手计划」类 prompt 会静默放行，模型仍应自己调用工具。
 
@@ -228,7 +228,7 @@ hook 行为：
 
 首次静态查询的准备等待上限为 1 秒。暂时没有可用快照时，`java_impact` 和 `java_symbol` 的错误正文返回 JSON，含 `status=INDEX_NOT_READY`、仓库绝对路径、`preparation` 和可直接执行的 `nextAction`，保留 `isError=true` 与 `_meta.errorCode=INDEX_PARTIAL`。`preparation.state` 区分 `BUILDING`、`SCHEDULED`、失败退避的 `RETRYING` 和 owner 不可用的 `UNAVAILABLE`；退避时附 `lastError` 与已知的 `retryInMs`。
 
-AI 应按响应的 `retryAfterMs` 等待，再执行 `nextAction` 指定的 `java_status({repoRoot,start:false})`。当 `indexView.snapshotId` 存在且状态为 `FRESH` 或 `STALE` 时，重试原工具和原参数。仍未就绪时用原生搜索继续任务，结合 `indexPreparation.lastError` 和 `retryInMs` 判断后续检查时机。`NOT_STARTED` 表示尚未启动准备，单独查询状态不会触发构建；`UNAVAILABLE` 不承诺自动恢复。轮询状态不需要启动 JDT。
+收到 `retryable=true` 的错误时，先用原生搜索继续任务，等到 `retryAfterMs` 后执行 `nextAction` 指定的 `java_status({repoRoot,start:false})`。当 `indexView.snapshotId` 存在且状态为 `FRESH` 或 `STALE` 时，重试原工具和原参数。仍未就绪时用原生搜索继续任务，结合 `indexPreparation.lastError` 和 `retryInMs` 判断后续检查时机。首次核对工作树后，如果 `indexPreparation.state=NOT_STARTED`，立即用同一 `repoRoot` 执行任务需要的静态查询（如 `java_symbol(operation=query)`），由该查询触发准备。构建期间的状态响应也提供 `indexPreparation.retryAfterMs` 和 `nextAction`；`UNAVAILABLE` 时查看 `lastError`。轮询状态不需要启动 JDT。
 
 排查 runtime、watcher roots、JDK candidates、raw LSP URI/range 或完整 diagnostics 时显式打开诊断字段：
 
@@ -244,7 +244,13 @@ AI 应按响应的 `retryAfterMs` 等待，再执行 `nextAction` 指定的 `jav
 {"tool":"java_symbol","arguments":{"repoRoot":"/absolute/repo","query":"OrderService","backend":"jdt"}}
 ```
 
-静态 query 返回的 locator（`declaration.selection`，1-based UTF-16）可直接喂给 `java_impact` 的 `file`/`line`/`column`，无需重搜行号；preview 仅在磁盘文件与索引 `contentHash` 一致时返回（`previewKind=source`），否则只报无 preview，不拿摘要冒充源码。
+选定静态 query 返回的声明后，可将 `declaration.selection`（1-based UTF-16）直接传给 `java_impact` 的 `file`/`line`/`column`。按关键词查找路由或配置时，先读命中的源码行。需要自动跟进时，可在 `FRESH`、`READY`、未截断且完整的唯一精确声明上调用 impact，将其余读取预算留给文本检索。[等预算评测方法](scripts/README.md#同预算比较-java-查询)
+
+已知配置文件路径时直接读文件。只给出文件名或模式时，先在当前工作树按文件名定位。例如 `rg --no-config --files --type-add 'cfg:application-*.yml' --type cfg` 会列出遵循忽略规则的匹配路径。题目点名模块时先读该模块。涉及多个模块时给各同名文件留出读取预算。配置中出现字面 `classpath:` 引用时，可在同一模块的 `src/<sourceSet>/resources` 下核对引用的文件。
+
+查询精确的 MyBatis mapper 方法时，`java_impact` 的 XML 阅读范围使用匹配的 statement 位置。静态 query 的源码 preview 仅在磁盘文件与索引 `contentHash` 一致时返回（`previewKind=source`）。
+
+查某个方法的调用方时，可以先用 `java_symbol` 定位 `Type#method`，再把选定声明的 `symbolId` 传给 `java_impact`。读计划利用静态索引的直接调用位置定位候选文件中的源码。如果普通计划还剩文件名额和字节，可从候选文件中再补一处完整调用。要查找更多调用方，宿主可在题目指定的源码范围内，用 `rg` 找出使用该类型的 Java 文件，围绕方法调用行扩读，并核对接收者类型和重载。同一文件的首个类型名常出现在 import，可能与调用相隔很远。
 
 ## 配置
 

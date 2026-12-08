@@ -64,6 +64,26 @@ export async function readMemoryIndexStatus<T>(input: {
   });
 }
 
+function indexStatusCheck(repoRoot: string) {
+  return { tool: "java_status", arguments: { repoRoot, start: false } } as const;
+}
+
+/** Give a poll action only while preparation can advance without another query. */
+export function indexPreparationStatus(repoRoot: string, preparation: IndexPreparation): IndexPreparation & {
+  instructions: string; retryAfterMs?: number; nextAction?: ReturnType<typeof indexStatusCheck>;
+} {
+  if (preparation.state === "NOT_STARTED") {
+    return { ...preparation, instructions: "Run the intended static query now with this repoRoot: java_symbol (operation=query, backend=static) or java_impact (semanticPolicy=fast). Polling java_status(start=false) does not start indexing." };
+  }
+  if (preparation.state === "UNAVAILABLE") {
+    return { ...preparation, instructions: "The static index owner is unavailable. Inspect lastError and use native search while diagnosing it." };
+  }
+  return {
+    ...preparation, nextAction: indexStatusCheck(repoRoot), retryAfterMs: Math.max(1000, preparation.retryInMs ?? 0),
+    instructions: "Use native search while waiting retryAfterMs, then check nextAction. When indexView.snapshotId exists and its state is FRESH or STALE, retry the original tool call with its original arguments. If still waiting, inspect indexPreparation.lastError and continue with native search."
+  };
+}
+
 export class IndexNotReadyError extends JavaIntelligenceError {
   readonly recovery: {
     status: "INDEX_NOT_READY";
@@ -72,26 +92,18 @@ export class IndexNotReadyError extends JavaIntelligenceError {
     preparation: IndexPreparation;
     retryable: boolean;
     retryAfterMs?: number;
-    nextAction: { tool: "java_status"; arguments: { repoRoot: string; start: false } };
+    nextAction: ReturnType<typeof indexStatusCheck>;
     instructions: string;
   };
 
   constructor(repoRoot: string, preparation: IndexPreparation, cause: Error) {
     super("INDEX_PARTIAL", `Static Java index is not ready for ${repoRoot} (${preparation.state}).`, cause);
-    const retryable = preparation.state !== "UNAVAILABLE" && preparation.state !== "NOT_STARTED";
-    const instructions = retryable
-      ? "Index preparation continues in the background. Use native search while waiting retryAfterMs before checking nextAction. "
-        + "When indexView.snapshotId is present and indexView.state is FRESH or STALE, repeat the original tool call with its original arguments. "
-        + "If it remains NOT_READY, inspect preparation.lastError/retryInMs and do useful work with native search instead of repeatedly calling the failing query. "
-        + "java_status(start=false) checks memory only; it does not start JDT or an index. Do not restart the service or clear caches to wait for a build."
-      : preparation.state === "UNAVAILABLE"
-        ? "The static index owner is unavailable. Inspect nextAction and preparation.lastError; use native search while diagnosing it. Status polling alone cannot recover an unavailable owner."
-        : "Index preparation has not started. java_status(start=false) does not start it; a static query starts preparation. Use native search while it prepares.";
+    const advice = indexPreparationStatus(repoRoot, preparation);
     this.recovery = {
-      status: "INDEX_NOT_READY", repoRoot, indexView: { state: "NOT_READY" }, preparation, retryable,
-      ...(retryable ? { retryAfterMs: Math.max(1000, preparation.retryInMs ?? 0) } : {}),
-      nextAction: { tool: "java_status", arguments: { repoRoot, start: false } },
-      instructions
+      status: "INDEX_NOT_READY", repoRoot, indexView: { state: "NOT_READY" }, preparation,
+      retryable: advice.retryAfterMs !== undefined,
+      ...(advice.retryAfterMs !== undefined ? { retryAfterMs: advice.retryAfterMs } : {}),
+      nextAction: advice.nextAction ?? indexStatusCheck(repoRoot), instructions: advice.instructions
     };
   }
 }

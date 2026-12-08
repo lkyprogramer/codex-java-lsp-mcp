@@ -404,6 +404,7 @@ export class AgentRouter {
       options: readPlanBound.options,
       javaIndex: this.javaIndex,
       protectedPaths: plannerProtectedPaths,
+      callerMethodIds: anchors.flatMap(anchor => anchor.declaredMethodId ? [anchor.declaredMethodId] : []),
       generation
     }));
     internalObserver?.readPlanCoordinates?.(readPlanResult.selectedCoordinateRangesByPath);

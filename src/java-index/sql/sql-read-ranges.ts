@@ -1,9 +1,12 @@
 import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { anchorWindows } from "../../discovery/anchor-windows.js";
+import { sourceRangeContainsPosition } from "../../runtime/source-range.js";
 import { resolvedPathWithinRepo } from "../java-index-file-parse.js";
 import type {
+  IndexedCallerReadRange,
   IndexedReadRange,
+  IndexedReadRangeRequest,
   IndexedReadRangeResult,
   JavaCallSiteFact,
   JavaFileBundle,
@@ -28,17 +31,19 @@ const READ_RANGE_MERGE_GAP_LINES = 3;
 const METHODLESS_TYPE_MAX_LINES = 80;
 const SIBLING_CALLEE_MAX = 2;
 const SIBLING_CALLEE_NEAR_LINES = 80;
+// A statement this large alone exceeds the default balanced source budget.
+const OVERSIZED_XML_STATEMENT_BYTES = 14 * 1024;
+const XML_STATEMENT_WINDOW_BYTES = 4 * 1024;
 
 type UnlocatedReadRange = Omit<IndexedReadRange, "range">;
 
 function relativePathOf(deps: ReadRangeDeps, inputPath: string): string {
-  const relative = deps.toRelative(inputPath);
-  return relative.length > 0 ? relative : inputPath.replaceAll("\\", "/");
+  return deps.toRelative(inputPath) || inputPath.replaceAll("\\", "/");
 }
 
 export async function queryReadRanges(
   deps: ReadRangeDeps,
-  requests: Array<{ file: string; positions: Array<{ line: number; column: number }> }>
+  requests: IndexedReadRangeRequest[]
 ): Promise<IndexedReadRangeResult[]> {
   const resolvedRepoRoot = await realpath(deps.repoRoot).catch(() => path.resolve(deps.repoRoot));
   return Promise.all(requests.map(async request => {
@@ -50,7 +55,7 @@ export async function queryReadRanges(
       const content = await readFile(readablePath, "utf8");
       const bundle = relative.endsWith(".java") ? deps.store.files([relative])[0] : undefined;
       const resource = bundle ? undefined : deps.store.myBatisResource(relative);
-      return { ...readRangesFor(bundle, resource, content, request.positions), file: request.file };
+      return { ...readRangesFor(bundle, resource, content, request.positions, request.callerRanges), file: request.file };
     } catch {
       return { file: request.file, ranges: [] };
     }
@@ -62,30 +67,48 @@ export function readRangesFor(
   bundle: JavaFileBundle | undefined,
   resource: MyBatisMapperResourceFacts | undefined,
   content: string,
-  requested: Array<{ line: number; column: number }>
+  requested: SourcePosition[],
+  indexedCalls?: readonly SourceRange[]
 ): Omit<IndexedReadRangeResult, "file"> {
   const positions = requested.length > 0 ? requested : [{ line: 1, column: 1 }];
   const java = bundle ? javaReadRanges(bundle, positions) : { ranges: [] as UnlocatedReadRange[], extremeMethod: false, anchorLines: [] as number[] };
-  const xmlRanges = !bundle && resource ? xmlReadRanges(resource, positions) : [];
+  const starts = lineStartOffsets(content);
+  const xmlRanges = !bundle && resource ? xmlReadRanges(resource, positions, content, starts) : [];
   const unmerged = java.ranges.length > 0 || xmlRanges.length > 0
     ? [...java.ranges, ...xmlRanges]
     : positions.map(position => fallbackReadRange(position));
-  const starts = lineStartOffsets(content);
   const ranges = mergeWorkerReadRanges(unmerged).map(range => ({
     ...range,
     range: sourceRangeForLines(content, starts, range.startLine, range.endLine),
     estimatedBytes: utf8BytesForLines(content, starts, range.startLine, range.endLine)
   }));
-  // Anchors whose window no longer exists after budget-driven trimming must
-  // be reported explicitly - a trimmed plan may never claim complete.
+  // Report anchors whose window was dropped.
   const uncoveredAnchorLines = [...new Set(java.anchorLines)]
     .filter(line => !ranges.some(range => range.startLine <= line && line <= range.endLine))
     .sort((a, b) => a - b);
   return {
     ranges,
+    ...(indexedCalls?.length ? { callerRanges: projectCallerRanges(content, starts, indexedCalls) } : {}),
     ...(java.extremeMethod ? { extremeMethod: true } : {}),
     ...(uncoveredAnchorLines.length > 0 ? { uncoveredAnchorLines } : {})
   };
+}
+
+function projectCallerRanges(
+  content: string,
+  starts: readonly number[],
+  indexedCalls: readonly SourceRange[]
+): IndexedCallerReadRange[] {
+  return indexedCalls.flatMap(({ start, end }) => {
+    const startLine = start.line;
+    // Stored calls are end-exclusive; column 1 belongs to the next line.
+    const endLine = end.line - Number(end.column === 1);
+    if (startLine < 1 || endLine < startLine || endLine > starts.length) return [];
+    const estimatedBytes = utf8BytesForLines(content, starts, startLine, endLine);
+    return estimatedBytes > 0
+      ? [{ startLine, endLine, estimatedBytes, range: sourceRangeForLines(content, starts, startLine, endLine) }]
+      : [];
+  });
 }
 
 export function javaReadRanges(bundle: JavaFileBundle, positions: SourcePosition[]): { ranges: UnlocatedReadRange[]; extremeMethod: boolean; anchorLines: number[] } {
@@ -93,9 +116,7 @@ export function javaReadRanges(bundle: JavaFileBundle, positions: SourcePosition
   const headerTypes = new Set<string>();
   const emittedMethods = new Set<string>();
   let extremeMethod = false;
-  // Collect EVERY requested anchor per method first: a second position in the
-  // same long method must not be dropped just because the first one selected
-  // it (the old per-position pass lost every mid-body anchor).
+  // Collect each method's positions before emitting its windows.
   const anchorsByMethodId = new Map<string, number[]>();
   const selectedMethods: JavaMethodFacts[] = [];
   const emitMethod = (method: JavaMethodFacts, anchors: readonly number[]): void => {
@@ -104,8 +125,7 @@ export function javaReadRanges(bundle: JavaFileBundle, positions: SourcePosition
     const endLine = methodRangeEnd(method.range, method.bodyRange);
     if (endLine - method.range.start.line + 1 > EXTREME_METHOD_LINES) {
       extremeMethod = true;
-      // Head window keeps the signature; the small tail window keeps the
-      // closing brace. Explicit anchors get their own centered windows.
+      // Keep the signature, closing brace and windows centered at explicit anchors.
       ranges.push({
         startLine: method.range.start.line,
         endLine: Math.min(endLine, method.range.start.line + EXTREME_METHOD_WINDOW_LINES - 1),
@@ -132,9 +152,13 @@ export function javaReadRanges(bundle: JavaFileBundle, positions: SourcePosition
     }
   };
   for (const position of positions) {
-    const method = bundle.methods
-      .filter(item => rangeContainsLine(item.range, position.line))
-      .sort((left, right) => right.range.start.line - left.range.start.line)[0];
+    const methods = bundle.methods.filter(item => rangeContainsLine(item.range, position.line));
+    // Column 1 is also the line-only sentinel. Other columns are 1-based UTF-16, with an exclusive end.
+    const precise = position.column === 1 ? undefined : methods
+      .filter(item => sourceRangeContainsPosition(item.range, position))
+      .sort((left, right) => right.range.start.line - left.range.start.line
+        || right.range.start.column - left.range.start.column)[0];
+    const method = precise ?? methods.sort((left, right) => right.range.start.line - left.range.start.line)[0];
     if (method) {
       const anchors = anchorsByMethodId.get(method.methodId) ?? [];
       anchors.push(position.line);
@@ -187,20 +211,20 @@ function isUnqualifiedOrThisCall(site: JavaCallSiteFact): boolean {
   return !receiver || receiver === "this";
 }
 
-function xmlReadRanges(resource: MyBatisMapperResourceFacts, positions: SourcePosition[]): UnlocatedReadRange[] {
+function xmlReadRanges(
+  resource: MyBatisMapperResourceFacts,
+  positions: SourcePosition[],
+  content: string,
+  starts: readonly number[]
+): UnlocatedReadRange[] {
   const ranges: UnlocatedReadRange[] = [];
   for (const position of positions) {
-    const statement = resource.statements.find(item => item.range && rangeContainsLine(item.range, position.line));
+    const statement = resource.statements.find(item => item.range && sourceRangeContainsPosition(item.range, position));
     if (statement?.range) {
-      ranges.push({
-        startLine: statement.range.start.line,
-        endLine: statement.range.end.line,
-        kind: "xml-statement",
-        estimatedBytes: 0
-      });
+      ranges.push(xmlStatementReadRange(statement.range, position, content, starts));
       continue;
     }
-    const resultMap = resource.resultMaps.find(item => item.range && rangeContainsLine(item.range, position.line));
+    const resultMap = resource.resultMaps.find(item => item.range && sourceRangeContainsPosition(item.range, position));
     if (resultMap?.range) {
       ranges.push({
         startLine: resultMap.range.start.line,
@@ -213,6 +237,30 @@ function xmlReadRanges(resource: MyBatisMapperResourceFacts, positions: SourcePo
     ranges.push(fallbackReadRange(position));
   }
   return ranges;
+}
+
+function xmlStatementReadRange(
+  range: SourceRange,
+  position: SourcePosition,
+  content: string,
+  starts: readonly number[]
+): UnlocatedReadRange {
+  const { start, end } = range;
+  if (utf8BytesForLines(content, starts, start.line, end.line) <= OVERSIZED_XML_STATEMENT_BYTES) {
+    return { startLine: start.line, endLine: end.line, kind: "xml-statement", estimatedBytes: 0 };
+  }
+  // Large statements get a partial, whole-line window starting at the requested position.
+  const fallback = fallbackReadRange(position);
+  const lastLine = Math.min(fallback.endLine, end.line);
+  let endLine = position.line;
+  let bytes = utf8BytesForLines(content, starts, endLine, endLine);
+  while (endLine < lastLine) {
+    const nextLine = endLine + 1;
+    bytes += utf8BytesForLines(content, starts, nextLine, nextLine);
+    if (bytes > XML_STATEMENT_WINDOW_BYTES) break;
+    endLine = nextLine;
+  }
+  return { ...fallback, startLine: position.line, endLine };
 }
 
 function methodRangeEnd(range: SourceRange, bodyRange: SourceRange | undefined): number {
