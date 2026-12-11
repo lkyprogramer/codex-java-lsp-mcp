@@ -7,8 +7,9 @@ import path from "node:path";
 import { isCompactImpact } from "../agent-router/output-compact.js";
 import { repoCacheBase } from "../repo-layout.js";
 import { repoHash } from "../path-utils.js";
+import type { DeadlineBudget } from "../runtime/deadline-budget.js";
 import type { ViewState } from "../java-index/snapshot/index-owner.js";
-import { IMPACT_RESULT_KINDS, type RequestDiagnostics, type RequestStage } from "./request-diagnostics.js";
+import { IMPACT_RESULT_KINDS, symbolExactOutcome, type SymbolQueryTelemetry, type RequestDiagnostics, type RequestStage } from "./request-diagnostics.js";
 
 type TelemetryRequestScope = Omit<RequestDiagnostics, "failureStage" | "resultKind"> & {
   repoHash?: string;
@@ -30,6 +31,11 @@ export function noteTelemetryRepoHash(repoHashValue: string): void {
 export function noteTelemetryRequest(fields: Omit<TelemetryRequestScope, "repoHash" | "hydratePhases">): void {
   const store = requestScope.getStore();
   if (store) Object.assign(store, fields);
+}
+
+/** Preserve the phase where the request budget ran out, even if a collector returns partial evidence. */
+export function noteImpactStage(stage: Extract<RequestStage, `impact.${string}`>, budget: DeadlineBudget): void {
+  if (!budget.expired()) noteTelemetryRequest({ stage });
 }
 
 export function noteTelemetryHydratePhases(phases: Record<string, number>): void {
@@ -190,6 +196,10 @@ export function recordToolInvocation(input: {
     const sink = input.sink ?? defaultSinkFor(env);
     const errorCode = input.error ? toolErrorCode(input.failure, input.value) : undefined;
     const args = obj(input.args);
+    const operation = input.tool === "java_symbol" ? str(args.operation) ?? (args.query ? "query" : "position") : undefined;
+    const backend = input.tool === "java_symbol" ? symbolBackend(args) : undefined;
+    const value = obj(input.value);
+    const symbolQuery = !input.error && operation === "query" && backend === "static" ? summarizeSymbolQuery(value) : undefined;
     sink.record(input.tool === "java_impact"
       ? buildImpactDetail({ ...input, errorCode })
       : { ...requestDiagnosticFields(input.error), ...buildToolCounter({
@@ -199,12 +209,22 @@ export function recordToolInvocation(input: {
         now: input.now,
         repoHash: requestScope.getStore()?.repoHash,
         ...(input.tool === "java_status" ? { start: args.start === true } : {}),
-        // Same default as tools/symbol.ts: no explicit operation means query when `query` is given.
-        ...(input.tool === "java_symbol" ? { operation: str(args.operation) ?? (args.query ? "query" : "position"), backend: symbolBackend(args) } : {}),
-        indexState: indexStateOf(obj(input.value)),
+        operation,
+        backend,
+        indexState: indexStateOf(value),
         errorCode
-      }) });
+      }), ...(symbolQuery !== undefined ? { symbolQuery } : {}) });
   } catch { /* drop */ }
+}
+
+function summarizeSymbolQuery(value: Record<string, unknown>): SymbolQueryTelemetry | undefined {
+  if (value.schemaVersion !== "java-discovery/v1" || !Array.isArray(value.candidates)) return undefined;
+  const exact = symbolExactOutcome(value.exact);
+  const sourcePreviews = value.candidates.filter(candidate => {
+    const item = obj(candidate);
+    return item.previewKind === "source" && str(item.preview) !== undefined;
+  }).length;
+  return { ...(exact !== undefined ? { exact } : {}), candidates: value.candidates.length, sourcePreviews };
 }
 
 function defaultSinkFor(env: NodeJS.ProcessEnv): TelemetrySink {

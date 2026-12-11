@@ -125,7 +125,7 @@ export function publicModule(module: string | undefined, relativePath: string | 
   return relativePath?.replaceAll("\\", "/").split("/")[0] === "src" ? "." : undefined;
 }
 
-export function classifyPath(repoRoot: string, filePath: string): PathContext {
+export function classifyPath(repoRoot: string, filePath: string, options?: { exactSourceSet?: true }): PathContext {
   const absolutePath = path.normalize(filePath);
   const relativePath = path.relative(repoRoot, absolutePath);
   const context: PathContext = { absolutePath };
@@ -152,7 +152,8 @@ export function classifyPath(repoRoot: string, filePath: string): PathContext {
 
   const sourceSetIndex = parts.findIndex((part, index) => parts[index - 1] === "src");
   if (sourceSetIndex >= 0) {
-    context.sourceSet = parts[sourceSetIndex];
+    const sourceSet = parts[sourceSetIndex];
+    context.sourceSet = sourceSet === "integrationTest" && !options?.exactSourceSet ? "test" : sourceSet;
   }
 
   for (const layer of ["interfaces", "application", "domain", "infrastructure", "controller", "service", "repository", "mapper", "entity", "dto", "vo"]) {

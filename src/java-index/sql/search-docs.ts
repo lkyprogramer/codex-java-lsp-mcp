@@ -53,7 +53,7 @@ function deleteTokensForPath(db: IndexDatabase, pathSym: number): void {
 }
 
 function termFrequencies(db: IndexDatabase, doc: SearchDocument): { tokenLen: number; tf: Map<number, number> } {
-  const tokens = documentTokens(doc.normalizedText);
+  const tokens = documentTokens(doc);
   const tf = new Map<number, number>();
   for (const token of tokens) {
     const sym = internSym(db, token);

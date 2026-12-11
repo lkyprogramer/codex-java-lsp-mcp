@@ -7,7 +7,9 @@
 //      from index/layout metadata, never from the agent; an unknown module is
 //      never widened to the whole repository.
 
-export type DiscoverySourceSetFilter = "main" | "test";
+import type { JavaLayoutSourceSet } from "../layout-probe.js";
+
+export type DiscoverySourceSetFilter = JavaLayoutSourceSet;
 
 export type SourceRootRecord = {
   /** Stable id: the root's repo-relative path. */
@@ -44,7 +46,7 @@ export function sourceRootRecordFromPath(rootPath: string): SourceRootRecord | u
   const parts = relativePath.split("/");
   const src = parts.lastIndexOf("src");
   const set = src >= 0 ? parts[src + 1] : undefined;
-  if (set !== "main" && set !== "test") return undefined;
+  if (set !== "main" && set !== "test" && set !== "integrationTest") return undefined;
   const modulePath = src <= 0 ? "." : parts.slice(0, src).join("/");
   const module = modulePath === "." ? "." : modulePath.split("/").pop()!;
   const kind = parts[src + 2] === "resources" ? "resource" : "java";

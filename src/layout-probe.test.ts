@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, realpath, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -116,4 +116,22 @@ test("probeLayoutOffThread returns probeLayout's result, keeps fs errors, and le
   }
   assert.deepEqual(await probeLayoutOffThread(root), probeLayout(root));
   // The test runner's exit after this file is the check that an idle worker holds no ref.
+});
+
+test("probeLayout indexes conventional integrationTest only when registered in the module build", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-integration-test-layout-"));
+  try {
+    for (const module of ["模块", "unregistered", "commented"]) {
+      await mkdir(path.join(root, "modules", module, "src", "integrationTest", "java"), { recursive: true });
+    }
+    await writeFile(path.join(root, "modules", "模块", "build.gradle.kts"), 'val suite = sourceSets.create("integrationTest") { }');
+    await writeFile(path.join(root, "modules", "commented", "build.gradle"), "// sourceSets.register('integrationTest')");
+    assert.deepEqual(probeLayout(root).sourceRoots, [{
+      relativePath: "modules/模块/src/integrationTest/java",
+      module: "模块",
+      sourceSet: "integrationTest"
+    }]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

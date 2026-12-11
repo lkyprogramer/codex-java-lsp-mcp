@@ -11,7 +11,7 @@ import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts } from "../java-ind
 import type { MyBatisMapperResourceFacts } from "../java-index/mybatis-types.js";
 import { tokenize } from "../java-index/entity-scoring.js";
 
-export type SearchDocumentSourceKind = "signature" | "comment" | "framework-key";
+export type SearchDocumentSourceKind = "signature" | "comment" | "framework-key" | "mybatis-table";
 
 /** Where the document text was read from (1-based inclusive lines). */
 export type SearchDocumentSource = {
@@ -189,6 +189,65 @@ function pushMyBatisDocuments(
   }
 }
 
+const MYBATIS_ANNOTATION_PACKAGE = "org.apache.ibatis.annotations";
+const MYBATIS_SQL_ANNOTATIONS: ReadonlySet<string> = new Set(["Select", "Insert", "Update", "Delete"]);
+const SQL_IDENTIFIER = "[A-Za-z_][A-Za-z0-9_]*";
+const QUALIFIED_SQL_TABLE = new RegExp(`^${SQL_IDENTIFIER}\\.${SQL_IDENTIFIER}$`);
+const MAX_SQL_ANNOTATION_CHARS = 16_384;
+
+/** Only an explicit schema-qualified text query takes the table route. */
+export function qualifiedSqlTable(query: string): string | undefined {
+  const name = query.trim();
+  return QUALIFIED_SQL_TABLE.test(name) ? name.toLowerCase() : undefined;
+}
+
+/** Match SQL table references in a single Java literal without reading SQL data as SQL code. */
+function* sqlTableOccurrences(sql: string): Iterable<{ name: string; offset: number }> {
+  const tokens = new RegExp(
+    `--[^\\r\\n]*|/\\*[\\s\\S]*?\\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|(?<![\\w$])\\$(?:${SQL_IDENTIFIER})?\\$|\\b(?:FROM|JOIN|UPDATE|INSERT\\s+INTO)\\s+(${SQL_IDENTIFIER}\\.${SQL_IDENTIFIER})(?![\\w.])`,
+    "gi"
+  );
+  for (let match = tokens.exec(sql); match; match = tokens.exec(sql)) {
+    const token = match[0];
+    if (token.startsWith("$")) {
+      // SQL keywords are case-insensitive, but PostgreSQL dollar tags are not.
+      const end = sql.indexOf(token, tokens.lastIndex);
+      if (end === -1) return;
+      tokens.lastIndex = end + token.length;
+    } else if (match[1]) {
+      yield { name: match[1], offset: match.index + token.lastIndexOf(match[1]) };
+    }
+  }
+}
+
+function myBatisTableLines(method: JavaMethodFacts, bundle: JavaFileBundle): ReadonlyMap<number, Set<string>> {
+  const tablesByLine = new Map<number, Set<string>>();
+  for (const annotation of method.annotations) {
+    const { argumentsText, argumentsStartLine, name, qualifiedName, range } = annotation;
+    if (!argumentsText || argumentsText.length > MAX_SQL_ANNOTATION_CHARS || !MYBATIS_SQL_ANNOTATIONS.has(name)) continue;
+    const expected = `${MYBATIS_ANNOTATION_PACKAGE}.${name}`;
+    if (qualifiedName ? qualifiedName !== expected : !bundle.file.imports.some(item =>
+      !item.static && !item.wildcard && item.qualifiedName === expected)) continue;
+    // Tokenize only literal fragments. Java comments, SQL comments and SQL
+    // string values cannot supply table names. Concatenations whose fragments
+    // split a keyword or a table name do not yield evidence.
+    const javaLiterals = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"""((?:\\.|(?!""")[\s\S])*)"""|"((?:\\.|[^"\\\r\n])*)"/g;
+    for (const literal of argumentsText.matchAll(javaLiterals)) {
+      const sql = literal[1] ?? literal[2];
+      if (sql === undefined || literal.index === undefined) continue;
+      const contentOffset = literal.index + (literal[1] === undefined ? 1 : 3);
+      for (const table of sqlTableOccurrences(sql)) {
+        const tableOffset = contentOffset + table.offset;
+        const line = (argumentsStartLine ?? range.start.line) + (argumentsText.slice(0, tableOffset).match(/\n/g)?.length ?? 0);
+        const tables = tablesByLine.get(line) ?? new Set<string>();
+        tables.add(table.name.toLowerCase());
+        tablesByLine.set(line, tables);
+      }
+    }
+  }
+  return tablesByLine;
+}
+
 function collector(): { docs: SearchDocument[]; push: (input: DocInput) => void } {
   const docs: SearchDocument[] = [];
   return {
@@ -259,6 +318,9 @@ export function buildSearchDocuments(args: DocBuilderArgs): SearchDocument[] {
         push({ declarationId: method.methodId, sourceKind: "comment", source: java(comment.startLine, comment.endLine), text: comment.text });
       }
     }
+    for (const [line, tables] of myBatisTableLines(method, bundle)) {
+      push({ declarationId: method.methodId, sourceKind: "mybatis-table", source: java(line, line), text: [...tables].join(" ") });
+    }
   }
 
   return docs;
@@ -267,6 +329,6 @@ export function buildSearchDocuments(args: DocBuilderArgs): SearchDocument[] {
 // Indexing vocabulary for one document: the query side tokenizes with the same
 // function (whole identifiers plus camel/snake splits; CJK runs plus bigrams),
 // so both sides share one normalization.
-export function documentTokens(normalizedText: string): string[] {
-  return tokenize(normalizedText);
+export function documentTokens(doc: Pick<SearchDocument, "normalizedText" | "sourceKind">): string[] {
+  return doc.sourceKind === "mybatis-table" ? doc.normalizedText.split(" ") : tokenize(doc.normalizedText);
 }

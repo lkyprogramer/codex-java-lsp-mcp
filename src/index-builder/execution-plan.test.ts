@@ -576,3 +576,73 @@ test("refresh uses the full census source roots and ignored directory rules",asy
  const full=openIndexDb(":memory:");ensureSchema(full);try{await runSqlColdBuild({repoRoot:repo,db:full});assertIndexInvariants(db);assert.equal(logicalDigest(db).digest,logicalDigest(full).digest,JSON.stringify(diffLogical(exportLogical(db),exportLogical(full))));}finally{close(full);}
  }finally{close(db);await rm(repo,{recursive:true,force:true});}
 });
+
+test("registered integrationTest is indexed with test semantics and survives an incremental refresh", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "pipeline-integration-test-"));
+  const db = openIndexDb(":memory:");
+  const full = openIndexDb(":memory:");
+  const sourceRoot = "src/integrationTest/java";
+  const relativePath = `${sourceRoot}/例.java`;
+  try {
+    ensureSchema(db);
+    ensureSchema(full);
+    await mkdir(path.join(repo, sourceRoot), { recursive: true });
+    await writeFile(path.join(repo, "build.gradle.kts"), 'val suite = sourceSets.create("integrationTest") { }');
+    await writeFile(path.join(repo, relativePath), "class 例 {}");
+
+    await runSqlColdBuild({ repoRoot: repo, db });
+    const initial = readBundle(db, relativePath);
+    assert.equal(initial?.file.sourceRoot, sourceRoot);
+    assert.equal(initial?.file.sourceSet, "test");
+    assert.equal(initial?.types[0]?.simpleName, "例");
+
+    await writeFile(path.join(repo, relativePath), "class 例 { void check() {} }");
+    const result = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "refresh", changed: [relativePath] } });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.stages?.mode, "delta");
+    assert.equal(readBundle(db, relativePath)?.methods[0]?.name, "check");
+
+    await runSqlColdBuild({ repoRoot: repo, db: full });
+    assertIndexInvariants(db);
+    assert.equal(logicalDigest(db).digest, logicalDigest(full).digest);
+  } finally {
+    close(db);
+    close(full);
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("integrationTest resolves declared unit test output and rebuilds when its compile classpath changes", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "pipeline-integration-classpath-"));
+  const db = openIndexDb(":memory:");
+  const marker = "build.gradle.kts";
+  const integration = "src/integrationTest/java/IntegrationCheck.java";
+  const unit = "src/test/java/Fixture.java";
+  try {
+    ensureSchema(db);
+    for (const relative of [integration, unit]) {
+      await mkdir(path.dirname(path.join(repo, relative)), { recursive: true });
+    }
+    await writeFile(path.join(repo, unit), "class Fixture {}");
+    await writeFile(path.join(repo, integration), "class IntegrationCheck { Fixture fixture; }");
+    await writeFile(path.join(repo, marker), `val suite = sourceSets.create("integrationTest") {
+      compileClasspath += sourceSets.main.get().output + sourceSets.test.get().output
+    }`);
+    await runSqlColdBuild({ repoRoot: repo, db });
+    assert.equal(readBundle(db, integration)?.fields[0]?.type.resolution.state, "RESOLVED_REPO");
+    assert.equal(readBundle(db, integration)?.file.includesUnitTestOutput, true);
+    await writeFile(path.join(repo, marker), `val suite = sourceSets.create("integrationTest") {
+      runtimeClasspath += sourceSets.main.get().output + sourceSets.test.get().output
+    }`);
+    const refreshed = await applyBuilderJob({
+      repoRoot: repo, db, job: { kind: "refresh", changed: [], buildInputsMoved: true }
+    });
+    assert.equal(refreshed.ok, true, refreshed.error);
+    assert.equal(refreshed.stages?.mode, "full");
+    assert.equal(readBundle(db, integration)?.file.includesUnitTestOutput, undefined);
+    assert.equal(readBundle(db, integration)?.fields[0]?.type.resolution.state, "UNRESOLVED");
+  } finally {
+    close(db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});

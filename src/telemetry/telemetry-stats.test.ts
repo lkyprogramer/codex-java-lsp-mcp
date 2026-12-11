@@ -150,3 +150,29 @@ test("slow calls are not cold, an unknown cost is not zero, and query rows split
   assert.match(text, /java_symbol\tquery\/jdt\t1\t0\.0/);
   assert.match(text, /cold=1 slow=1 jdtUsed=1 tokensP50=50\(n=3\)/);
 });
+
+test("static query stats exclude legacy rows and preserve observed zero counts", () => {
+  const iso = "2026-12-10T00:00:00Z";
+  const base = { tool: "java_symbol", ts: iso, elapsedMs: 12, ok: true, operation: "query", backend: "static" };
+  const parse = (symbolQuery?: unknown, extra?: Record<string, unknown>) =>
+    parseTelemetryRow(JSON.stringify({ ...base, symbolQuery, ...extra }));
+  const rows = [
+    parse({ exact: "match", candidates: 1, sourcePreviews: 1 }),
+    parse({ exact: "ambiguous", candidates: 2, sourcePreviews: 1 }),
+    parse({ exact: "miss", candidates: 0, sourcePreviews: 0 }),
+    parse({ candidates: 8, sourcePreviews: 1 }),
+    parse(),
+    parse({ exact: "miss", candidates: 0, sourcePreviews: 1 }),
+    parse({ exact: "miss", candidates: 0, sourcePreviews: 0 }, { ok: false }),
+    parse({ exact: "match", candidates: 1, sourcePreviews: 1 }, { backend: "jdt" })
+  ].filter(row => row !== undefined);
+  assert.equal(rows.length, 8);
+  const since = Date.parse(iso);
+  const summary = summarizeTelemetry(rows, { since, until: since });
+  const group = summary.groups.find(group => group.backend === "static");
+  assert.deepEqual(group?.symbolQuery, {
+    sampled: 4, exact: { match: 1, ambiguous: 1, miss: 1 }, candidatesP50: 1, sourcePreviewsP50: 1
+  });
+  assert.equal(summary.groups.find(group => group.backend === "jdt")?.symbolQuery, undefined);
+  assert.match(formatSummary(summary), /symbolQuery=4 exact=ambiguous=1,match=1,miss=1 candidatesP50=1 sourcePreviewsP50=1/);
+});

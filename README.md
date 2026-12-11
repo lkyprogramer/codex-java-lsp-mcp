@@ -140,7 +140,7 @@ launchd Program 直接指向固定 `launcher/dist/native/ilv2-mac`；HTTP entry 
 
 安装先构建并校验候选、完成隔离 smoke 和配置检查，再备份前序状态、停止旧 job、替换完整 bundle/env/plist/current，最后启动并 smoke。`daemonctl.sh rollback-release` 在停服前核验备份，恢复完整 bundle、immutable release、env/plist、稳定入口和 predecessor pointer；cache/state 数据目录保留。首次安装没有完整前序备份时不能执行 release rollback。
 
-控制器还支持 `status`、`start`、`stop`、`restart`、`wait-ready`、`smoke`、`stats`。`stats [--since 7d] [--json]` 只读本地工具遥测，按工具和 operation 汇总调用数、成功率、p50/p95、错误码和索引状态。对于 `java_impact`，`plan%` 单列实际返回 `PLAN` 的比例。分母计入工具错误和明确无计划的结果，成功但缺少结果类型的旧记录单列为 `unknown`。stdio 是 owner relay，不创建另一套 runtime。HTTP 只绑定 loopback，提供 `/mcp`、`/healthz`、`/readyz`；浏览器 Origin 默认拒绝。不要把 token、业务源码或完整 tool payload 写入公共材料。
+控制器还支持 `status`、`start`、`stop`、`restart`、`wait-ready`、`smoke`、`stats`。`stats [--since 7d] [--json]` 只读本地工具遥测，按工具和 operation 汇总调用数、成功率、p50/p95、错误码和索引状态。成功的静态 `java_symbol/query` 按样本数汇总精确命中、歧义、未命中，以及候选数和有效源码预览数的 P50。旧记录缺少这些字段时不计入样本。对于 `java_impact`，`plan%` 单列实际返回 `PLAN` 的比例。分母计入工具错误和明确无计划的结果，成功但缺少结果类型的旧记录单列为 `unknown`。stdio 是 owner relay，不创建另一套 runtime。HTTP 只绑定 loopback，提供 `/mcp`、`/healthz`、`/readyz`；浏览器 Origin 默认拒绝。不要把 token、业务源码或完整 tool payload 写入公共材料。
 
 定向单测不能替代真实签名、launchd、TCC 和实际安装验收。历史两小时 canary 只覆盖原候选身份。每次验收以对应的结果记录与候选清单为准。
 
@@ -205,7 +205,11 @@ hook 行为：
 | `java_diagnostics` | 打开 Java 文件并等待短时间返回 JDT LS diagnostics；默认按 repo-relative 文件聚合。 | 是 |
 | `java_runtime` | `action=restart` 重启当前 repo 的 JDT LS session（默认返回动作摘要，只有显式参数才清 cache）；`action=shutdown` 停止当前或全部（`all=true`）JDT LS 子进程，MCP server 保持存活。HTTP daemon 固定拒绝 `all=true`。 | restart 是；shutdown 否 |
 
-方法声明键现为 `method:v3:<owner>#signature`（`identityVersion=3`、`factsRevision=6`），外层 `jsym:mac1` 不变，type/field ID 保留。旧 method key（含 mac1 包裹）返回 `REJECTED` 并提示重新定位；mac1 包裹的旧键为 `reason=MALFORMED`，不自动绑定到新方法。请重新执行 `java_symbol(operation=query)` 获取当前 `symbolId`；旧库和缓存按现有版本机制重建。
+方法声明键现为 `method:v3:<owner>#signature`（`identityVersion=3`，当前 `factsRevision=8`），外层 `jsym:mac1` 不变，type/field ID 保留。旧 method key（含 mac1 包裹）返回 `REJECTED` 并提示重新定位；mac1 包裹的旧键为 `reason=MALFORMED`，不自动绑定到新方法。请重新执行 `java_symbol(operation=query)` 获取当前 `symbolId`；旧库和缓存按现有版本机制重建。
+
+静态索引接收已发现 Java 源码根内的 `out` 包。Gradle 模块显式用 `sourceSets.create("integrationTest")` 或 `register` 注册常规集成测试目录时，可用 `sourceSet=integrationTest` 单独查询。升级后首次访问可能需要重新建立与事实版本相符的快照。
+
+对使用 MyBatis 注解 SQL 的代码，可用 `java_symbol(operation=query, searchMode=text)` 查询完整表名，如 `ai.review_execution`。匹配普通 schema 限定表名时，候选可定位到 mapper 方法并返回注解 SQL 源码行。
 
 推荐用法：先用 `operation=query` 找到声明，再读源码；只有需要精确 references、hover 或 implementation 时，才走 JDT（position/references）。都不要求先调 `java_status`。
 
@@ -226,7 +230,7 @@ hook 行为：
 
 只要 JDT 时再 `java_status({start:true})`。静态索引是 owner 管理的不可变 snapshot：仓库首次被请求时由 builder 子进程全量构建（大仓可能 1–3 分钟 `BUILDING`），之后按 FSEvents 增量发布新 snapshot；daemon 重启后直接复用已发布的 snapshot。`projects.json` 里 `lspEnabled` 的 pin 仓不会因为 2 天不用被 janitor 删掉。
 
-首次静态查询的准备等待上限为 1 秒。暂时没有可用快照时，`java_impact` 和 `java_symbol` 的错误正文返回 JSON，含 `status=INDEX_NOT_READY`、仓库绝对路径、`preparation` 和可直接执行的 `nextAction`，保留 `isError=true` 与 `_meta.errorCode=INDEX_PARTIAL`。`preparation.state` 区分 `BUILDING`、`SCHEDULED`、失败退避的 `RETRYING` 和 owner 不可用的 `UNAVAILABLE`；退避时附 `lastError` 与已知的 `retryInMs`。
+静态查询准备通常最多等待 1 秒。首次绑定正在尝试复用兼容快照时可等到 4 秒，两种情况均最多使用进入准备阶段时剩余预算的一半。暂时没有可用快照时，`java_impact` 和 `java_symbol` 的错误正文返回 JSON，含 `status=INDEX_NOT_READY`、仓库绝对路径、`preparation` 和可直接执行的 `nextAction`，保留 `isError=true` 与 `_meta.errorCode=INDEX_PARTIAL`。`preparation.state` 区分 `BUILDING`、`SCHEDULED`、失败退避的 `RETRYING` 和 owner 不可用的 `UNAVAILABLE`，退避时附 `lastError` 与已知的 `retryInMs`。
 
 收到 `retryable=true` 的错误时，先用原生搜索继续任务，等到 `retryAfterMs` 后执行 `nextAction` 指定的 `java_status({repoRoot,start:false})`。当 `indexView.snapshotId` 存在且状态为 `FRESH` 或 `STALE` 时，重试原工具和原参数。仍未就绪时用原生搜索继续任务，结合 `indexPreparation.lastError` 和 `retryInMs` 判断后续检查时机。首次核对工作树后，如果 `indexPreparation.state=NOT_STARTED`，立即用同一 `repoRoot` 执行任务需要的静态查询（如 `java_symbol(operation=query)`），由该查询触发准备。构建期间的状态响应也提供 `indexPreparation.retryAfterMs` 和 `nextAction`；`UNAVAILABLE` 时查看 `lastError`。轮询状态不需要启动 JDT。
 

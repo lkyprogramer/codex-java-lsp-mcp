@@ -81,6 +81,64 @@ test("an unreachable owner is reported with its URL and the socket error", async
   assert.equal(errorOf(sent[0]!).error.message, "codex-java-lsp owner unavailable at http://127.0.0.1:4321/mcp: fetch failed (ECONNREFUSED)");
 });
 
+function socketFailure(code: string, syscall: string): Error {
+  return new TypeError("fetch failed", { cause: Object.assign(new Error(syscall), { code, syscall }) });
+}
+
+test("the relay retries a pre-send local address failure once with the same body and abort signal", async () => {
+  let attempts = 0;
+  const { relay, sent, posted } = relayWith(() => {
+    attempts += 1;
+    if (attempts === 1) throw socketFailure("EADDRNOTAVAIL", "connect");
+    return json({ jsonrpc: "2.0", id: 15, result: {} });
+  });
+  await relay.handle(toolCall("java_status", { repoRoot: cwd }, 15));
+  assert.equal(posted.length, 2);
+  assert.deepEqual(posted[0]?.body, posted[1]?.body);
+  assert.equal(posted[0]?.url, posted[1]?.url);
+  assert.equal(posted[0]?.signal, posted[1]?.signal);
+  assert.deepEqual(sent, [{ jsonrpc: "2.0", id: 15, result: {} }]);
+});
+
+test("the relay keeps a second address failure and any post-connect failure terminal", async () => {
+  for (const [code, syscall, attempts] of [
+    ["EADDRNOTAVAIL", "connect", 2],
+    ["EADDRNOTAVAIL", "read", 1],
+    ["ECONNREFUSED", "connect", 1]
+  ] as const) {
+    const { relay, posted, sent } = relayWith(() => { throw socketFailure(code, syscall); });
+    await relay.handle(toolCall("java_status", {}, 15));
+    assert.equal(posted.length, attempts);
+    assert.deepEqual(sent.map(message => "error" in message ? message.error.code : null), [-32000]);
+  }
+});
+
+test("the relay never retries after receiving a response", async () => {
+  const { relay, posted, sent } = relayWith(() => new Response(new ReadableStream({
+    start(controller) {
+      controller.error(socketFailure("EADDRNOTAVAIL", "connect"));
+    }
+  })));
+  await relay.handle(toolCall("java_status", {}, 15));
+  assert.equal(posted.length, 1);
+  const response = sent[0];
+  assert.ok(response && "error" in response);
+  assert.match(response.error.message, /EADDRNOTAVAIL during connect/);
+});
+
+test("the relay does not retry an address failure after the caller cancels", async () => {
+  const { relay, posted, sent } = relayWith(({ signal }) => new Promise<Response>((_, reject) => {
+    signal.addEventListener("abort", () => reject(socketFailure("EADDRNOTAVAIL", "connect")), { once: true });
+  }));
+  const pending = relay.handle(toolCall("java_status", {}, 15));
+  await relay.handle({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 15 } });
+  await pending;
+  assert.equal(posted.length, 1);
+  const response = sent[0];
+  assert.ok(response && "error" in response);
+  assert.match(response.error.message, /request cancelled/);
+});
+
 test("a cancel notification aborts only its own in-flight POST", async () => {
   const pending = new Map<number, () => void>();
   const { relay, sent, posted } = relayWith(({ body, signal }) => new Promise<Response>((resolve, reject) => {

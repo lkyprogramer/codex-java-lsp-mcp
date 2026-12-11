@@ -22,6 +22,8 @@ export type JavaAnnotationFact = {
   name: string;
   qualifiedName?: string;
   argumentsText?: string;
+  /** 1-based physical source line when the argument list starts below the annotation. */
+  argumentsStartLine?: number;
   range: SourceRange;
 };
 
@@ -150,6 +152,7 @@ export type JavaFileFacts = {
   sourceRoot: string;
   module: string;
   sourceSet: JavaSourceSet;
+  includesUnitTestOutput?: true;
   packageName: string;
   imports: JavaImportFact[];
   topLevelTypeIds: string[];

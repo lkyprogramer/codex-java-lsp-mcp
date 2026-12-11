@@ -3,10 +3,15 @@ import { opendir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { LayoutContext } from "../layout-probe.js";
 
-/** Directory names no discovery walk descends into (the tracker applies the same rule). */
+/** Build and metadata directories excluded outside Java source packages. */
 export const IGNORED_DIRECTORY_NAMES: ReadonlySet<string> = new Set([
   ".git", ".gradle", "build", "target", "out", "bin", "node_modules", "dist"
 ]);
+
+/** A Java package named out is source once the layout has selected its Java root. */
+export function ignoredJavaDirectory(name: string): boolean {
+  return name !== "out" && IGNORED_DIRECTORY_NAMES.has(name);
+}
 
 export type DiscoveredResourceFile = {
   absolutePath: string;
@@ -55,7 +60,7 @@ export function javaSourceRoot(relativePath: string, layout: Pick<LayoutContext,
     .sort((left, right) => right.length - left.length || left.localeCompare(right))
     .find(item => normalized.startsWith(`${item}/`));
   if (!root) return undefined;
-  return normalized.slice(root.length + 1).split("/").slice(0, -1).some(part => IGNORED_DIRECTORY_NAMES.has(part)) ? undefined : root;
+  return normalized.slice(root.length + 1).split("/").slice(0, -1).some(ignoredJavaDirectory) ? undefined : root;
 }
 
 export async function discoverJavaFiles(repoRoot: string, layout: LayoutContext): Promise<DiscoveredJavaFile[]> {
@@ -87,7 +92,7 @@ async function* walkIndexDirectory(repoRoot: string, sourceRoot: string, extensi
   for await (const entry of dir) {
     const absolutePath = path.join(absoluteDir, entry.name);
     if (entry.isDirectory()) {
-      if (IGNORED_DIRECTORY_NAMES.has(entry.name)) continue;
+      if (extension === ".java" ? ignoredJavaDirectory(entry.name) : IGNORED_DIRECTORY_NAMES.has(entry.name)) continue;
       yield* walkIndexDirectory(repoRoot, sourceRoot, extension, absolutePath);
     } else if (entry.isFile() && entry.name.endsWith(extension)) {
       const relativePath = path.relative(repoRoot, absolutePath).split(path.sep).join("/");

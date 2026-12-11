@@ -9,7 +9,7 @@ import { realpathSync, statSync } from "node:fs";
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { BUILD_MARKER_RELATIVE_PATHS, computeInputFingerprints } from "../build-fingerprint.js";
-import { IGNORED_DIRECTORY_NAMES, javaSourceRoot, resourceMemberRoot } from "../manifest.js";
+import { IGNORED_DIRECTORY_NAMES, ignoredJavaDirectory, javaSourceRoot, resourceMemberRoot } from "../manifest.js";
 import { hashSourceWithin } from "../source-capture.js";
 import { probeLayoutOffThread, type LayoutContext } from "../../layout-probe.js";
 import { MacFSEvents } from "../../mac-platform/fsevents.js";
@@ -710,7 +710,11 @@ async function walkMembers(root: string, prefix: string, layout: LayoutContext):
         try { entries = await readdir(path.join(root, relative), { withFileTypes: true }); } catch (error) { if (isMissing(error)) return; throw error; }
         for (const entry of entries) {
           const child = relative ? `${relative}/${entry.name}` : entry.name;
-          if (entry.isDirectory()) { if (!IGNORED_DIRECTORY_NAMES.has(entry.name)) next.push(child); }
+          if (entry.isDirectory()) {
+            if (IGNORED_DIRECTORY_NAMES.has(entry.name) && (ignoredJavaDirectory(entry.name)
+              || !layout.sourceRoots.some(source => child.startsWith(source.relativePath + "/")))) continue;
+            next.push(child);
+          }
           else if (entry.isFile() && !seen.has(child)) {
             const kind = memberKind(child, layout);
             if (kind) { seen.add(child); found.push({ path: child, kind }); }

@@ -36,7 +36,8 @@ export const BUILD_MARKER_RELATIVE_PATHS: readonly string[] = [
 // Revision 6: parameter arrays count declaration/type brackets once, annotated
 // varargs retain their element type, and method keys use the v3 namespace.
 // Revision 7: string argument hints and overload-aware inherited CALLS targets.
-export const JAVA_FACTS_REVISION = 7;
+// Revision 8: source-root membership, integration-test visibility, and MyBatis table evidence.
+export const JAVA_FACTS_REVISION = 8;
 
 // Parser + facts revision only. tree-sitter version changes and JAVA_FACTS_REVISION
 // bumps still invalidate snapshots; daemon gitSha does not.
@@ -84,6 +85,7 @@ export async function computeBuildFingerprintEntries(repoRoot: string, layout: L
   }
   for (const sourceRoot of activeSources) {
     entries.push(`sourceRoot:${sourceRoot.relativePath}:${sourceRoot.module}:${sourceRoot.sourceSet}`);
+    if (sourceRoot.includesUnitTestOutput) entries.push(`sourceRootTestOutput:${sourceRoot.relativePath}`);
   }
   for (const resourceRoot of layout.resourceRoots) {
     if (await hasIndexableFiles(repoRoot, resourceRoot, ".xml")) entries.push(`resourceRoot:${resourceRoot}`);
@@ -102,9 +104,8 @@ export async function computeBuildFingerprint(repoRoot: string, layout: LayoutCo
 /**
  * The part of computeBuildFingerprint tree-sitter facts depend on: the layout probe's result (active
  * source roots with their module/source set, resource roots, symlinked roots, layout kind and
- * profile), without build file bytes. The extractor never reads build files, the layout probe reads
- * only marker presence and the root pom's <module> list (which the layout kind reflects), and
- * inter-module dependencies are not modelled (name-resolver). The buildKey keeps the full
+ * profile), without raw build file bytes. Include the recognized integrationTest compile dependency
+ * on local unit tests because name binding uses it. The buildKey keeps the full
  * fingerprint, so a build-file edit still moves it and reaches JDT and the router as a build change;
  * this one only lets the builder take that edit as a delta on its base instead of a full rebuild.
  */

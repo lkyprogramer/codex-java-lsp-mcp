@@ -140,6 +140,8 @@ function buildAnnotation(node: JavaSyntaxNode, source: string): JavaAnnotationFa
     name: simpleNameOf(name),
     ...(name.includes(".") ? { qualifiedName: name } : {}),
     ...(argsNode ? { argumentsText: textOf(argsNode, source) } : {}),
+    ...(argsNode && argsNode.startPosition.row !== node.startPosition.row
+      ? { argumentsStartLine: argsNode.startPosition.row + 1 } : {}),
     range: rangeOf(node)
   };
 }

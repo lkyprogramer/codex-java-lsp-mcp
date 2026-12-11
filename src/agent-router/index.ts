@@ -37,6 +37,7 @@ import {
 } from "./impact-metrics.js";
 import { runRgSection } from "./rg-execution.js";
 import { summaryFromSearchResult, type RgCommandSummary } from "./rg-plan.js";
+import { noteImpactStage } from "../telemetry/impact-telemetry.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import type { RepoChangeBatch } from "../repo-generation.js";
 import type { RequestContext } from "../runtime/request-context.js";
@@ -249,6 +250,7 @@ export class AgentRouter {
     const generation = freshness.generation;
     const startedAt = Date.now();
     const phaseMs: Record<string, number> = {};
+    noteImpactStage("impact.anchor", budget);
     const sourceBefore = await timed(phaseMs, "sourceStatusBefore", async () => this.javaIndex.routerStatus());
     const cacheBefore = await timed(phaseMs, "sessionCacheBefore", async () => this.session.cacheStatus());
     const rgBefore = await timed(phaseMs, "rgCacheBefore", async () => this.rgCacheStatus());
@@ -288,46 +290,20 @@ export class AgentRouter {
     const anchorPaths = anchors.map(anchor => anchor.absolutePath);
     const evidenceLedger = new EvidenceLedger(this.repoRoot, anchorPaths);
 
-    // Provider order matters: type-reference reinforcement reads the paths
-    // naming recall has already nominated. Keep the pre-Task-24 shared-map
-    // sequence exactly: persistedSemantic -> typeGraph -> importGraph ->
-    // naming recall -> typeReference.
-    const persistedOutcome = await collectPersistedSemanticEvidence({ ...providerInputBase, existingCandidatePaths: anchorPaths });
-    evidenceLedger.append(persistedOutcome);
-    const staticStructureOutcome = await collectStaticStructureEvidence({ ...providerInputBase, existingCandidatePaths: evidenceLedger.paths() });
-    evidenceLedger.append(staticStructureOutcome);
-    const lexicalOutcome = await collectLexicalEvidence({ ...providerInputBase, existingCandidatePaths: evidenceLedger.paths() });
-    evidenceLedger.append(lexicalOutcome);
-    const typeReferenceOutcome = await collectTypeReferenceEvidence({ ...providerInputBase, existingCandidatePaths: evidenceLedger.paths() });
-    evidenceLedger.append(typeReferenceOutcome);
-    updateCollectorElapsed(phaseMs, typeReference, importGraph, persistedSemantic);
-
-    // A framework adapter may only expand an anchor or a candidate that the
-    // static provider has already connected structurally.  Passing the
-    // normalized static surface (rather than all lexical recall) prevents an
-    // unrelated Spring bean found by name-search from displacing a task's
-    // established read-plan candidates.
-    const normalizedStaticEvidence = new Map([...evidenceLedger.normalized()]
-      .filter(([, candidate]) => candidate.signals.some(signal => signal.family === "STATIC_STRUCTURE")));
-
-    // Task 27 Slice C: an empty adapter registry until Slice D registers the
-    // Spring pack, so this is inert scaffolding today - see
-    // providers/framework-provider.ts. metadata/diagnostics are a
-    // request-scoped side channel, not yet threaded into ImpactResult
-    // (Task 31 decides external exposure); only `outcome` joins ranking.
+    const lexicalOutcome = await collectInitialEvidence(providerInputBase, evidenceLedger, anchorPaths);
+    const normalizedStaticEvidence = [...evidenceLedger.normalized().values()]
+      .filter(candidate => candidate.signals.some(signal => signal.family === "STATIC_STRUCTURE"));
+    noteImpactStage("impact.framework", budget);
     const frameworkResult = await timed(phaseMs, "frameworkEvidence", async () => collectFrameworkEvidence({
       ...providerInputBase,
       existingCandidatePaths: evidenceLedger.paths()
-    }, this.frameworkAdapters, [...normalizedStaticEvidence.values()]));
+    }, this.frameworkAdapters, normalizedStaticEvidence));
     const frameworkOutcome = frameworkResult.outcome;
     evidenceLedger.append(frameworkOutcome);
 
     const familyRankPolicy = resolveFamilyRankPolicy(this.routingPolicy);
-    // Relationship evidence depends only on the anchor and the static
-    // candidate surface. Collect it before the live semantic phase so exact
-    // CALLS/METHOD_RELATION facts can participate in the protected read-plan
-    // set that governs that later budget. Re-running it after live semantic
-    // was both redundant and too late for Task 30's protected-core contract.
+    // Static CALLS and METHOD_RELATION evidence shape the protected plan before live JDT.
+    noteImpactStage("impact.relationship", budget);
     const relationshipCandidates = await rankCandidatePool(evidenceLedger.normalized(), {
       anchors,
       options,
@@ -359,6 +335,7 @@ export class AgentRouter {
     // Both seed and verification consume this one child deadline. The nested
     // JavaIndex binding also prevents optional edge-persistence lookups from
     // borrowing the finalization reserve through the outer request scope.
+    noteImpactStage("impact.semantic", budget);
     const liveSemanticBudget = budget.forStage(options.semanticTimeoutMs, FINALIZATION_RESERVE_MS);
     const collectLiveSemantic = () => collectLiveSemanticEvidence({
       ...providerInputBase,
@@ -369,13 +346,11 @@ export class AgentRouter {
       ? this.javaIndex.withRequestOptions({ budget: liveSemanticBudget }, collectLiveSemantic)
       : collectLiveSemantic());
     evidenceLedger.append(liveSemanticOutcome);
+    noteImpactStage("impact.support", budget);
     const supportOutcome = await collectSupportEvidence({ ...providerInputBase, existingCandidatePaths: evidenceLedger.paths() });
     evidenceLedger.append(supportOutcome);
 
-    // Steps 1-4's normalizer validates and dedupes the typed evidence surface;
-    // family-ranker.ts scores directly from it (Task 25 cutover). repoRoot is
-    // required here - it populates module/layer/sourceSet via classifyPath,
-    // which family-ranker.ts's sameModule/crossModule/sourceSet terms need.
+    noteImpactStage("impact.rank", budget);
     const normalized = evidenceLedger.normalized();
 
     const suppressed = {
@@ -395,6 +370,7 @@ export class AgentRouter {
       }
     };
     const rankedPool = await timed(phaseMs, "familyRank", async () => rankCandidatePool(normalized, rankContext));
+    noteImpactStage("impact.read-plan", budget);
     const plannerProtectedPaths = readPlanProtectedPaths(rankedPool, protectedReadPlanPaths, rankContext);
     const poolIdByPath = new Map(rankedPool.map((file, index) => [file.absolutePath, `P${index + 1}`]));
     const readPlanBound = boundReadPlanMaxItems(options, rankedCandidateLimit(rankContext));
@@ -414,6 +390,7 @@ export class AgentRouter {
       compactPositionGaps,
       ...publicReadPlanMetrics
     } = readPlanResult;
+    noteImpactStage("impact.finalize", budget);
     const ranked = truncateRankedCandidatePool(rankedPool, rankContext, new Set(readPlanResult.selectedPaths));
     const cacheAfter = await timed(phaseMs, "sessionCacheAfter", async () => this.session.cacheStatus());
     const rgAfter = await timed(phaseMs, "rgCacheAfter", async () => this.rgCacheStatus());
@@ -540,4 +517,24 @@ type RouterFreshness = {
 
 function coverageV6(coverage: "complete" | "partial" | "degraded"): "COMPLETE" | "PARTIAL" | "DEGRADED" {
   return coverage.toUpperCase() as "COMPLETE" | "PARTIAL" | "DEGRADED";
+}
+
+/** Type-reference reinforcement consumes the paths already nominated by the lexical phase. */
+async function collectInitialEvidence(
+  input: Omit<ProviderInput, "existingCandidatePaths">,
+  ledger: EvidenceLedger,
+  anchorPaths: readonly string[]
+): ReturnType<typeof collectLexicalEvidence> {
+  noteImpactStage("impact.persisted", input.budget);
+  ledger.append(await collectPersistedSemanticEvidence({ ...input, existingCandidatePaths: anchorPaths }));
+  noteImpactStage("impact.structure", input.budget);
+  ledger.append(await collectStaticStructureEvidence({ ...input, existingCandidatePaths: ledger.paths() }));
+  noteImpactStage("impact.lexical", input.budget);
+  const lexical = await collectLexicalEvidence({ ...input, existingCandidatePaths: ledger.paths() });
+  ledger.append(lexical);
+  noteImpactStage("impact.type-reference", input.budget);
+  ledger.append(await collectTypeReferenceEvidence({ ...input, existingCandidatePaths: ledger.paths() }));
+  const { typeReference, importGraph, persistedSemantic } = input.metrics;
+  updateCollectorElapsed(input.phaseMs, typeReference, importGraph, persistedSemantic);
+  return lexical;
 }

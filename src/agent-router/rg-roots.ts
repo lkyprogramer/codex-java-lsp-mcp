@@ -10,7 +10,7 @@ export function rootsFor(repoRoot: string, anchor: ResolvedAnchor, sourceSet: "m
   }
   const modules = unique([anchor.module, ...options.focusModules].filter((value): value is string => Boolean(value)));
   const detectedRoots = layoutContext?.sourceRoots
-    .filter(root => root.sourceSet === sourceSet && modules.includes(root.module))
+    .filter(root => (root.sourceSet === sourceSet || (sourceSet === "test" && root.sourceSet === "integrationTest")) && modules.includes(root.module))
     .map(root => root.relativePath)
     .filter(item => existsSync(path.resolve(repoRoot, item))) || [];
   if (detectedRoots.length > 0) {

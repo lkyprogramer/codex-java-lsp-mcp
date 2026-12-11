@@ -125,14 +125,22 @@ test("owner-kill-during-builder-query-base-lease-full-recovery", { timeout: 9000
 
     const faultAt = owner.kill(first);
     let bindingAtExit;
-    const [ownerGoneMs, daemonGoneMs, pendingMs] = await Promise.all([
+    const [ownerGoneMs, daemonGoneMs, pendingMs, second] = await Promise.all([
       until(async () => {
         if (processAlive(-first.pgid)) return false;
         bindingAtExit = (await owner.bindings())[main];
         return true;
       }, faultAt),
       until(() => daemonsAtFault.every(pid => !processAlive(pid)), faultAt),
-      pending.then(value => { record.pending = value; return performance.now() - faultAt; })
+      pending.then(value => { record.pending = value; return performance.now() - faultAt; }),
+      // The new owner can sweep while the old Gradle daemon is still exiting.
+      // Observe from the new incarnation's ready time, alongside the exit checks.
+      (async () => {
+        const next = await owner.incarnation(first.pid);
+        record.gcFirstProbeAfterReadyMs = Date.now() - next.at;
+        record.deadJobsGoneAfterReadyMs = await jobsGoneSinceReady(owner, atFault.jobs, next.at, 2 * gcCycleMs);
+        return next;
+      })()
     ]);
     Object.assign(record, { faultToOwnerGroupExitMs: ownerGoneMs, faultToGradleDaemonExitMs: daemonGoneMs, faultToPendingSettledMs: pendingMs, bindingAtExit });
     assert.ok(ownerGoneMs <= 10000, `OWNER_PROCESS group exit ${ownerGoneMs} ms`);
@@ -142,10 +150,8 @@ test("owner-kill-during-builder-query-base-lease-full-recovery", { timeout: 9000
     assert.deepEqual(bindingAtExit, bindingBefore, "the fault came before seal/bind: the old complete binding stands");
     for (const pid of [builder.pid, ...jdt]) assert.equal(processAlive(pid), false, `owner child ${pid} gone`);
 
-    const second = await owner.incarnation(first.pid);
     assert.deepEqual(second.previousGroupsAlive, [], "the new owner started only after the old group was gone");
     // The dead incarnation's jobs are unreferenced from the new owner's start: gone within two GC cycles of it.
-    record.deadJobsGoneAfterReadyMs = await jobsGoneSinceReady(owner, atFault.jobs, second.at, 2 * gcCycleMs);
     assert.ok(record.deadJobsGoneAfterReadyMs <= 2 * gcCycleMs, `dead jobs ${atFault.jobs} not gone within two cycles of ready`);
     const http2 = await owner.http();
     const semantic = await eventually(async () => {

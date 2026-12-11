@@ -70,7 +70,7 @@
 - 服务域最多 2 个活动 builder，最多 1 个 full/大作业；另一槽保留给 capture/seed/小 delta。误估的小作业发现超过阈值时保存可复用捕获、释放槽并进入 full 队列，不能占住保留槽继续长跑。
 - 同 workspace 最多一个作业，其余提示合并；dispatch 重新选 base，不能把排队时的 CURRENT 路径当永久有效。队列同类 FIFO，等待中的旧 full 必须在前一 full 退出后获得机会；测量小 delta 的等待上限。
 - parser worker 总量由 owner 授予 token，初始全域 ≤ 4，MAC-12 在 {1,2,4} 中冻结；不能每个 builder 各开 8 个。query 子进程初始池上限 2，有界排队，SQL/大范围解析/目录遍历不在 daemon 主事件循环同步执行。
-- 请求从入口创建 budget，覆盖 resolve/create/prepare/query/preview/序列化；所有调用在 `deadline + 1000 ms` 内返回。freshness prepare ≤ `min(1000 ms, remaining)`，发生在首次 acquire 前。status(start=false) 只读内存状态，不建 entry、不扫描、不启动 JDT/build。
+- 请求从入口创建 budget，覆盖 resolve/create/prepare/query/preview/序列化。所有调用在 `deadline + 1000 ms` 内返回。freshness prepare 在首次 acquire 前，通常最多等 1 秒。无绑定且当前轮有可复用的兼容快照时可等到 4 秒，进入构建前停止额外等待。两种情况都最多使用进入准备阶段时剩余预算的一半。status(start=false) 只读内存状态，不建 entry、不扫描、不启动 JDT/build。
 - deadline/取消撤销请求等待和响应权；共享 build 归 scheduler 管理，不因一个 caller 超时而取消。请求专属 worker 必须可终止，stop 时 queued promise 全部 settle；只做 Promise.race 和 finally 不算完成。
 - 进程或worker真正停止/reap前不能释放其snapshot lease。query取消到资源收敛上限2 s；owner完整恢复仍从故障注入起≤10 s，分别核验OWNER_PROCESS和本域EXTERNAL_BUILD_DAEMON退出，超时则完整恢复门FAIL。旧OWNER_PROCESS未退出时不接纳任何请求、不开放槽或publisher/GC；它们退出且锁/binding恢复后允许静态服务，外部清理只阻塞语义，状态按§2.1披露。正式性能窗口必须等两类遗留进程清到0，不带残留JVM继续矩阵/K29；这项“零残留”不禁止语义专项按计划新启动的受管进程。
 - builder 心跳每 1 s 最多一次、正常到达间隔目标 ≤ 2 s；协调线程发送 liveness，另有真实阶段 work counter。两者分开，心跳存在不能掩盖无限工作。阶段无工作进展 30 s 进入诊断，按冻结预算终止；健康大阶段必须拆批或提供可观察进展。

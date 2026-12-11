@@ -10,6 +10,8 @@ import {
   JavaNameResolver,
   buildTypeRegistryView,
   parseTypeText,
+  declarationVisible,
+  locationOfFile,
   selectVisibleDeclaration,
   type DeclarationLocation,
   type JavaResolutionContext,
@@ -561,4 +563,18 @@ test("R05: selectVisibleDeclaration tiers and unknown locations", () => {
   assert.deepEqual(pick(["aMain", "bMain"]), { kind: "ambiguous", typeIds: ["aMain", "bMain"] });
   assert.deepEqual(pick(["bMain"]), { kind: "unique", typeId: "bMain" });
   assert.deepEqual(pick([]), { kind: "none" });
+});
+
+test("integrationTest resolves within its own Gradle source set, separately from unit tests", () => {
+  const main = locationOfFile({ module: "exam", sourceSet: "main", sourceRoot: "modules/exam/src/main/java" });
+  const unit = locationOfFile({ module: "exam", sourceSet: "test", sourceRoot: "modules/exam/src/test/java" });
+  const integration = locationOfFile({ module: "exam", sourceSet: "test", sourceRoot: "modules/exam/src/integrationTest/java" });
+  const where: Record<string, DeclarationLocation> = { main, unit, integration };
+  const ids = Object.keys(where);
+
+  assert.deepEqual(selectVisibleDeclaration(ids, unit, id => where[id]), { kind: "unique", typeId: "unit" });
+  assert.deepEqual(selectVisibleDeclaration(ids, integration, id => where[id]), { kind: "unique", typeId: "integration" });
+  assert.deepEqual(selectVisibleDeclaration(["main", "unit"], integration, id => where[id]), { kind: "unique", typeId: "main" });
+  assert.equal(declarationVisible(unit, integration), false);
+  assert.equal(declarationVisible(integration, main), true);
 });

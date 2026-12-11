@@ -1,6 +1,7 @@
 import type { SQLOutputValue, StatementSync } from "node:sqlite";
 import { classifyQuery } from "../../discovery/query-intent.js";
 import { QueryTrace, QueryWorkBudget } from "../../discovery/query-budget.js";
+import { qualifiedSqlTable } from "../../discovery/search-document.js";
 import {
   bm25Score,
   extractFqnCandidates,
@@ -518,12 +519,11 @@ function rankBm25(
 // indexed by the writer; statistics are writer-maintained, never rescanned.
 function docHits(
   db: IndexDatabase,
-  task: string,
+  queryTokens: readonly string[],
   cap: number,
   context: RouteContext = { work: { examined: 0 } }
 ): EntityHit[] {
   if (expiredBefore(context)) return [];
-  const queryTokens = tokenize(task);
   const tokenBySym = queryTokenSyms(db, queryTokens);
   if (tokenBySym.size === 0) return [];
   const stats = searchDocStats(db);
@@ -720,7 +720,7 @@ export class SqlEntitySearch {
       const identifier = rankBm25(this.db, task, FIELD_IDENTIFIER, "BM25_IDENTIFIER", cap, context);
       const chunk = rankBm25(this.db, task, FIELD_CHUNK, "CHUNK", cap, context);
       if (intent === "text") {
-        const doc = docHits(this.db, task, cap, context);
+        const doc = docHits(this.db, tokenize(task), cap, context);
         return mergeByRank([identifier, chunk, doc], cap);
       }
       return firstNonEmpty(identifier, chunk, cap);
@@ -810,10 +810,15 @@ export class SqlEntitySearch {
       return finish(exact.hits, exact.outcome);
     }
     const fetch = cap + 1;
+    const table = qualifiedSqlTable(task);
+    if (table) {
+      const matches = docHits(this.db, [table], fetch, context);
+      if (matches.length > 0) return finish(matches);
+    }
     const identifier = rankBm25(this.db, task, 0, "BM25_IDENTIFIER", fetch, context);
     const chunk = rankBm25(this.db, task, 1, "CHUNK", fetch, context);
     const routes = [identifier, chunk];
-    if (intent === "text") routes.push(docHits(this.db, task, fetch, context));
+    if (intent === "text") routes.push(docHits(this.db, tokenize(task), fetch, context));
     const merged = staged(context, "merge", () => {
       const value = mergeByRank(routes, fetch);
       return { value, visited: routes.reduce((sum, route) => sum + route.length, 0) };

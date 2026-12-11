@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { probeLayout } from "../layout-probe.js";
-import { discoverJavaFiles, discoverMyBatisResourceFiles } from "./manifest.js";
+import { discoverJavaFiles, discoverMyBatisResourceFiles, javaSourceRoot } from "./manifest.js";
 
 function write(root: string, relativePath: string, content: string): void {
   const absolutePath = path.join(root, relativePath);
@@ -28,6 +28,19 @@ test("manifest discovers tracked and untracked Java files under source roots", a
   const bFile = files.find(file => file.relativePath.endsWith("BTest.java"))!;
   assert.equal(bFile.sourceRoot, "module/src/test/java");
   assert.equal(bFile.absolutePath, path.join(root, "module/src/test/java/demo/BTest.java"));
+});
+
+test("out packages under a Java root participate in discovery and refresh", async t => {
+  const root = mkdtempSync(path.join(tmpdir(), "java-manifest-out-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const member = "src/main/java/demo/port/out/Repository.java";
+  const output = "out/production/demo/Repository.java";
+  write(root, member, "package demo.port.out; interface Repository {}");
+  write(root, output, "package demo; interface Repository {}");
+  const layout = probeLayout(root);
+  assert.deepEqual((await discoverJavaFiles(root, layout)).map(file => file.relativePath), [member]);
+  assert.equal(javaSourceRoot(member, layout), "src/main/java");
+  assert.equal(javaSourceRoot(output, layout), undefined);
 });
 
 test("a build/target directory nested inside a source root is not walked", async () => {

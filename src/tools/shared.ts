@@ -31,7 +31,7 @@ export async function describeLocation(
   }
   const line = normalized.range.start.line;
   const column = normalized.range.start.column;
-  const pathContext = classifyPath(repoRoot, normalized.absolutePath);
+  const pathContext = classifyPath(repoRoot, normalized.absolutePath, { exactSourceSet: true });
   const result: Record<string, unknown> = isDiagnosticDetail(formatOptions.detail)
     ? {
         // Diagnostic detail is opt-in and may carry the raw uri and absolute
@@ -59,7 +59,7 @@ export async function describeLocation(
 }
 
 export function describeFile(repoRoot: string, filePath: string, detail?: ResponseDetail): Record<string, unknown> {
-  const pathContext = classifyPath(repoRoot, filePath);
+  const pathContext = classifyPath(repoRoot, filePath, { exactSourceSet: true });
   if (isDiagnosticDetail(detail)) {
     return compact(pathContext);
   }

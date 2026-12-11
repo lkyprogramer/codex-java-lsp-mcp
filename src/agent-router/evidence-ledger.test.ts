@@ -39,7 +39,7 @@ test("ledger preserves first-seen path and provider order", () => {
   assert.deepEqual(ledger.outcomes().map(item => item.providerId), ["first", "second"]);
 });
 
-test("normalized evidence is memoized until any append invalidates it", () => {
+test("normalized evidence is memoized until new evidence arrives", () => {
   const ledger = new EvidenceLedger("/repo", []);
   ledger.append(outcome("first", [signal("first", "/repo/A.java")]));
 
@@ -48,8 +48,13 @@ test("normalized evidence is memoized until any append invalidates it", () => {
 
   ledger.append(outcome("empty", []));
   const afterEmpty = ledger.normalized();
-  assert.notEqual(afterEmpty, first);
-  assert.deepEqual([...afterEmpty.keys()], ["/repo/A.java"]);
+  assert.equal(afterEmpty, first);
+  assert.deepEqual(ledger.outcomes().map(item => item.providerId), ["first", "empty"]);
+
+  ledger.append(outcome("second", [signal("second", "/repo/B.java")]));
+  const second = ledger.normalized();
+  assert.notEqual(second, first);
+  assert.deepEqual([...second.keys()], ["/repo/A.java", "/repo/B.java"]);
 });
 
 test("append stays lazy and invalid evidence fails only when normalized", () => {

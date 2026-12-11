@@ -4,6 +4,7 @@
 //      operation="references" (Task 31 Step 7 - measured 235 saved tokens on tools/list,
 //      cleared the plan's savedTokens>=200 merge gate).
 import { z } from "zod";
+import { JAVA_LAYOUT_SOURCE_SETS } from "../layout-probe.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { clampLimit, normalizeRepoFile } from "../repo-layout.js";
 import { DISCOVERY_DEFAULT_LIMIT, DISCOVERY_MAX_LIMIT, runStaticDiscovery, type DiscoveryResult } from "../discovery/query.js";
@@ -45,7 +46,7 @@ export const symbolSchema = {
   positionsPerFile: z.number().int().positive().max(20).default(3),
   module: z.string().min(1).optional(),
   layer: z.string().min(1).optional(),
-  sourceSet: z.enum(["main", "test"]).optional(),
+  sourceSet: z.enum(JAVA_LAYOUT_SOURCE_SETS).optional(),
   // T06: operation=query defaults to the static discovery backend (on-disk
   // index, no JDT); backend=jdt keeps the legacy workspace-symbol channel.
   backend: z.enum(["static", "jdt"]).optional(),

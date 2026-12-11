@@ -16,6 +16,7 @@ export type JavaSourceLayout = {
   sourceRoot: string;
   module: string;
   sourceSet: JavaSourceSet;
+  includesUnitTestOutput?: true;
 };
 
 /**
@@ -29,16 +30,17 @@ export function deriveJavaSourceLayout(
   layout?: Pick<LayoutContext, "sourceRoots">
 ): JavaSourceLayout {
   const absolutePath = normalizeRepoFile(repoRoot, inputPath);
-  const context = classifyPath(repoRoot, absolutePath);
+  const context = classifyPath(repoRoot, absolutePath, { exactSourceSet: true });
   const relativePath = (context.relativePath ?? path.relative(repoRoot, absolutePath))
     .split(path.sep)
     .join("/");
   const module = context.module && context.module !== "." ? context.module : "";
-  const sourceSet: JavaSourceSet = context.sourceSet === "main" || context.sourceSet === "test"
-    ? context.sourceSet
-    : "unknown";
+  const sourceSet: JavaSourceSet = context.sourceSet === "integrationTest" ? "test"
+    : context.sourceSet === "main" || context.sourceSet === "test" ? context.sourceSet : "unknown";
   const sourceRoot = resolveSourceRoot(relativePath, module, context.sourceSet, layout);
-  return { absolutePath, relativePath, sourceRoot, module, sourceSet };
+  const includesUnitTestOutput = context.sourceSet === "integrationTest"
+    && layout?.sourceRoots.some(root => root.relativePath === sourceRoot && root.includesUnitTestOutput);
+  return { absolutePath, relativePath, sourceRoot, module, sourceSet, ...(includesUnitTestOutput ? { includesUnitTestOutput: true } : {}) };
 }
 
 export function resolveSourceRoot(
@@ -79,11 +81,12 @@ export async function parseJavaSourceFile(args: {
   layout?: Pick<LayoutContext, "sourceRoots">;
   capture?: SourceCapture;
 }): Promise<JavaFileBundle> {
-  const { absolutePath, relativePath, sourceRoot, module, sourceSet } = deriveJavaSourceLayout(
+  const sourceLayout = deriveJavaSourceLayout(
     args.repoRoot,
     args.inputPath,
     args.layout
   );
+  const { absolutePath, relativePath, sourceRoot, module, sourceSet, includesUnitTestOutput } = sourceLayout;
   let capture = args.capture;
   if (capture) {
     if (capture.repoRoot !== args.resolvedRepoRoot || capture.inputPath !== absolutePath) throw new Error("Captured source binding mismatch");
@@ -94,7 +97,7 @@ export async function parseJavaSourceFile(args: {
   }
   const { bytes, contentHash } = capture;
   try {
-    return parseCaptured(args, { absolutePath, relativePath, sourceRoot, module, sourceSet }, capture);
+    return parseCaptured(args, sourceLayout, capture);
   } catch (error) {
     // The bytes were read: a parser/extractor failure on them (an extractor bug, a RangeError on a
     // deeply nested generated file) is a property of this content, not an I/O fault. Full and delta
@@ -108,6 +111,7 @@ export async function parseJavaSourceFile(args: {
         sourceRoot,
         module,
         sourceSet,
+        ...(includesUnitTestOutput ? { includesUnitTestOutput } : {}),
         packageName: "",
         imports: [],
         topLevelTypeIds: [],
@@ -157,6 +161,7 @@ function parseCaptured(
   }
   return {
     ...extracted,
+    file: { ...extracted.file, ...(layout.includesUnitTestOutput ? { includesUnitTestOutput: true } : {}) },
     edges: [],
     ...(capture.observed ? { observed: capture.observed } : {})
   };

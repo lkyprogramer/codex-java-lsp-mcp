@@ -41,14 +41,21 @@ test("the root module is \".\" in public locations, matching the scope a caller 
 });
 
 test("references scoped to module \".\" keep root-module hits and drop nested-module ones", async () => {
-  const context = contextWith([at("src/main/java/demo/A.java"), at("src/test/java/demo/ATest.java"), at("a/core/src/main/java/demo/B.java")]);
+  const context = contextWith([
+    at("src/main/java/demo/A.java"),
+    at("src/test/java/demo/ATest.java"),
+    at("src/integrationTest/java/demo/IntegrationTest.java"),
+    at("a/core/src/main/java/demo/B.java")
+  ]);
   const request = { budget: DeadlineBudget.fromTimeout(5000) } as never;
   const args = { ...base, operation: "references", file: "src/main/java/demo/A.java", line: 5, column: 9 } as const;
 
   const root = record(await javaSymbol(context, { ...args, module: "." }, request));
-  assert.deepEqual([root.totalReferences, root.matchedReferences], [3, 2]);
+  assert.deepEqual([root.totalReferences, root.matchedReferences], [4, 3]);
   const rootTest = record(await javaSymbol(context, { ...args, module: ".", sourceSet: "test" }, request));
   assert.equal(rootTest.matchedReferences, 1, "module and sourceSet intersect");
+  const integration = record(await javaSymbol(context, { ...args, module: ".", sourceSet: "integrationTest" }, request));
+  assert.equal(integration.matchedReferences, 1);
   const nested = record(await javaSymbol(context, { ...args, module: "a/core" }, request));
   assert.equal(nested.matchedReferences, 1);
   const unknown = record(await javaSymbol(context, { ...args, module: "nope" }, request));

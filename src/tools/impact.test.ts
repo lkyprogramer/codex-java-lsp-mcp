@@ -90,7 +90,7 @@ test("impact projects the absolute deadline onto the internal semantic stage tim
   assert.equal(seen[1].semanticTimeoutMs, 1500);
 });
 
-test("java_impact wrapper respects verbosity when adding phase metrics", async () => {
+test("java_impact preserves request-local timings and excludes shared session timings", async () => {
   const standard = await javaImpact(contextFor("standard"), args("standard")) as ImpactResult;
   const diagnostic = await javaImpact(contextFor("diagnostic"), args("diagnostic")) as ImpactResult;
 
@@ -99,7 +99,7 @@ test("java_impact wrapper respects verbosity when adding phase metrics", async (
   assert.equal(Object.hasOwn(standard.metrics ?? {}, "sourceFacts"), false);
   assert.equal(standard.cost.resultBytes, Buffer.byteLength(JSON.stringify(standard), "utf8"));
   assert.equal(Object.hasOwn(diagnostic.metrics ?? {}, "phaseMs"), true);
-  assert.equal((diagnostic.metrics?.phaseMs as Record<string, number>).sessionDrain, 2);
+  assert.deepEqual(diagnostic.metrics?.phaseMs, { resolveAnchors: 3 });
   assert.equal(diagnostic.cost.resultBytes, Buffer.byteLength(JSON.stringify(diagnostic), "utf8"));
 });
 
@@ -157,7 +157,7 @@ function contextFor(verbosity: NonNullable<ImpactOptions["verbosity"]>): ToolCon
       async impact(options: ImpactOptions) {
         const payload = sampleResult(
           verbosity === "diagnostic"
-            ? { routingVersion: 6, elapsedMs: 1, phaseMs: {}, cache: {}, sourceFacts: {} }
+            ? { routingVersion: 6, elapsedMs: 1, phaseMs: { resolveAnchors: 3 }, cache: {}, sourceFacts: {} }
             : { routingVersion: 6, elapsedMs: 1 }
         );
         payload.semantic.policy = options.semanticPolicy;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import path from "node:path";
-import { repoCacheBase } from "./repo-layout.js";
+import { classifyPath, repoCacheBase } from "./repo-layout.js";
 
 test("repoCacheBase honors JAVA_LSP_CACHE_ROOT for an isolated process", () => {
   const previousRoot = process.env.JAVA_LSP_CACHE_ROOT;
@@ -16,4 +16,10 @@ test("repoCacheBase honors JAVA_LSP_CACHE_ROOT for an isolated process", () => {
     if (previousBase === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
     else process.env.JAVA_LSP_CACHE_BASE = previousBase;
   }
+});
+
+test("path classification treats integration tests as tests and can preserve the exact source set name", () => {
+  const file = "/repo/modules/exam/src/integrationTest/java/ExamIT.java";
+  assert.equal(classifyPath("/repo", file).sourceSet, "test");
+  assert.equal(classifyPath("/repo", file, { exactSourceSet: true }).sourceSet, "integrationTest");
 });

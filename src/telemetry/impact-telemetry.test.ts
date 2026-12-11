@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
+import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { repoHash } from "../path-utils.js";
 import { symbolNeedsJdt } from "../tools/symbol.js";
 import {
   buildImpactDetail,
   buildToolCounter,
   createImpactTelemetry,
+  noteImpactStage,
   noteTelemetryHydratePhases,
   noteTelemetryRepoHash,
   noteTelemetryRequest,
@@ -439,4 +441,49 @@ test("concurrent request telemetry snapshots failures and distinguishes impact p
   assert.doesNotMatch(JSON.stringify(rows), /私有符号|private\/path|wrong\/repo/);
   assert.equal(buildImpactDetail({ args: {}, value: { version: 6, cost: { estimatedTokens: 15 } },
     elapsedMs: 1, error: false }).resultKind, "PLAN");
+});
+
+test("impact failures retain the stage that exhausted the shared deadline", () => {
+  withTelemetryRequestScope(() => {
+    let now = 0;
+    const budget = DeadlineBudget.fromTimeout(10, () => now);
+    noteTelemetryRequest({ stage: "request.handler" });
+    noteImpactStage("impact.type-reference", budget);
+    now = 10;
+    noteImpactStage("impact.framework", budget);
+
+    const invocation = { args: {}, value: {}, elapsedMs: 10 };
+    assert.equal(buildImpactDetail({ ...invocation, error: true }).failureStage, "impact.type-reference");
+    assert.equal(buildImpactDetail({ ...invocation, error: false }).failureStage, undefined);
+  });
+});
+
+test("static discovery telemetry records only exact outcome and usable source counts", () => {
+  const rows: Record<string, unknown>[] = [];
+  const sink = { record: (row: Record<string, unknown>) => rows.push(row), flush: () => undefined };
+  const result = {
+    schemaVersion: "java-discovery/v1",
+    exact: "ambiguous",
+    candidates: [
+      { declaration: { name: "私有符号" }, previewKind: "source", preview: "source text", evidenceRange: { relativePath: "A.java" } },
+      { declaration: { name: "私有符号" }, previewKind: "redacted-preview", preview: "redacted text" },
+      { declaration: { name: "私有符号" }, previewKind: "source", preview: "" },
+      { declaration: { name: "私有符号" } }
+    ]
+  };
+  const record = (args: unknown, value: unknown, error = false) =>
+    recordToolInvocation({ tool: "java_symbol", args, value, elapsedMs: 1, error, sink });
+  record({ query: "私有符号" }, result);
+  record({ query: "私有符号" }, { ...result, exact: "miss", candidates: [] });
+  record({ query: "私有符号", searchMode: "text" }, { ...result, exact: undefined });
+  record({ query: "私有符号", backend: "jdt" }, result);
+  record({ operation: "outline" }, result);
+  record({ query: "私有符号" }, result, true);
+  assert.deepEqual(rows.map(row => row.symbolQuery), [
+    { exact: "ambiguous", candidates: 4, sourcePreviews: 1 },
+    { exact: "miss", candidates: 0, sourcePreviews: 0 },
+    { candidates: 4, sourcePreviews: 1 },
+    undefined, undefined, undefined
+  ]);
+  assert.doesNotMatch(JSON.stringify(rows), /私有符号|A\.java|source text|redacted text/);
 });

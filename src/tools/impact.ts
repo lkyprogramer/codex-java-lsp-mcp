@@ -6,6 +6,7 @@ import { withConvergedCostV6 } from "../agent-router/output-v6.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { defaultDeadlineMs, MAX_REQUEST_DEADLINE_MS, type RequestContext } from "../runtime/request-context.js";
 import type { ViewLabels } from "../java-index/snapshot/request-view.js";
+import { noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { ToolContext } from "./context.js";
 import { waitStaticIndexReady } from "./symbol.js";
@@ -91,6 +92,7 @@ export async function javaImpact(
     if (parsed.anchors?.length || parsed.file !== undefined || parsed.line !== undefined || parsed.column !== undefined) {
       throw new JavaIntelligenceError("INVALID_INPUT", `java_impact takes symbol or anchors/file, not both. ${IMPACT_TARGET_EXAMPLE}`);
     }
+    noteTelemetryRequest({ stage: "impact.symbol" });
     if (context.javaIndexClient) await waitStaticIndexReady(context.javaIndexClient, request?.budget, "java_impact");
     const located = await locateSymbol(context, parsed.symbol, request);
     // No single declaration: report it with the candidates; impact never runs on a guess.
@@ -105,8 +107,6 @@ export async function javaImpact(
     MAX_REQUEST_DEADLINE_MS,
     parsed.deadlineMs ?? defaultDeadlineMs(parsed.mode, semanticPolicy)
   ));
-  const phaseMs: Record<string, number> = {};
-  mergePhaseMs(phaseMs, context.session.drainPhaseMetrics());
   const options: ImpactOptions = {
     anchors,
     mode: parsed.mode,
@@ -122,8 +122,7 @@ export async function javaImpact(
     verbosity: parsed.verbosity
   };
   const result = await context.router.impact(options, request);
-  mergePhaseMs(phaseMs, context.session.drainPhaseMetrics());
-  return withPhaseMs(result, phaseMs, parsed.verbosity, context.indexView);
+  return withIndexView(result, parsed.verbosity, context.indexView);
 }
 
 function normalizeAnchors(args: Pick<ImpactArgs, "anchors" | "file" | "line" | "column" | "anchorRole">): ImpactAnchorInput[] {
@@ -139,31 +138,13 @@ function normalizeAnchors(args: Pick<ImpactArgs, "anchors" | "file" | "line" | "
   throw new JavaIntelligenceError("INVALID_INPUT", `java_impact requires symbol, anchors[] or file/line/column. ${IMPACT_TARGET_EXAMPLE}`);
 }
 
-function mergePhaseMs(target: Record<string, number>, source: Record<string, number>): void {
-  for (const [name, elapsedMs] of Object.entries(source)) {
-    target[name] = (target[name] || 0) + elapsedMs;
-  }
-}
-
-/**
- * V6 has no top-level `options`, so verbosity is threaded through explicitly
- * from the same args the caller already validated, rather than read back out
- * of the result the way the pre-V6 wrapper did.
- */
-function withPhaseMs(result: unknown, phases: Record<string, number>, verbosity: ImpactVerbosity, indexView?: ViewLabels): unknown {
+function withIndexView(result: unknown, verbosity: ImpactVerbosity, indexView?: ViewLabels): unknown {
   if (!result || typeof result !== "object") {
     return result;
   }
   // The labels this request's one snapshot acquire froze (§2.7): identity and indexFreshness (state).
   // Added before the cost converges, so resultBytes counts them.
   const labels = indexView && verbosity === "compact" ? { state: indexView.state } : indexView;
-  const payload = (labels ? { ...result, indexView: labels } : result) as ImpactResult & { metrics?: { phaseMs?: Record<string, number> } };
-  if (verbosity === "diagnostic" && payload.metrics && Object.keys(phases).length > 0) {
-    const existingPhaseMs = payload.metrics.phaseMs ?? {};
-    payload.metrics = {
-      ...payload.metrics,
-      phaseMs: { ...phases, ...existingPhaseMs }
-    };
-  }
+  const payload = (labels ? { ...result, indexView: labels } : result) as ImpactResult;
   return withConvergedCostV6(payload, payload.cost.readBytes, payload.cost.suppressedRawBytes);
 }

@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DISCOVERY_DEFAULT_LIMIT, DISCOVERY_MAX_LIMIT, runStaticDiscovery } from "./query.js";
-import { STATIC_QUERY_LIMIT_DESCRIPTION } from "../tools/symbol.js";
+import { symbolSchema, STATIC_QUERY_LIMIT_DESCRIPTION } from "../tools/symbol.js";
 import type { EntitySearchOptions } from "../java-index/entity-search.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
 
@@ -82,4 +82,27 @@ test("R06 review: a Maven artifactId names a module whose directory differs; the
 test("R07 review: the java_symbol static-query limit text comes from the shared constants", () => {
   assert.ok(STATIC_QUERY_LIMIT_DESCRIPTION.includes(`1..${DISCOVERY_MAX_LIMIT}`));
   assert.ok(STATIC_QUERY_LIMIT_DESCRIPTION.includes(`default ${DISCOVERY_DEFAULT_LIMIT}`));
+});
+
+test("registered integrationTest queries select only their own indexed roots", async () => {
+  const roots = ["svc/src/main/java", "svc/src/test/java", "svc/src/integrationTest/java", "other/src/integrationTest/java"];
+  const root = await layout(roots);
+  try {
+    const calls: EntitySearchOptions[] = [];
+    const sourceSet = symbolSchema.sourceSet.parse("integrationTest");
+    const args = { repoRoot: root, query: "Order", module: "svc", sourceSet } as const;
+    const indexed = await runStaticDiscovery(client(roots, "READY", calls), args);
+    assert.deepEqual(indexed.scope, { state: "RESOLVED", sourceRootIds: ["svc/src/integrationTest/java"] });
+    assert.deepEqual(calls.at(-1)?.scope?.sourceRoots, ["svc/src/integrationTest/java"]);
+    const main = await runStaticDiscovery(client(roots, "READY", calls), { ...args, sourceSet: "main" });
+    assert.deepEqual(main.scope, { state: "RESOLVED", sourceRootIds: ["svc/src/main/java"] });
+    const unit = await runStaticDiscovery(client(roots, "READY", calls), { ...args, sourceSet: "test" });
+    assert.deepEqual(unit.scope, { state: "RESOLVED", sourceRootIds: ["svc/src/test/java"] });
+    const oldIndex = await runStaticDiscovery(client(roots.slice(0, 2), "READY", calls), args);
+    assert.equal(oldIndex.scopeState, "PARTIAL");
+    assert.equal(oldIndex.stopReason, "index_partial");
+    assert.equal(calls.length, 3);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

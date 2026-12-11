@@ -7,10 +7,14 @@ import { Worker } from "node:worker_threads";
 
 export type LayoutKind = "gradle-multi" | "maven-multi" | "single" | "flat-layers";
 
+export const JAVA_LAYOUT_SOURCE_SETS = ["main", "test", "integrationTest"] as const;
+export type JavaLayoutSourceSet = typeof JAVA_LAYOUT_SOURCE_SETS[number];
+
 export type SourceRootInfo = {
   relativePath: string;
   module: string;
-  sourceSet: "main" | "test";
+  sourceSet: JavaLayoutSourceSet;
+  includesUnitTestOutput?: true;
 };
 
 export type LayoutContext = {
@@ -37,7 +41,7 @@ export function probeLayout(repoRoot: string, layoutProfile = "generic-java"): L
     return symlinked === false;
   };
   const moduleBases = moduleBaseRelatives(repoRoot);
-  const sourceRoots = sourceRootInfos(moduleBases, contentRoot);
+  const sourceRoots = sourceRootInfos(repoRoot, moduleBases, contentRoot);
   const resourceRoots = resourceRootInfos(moduleBases, contentRoot);
   return {
     layout: detectLayout(repoRoot, sourceRoots),
@@ -104,14 +108,15 @@ function throughSymlink(repoRoot: string, relativePath: string): boolean | undef
   return false;
 }
 
-function sourceRootInfos(moduleBases: readonly string[], contentRoot: (relativePath: string) => boolean): SourceRootInfo[] {
+function sourceRootInfos(repoRoot: string, moduleBases: readonly string[], contentRoot: (relativePath: string) => boolean): SourceRootInfo[] {
   const roots = new Map<string, SourceRootInfo>();
   const addJavaRoots = (baseRelative: string, moduleName: string) => {
-    for (const sourceSet of ["main", "test"] as const) {
+    for (const sourceSet of JAVA_LAYOUT_SOURCE_SETS) {
       const relativePath = path.join(baseRelative, "src", sourceSet, "java");
-      if (contentRoot(relativePath)) {
-        roots.set(relativePath, { relativePath, module: moduleName, sourceSet });
-      }
+      const integration = sourceSet === "integrationTest" && isDirectory(path.join(repoRoot, relativePath))
+        ? readIntegrationTestSourceSet(repoRoot, baseRelative) : undefined;
+      if (sourceSet === "integrationTest" && !integration) continue;
+      if (contentRoot(relativePath)) roots.set(relativePath, { relativePath, module: moduleName, sourceSet, ...integration });
     }
   };
 
@@ -119,6 +124,25 @@ function sourceRootInfos(moduleBases: readonly string[], contentRoot: (relativeP
     addJavaRoots(baseRelative, baseRelative === "" ? "." : path.basename(baseRelative));
   }
   return [...roots.values()].sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+}
+
+/** Support the module-local literal declarations used by Gradle Java builds. */
+function readIntegrationTestSourceSet(repoRoot: string, moduleDir: string): Pick<SourceRootInfo, "includesUnitTestOutput"> | undefined {
+  for (const marker of ["build.gradle", "build.gradle.kts"]) {
+    const relative = path.join(moduleDir, marker);
+    if (throughSymlink(repoRoot, relative) !== false) continue;
+    try {
+      const source = readFileSync(path.join(repoRoot, relative), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+      const declaration = /^\s*(?:(?:val|def|var)\s+[\w$]+\s*=\s*)?sourceSets\s*\.\s*(?:create|register)\s*\(\s*(["'])integrationTest\1\s*\)(?:[^\S\n]*\{([^}]*))?/m.exec(source);
+      if (!declaration) continue;
+      // Observe only an explicit compile classpath addition in the literal source-set block.
+      const unitOutput = /^\s*compileClasspath\s*\+=\s*(?:sourceSets\.main\.get\(\)\.output\s*\+\s*)?sourceSets\.test\.get\(\)\.output\b/m;
+      return unitOutput.test(declaration[2] ?? "") ? { includesUnitTestOutput: true } : {};
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
+  }
+  return undefined;
 }
 
 function resourceRootInfos(moduleBases: readonly string[], contentRoot: (relativePath: string) => boolean): string[] {

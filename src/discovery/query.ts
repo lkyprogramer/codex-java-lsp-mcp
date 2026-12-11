@@ -12,7 +12,8 @@ import path from "node:path";
 import { classifyQuery } from "./query-intent.js";
 import { QueryTrace, type QueryStageTrace } from "./query-budget.js";
 import { redactPreviewLine } from "./search-document.js";
-import { resolveSearchScope, sourceRootRecordFromPath, type ModuleAliases, type ResolvedSearchScope, type SourceRootRecord } from "./scope.js";
+import { resolveSearchScope, sourceRootRecordFromPath, type ModuleAliases, type ResolvedSearchScope, type SourceRootRecord, type DiscoverySourceSetFilter } from "./scope.js";
+import { JAVA_LAYOUT_SOURCE_SETS } from "../layout-probe.js";
 import { publicModule } from "../repo-layout.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
 import {
@@ -69,7 +70,7 @@ const PREVIEW_PROFILES: Record<Exclude<DiscoveryPreviewMode, "none">, { lines: n
 export const DISCOVERY_FILE_READ_MAX_BYTES = 2 * 1024 * 1024;
 export const DISCOVERY_REQUEST_READ_MAX_BYTES = 8 * 1024 * 1024;
 
-export type DiscoverySourceSet = "main" | "test";
+export type DiscoverySourceSet = DiscoverySourceSetFilter;
 
 export type StaticDiscoveryArgs = {
   query: string;
@@ -291,7 +292,7 @@ function scopeOnDiskButUnindexed(repoRoot: string, module: string | undefined, s
   const moduleDir = path.resolve(root, base);
   const inside = path.relative(root, moduleDir);
   if (inside.startsWith("..") || path.isAbsolute(inside)) return false;
-  return (sourceSet ? [sourceSet] : ["main", "test"]).some(set => existsSync(path.join(moduleDir, "src", set, "java")));
+  return (sourceSet ? [sourceSet] : JAVA_LAYOUT_SOURCE_SETS).some(set => existsSync(path.join(moduleDir, "src", set, "java")));
 }
 
 type SourceRead =
@@ -449,6 +450,7 @@ async function traced<T>(trace: QueryTrace | undefined, operation: string, fn: (
 const DOCUMENT_MATCH: Record<string, DiscoveryCandidate["matchedBy"][number]> = {
   comment: "comment",
   "framework-key": "framework",
+  "mybatis-table": "framework",
   signature: "identifier"
 };
 

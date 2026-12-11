@@ -19,7 +19,7 @@ export class EvidenceLedger {
   append(outcome: ProviderOutcome): void {
     this.providerOutcomes.push(outcome);
     for (const signal of outcome.evidence) this.candidatePaths.add(signal.candidateFile);
-    this.normalizedMemo = undefined;
+    if (outcome.evidence.length > 0) this.normalizedMemo = undefined;
   }
 
   paths(): readonly string[] {

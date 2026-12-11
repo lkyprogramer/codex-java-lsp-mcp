@@ -527,6 +527,29 @@ test("continuous edits during a scan finish the round and stay STALE instead of 
   } finally { await teardown(ctx); }
 });
 
+test("out package stays a Java member across full capture, rename and removal", async () => {
+  const before = "src/main/java/demo/port/out/Port.java";
+  const after = "src/main/java/demo/port/out/NewPort.java";
+  const ctx = await setup({}, async repo => {
+    await mkdir(path.dirname(path.join(repo, before)), { recursive: true });
+    await writeFile(path.join(repo, before), "package demo.port.out; interface Port {}");
+  });
+  try {
+    const initial = await cycle(ctx);
+    const content = await readSnapshotContent(ctx.store.layout, initial.binding.snapshotId);
+    assert.ok(content.entries.has(before));
+    await rename(path.join(ctx.repo, before), path.join(ctx.repo, after));
+    ctx.source.emit(F.MustScanSubDirs, "src/main/java/demo");
+    const renamed = await cycle(ctx);
+    assert.deepEqual(renamed.verification.changed, [after]);
+    assert.deepEqual(renamed.verification.deleted, [before]);
+    await rm(path.join(ctx.repo, after));
+    ctx.source.emit(FILE_MODIFIED, after);
+    const removed = await cycle(ctx);
+    assert.deepEqual(removed.verification.deleted, [after]);
+  } finally { await teardown(ctx); }
+});
+
 test("subtree signals, directory renames and unbounded signals pick the right scope", async () => {
   const ctx = await setup();
   try {

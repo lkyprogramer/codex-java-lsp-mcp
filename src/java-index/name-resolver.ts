@@ -19,8 +19,9 @@ export function resolvedTypeIdentity(ref: JavaTypeRef): string | undefined {
 /** Where a declaration (or the code referring to one) is compiled. */
 export type DeclarationLocation = {
   module: string;
-  sourceSet: JavaSourceSet;
+  sourceSet: JavaSourceSet | "integrationTest";
   sourceRoot?: string;
+  includesUnitTestOutput?: true;
 };
 
 export type TypeRegistryView = {
@@ -40,8 +41,14 @@ export type TypeRegistryView = {
   methodsByOwnerTypeId: { get(ownerTypeId: string, name?: string): readonly JavaMethodFacts[] | undefined };
 };
 
-export function locationOfFile(file: Pick<JavaFileFacts, "module" | "sourceSet" | "sourceRoot">): DeclarationLocation {
-  return { module: file.module, sourceSet: file.sourceSet, sourceRoot: file.sourceRoot };
+export function locationOfFile(file: Pick<JavaFileFacts, "module" | "sourceSet" | "sourceRoot" | "includesUnitTestOutput">): DeclarationLocation {
+  // Impact classifies all tests together. Java name binding observes the actual compile source set.
+  const sourceSet = file.sourceSet === "test" && /(?:^|\/)src\/integrationTest\/java$/.test(file.sourceRoot)
+    ? "integrationTest" : file.sourceSet;
+  return {
+    module: file.module, sourceSet, sourceRoot: file.sourceRoot,
+    ...(file.includesUnitTestOutput ? { includesUnitTestOutput: true } : {})
+  };
 }
 
 export function buildTypeRegistryView(
@@ -118,14 +125,16 @@ export type DeclarationSelection =
 /** False only when the layout proves `target` invisible from `from`. */
 export function declarationVisible(from: DeclarationLocation | undefined, target: DeclarationLocation | undefined): boolean {
   if (!from || !target) return true;
-  if (!isMainOrTest(from.sourceSet) || !isMainOrTest(target.sourceSet)) return true;
+  if (!isKnownSourceSet(from.sourceSet) || !isKnownSourceSet(target.sourceSet)) return true;
   if (target.sourceSet === "main") return true;
-  // target is a test source set: only its own module's test code sees it.
-  return target.module === from.module && from.sourceSet === "test";
+  return target.module === from.module && (
+    from.sourceSet === target.sourceSet ||
+    (from.sourceSet === "integrationTest" && target.sourceSet === "test" && from.includesUnitTestOutput === true)
+  );
 }
 
-function isMainOrTest(sourceSet: JavaSourceSet): boolean {
-  return sourceSet === "main" || sourceSet === "test";
+function isKnownSourceSet(sourceSet: DeclarationLocation["sourceSet"]): boolean {
+  return sourceSet === "main" || sourceSet === "test" || sourceSet === "integrationTest";
 }
 
 export function selectVisibleDeclaration(
@@ -136,7 +145,7 @@ export function selectVisibleDeclaration(
   if (!candidates || candidates.length === 0) return { kind: "none" };
   const tiers: string[][] = [[], [], []];
   const known = (location: DeclarationLocation | undefined): location is DeclarationLocation =>
-    location !== undefined && (location.sourceSet === "main" || location.sourceSet === "test");
+    location !== undefined && isKnownSourceSet(location.sourceSet);
   for (const typeId of candidates) {
     const target = locationOf(typeId);
     if (!known(from) || !known(target)) {
@@ -145,8 +154,8 @@ export function selectVisibleDeclaration(
     }
     if (target.module === from.module) {
       if (target.sourceSet === from.sourceSet) tiers[0]!.push(typeId);
-      else if (from.sourceSet === "test" && target.sourceSet === "main") tiers[1]!.push(typeId);
-      // main -> test of the same module: not visible.
+      else if (declarationVisible(from, target)) tiers[1]!.push(typeId);
+      // Other test source sets are not visible without classpath evidence.
     } else if (target.sourceSet === "main") {
       tiers[2]!.push(typeId);
     }

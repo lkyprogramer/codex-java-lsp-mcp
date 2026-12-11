@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import { rethrowIfTerminal } from "./runtime/intelligence-error.js";
 import { repoCacheBase } from "./repo-layout.js";
 
 /** Where the owner daemon advertises its MCP endpoint (beside the cache it owns). */
@@ -145,7 +146,8 @@ export class OwnerRelay {
     const url = (this.options.endpoint ?? resolveOwnerEndpoint)();
     this.lastUrl = url;
     if (!url) throw new Error(`no owner endpoint (set JAVA_LSP_OWNER_ENDPOINT or start the daemon that writes ${ownerEndpointFile()})`);
-    const response = await (this.options.fetchImpl ?? fetch)(url, {
+    const fetchOwner = this.options.fetchImpl ?? fetch;
+    const init: RequestInit = {
       method: "POST",
       signal,
       headers: {
@@ -154,7 +156,17 @@ export class OwnerRelay {
         ...(this.protocolVersion ? { "mcp-protocol-version": this.protocolVersion } : {})
       },
       body: JSON.stringify(message)
-    });
+    };
+    let response: Response;
+    try {
+      response = await fetchOwner(url, init);
+    } catch (error) {
+      rethrowIfTerminal(error);
+      const cause = error instanceof TypeError ? socketFailureCause(error.cause) : undefined;
+      if (signal.aborted || cause?.code !== "EADDRNOTAVAIL" || cause.syscall !== "connect") throw error;
+      // A failed connect did not send the POST. Reuse the original signal and retry once.
+      response = await fetchOwner(url, init);
+    }
     const text = await response.text();
     if (response.status === 202 || text.trim() === "") {
       if (!response.ok) throw new Error(`owner HTTP ${response.status}`);
@@ -168,9 +180,16 @@ export class OwnerRelay {
   }
 }
 
+function socketFailureCause(cause: unknown): { code?: unknown; syscall?: unknown; message?: unknown } | undefined {
+  return cause !== null && typeof cause === "object" ? cause : undefined;
+}
+
 /** fetch reports "fetch failed" and hides the socket error in `cause`; both are shown. */
 function describe(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
-  const cause = error.cause as { code?: string; message?: string } | undefined;
-  return cause ? `${error.message} (${cause.code ?? cause.message ?? String(cause)})` : error.message;
+  const cause = socketFailureCause(error.cause);
+  if (!cause) return error.message;
+  const detail = cause.code ?? cause.message ?? String(cause);
+  const operation = typeof cause.syscall === "string" ? ` during ${cause.syscall}` : "";
+  return `${error.message} (${String(detail)}${operation})`;
 }

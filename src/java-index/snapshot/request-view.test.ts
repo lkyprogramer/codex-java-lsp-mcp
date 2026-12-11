@@ -104,6 +104,49 @@ test("worktree GC wraps its bounded batch when a linked binding becomes due afte
   assert.deepEqual(busy, { batch: [8, 9, 0, 1, 2, 3, 4, 5], cursor: 6 });
 });
 
+test("first query can wait longer for a compatible seed without taking a short request's query budget", async t => {
+  const enteringBind = deferred<void>();
+  const finishBind = deferred<void>();
+  let hold = false;
+  const ctx = await setup(t, { roots: 2 });
+  const { binding } = await bound(ctx);
+  const twin = ctx.roots[1];
+  assert.ok(twin);
+  await cp(path.join(ctx.repo, serviceRel), path.join(twin, serviceRel));
+  const bind = ctx.owner.store.bindVerified.bind(ctx.owner.store);
+  ctx.owner.store.bindVerified = async (...args) => {
+    if (hold) {
+      enteringBind.resolve();
+      await finishBind.promise;
+    }
+    return bind(...args);
+  };
+  hold = true;
+  try {
+    const cancelling = new AbortController();
+    const long = request(ctx, twin, 10_000, async view => view.labels);
+    const cancelled = request(ctx, twin, 10_000, async () => assert.fail("cancelled query must not run"), { signal: cancelling.signal });
+    const cancelledResult = assert.rejects(cancelled.run, { code: "CANCELLED" });
+    await Promise.race([enteringBind.promise, long.run.then(() => assert.fail("query returned before the seed was ready"))]);
+    cancelling.abort();
+    await cancelledResult;
+    const short = await request(ctx, twin, 200, async view => {
+      assert.ok(view.budget.remainingMs() > 0);
+      return view.labels;
+    }).run;
+    assert.equal(short.state, "NOT_READY");
+    // Occupy precisely the old wait window while the commit is blocked.
+    const oldWindow = await request(ctx, twin, 2_000, async view => view.labels.state).run;
+    assert.equal(oldWindow, "NOT_READY");
+    finishBind.resolve();
+    const ready = await long.run;
+    assert.equal(ready.state, "FRESH");
+    assert.equal(ready.snapshotId, binding.snapshotId);
+  } finally {
+    finishBind.resolve();
+  }
+});
+
 test("worktree retirement protects requests during prepare and gates reopen until the old tracker stops", async t => {
   const enteringStop = deferred<void>();
   const finishStop = deferred<void>();

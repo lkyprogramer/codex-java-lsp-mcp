@@ -5,7 +5,7 @@
 // pos: Read-only owner diagnostics behind `daemonctl.sh stats`. Never touches the daemon or the index.
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { parseRequestDiagnostics, type RequestDiagnostics } from "./request-diagnostics.js";
+import { parseRequestDiagnostics, parseSymbolQueryTelemetry, type RequestDiagnostics, type SymbolQueryTelemetry } from "./request-diagnostics.js";
 
 const DAY_MS = 86400000;
 const FILE_PATTERN = /^impact-(\d{4})(\d{2})(\d{2})\.jsonl$/;
@@ -14,6 +14,7 @@ const SLOWEST = 10;
 export type TelemetryRow = RequestDiagnostics & {
   ts: number; tool: string; operation: string; elapsedMs: number; ok: boolean;
   errorCode?: string; indexState?: string; start?: boolean; backend?: string; repoHash?: string;
+  symbolQuery?: SymbolQueryTelemetry;
   /** coldPath: phase-evidenced cold work only; slow: over the recorder's threshold without that evidence. */
   coldPath?: boolean; slow?: boolean; semanticUsed?: boolean; estimatedTokens?: number;
 };
@@ -36,6 +37,7 @@ export type GroupStats = {
   p50Ms: number; p95Ms: number; maxMs: number;
   errorCodes: Record<string, number>; indexStates: Record<string, number>;
   requestDiagnostics?: RequestDiagnosticsSummary;
+  symbolQuery?: { sampled: number; exact: Record<string, number>; candidatesP50: number; sourcePreviewsP50: number };
   /** Impact only. Rate excludes successful calls with an unknown result kind. */
   planOutcome?: { returned: number; noPlan: number; errors: number; unknown: number; rate?: number };
   /** tokensKnown: calls that reported a cost; tokensP50 is over those only (unknown is not zero). */
@@ -69,19 +71,32 @@ export function parseTelemetryRow(line: string): TelemetryRow | undefined {
     const field = row[key];
     return typeof field === "string" && field ? field : undefined;
   };
+  const operation = text("operation") ?? (row.tool === "java_symbol" ? "unknown" : "-");
+  const backend = text("backend");
+
   return {
     ts, tool: row.tool, elapsedMs, ok,
     ...parseRequestDiagnostics(row),
-    operation: text("operation") ?? (row.tool === "java_symbol" ? "unknown" : "-"),
+    operation,
+    ...readSymbolQuery(row, { ok, operation, backend }),
     ...(text("errorCode") ? { errorCode: text("errorCode") } : {}),
     ...(text("indexState") ? { indexState: text("indexState") } : {}),
     ...(typeof row.start === "boolean" ? { start: row.start } : {}),
-    ...(text("backend") ? { backend: text("backend") } : {}),
+    ...(backend ? { backend } : {}),
     ...(typeof row.coldPath === "boolean" ? { coldPath: row.coldPath && row.coldPathHeuristic !== true } : {}),
     ...(row.coldPathHeuristic === true ? { slow: true } : {}),
     ...(typeof row.semanticUsed === "boolean" ? { semanticUsed: row.semanticUsed } : {}),
     ...(knownTokens(row) !== undefined ? { estimatedTokens: knownTokens(row) } : {})
   };
+}
+
+function readSymbolQuery(
+  row: Record<string, unknown>,
+  context: { ok: boolean; operation: string; backend: string | undefined }
+): Pick<TelemetryRow, "symbolQuery"> {
+  if (!context.ok || row.tool !== "java_symbol" || context.operation !== "query" || context.backend !== "static") return {};
+  const symbolQuery = parseSymbolQueryTelemetry(row.symbolQuery);
+  return symbolQuery ? { symbolQuery } : {};
 }
 
 function knownTokens(row: Record<string, unknown>): number | undefined {
@@ -143,6 +158,8 @@ function groupStats(rows: TelemetryRow[]): GroupStats {
       ...(classified > 0 ? { rate: returned / classified } : {})
     };
   }
+  const symbolQueries = rows.flatMap(row => row.symbolQuery === undefined ? [] : [row.symbolQuery]);
+  if (symbolQueries.length > 0) stats.symbolQuery = summarizeSymbolQueries(symbolQueries);
   const starts = rows.filter(row => row.start === true).length;
   if (starts > 0) stats.startCalls = starts;
   if (rows.some(row => row.coldPath !== undefined)) {
@@ -156,6 +173,16 @@ function groupStats(rows: TelemetryRow[]): GroupStats {
     stats.tokensP50 = percentile(tokens, 0.5);
   }
   return stats;
+}
+
+function summarizeSymbolQueries(samples: SymbolQueryTelemetry[]): NonNullable<GroupStats["symbolQuery"]> {
+  const metric = (key: "candidates" | "sourcePreviews") => percentile(samples.map(sample => sample[key]).sort((a, b) => a - b), 0.5);
+  return {
+    sampled: samples.length,
+    exact: count(samples.map(sample => sample.exact)),
+    candidatesP50: metric("candidates"),
+    sourcePreviewsP50: metric("sourcePreviews")
+  };
 }
 
 function summarizeRequestDiagnostics(rows: TelemetryRow[]): RequestDiagnosticsSummary {
@@ -217,12 +244,14 @@ export function formatSummary(summary: TelemetrySummary): string {
   ];
   for (const group of summary.groups) {
     const plan = group.planOutcome;
+    const symbol = group.symbolQuery;
     const extra = [
       plan ? `plan%=${plan.rate === undefined ? "n/a" : (plan.rate * 100).toFixed(1)}(${plan.returned}/${group.calls - plan.unknown}) noPlan=${plan.noPlan} errors=${plan.errors} unknown=${plan.unknown}` : "",
       group.startCalls !== undefined ? `start=${group.startCalls}` : "",
       group.coldPath !== undefined ? `cold=${group.coldPath} slow=${group.slow ?? 0}` : "",
       group.semanticUsed !== undefined ? `jdtUsed=${group.semanticUsed}` : "",
       group.tokensP50 !== undefined ? `tokensP50=${group.tokensP50}(n=${group.tokensKnown ?? 0})` : "",
+      symbol ? `symbolQuery=${symbol.sampled} exact=${pairs(symbol.exact)} candidatesP50=${symbol.candidatesP50} sourcePreviewsP50=${symbol.sourcePreviewsP50}` : "",
       formatRequestDiagnostics(group.requestDiagnostics)
     ].filter(Boolean).join(" ");
     lines.push([group.tool, group.backend ? `${group.operation}/${group.backend}` : group.operation, group.calls, (group.okRate * 100).toFixed(1), group.p50Ms, group.p95Ms, group.maxMs,
