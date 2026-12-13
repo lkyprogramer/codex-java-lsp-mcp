@@ -135,3 +135,47 @@ test("probeLayout indexes conventional integrationTest only when registered in t
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("probeLayout follows literal Gradle project directories and root path-specific integrationTest declarations", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-root-integration-test-layout-"));
+  try {
+    for (const module of ["apps/后台", "modules/storage", "modules/unused", "modules/other"]) {
+      await mkdir(path.join(root, module, "src", "integrationTest", "java"), { recursive: true });
+    }
+    await writeFile(path.join(root, "settings.gradle.kts"), `
+      val projectsByPath = mapOf(
+          "apps:backend-v2" to "apps/后台",
+      )
+      include(*projectsByPath.keys.toTypedArray())
+      projectsByPath.forEach { (projectPath, projectDir) ->
+          project(":\$projectPath").projectDir = file(projectDir)
+      }
+      project(":storage-v2").projectDir = file("modules/storage")
+    `);
+    await writeFile(path.join(root, "build.gradle.kts"), `
+      subprojects {
+        when (path) {
+          ":apps:backend-v2" -> {
+            val ignored = "}"
+            val suite = sourceSets.create("integrationTest") {
+              compileClasspath += sourceSets.main.get().output + sourceSets.test.get().output
+            }
+          }
+          ":modules:other" -> dependencies {
+            val name = "integrationTest"
+          }
+        }
+        if (path == ":storage-v2") {
+          val suite = sourceSets.register("integrationTest") { }
+        }
+        // if (path == ":modules:unused") { sourceSets.create("integrationTest") }
+      }
+    `);
+    assert.deepEqual(probeLayout(root).sourceRoots, [
+      { relativePath: "apps/后台/src/integrationTest/java", module: "后台", sourceSet: "integrationTest", includesUnitTestOutput: true },
+      { relativePath: "modules/storage/src/integrationTest/java", module: "storage", sourceSet: "integrationTest" }
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { JavaTypeRef } from "../java-index/index-types.js";
-import { isSymbolIdLike, parametersFit, selectorParameters } from "./symbol-target.js";
+import { isSymbolIdLike } from "./symbol-target.js";
+import { parametersFit, selectorParameters } from "../java-index/method-selector.js";
 
 test("selectorParameters reduces a parameter list to erased names with array dimensions", () => {
   assert.equal(selectorParameters("com.example.Orders#place"), undefined, "no list: a plain name");

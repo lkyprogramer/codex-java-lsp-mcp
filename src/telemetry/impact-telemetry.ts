@@ -218,7 +218,7 @@ export function recordToolInvocation(input: {
 }
 
 function summarizeSymbolQuery(value: Record<string, unknown>): SymbolQueryTelemetry | undefined {
-  if (value.schemaVersion !== "java-discovery/v1" || !Array.isArray(value.candidates)) return undefined;
+  if ((value.schemaVersion !== "java-discovery/v1" && value.schemaVersion !== "java-discovery/v2") || !Array.isArray(value.candidates)) return undefined;
   const exact = symbolExactOutcome(value.exact);
   const sourcePreviews = value.candidates.filter(candidate => {
     const item = obj(candidate);

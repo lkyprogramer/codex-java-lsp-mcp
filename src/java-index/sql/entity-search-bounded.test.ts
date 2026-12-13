@@ -3,16 +3,21 @@ import { mkdtemp, mkdir, rm, writeFile, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
 import { parseJavaSourceFile } from "../java-index-file-parse.js";
 import { createJavaParserBackend } from "../java-parser-backend.js";
+import { resolveFileRefs } from "../edge-builder.js";
+import { buildTypeRegistryView, JavaNameResolver } from "../name-resolver.js";
 import { recordsFromBundle, type EntityRecord, type EntitySearchOptions } from "../entity-search.js";
 import type { JavaFileBundle } from "../index-types.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
 import { searchEntitiesDetailed } from "../../test-support/entity-search-oracle.js";
 import { close, openIndexDb } from "./driver.js";
 import { ensureSchema } from "./schema.js";
+import { writeBundle } from "./rows.js";
 import { replaceAllEntities, writeEntityRecord } from "./entity-tokens.js";
 import { SqlEntitySearch } from "./entity-search.js";
+import { attachLocators } from "./entity-locators.js";
 import { commitSearchDocStats, rebuildSearchDocDf, replaceSearchDocuments } from "./search-docs.js";
 
 const ALPHA_SOURCE = `package alpha;
@@ -442,6 +447,77 @@ test("R07: exact match, ambiguous duplicates and camelCase method selectors", ()
     }
   } finally {
     close(db);
+  }
+});
+
+test("exact method selectors compare parameter facts before the result cap", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "java-exact-signature-"));
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const backend = await createJavaParserBackend();
+    const filler = Array.from({ length: 20 }, (_, i) => `class A${i} {} void pick(A${i} value, int n) {}`).join("\n");
+    const bundle = await writeAndParse(root, backend, "demo/Selector.java", `package demo;
+      class Selector<T extends java.lang.Number> {
+        ${filler}
+        void pick(byte[] value, long n) {}
+        void pick(byte[][] value, long n) {}
+        void empty() {}
+        void labels(String... values) {}
+        void items(java.util.List<String> values, Selector.Inner inner) {}
+        void nested(Box<String>.Entry<Long> value) {}
+        void bounded(T value) {}
+        void unknown(Missing value) {}
+        void 中文(参数值 value) {}
+        void sameName(String value) {}
+        class Inner {}
+        class Box<B> { class Entry<E> {} }
+        class 参数值 {}
+      }
+    `);
+    const registry = buildTypeRegistryView(bundle.types, bundle.methods, undefined, [bundle.file]);
+    writeBundle(db, { ...resolveFileRefs(bundle, new JavaNameResolver(registry), registry), edges: bundle.edges });
+    replaceAllEntities(db, recordsFromBundle(bundle));
+    const search = new SqlEntitySearch(db);
+    const bare = search.searchDetailed("Selector#pick", 20, "exact");
+    assert.deepEqual([bare.exact, bare.hits.length, bare.selectionLimited], ["ambiguous", 20, true]);
+    const expected = bundle.methods.find(method => method.name === "pick" && method.parameters[0]?.type.text === "byte[]");
+    assert.ok(expected);
+    const match = search.searchDetailed("Selector#pick(byte [], long)", 1, "exact");
+    assert.deepEqual([match.exact, match.hits.map(hit => hit.entityId), match.selectionLimited], ["match", [expected.methodId], false]);
+    const unicode = search.searchDetailed("Selector#中文(参数值)", 1, "exact").hits;
+    const located = attachLocators(db, unicode.map(hit => ({ ...hit, line: undefined, column: undefined })));
+    assert.ok(located[0]?.line && located[0]?.column);
+    assert.deepEqual(located, unicode);
+    for (const selector of ["Selector#pick(byte[], int)", "Selector#pick(byte[])", "Selector#sameName(other.String)"]) {
+      const miss = search.searchDetailed(selector, 1, "exact");
+      assert.deepEqual([miss.exact, miss.hits.length, miss.selectionLimited], ["miss", 0, false], selector);
+    }
+    for (const selector of [
+      "Selector#empty()", "Selector#labels(String [])", "Selector#items(List<Integer>, Selector$Inner)",
+      "Selector#bounded(Number)", "Selector#中文(参数值)", "Selector#nested(Box.Entry)"
+    ]) {
+      assert.equal(search.searchDetailed(selector, 1, "exact").exact, "match", selector);
+    }
+    const uncertain = search.searchDetailed("Selector#unknown(external.Missing)", 1, "exact");
+    assert.deepEqual([uncertain.exact, uncertain.hits.length], ["ambiguous", 1]);
+    for (const selector of ["Selector#empty(,)", "Selector#empty(@Deprecated)", "Selector#unknown(Missing<)", "Selector#unknown(Missing bad extra)"]) {
+      assert.equal(search.searchDetailed(selector, 1, "exact").exact, undefined, selector);
+    }
+    const expired = search.searchDetailed("Selector#pick(byte[], long)", 1, "exact", { budget: { remainingMs: () => 0 } });
+    assert.deepEqual([expired.exact, expired.truncated, expired.stopReason], [undefined, true, "deadline"]);
+    const cancellation = new JavaIntelligenceError("CANCELLED", "cancel during overload scan");
+    let checks = 0;
+    assert.throws(() => search.searchDetailed("Selector#pick(byte[], long)", 1, "exact", {
+      budget: { remainingMs: () => {
+        if (++checks > 8) throw cancellation;
+        return 10_000;
+      } }
+    }), error => error === cancellation);
+    assert.equal(db.isTransaction, false);
+  } finally {
+    close(db);
+    await rm(root, { recursive: true, force: true });
   }
 });
 

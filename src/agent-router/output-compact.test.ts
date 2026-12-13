@@ -5,6 +5,17 @@ import type { ImpactResultV6 } from "../agent-types.js";
 import { toCompactImpact, viewDistinctReadFiles, viewImpactFiles, viewSelectedRangesByFile } from "./output-compact.js";
 import { roleOf } from "./output-v6.js";
 
+test("priced caller fragments retain the call evidence in both compact projections", () => {
+  const input = v6();
+  input.readPlan.push({ fileId: "F2", reason: "indexed caller lines", estimatedBytes: 20,
+    priority: "P1", expectedEvidence: ["CALLS"], ranges: [{ startLine: 10, endLine: 11, estimatedBytes: 20 }] });
+  for (const mode of ["compact", "standard"] as const) {
+    const item = toCompactImpact(input, mode).contexts.find(context => context.path === "src/B.java");
+    assert.equal(item?.proof[0], "CALLS");
+    assert.deepEqual(item?.spans, [{ s: 10, e: 12, b: 20 }, { s: 10, e: 11, b: 20 }]);
+  }
+});
+
 function v6(): ImpactResultV6 {
   return {
     version: 6,

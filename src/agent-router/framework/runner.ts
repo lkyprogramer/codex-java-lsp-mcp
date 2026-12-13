@@ -3,6 +3,7 @@
 //         special-casing) plus side-channel metadata/diagnostics per adapter.
 // pos: Task 27 Slice C - generic runner; registers/runs adapters, never interprets their output.
 import type { Completion } from "../../runtime/completion.js";
+import { rethrowIfTerminal } from "../../runtime/intelligence-error.js";
 import type { FrameworkIndexView } from "../../java-index/framework-index-view.js";
 import type { ProviderOutcome } from "../evidence.js";
 import type { FrameworkAdapter, FrameworkAdapterContext, FrameworkAdapterMetadata } from "./adapter.js";
@@ -92,13 +93,14 @@ export async function runFrameworkAdapters(
     };
   }
   const preflight = createFrameworkPreflight(context.frameworkIndex);
+  const candidateFiles = context.candidateFiles.slice(0, MAX_FRAMEWORK_TRAVERSAL_FILES);
+  const included = new Set(candidateFiles);
   const boundedContext: FrameworkAdapterContext = {
     ...context,
     preflight,
     requestFrameworkFactsForFiles: requestMemoizedFrameworkFacts(context.frameworkIndex),
-    candidateFiles: context.candidateFiles.slice(0, MAX_FRAMEWORK_TRAVERSAL_FILES),
-    staticEvidence: context.staticEvidence.filter(candidate =>
-      context.candidateFiles.slice(0, MAX_FRAMEWORK_TRAVERSAL_FILES).includes(candidate.file))
+    candidateFiles,
+    staticEvidence: context.staticEvidence.filter(candidate => included.has(candidate.file))
   };
   const evidence: ProviderOutcome["evidence"] = [];
   const metadata: Record<string, FrameworkAdapterMetadata> = {};
@@ -115,6 +117,8 @@ export async function runFrameworkAdapters(
     try {
       active = await adapter.isActive(boundedContext);
     } catch (error) {
+      rethrowIfTerminal(error);
+      // Unknown activation must keep the bounded collector eligible.
       diagnostics.push(`framework adapter "${adapter.id}" isActive() threw: ${errorMessage(error)}`);
       completion = worseCompletion(completion, "FAILED");
       active = !context.budget.expired();
@@ -135,6 +139,8 @@ export async function runFrameworkAdapters(
       diagnostics.push(...result.diagnostics);
       completion = worseCompletion(completion, result.outcome.completion);
     } catch (error) {
+      rethrowIfTerminal(error);
+      // An adapter failure leaves independent framework evidence usable.
       diagnostics.push(`framework adapter "${adapter.id}" collect() threw: ${errorMessage(error)}`);
       completion = worseCompletion(completion, "FAILED");
     }

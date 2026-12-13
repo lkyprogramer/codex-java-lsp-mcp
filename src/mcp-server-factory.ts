@@ -39,9 +39,9 @@ export type McpServerFactoryOptions = {
   experimentalSymbolOps: boolean;
 };
 
-const SYMBOL_DESCRIPTION_HEAD = "operation=query (default): static discovery over the on-disk index (no JDT); pass backend=jdt for legacy workspace symbols. Static query: " + STATIC_QUERY_LIMIT_DESCRIPTION + ", terms add words to the query, searchMode=exact never falls back to fuzzy search (exact=miss|ambiguous). Matching is lexical over code identifiers, comments and framework keys: write the query with likely code identifiers (usually English); a query sharing no word with the code returns emptyReason=no_vocabulary_overlap. preview=head (default: short declaration heads, small per-request cap) | window (12-line windows) | none; read the code for evidence. Static results name each declaration by symbolId (pass it back as symbolId instead of file/line/column, or as java_impact symbol) and carry indexView (workspaceId; state = index freshness); with scopeState PARTIAL or NOT_READY a miss is not proof of absence. ";
+const SYMBOL_DESCRIPTION_HEAD = "operation=query: static discovery over the on-disk index. " + STATIC_QUERY_LIMIT_DESCRIPTION + ". Use code words, terms, module/sourceSet, or Owner#method(Type,...). searchMode=exact excludes fuzzy/table fallback. preview=head|window|none. detail=compact keeps symbolId for follow-ups, locate omits IDs. Both use v2: fileIndex indexes files from zero; same-file evidence inherits path/hash. PARTIAL or NOT_READY cannot prove absence. ";
 const SYMBOL_DESCRIPTION_EXPERIMENTAL = "operation=evidence (explicit): hash-verified source units for a located Java type/method (file/line/column or symbolId): its declaration (whole method, or head plus a window around the line when large) and linked MyBatis XML, max 8 units/80 lines/16000 bytes; complete describes a source unit, not task coverage; no JDT. operation=outline: file (+ optional nearLine, limit 1..20 default 8) returns type/constructor/method/field declarations with public identities, line ranges and compact signatures. Selects nearest to nearLine, then returns in source order. detail=diagnostic adds preparation time and omission counts; no JDT. ";
-const SYMBOL_DESCRIPTION_TAIL = "operation=position (default with file/line/column): hover/definition/implementation at a position. operation=references: summary-only references. position/references and query with backend=jdt use live JDT. To find all callers or implementations, native search (rg) or the host LSP is usually better.";
+const SYMBOL_DESCRIPTION_TAIL = "Live JDT: backend=jdt workspace query, operation=position for hover/definition/implementation or references for grouped hits. Use file/line/column or symbolId.";
 
 /** java_symbol tools/list text: outline/evidence are described only when they are registered. */
 export function javaSymbolDescription(experimentalOps: boolean): string {
@@ -71,7 +71,7 @@ export function createMcpServer(
     name: "codex-java-lsp",
     version: "0.1.0"
   }, {
-    instructions: "java_impact is the compact Java impact plan. Tools are read-only. Default semanticPolicy=auto uses live JDT only for service-profile anchors; pass required or use java_symbol for exact implementations/references. For incoming callers of a known method, use host rg to find Java files mentioning the owner type, read around matching call expressions within the requested source scope, and verify the receiver and overload. For named configuration files and filename globs, use the host's rg --files, read matching paths in the relevant module, and follow literal classpath: references within that module's resources. With a known repoRoot, run the intended query directly. If java_status reports NOT_STARTED, run the static query now. For a retryable INDEX_NOT_READY, follow retryAfterMs and nextAction, then retry the original query once a snapshot is available."
+    instructions: "Use repoRoot directly. On NOT_STARTED run the static query; on retryable INDEX_NOT_READY follow retryAfterMs and nextAction. For incoming callers verify owner type, call expressions, receiver and overload via rg. For config use rg --files and follow classpath: within the module."
   });
 
   const registered: string[] = [];
@@ -82,7 +82,7 @@ export function createMcpServer(
 
   register(track("java_status"), {
     title: "Java Status",
-    description: "Return repo, JDT LS, watcher, JavaIndex, and router cache status. start=false is read-only and does not start indexing. On NOT_STARTED, issue the intended static query now. During a build, follow indexPreparation.retryAfterMs and nextAction. start=true starts JDT LS.",
+    description: "Repo readiness. start=false reads memory only. On NOT_STARTED run the static query. Follow retryAfterMs and nextAction during builds. detail=summary adds layout/resources, diagnostic adds internals. start=true starts JDT LS.",
     inputSchema: statusSchema
   }, (args, signal) => javaStatusFor(args, signal));
 
@@ -124,7 +124,7 @@ export function createMcpServer(
 
   register(track("java_diagnostics"), {
     title: "Java Diagnostics",
-    description: "Open Java files and return JDT LS diagnostics after a short wait.",
+    description: "JDT diagnostics by file. detail=compact returns paths and findings only.",
     inputSchema: diagnosticsSchema
   }, (args, signal) => withContext(args, (context, request) => javaDiagnostics(context, args, request), {
     mayStartLsp: true,
@@ -167,14 +167,18 @@ export function createMcpServer(
         activeRepos: application.runtimes.activeRepos()
       };
     }
-    const resource = application.runtimes.resourceStatus();
-    const resourceView = isDiagnosticDetail(args.detail) ? resource : summarizeResourceStatus(resource);
     if (!args.start) {
       // Contract §2.6: status without start reads memory only. It creates no runtime entry, starts no
       // workspace tracker, scans nothing and starts neither JDT nor a build.
-      return application.runtimes.statusOnly(args, async state => ({ ...javaStatusFromMemory(state, args), resource: resourceView,
+      return application.runtimes.statusOnly(args, async state => ({ ...javaStatusFromMemory(state, args),
+        ...(args.detail ? { resource: statusResources() } : {}),
         ...semanticAdmission(application) }), { signal });
     }
+    function statusResources() {
+      const resource = application.runtimes.resourceStatus();
+      return isDiagnosticDetail(args.detail) ? resource : summarizeResourceStatus(resource);
+    }
+    const resourceView = statusResources();
     return withContext(args, async (context, request) => ({
       ...await javaStatus(context, args, request),
       resource: resourceView,

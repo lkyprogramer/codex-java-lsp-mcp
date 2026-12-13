@@ -11,6 +11,7 @@ import {
   identifierTokensForType
 } from "./entity-scoring.js";
 import type { QueryStageTrace } from "../discovery/query-budget.js";
+import { JAVA_IDENTIFIER, selectorParameters } from "./method-selector.js";
 
 export {
   bm25Score,
@@ -121,6 +122,8 @@ export type DetailedEntitySearchResult = {
 export type EntitySearchOptions = {
   limit?: number;
   mode?: EntitySearchMode;
+  /** Discovery classified an automatic two-part name as a Java selector first. */
+  tableOnMiss?: boolean;
   scope?: EntitySearchScope;
   budget?: {
     maxPostings?: number;
@@ -130,27 +133,30 @@ export type EntitySearchOptions = {
 
 /**
  * R07: one exact selector, matched as a whole - never by one of its words.
- * `a.b.C` / `Outer$Inner` / `C` name a type (then, for a dotted selector, the
- * `Owner.method` reading), `Owner#method(...)` names a method. Qualifiers
- * must match whole FQN segments: `Outer.Inner` matches `demo.Outer.Inner`,
- * `demo.Missing` never matches `demo.Demo`. Parameter lists are not
- * signatures (overloads stay ambiguous). Not a selector -> no alternatives.
+ * A type or unsuffixed method matches by name and whole qualifier segments.
+ * An owned method with parentheses requests an erased parameter signature.
  */
 export type ExactSelectorAlternative =
   | { kind: "type"; name: string; qualifier?: string }
-  | { kind: "method"; name: string; owner?: string };
+  | { kind: "method"; name: string; owner?: string; parameters?: string[] };
 
-const SELECTOR_IDENT = "[A-Za-z_$][A-Za-z0-9_$]*";
-const SELECTOR_SHAPE = new RegExp(`^(${SELECTOR_IDENT}(?:[.$]${SELECTOR_IDENT})*)(?:#(${SELECTOR_IDENT})(?:\\([^()]*\\))?)?$`);
+const SELECTOR_SHAPE = new RegExp(`^(${JAVA_IDENTIFIER}(?:[.]${JAVA_IDENTIFIER})*)(?:#(${JAVA_IDENTIFIER})(\\(.*\\))?)?$`, "su");
 
 export function parseExactSelector(raw: string): ExactSelectorAlternative[] {
   const match = SELECTOR_SHAPE.exec(raw.trim());
-  if (!match) return [];
-  // `$` is the binary nested-type separator; the index stores canonical dots.
-  const path = match[1]!.replace(/\$/g, ".").split(".").filter(Boolean);
-  if (path.length === 0) return [];
-  if (match[2] !== undefined) return [{ kind: "method", name: match[2], owner: path.join(".") }];
-  const name = path[path.length - 1]!;
+  const head = match?.[1];
+  if (head === undefined) return [];
+  // The index spells named nested types with a binary separator.
+  const path = head.replace(/\$/g, ".").split(".").filter(Boolean);
+  const name = path.at(-1);
+  if (name === undefined) return [];
+  const method = match?.[2];
+  if (method !== undefined) {
+    const owner = path.join(".");
+    if (match?.[3] === undefined) return [{ kind: "method", name: method, owner }];
+    const signature = selectorParameters(raw);
+    return signature ? [{ kind: "method", name: method, owner, parameters: signature.parameters }] : [];
+  }
   if (path.length === 1) return [{ kind: "type", name }, { kind: "method", name }];
   const prefix = path.slice(0, -1).join(".");
   return [{ kind: "type", name, qualifier: prefix }, { kind: "method", name, owner: prefix }];

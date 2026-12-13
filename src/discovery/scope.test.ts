@@ -40,7 +40,7 @@ test("R06: module and sourceSet are an AND over layout roots", () => {
 
 test("R06: unknown, ambiguous and source-set-less modules are explicit EMPTY, never widened", () => {
   assert.deepEqual(resolveSearchScope(ROOTS, { module: "missing" }), { state: "EMPTY", reason: "UNKNOWN_MODULE" });
-  assert.deepEqual(resolveSearchScope(ROOTS, { module: "core" }), { state: "EMPTY", reason: "AMBIGUOUS_MODULE" });
+  assert.deepEqual(resolveSearchScope(ROOTS, { module: "core" }), { state: "EMPTY", reason: "AMBIGUOUS_MODULE", modulePaths: ["x/core", "y/core"] });
   assert.deepEqual(resolveSearchScope(ROOTS, { module: "a", sourceSet: "test" }), { state: "EMPTY", reason: "NO_SOURCE_ROOT" });
   // no layout roots at all: conventional prefix, flagged PARTIAL
   assert.deepEqual(resolveSearchScope([], { module: "m", sourceSet: "test" }), { state: "PARTIAL", reason: "LAYOUT_UNKNOWN", sourceRootIds: ["m/src/test"] });

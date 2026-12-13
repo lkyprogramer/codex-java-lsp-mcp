@@ -13,7 +13,7 @@ export const diagnosticsSchema = {
   repoRoot: z.string().min(1).optional(),
   files: z.array(z.string()).min(1).max(50),
   waitMs: z.number().int().min(0).max(10000).default(1000),
-  detail: detailSchema
+  detail: z.enum([...detailSchema.unwrap().options, "compact"]).optional()
 };
 
 export async function javaDiagnostics(
@@ -29,15 +29,14 @@ export async function javaDiagnostics(
       diagnostics
     };
   }
+  const brief = args.detail === "compact";
   return {
+    ...(brief ? { version: 2 } : {}),
     totalDiagnostics: files.reduce((sum, file) => sum + (diagnostics[file]?.length || 0), 0),
     files: files.map(file => {
       const items = diagnostics[file] || [];
-      return {
-        ...describeFile(context.repoRoot, file),
-        diagnosticCount: items.length,
-        diagnostics: items.map(formatDiagnostic)
-      };
+      const info = describeFile(context.repoRoot, file);
+      return { ...(brief ? { path: info.path } : { ...info, diagnosticCount: items.length }), diagnostics: items.map(formatDiagnostic) };
     })
   };
 }

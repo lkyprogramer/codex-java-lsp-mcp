@@ -6,6 +6,7 @@ import test from "node:test";
 import type { ResolvedAnchor } from "../../agent-types.js";
 import type { FrameworkIndexView } from "../../java-index/framework-index-view.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
+import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
 import { frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";
 import { MAX_FRAMEWORK_TRAVERSAL_FILES, runFrameworkAdapters } from "./runner.js";
 
@@ -46,6 +47,16 @@ function fakeAdapter(overrides: Partial<FrameworkAdapter> & { id: string }): Fra
     ...overrides
   };
 }
+
+test("request cancellation and deadline are never downgraded into framework adapter failures", async () => {
+  for (const code of ["CANCELLED", "DEADLINE_EXCEEDED"] as const) {
+    const reason = new JavaIntelligenceError(code, "terminal");
+    for (const step of ["isActive", "collect"] as const) {
+      const adapter = fakeAdapter({ id: "terminal", [step]: async () => { throw reason; } });
+      await assert.rejects(runFrameworkAdapters([adapter], context()), error => error === reason);
+    }
+  }
+});
 
 test("an empty adapter registry (the current production default) yields zero evidence and a COMPLETE outcome", async () => {
   const result = await runFrameworkAdapters([], context());

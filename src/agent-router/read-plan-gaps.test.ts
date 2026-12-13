@@ -156,6 +156,23 @@ test("T08: only ordinary unselected position gaps are marked for compact summary
     assert.ok(gap);
     assert.equal(result.compactPositionGaps.get(gap.message), `Uncovered lines ${line} in ${expectedFile.path}; read plan partial.`);
   }
+  const extra = Array.from({ length: 3 }, (_, i) => file(`Excess${i}`, { reasons: ["DEFINITION"], score: 1 }));
+  const pool = [...files, ...extra];
+  const crowded = await buildReadPlan({
+    files: pool,
+    ids: new Map(pool.map((f, index) => [f.absolutePath, `F${index + 1}`])),
+    options: optionsFor(anchor, { anchors: [{ file: anchor.absolutePath, line: 50, column: 1 }],
+      verbosity: "compact", readPlanMaxItems: 2 }),
+    protectedPaths: new Set([protectedPath.absolutePath, ...extra.map(f => f.absolutePath)]),
+    javaIndex: rangeIndex(() => [{ startLine: 1, endLine: 4, kind: "method", estimatedBytes: 256 }])
+  });
+  assert.deepEqual(crowded.selectedPaths, result.selectedPaths);
+  assert.equal(crowded.compactPositionGaps.size, pool.length);
+  const visible = [...crowded.compactPositionGaps.values()].filter(Boolean);
+  assert.ok(visible.some(value => value?.includes("50 in src/main/java/demo/Anchor.java")));
+  assert.ok(visible.some(value => value?.includes("42 in src/main/java/demo/Selected.java")));
+  assert.equal(visible.length, 5, "selected paths plus at most three unselected protected hints");
+  assert.ok(crowded.evidenceGaps.some(gap => gap.includes("Excess2.java")), "full ledger keeps every gap");
 });
 
 test("T08: a candidate dropped by shortlist capacity is EVICTED and ENTRY_ABSENT stays off-limits", async () => {

@@ -5,7 +5,7 @@
 //      cleared the plan's savedTokens>=200 merge gate).
 import { z } from "zod";
 import { JAVA_LAYOUT_SOURCE_SETS } from "../layout-probe.js";
-import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
+import { JavaIntelligenceError, rethrowIfTerminal } from "../runtime/intelligence-error.js";
 import { clampLimit, normalizeRepoFile } from "../repo-layout.js";
 import { DISCOVERY_DEFAULT_LIMIT, DISCOVERY_MAX_LIMIT, runStaticDiscovery, type DiscoveryResult } from "../discovery/query.js";
 import { runEvidenceUnit, type EvidenceUnitResult } from "../discovery/evidence-unit.js";
@@ -55,7 +55,7 @@ export const symbolSchema = {
   // Static query previews: head (default, short declaration heads under a
   // small per-request cap), window (12-line windows) or none (locators only).
   preview: z.enum(["none", "head", "window"]).optional(),
-  detail: detailSchema
+  detail: z.enum([...detailSchema.unwrap().options, "compact", "locate"]).optional()
 };
 
 /** Owner env switch for operation=outline and operation=evidence (java-evidence-unit/v2); off by default. */
@@ -87,7 +87,8 @@ type SymbolRequest = Pick<RequestContext, "budget"> & Partial<Pick<RequestContex
 /** T06: single JDT admission predicate shared by the public registration
  *  (mayStartLsp/requireLspEnabled) and the handler, so a static query can
  *  never be admitted by one layer and rejected by the other. */
-export function symbolNeedsJdt(args: Pick<SymbolArgs, "operation" | "query" | "backend">): boolean {
+export function symbolNeedsJdt(args: Pick<SymbolArgs, "operation" | "query" | "backend" | "detail">): boolean {
+  if (args.detail === "compact" || args.detail === "locate") return false;
   const operation = args.operation ?? (args.query ? "query" : "position");
   if (operation === "evidence" || operation === "outline") return false;
   const backend = args.backend ?? (operation === "query" ? "static" : "jdt");
@@ -100,6 +101,9 @@ export async function javaSymbol(
   request?: SymbolRequest
 ): Promise<unknown> {
   const operation = args.operation ?? (args.query ? "query" : "position");
+  if ((args.detail === "locate" || args.detail === "compact") && (operation !== "query" || args.backend === "jdt")) {
+    throw new JavaIntelligenceError("INVALID_INPUT", "detail=compact|locate requires a static query.");
+  }
   if (operation === "outline") return javaSymbolOutline(context, args, request);
   if (args.nearLine !== undefined) {
     throw new JavaIntelligenceError("INVALID_INPUT", "nearLine belongs to operation=outline only.");
@@ -174,9 +178,10 @@ export async function javaSymbol(
         sourceSet: args.sourceSet,
         preview: args.preview,
         repoRoot: context.repoRoot,
+        layout: context.layout,
         repoHash: context.repoHash,
         budget: request ? { remainingMs: () => request.budget.remainingMs() } : undefined
-      }), context, request), context, request);
+      }), context, request, args.detail === "locate"), context, request, args.detail);
     }
     const limit = clampLimit(args.limit);
     const result = await context.session.workspaceSymbols(args.query, limit, request?.budget ?? args.semanticTimeoutMs);
@@ -229,22 +234,26 @@ export async function javaSymbol(
  * gets no handle: its symbolId plus evidenceRange.contentHash already pin it, and a handle would
  * repeat the view, path and hash in every candidate (MAC-13 dev eval: +46% payload).
  */
-async function withPublicIdentity<T extends DiscoveryResult | EvidenceUnitResult | OutlineInternalResult>(result: T, context: ToolContext, request?: SymbolRequest): Promise<T> {
+async function withPublicIdentity<T extends DiscoveryResult | EvidenceUnitResult | OutlineInternalResult>(result: T, context: ToolContext, request?: SymbolRequest, locateOnly = false): Promise<T> {
   const view = context.indexView;
   const keys = "entries" in result ? result.entries.map(entry => entry.declarationKey)
     : "units" in result ? (result.anchor ? [result.anchor.declarationId] : []) : result.candidates.map(candidate => candidate.declaration.id);
   const snapshotKeys = [...new Set(keys.filter(key => declarationStability(key) !== "STABLE"))];
   const minted = new Map<string, DeclarationIdentity>();
-  if (snapshotKeys.length > 0 && view?.workspaceId && view.contentManifestId && context.javaIndexClient?.declarationIdentities) {
+  if (!locateOnly && snapshotKeys.length > 0 && view?.workspaceId && view.contentManifestId && context.javaIndexClient?.declarationIdentities) {
     const identities = await context.javaIndexClient.declarationIdentities(view.workspaceId, view.contentManifestId, snapshotKeys, request ? { budget: request.budget } : undefined)
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        rethrowIfTerminal(error);
+        // A verified location remains useful without a snapshot handle.
+        return undefined;
+      });
     identities?.forEach((identity, index) => minted.set(snapshotKeys[index]!, identity));
   }
   const identity = (key: string): DeclarationIdentity => {
     const handled = minted.get(key);
     if (handled) return handled;
     const stability = declarationStability(key);
-    if (stability !== "STABLE" || !view?.workspaceId) return { stability };
+    if (locateOnly || stability !== "STABLE" || !view?.workspaceId) return { stability };
     try { return { stability, symbolId: formatSymbolId(view.workspaceId, key) }; } catch { return { stability }; }
   };
   if ("entries" in result) {
@@ -266,14 +275,48 @@ async function withPublicIdentity<T extends DiscoveryResult | EvidenceUnitResult
   } as unknown as T;
 }
 
+/** Intern repeated file metadata. A separate XML or changed hash must never inherit a Java locator. */
+function compactDiscovery(result: DiscoveryResult, detail: "compact" | "locate") {
+  const { droppedUnlocatable, droppedStale, scope, candidates, ...rest } = result;
+  const files: Array<{ relativePath: string; contentHash: string; module: string; sourceRoot: string }> = [];
+  const counts = new Map<string, number>();
+  const keys = candidates.map(({ declaration: d }) => {
+    const key = JSON.stringify([d.relativePath, d.contentHash, d.module, d.sourceRoot]);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    return key;
+  });
+  const indices = new Map<string, number>();
+  const items = candidates.map(({ declaration, evidenceRange: range, ...other }, index) => {
+    const { relativePath, contentHash, module, sourceRoot, signature, ...symbol } = declaration;
+    const file = { relativePath, contentHash, module, sourceRoot };
+    const key = keys[index];
+    if (key !== undefined && (counts.get(key) ?? 0) > 1 && !indices.has(key)) indices.set(key, files.push(file) - 1);
+    const fileIndex = key === undefined ? undefined : indices.get(key);
+    const evidenceRange = range && range.relativePath === relativePath && range.contentHash === contentHash
+      ? { startLine: range.startLine, endLine: range.endLine } : range;
+    return { ...other, evidenceRange, declaration: {
+      ...symbol, ...(signature === symbol.fqn ? {} : { signature }), ...(fileIndex === undefined ? file : { fileIndex })
+    } };
+  });
+  return {
+    ...rest, schemaVersion: "java-discovery/v2", detail, candidates: items,
+    ...(files.length ? { files } : {}),
+    ...(droppedUnlocatable ? { droppedUnlocatable } : {}),
+    ...(droppedStale ? { droppedStale } : {}),
+    ...(scope.state === "UNSCOPED" ? {} : { scope })
+  };
+}
+
 /** Snapshot coverage describes its build; freshness belongs to this request's held view. */
-function staticResultForView(result: DiscoveryResult | EvidenceUnitResult | OutlineInternalResult, context: ToolContext, request?: SymbolRequest): unknown {
+function staticResultForView(result: DiscoveryResult | EvidenceUnitResult | OutlineInternalResult, context: ToolContext, request?: SymbolRequest, detail?: ResponseDetail): unknown {
   const view = context.indexView;
-  const labels = view ? { indexView: view } : {};
-  if ((!view || view.state === "FRESH") && request?.negativeLookupAllowed !== false) return { ...result, ...labels };
+  const brief = detail === "compact" || detail === "locate";
+  const labels = view ? { indexView: brief ? { state: view.state, workspaceId: view.workspaceId } : view } : {};
+  const ready = (!view || view.state === "FRESH") && request?.negativeLookupAllowed !== false;
   // No verified binding of this workspace: say so instead of a partial answer.
   const scopeState = view?.state === "NOT_READY" ? "NOT_READY" : "PARTIAL";
   if ("units" in result || "entries" in result) {
+    if (ready) return { ...result, ...labels };
     const reason = view && view.state !== "FRESH" ? `INDEX_VIEW_${view.state}` : "INDEX_COVERAGE_INCOMPLETE";
     // An outline already NOT_READY (file not in the snapshot yet) stays NOT_READY.
     const state = "entries" in result && result.scopeState === "NOT_READY" ? "NOT_READY" : scopeState;
@@ -283,7 +326,9 @@ function staticResultForView(result: DiscoveryResult | EvidenceUnitResult | Outl
   // empty vocabulary cannot establish absence while the workspace is changing.
   // A STALE view is behind edits on disk (source_changed); NOT_READY or a caller
   // that disallows negatives has no complete coverage (index_partial).
-  const { exact, emptyReason: _emptyReason, ...rest } = result;
+  const discovery = brief ? compactDiscovery(result, detail) : result;
+  if (ready) return { ...discovery, ...labels };
+  const { exact, emptyReason: _emptyReason, ...rest } = discovery;
   const stopReason = result.stopReason ?? (view?.state === "STALE" ? "source_changed" : "index_partial");
   return { ...rest, ...labels, scopeState, stopReason, ...(exact && exact !== "miss" ? { exact } : {}) };
 }

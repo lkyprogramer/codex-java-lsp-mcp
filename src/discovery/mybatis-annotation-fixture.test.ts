@@ -71,6 +71,18 @@ test("qualified table text returns annotation lines and binds only the MyBatis m
         [candidate.declaration.name, candidate.matchedBy, candidate.evidenceRange?.startLine, candidate.preview?.trim()]),
       [["load", ["framework"], 9, "FROM ai.review_execution"]]);
       assert.equal((await client.querySearch("ai.review_execution", { mode: "exact", limit: 2 })).exact, "miss");
+      const auto = await runStaticDiscovery(client, { repoRoot, query: "ai.review_execution", limit: 1 });
+      assert.equal(auto.exact, undefined, "table evidence is never an exact Java declaration");
+      assert.deepEqual(auto.candidates, result.candidates);
+      assert.equal(auto.selectionLimited, true);
+      const absent = await runStaticDiscovery(client, { repoRoot, query: "ai.unknown_execution" });
+      assert.equal(absent.exact, "miss");
+      assert.deepEqual(absent.candidates, []);
+      const java = await runStaticDiscovery(client, { repoRoot, query: "com.acme.ReviewMapper" });
+      assert.equal(java.exact, "match");
+      const explicit = await runStaticDiscovery(client, { repoRoot, query: "ai.review_execution", searchMode: "exact" });
+      assert.equal(explicit.exact, "miss");
+      assert.deepEqual(explicit.candidates, []);
       for (const table of ["ai.in_string", "ai.in_comment", "ai.not_a_table", "ai.in_tagged_text", "ai.still_in_text", "ai.also_in_text"]) {
         assert.ok((await client.querySearch(table, { mode: "text", limit: 2 })).hits.every(hit => hit.evidence?.sourceKind !== "mybatis-table"), table);
       }

@@ -67,7 +67,7 @@ export const impactSchema = {
   excludeModules: z.array(z.string().min(1)).max(20).default([]),
   taskKeywords: z.array(z.string().min(1)).max(20).default([]),
   crossModulePolicy: z.enum(["auto", "focused", "all"]).default("auto"),
-  verbosity: z.enum(["compact", "standard", "diagnostic"]).default("standard")
+  verbosity: z.enum(["compact", "standard", "diagnostic"]).default("compact")
     .describe("compact keeps read ranges and a few supplemental candidates; omittedContexts counts candidates left out. Empty spans means no suggested read range. role/proof describe evidence, not a verified call chain. semantic.used=false means no live semantic evidence for this request.")
 };
 

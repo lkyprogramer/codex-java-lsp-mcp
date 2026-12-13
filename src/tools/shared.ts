@@ -7,7 +7,7 @@ import { normalizeRepoLocation } from "../semantic-location.js";
 import type { LspLocation, LspLocationLink, LspRange } from "../jdtls-session.js";
 
 export const detailSchema = z.enum(["summary", "diagnostic"]).optional();
-export type ResponseDetail = "summary" | "diagnostic";
+export type ResponseDetail = "summary" | "diagnostic" | "compact" | "locate";
 
 type LocationFormatOptions = {
   readonly detail?: ResponseDetail;

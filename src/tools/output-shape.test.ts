@@ -5,7 +5,8 @@ import { homedir, tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { javaDiagnostics } from "./diagnostics.js";
+import { z } from "zod";
+import { diagnosticsSchema, javaDiagnostics } from "./diagnostics.js";
 import { javaImpact } from "./impact.js";
 import { javaRuntime } from "./runtime.js";
 import { javaSymbol } from "./symbol.js";
@@ -98,6 +99,12 @@ test("java_diagnostics summarizes repo-relative diagnostics by default", async (
   assert.equal((diagnostic.files as string[])[0], sourceFile);
   assert.equal(Object.hasOwn(diagnostic, "diagnostics"), true);
   assert.equal(observedBudget, requestBudget, "the public request budget must reach diagnostics startup/wait work");
+  const files = ["src/main/java/demo/DemoService.java", "src/main/java/demo/Other.java"];
+  const slim = record(await javaDiagnostics(context, z.object(diagnosticsSchema).parse({ files, detail: "compact", waitMs: 0 }), request));
+  const items = slim.files as Array<Record<string, unknown>>;
+  assert.equal(slim.totalDiagnostics, 1);
+  assert.deepEqual(items[0], { path: files[0], diagnostics: (summary.files as Array<Record<string, unknown>>)[0]?.diagnostics });
+  assert.deepEqual(items[1], { path: files[1], diagnostics: [] });
 });
 
 test("java_symbol (query/position/references operations) omits raw uri ranges unless diagnostic is requested", async () => {

@@ -745,6 +745,30 @@ test("a snapshot client reads each file bundle once and serves it frozen across 
   assert.deepEqual(bounded.oneFetches, [[serviceRel], [orderRel], [serviceRel]], "holding one bundle at a time evicts the older one");
   assert.deepEqual(bounded.recentFetches, [[serviceRel], [orderRel], [userRel]], "the least recently used bundle is the one evicted");
   assert.deepEqual(bounded.smallFetches, [[orderRel], [serviceRel], [serviceRel]], "a bundle larger than the bound is fetched every time and never evicts what fits");
+  // Projection reuse must not depend on the larger raw bundles fitting in the client LRU.
+  await request(ctx, ctx.repo, 20_000, async view => {
+    assert.ok(view.snapshotId);
+    const status = snapshotIndexStatus(await view.snapshotStatus(), view.snapshotId);
+    const uncached = new SnapshotJavaIndexClient(view.owner, view.snapshotId, view.canonicalRoot, status, probeLayout(view.canonicalRoot), 0);
+    const router = new RouterJavaIndex(ctx.repo, uncached);
+    await router.open(status.indexedGeneration);
+    const query = () => router.withRequestOptions({ budget: view.budget }, async () => {
+      const types = await router.findTypeDefinitions(["demospring.OrderService"]);
+      const id = types[0]?.typeId;
+      assert.ok(id);
+      const declarations = await router.declarationsById([id]);
+      assert.equal(declarations.types[0]?.typeId, id);
+      assert.ok(types[0]?.methods.length);
+      return { types, declarations };
+    });
+    fetches.length = 0;
+    const initial = await query();
+    assert.deepEqual(await query(), initial);
+    assert.deepEqual(fetches, [[serviceRel]], "same-snapshot type and framework projections reuse one file transfer");
+    await assert.rejects(router.withRequestOptions({ budget: view.budget, signal: AbortSignal.abort() },
+      () => router.declarationsById([initial.declarations.types[0]?.typeId ?? ""])),
+    (error: JavaIntelligenceError) => error.code === "CANCELLED");
+  }).run;
   evidence.push({ test: "file-bundle-cache", sizes, fetches: bounded });
 });
 

@@ -290,16 +290,21 @@ export class AgentRouter {
     const anchorPaths = anchors.map(anchor => anchor.absolutePath);
     const evidenceLedger = new EvidenceLedger(this.repoRoot, anchorPaths);
 
-    const lexicalOutcome = await collectInitialEvidence(providerInputBase, evidenceLedger, anchorPaths);
+    // Stop admitting optional work at the finalization boundary. In-flight
+    // reads still obey the original request's cancellation and hard deadline.
+    const enrichment = budget.forStage(Number.MAX_SAFE_INTEGER, FINALIZATION_RESERVE_MS);
+    const lexicalOutcome = await collectInitialEvidence(providerInputBase, evidenceLedger, anchorPaths, enrichment);
     const normalizedStaticEvidence = [...evidenceLedger.normalized().values()]
       .filter(candidate => candidate.signals.some(signal => signal.family === "STATIC_STRUCTURE"));
     noteImpactStage("impact.framework", budget);
     const frameworkResult = await timed(phaseMs, "frameworkEvidence", async () => collectFrameworkEvidence({
       ...providerInputBase,
+      budget: enrichment,
       existingCandidatePaths: evidenceLedger.paths()
     }, this.frameworkAdapters, normalizedStaticEvidence));
     const frameworkOutcome = frameworkResult.outcome;
     evidenceLedger.append(frameworkOutcome);
+    const timedOut = evidenceLedger.outcomes().filter(item => item.completion === "PARTIAL_TIMEOUT").map(item => item.providerId);
 
     const familyRankPolicy = resolveFamilyRankPolicy(this.routingPolicy);
     // Static CALLS and METHOD_RELATION evidence shape the protected plan before live JDT.
@@ -422,6 +427,7 @@ export class AgentRouter {
       rgExecution: lexicalOutcome.rgExecution,
       suppressed,
       evidenceGaps: [
+        ...(timedOut.length ? [`${[...new Set(timedOut)].join(", ")} evidence partial; time reserved for the read plan.`] : []),
         ...evidenceGaps(anchors, options, { ...semantic, lombokIncomplete: lombok.taskGapDetected }),
         ...(readPlanBound.gap ? [readPlanBound.gap] : []),
         ...readPlanResult.evidenceGaps
@@ -523,7 +529,8 @@ function coverageV6(coverage: "complete" | "partial" | "degraded"): "COMPLETE" |
 async function collectInitialEvidence(
   input: Omit<ProviderInput, "existingCandidatePaths">,
   ledger: EvidenceLedger,
-  anchorPaths: readonly string[]
+  anchorPaths: readonly string[],
+  enrichment: DeadlineBudget
 ): ReturnType<typeof collectLexicalEvidence> {
   noteImpactStage("impact.persisted", input.budget);
   ledger.append(await collectPersistedSemanticEvidence({ ...input, existingCandidatePaths: anchorPaths }));
@@ -533,7 +540,7 @@ async function collectInitialEvidence(
   const lexical = await collectLexicalEvidence({ ...input, existingCandidatePaths: ledger.paths() });
   ledger.append(lexical);
   noteImpactStage("impact.type-reference", input.budget);
-  ledger.append(await collectTypeReferenceEvidence({ ...input, existingCandidatePaths: ledger.paths() }));
+  ledger.append(await collectTypeReferenceEvidence({ ...input, budget: enrichment, existingCandidatePaths: ledger.paths() }));
   const { typeReference, importGraph, persistedSemantic } = input.metrics;
   updateCollectorElapsed(input.phaseMs, typeReference, importGraph, persistedSemantic);
   return lexical;

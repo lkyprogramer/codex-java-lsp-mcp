@@ -746,11 +746,6 @@
       "count": 2
     }
   },
-  "src/java-index/entity-search.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
-    }
-  },
   "src/java-index/framework-index-view.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 18
@@ -1290,11 +1285,8 @@
     }
   },
   "src/tools/symbol-target.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 11
-    },
     "complexity": {
-      "count": 2
+      "count": 1
     }
   },
   "src/tools/symbol.ts": {

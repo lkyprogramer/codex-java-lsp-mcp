@@ -4,6 +4,8 @@ import { classifyQuery } from "./query-intent.js";
 
 test("T04: a mixed string with class name and natural language is text intent", () => {
   assert.equal(classifyQuery("OrderService rollback refund", "auto"), "text");
+  assert.equal(classifyQuery("OrderService#save(Map<String,>)", "auto"), "text");
+  assert.equal(classifyQuery("查找 OrderService#save(int)", "auto"), "text");
   assert.equal(classifyQuery("订单退款", "auto"), "text");
 });
 
@@ -11,8 +13,9 @@ test("T04: exact code shapes stay exact in auto mode", () => {
   assert.equal(classifyQuery("demo.OrderService#reverseDuplicateCharge", "auto"), "exact");
   assert.equal(classifyQuery("OrderService", "auto"), "exact", "ASCII PascalCase identifier is a code shape");
   assert.equal(classifyQuery("com.demo.OrderService", "auto"), "exact");
+  assert.equal(classifyQuery("订单#保存(Map<String, 参数值[]>, long)", "auto"), "exact");
   assert.equal(classifyQuery("OrderService#save(int,String)", "auto"), "exact", "owned parenthesised call is a supported exact shape");
-  assert.equal(classifyQuery("OrderService#save(int, String)", "auto"), "text", "whitespace anywhere (even inside parameters) makes the query a description, per the frozen reference");
+  assert.equal(classifyQuery("OrderService#save(int, String)", "auto"), "exact", "spaces inside a valid signature keep its code intent");
 });
 
 test("T04: plain lowercase English words and CJK default to text in auto mode", () => {

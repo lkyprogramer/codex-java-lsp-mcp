@@ -77,7 +77,7 @@ export type QueryOps = {
   graphReachable: { args: { relativePath: string; maxHops: number }; result: GraphReachable };
   contextGraph: { args: { input: ContextGraphInput }; result: ContextGraphResult };
   entitySearch: { args: { task: string; limit: number }; result: EntityHit[] };
-  search: { args: { task: string; limit: number; mode: EntitySearchMode; scope?: EntitySearchScope; maxPostings?: number }; result: DetailedEntitySearchResult };
+  search: { args: { task: string; limit: number; mode: EntitySearchMode; scope?: EntitySearchScope; tableOnMiss?: boolean; maxPostings?: number }; result: DetailedEntitySearchResult };
   repositoryFactMarkers: { args: { importPrefixes: string[]; annotationPrefixes: string[] }; result: { importPrefixFound: boolean; annotationPrefixFound: boolean } };
   evidenceSources: { args: { relativePath: string; line: number; column: number }; result: EvidenceSourcesResult };
   resolveSymbol: { args: { workspaceId: string; symbolId: string }; result: SymbolResolution };
@@ -255,8 +255,8 @@ const OPS: Impl = {
     return queryContextGraph(conn.deps(), input, remainingMs);
   },
   entitySearch: (conn, { task, limit }, remainingMs) => queryEntitySearch(conn.deps(), task, limit, remainingMs),
-  search: (conn, { task, limit, mode, scope, maxPostings }, remainingMs) =>
-    conn.search.searchDetailed(task, limit, mode, { scope, budget: { maxPostings, remainingMs } }),
+  search: (conn, { task, limit, mode, scope, tableOnMiss, maxPostings }, remainingMs) =>
+    conn.search.searchDetailed(task, limit, mode, { scope, tableOnMiss, budget: { maxPostings, remainingMs } }),
   repositoryFactMarkers: (conn, { importPrefixes, annotationPrefixes }) => conn.store.repositoryFactMarkers(importPrefixes, annotationPrefixes),
   evidenceSources: (conn, { relativePath, line, column }, remainingMs) => queryEvidenceSources(conn.db, relativePath, line, column, remainingMs),
   resolveSymbol: (conn, { workspaceId, symbolId }) => resolveSymbolId(conn.db, workspaceId, symbolId),

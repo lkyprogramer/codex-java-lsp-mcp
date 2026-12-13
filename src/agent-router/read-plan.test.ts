@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildReadPlan, protectedReadPlanPaths } from "./read-plan.js";
 import type { CandidateFile } from "../agent-types.js";
-import { locateReadPlanCandidates } from "./retrieval/candidate-positions.js";
+import type { IndexedReadRangeRequest } from "../java-index/index-types.js";
+import { callerPositionsByPath, locateReadPlanCandidates } from "./retrieval/candidate-positions.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 
 function candidate(overrides: Partial<CandidateFile>): CandidateFile {
@@ -213,6 +214,135 @@ test("only spare file and byte capacity can add one exact caller fragment", asyn
   }
 });
 
+test("exact caller fragments displace weak file heads when the ranged shortlist and plan are full", async () => {
+  const declaration = candidate({ categories: ["target"], reasons: ["target"], score: 1_000 });
+  const fileNamed = (name: string, overrides: Partial<CandidateFile> = {}) => candidate({
+    path: `src/main/java/demo/${name}.java`,
+    absolutePath: `/repo/src/main/java/demo/${name}.java`,
+    sourceSet: "main",
+    ...overrides
+  });
+  const implementation = fileNamed("WriteRepository", {
+    reasons: ["implementation"], score: 950, positions: [{ line: 20, column: 5 }]
+  });
+  const heads = Array.from({ length: 15 }, (_, i) => fileNamed(`Support${i}`, { score: 800 - i, reasons: [`package:${i}`] }));
+  const exactCaller = fileNamed("OperationsMonitorWorkbookAdapter");
+  const lowerConfidenceCaller = fileNamed("StudentProjectionExportApplicationService", { score: 400 });
+  const wrongOverload = fileNamed("WrongOverload", { score: 500 });
+  const deferredTest = fileNamed("CallerTest", { sourceSet: "test", score: 600 });
+  const files = [declaration, implementation, ...heads, exactCaller, lowerConfidenceCaller, wrongOverload, deferredTest];
+  const methodId = "method:demo.GatewayImpl#uploadSnapshot(java.lang.String)";
+  const exactCall = { start: { line: 139, column: 27 }, end: { line: 141, column: 4 } };
+  const pricedCall = {
+    startLine: 139, endLine: 141, estimatedBytes: 78,
+    range: { start: { line: 139, column: 1 }, end: { line: 142, column: 1 } }
+  };
+  const queryFiles: string[] = [];
+  const ids = new Map(files.map((file, i) => [file.absolutePath, `F${i + 1}`]));
+  const run = (pool: CandidateFile[], protectedPaths: Set<string>) => buildReadPlan({
+    files: pool, ids, callerMethodIds: [methodId], protectedPaths,
+    options: optionsFor(declaration, { mode: "minimal", readPlanMaxItems: 3, readPlanMaxBytes: 278 }),
+    javaIndex: {
+      async queryCallers() {
+        return [
+          { sourceFile: lowerConfidenceCaller.path, targetId: methodId, confidence: 0.7 },
+          { sourceFile: wrongOverload.path, targetId: "method:demo.GatewayImpl#uploadSnapshot(int)", confidence: 0.99 },
+          { sourceFile: deferredTest.path, targetId: methodId, confidence: 0.99 },
+          { sourceFile: exactCaller.path, targetId: methodId, confidence: 0.9 }
+        ].map(reference => ({ kind: "CALLS", range: exactCall, ...reference }));
+      },
+      async queryReadRanges(requests: IndexedReadRangeRequest[]) {
+        queryFiles.push(...requests.map(request => request.file));
+        return requests.map(({ file, callerRanges }) => {
+          const head = heads.some(candidate => candidate.absolutePath === file);
+          return {
+            file,
+            ranges: [{
+              startLine: 1, endLine: head ? 23 : 200, kind: head ? "fallback" : "method",
+              range: exactCall, estimatedBytes: callerRanges?.length ? 300 : head ? 78 : 100
+            }],
+            ...(callerRanges?.length ? { callerRanges: [pricedCall] } : {})
+          };
+        });
+      }
+    } as never
+  });
+  const result = await run(files, new Set());
+  assert.ok(queryFiles.includes(exactCaller.absolutePath));
+  assert.ok(queryFiles.includes(lowerConfidenceCaller.absolutePath));
+  assert.equal(queryFiles.length, 12);
+  assert.deepEqual(result.selectedPaths, [declaration.absolutePath, implementation.absolutePath, exactCaller.absolutePath]);
+  assert.deepEqual(result.items[2]?.ranges, [{ startLine: 139, endLine: 141, estimatedBytes: 78, reason: "indexed caller lines" }]);
+  assert.deepEqual(result.selectedCoordinateRangesByPath.get(exactCaller.absolutePath), [pricedCall.range]);
+  assert.equal(result.totalBytes, 278);
+  queryFiles.length = 0;
+  const wired = files.map(file => heads.includes(file)
+    ? { ...file, categories: ["framework"], reasons: ["SPRING_INJECTION"] } : file);
+  const crowded = await run(wired, new Set(heads.map(file => file.absolutePath)));
+  assert.equal(queryFiles.length, 12);
+  assert.ok(queryFiles.includes(exactCaller.absolutePath), "protected framework candidates may fill the entire shortlist");
+  assert.deepEqual(crowded.selectedPaths, result.selectedPaths, "a file-head fallback is weaker than the exact call, even on a wired class");
+  assert.equal(crowded.totalBytes, 278);
+  assert.ok(crowded.evidenceGaps.some(gap => gap.includes("shortlist capacity")));
+});
+
+test("explicit caller tasks keep the anchor and an already-covered caller while replacing signature-only context", async () => {
+  const declaration = candidate({ categories: ["target"], reasons: ["target"], score: 1_000 });
+  const fileNamed = (name: string, overrides: Partial<CandidateFile> = {}) => candidate({
+    path: `src/main/java/demo/${name}.java`,
+    absolutePath: `/repo/src/main/java/demo/${name}.java`,
+    sourceSet: "main",
+    ...overrides
+  });
+  const existing = fileNamed("ExistingCaller", { reasons: ["implementation"], score: 900 });
+  const signatures = ["UploadOptions", "Descriptor"].map(name => fileNamed(name, {
+    score: 700, positions: [{ line: 20, column: 1 }],
+    plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "METHOD_RELATION", sourceTarget: `A1:${declaration.absolutePath}->${name}` }]
+  }));
+  const extra = [fileNamed("OperationsCaller"), fileNamed("StudentCaller")];
+  const callers = [existing, ...extra];
+  const files = [declaration, existing, ...signatures, ...extra];
+  const targetId = "method:demo.GatewayImpl#uploadSnapshot(java.lang.String)";
+  const callRange = { start: { line: 139, column: 27 }, end: { line: 141, column: 4 } };
+  const fragment = {
+    startLine: 139, endLine: 141, estimatedBytes: 40,
+    range: { start: { line: 139, column: 1 }, end: { line: 142, column: 1 } }
+  };
+  const run = (taskKeywords: string[]) => buildReadPlan({
+    files, callerMethodIds: [targetId],
+    ids: new Map(files.map((file, i) => [file.absolutePath, `F${i + 1}`])),
+    options: optionsFor(declaration, { mode: "minimal", readPlanMaxItems: 4, readPlanMaxBytes: 400, taskKeywords }),
+    javaIndex: {
+      async queryCallers() {
+        return callers.map(file => ({ kind: "CALLS", sourceFile: file.path, targetId, range: callRange, confidence: 0.9 }));
+      },
+      async queryReadRanges(requests: IndexedReadRangeRequest[]) {
+        return requests.map(({ file, callerRanges }) => ({
+          file,
+          ranges: [{
+            startLine: 20, endLine: 150, kind: "method",
+            range: { start: { line: 20, column: 1 }, end: { line: 151, column: 1 } },
+            estimatedBytes: extra.some(candidate => candidate.absolutePath === file) ? 500 : 100
+          }],
+          ...(callerRanges?.length ? { callerRanges: [fragment] } : {})
+        }));
+      }
+    } as never
+  });
+  const implementationTask = await run(["implementation"]);
+  assert.deepEqual(implementationTask.selectedPaths, [declaration, existing, signatures[1], signatures[0]].map(file => file?.absolutePath));
+  const callerTask = await run(["调用方"]);
+  assert.deepEqual(new Set(callerTask.selectedPaths), new Set([declaration, ...callers].map(file => file.absolutePath)));
+  assert.deepEqual(callerTask.items.slice(0, 2), implementationTask.items.slice(0, 2));
+  assert.equal(callerTask.totalBytes, 280);
+  assert.ok(callerTask.evidenceGapLedger.some(gap => gap.kind === "EVICTED" && gap.message.includes("Protected core")));
+  existing.reasons = ["importGraph:reverse", "rg:java", "typeReference"];
+  const narrow = await run(["调用方"]);
+  assert.deepEqual(new Set(narrow.selectedPaths), new Set([declaration, ...callers].map(file => file.absolutePath)));
+  assert.equal(narrow.totalBytes, 220, "an incidental importer needs the exact invocation, not the enclosing method");
+  assert.deepEqual(narrow.selectedCoordinateRangesByPath.get(existing.absolutePath), [fragment.range]);
+});
+
 test("caller fallback cannot add a fifth protected core file", async () => {
   const declaration = candidate({ categories: ["target"], reasons: ["target"], score: 1_000 });
   const core = Array.from({ length: 5 }, (_, index) => candidate({
@@ -350,11 +480,15 @@ test("a protected caller recovered by fallback is not reported as evicted", asyn
 
 test("caller lookups with an unavailable index preserve concrete existing positions", async () => {
   const file = candidate({ positions: [{ line: 7, column: 5 }] });
-  const located = await locateReadPlanCandidates({
+  const callers = await callerPositionsByPath(
+    [file],
+    { async queryCallers() { throw new JavaIntelligenceError("INDEX_PARTIAL", "unavailable"); } },
+    ["method:demo.GatewayImpl#send()"]
+  );
+  const located = locateReadPlanCandidates({
     files: [file],
     shortlist: [file],
-    javaIndex: { async queryCallers() { throw new JavaIntelligenceError("INDEX_PARTIAL", "unavailable"); } },
-    callerMethodIds: ["method:demo.GatewayImpl#send()"],
+    callers,
     isAnchor: () => false
   });
   assert.deepEqual(located, { files: [file], requests: [{ file: file.absolutePath, positions: file.positions }] });

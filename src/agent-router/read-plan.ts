@@ -19,7 +19,9 @@ import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { hasProtectedStructuralSignal } from "./ranking-signals.js";
 import { selectWithEvidenceBudget } from "./read-plan-budget.js";
 import { evidenceKeys, hasNovelEvidence as fileHasNovelEvidence } from "./retrieval/evidence-features.js";
-import { appendCallerFallback, locateReadPlanCandidates } from "./retrieval/candidate-positions.js";
+import {
+  callerPositionsByPath, includeCallerFragments, isDeferredTest, locateReadPlanCandidates, materializeReadWindows
+} from "./retrieval/candidate-positions.js";
 import { buildReadUnits, selectedReadUnits, windowsFromReadUnits } from "./retrieval/read-unit-builder.js";
 import {
   retrievalBudgetFor,
@@ -132,8 +134,7 @@ function gapFilePath(file: CandidateFile): string {
   return file.path || path.basename(file.absolutePath);
 }
 
-// Keep the full position ledger for diagnostics. Only ordinary, unselected
-// candidates may be summarized in compact output.
+// Keep the full ledger, all selected gaps and up to three additional protected hints.
 function uncoveredPositionGaps(
   files: readonly CandidateFile[],
   units: readonly ReadUnit[],
@@ -150,6 +151,7 @@ function uncoveredPositionGaps(
   }
   const gaps: string[] = [];
   const compactPositionGaps = new Map<string, string | null>();
+  let protectedHints = 0;
   for (const file of files) {
     if (file.positions.length === 0) continue;
     const windows = coverageByPath.get(file.absolutePath) ?? [];
@@ -162,11 +164,9 @@ function uncoveredPositionGaps(
     const gap = `Anchor lines ${lines} in ${filePath} were dropped by read-plan budget trimming; the plan is partial.`;
     gaps.push(gap);
     if (options.verbosity === "compact") {
-      const ordinaryUnselected = !coverageByPath.has(file.absolutePath) && !isAnchor(file, options)
-        && !protectedPaths.has(file.absolutePath) && !isProtectedCore(file, options);
-      compactPositionGaps.set(gap, ordinaryUnselected
-        ? null
-        : `Uncovered lines ${lines} in ${filePath}; read plan partial.`);
+      const required = coverageByPath.has(file.absolutePath) || isAnchor(file, options);
+      const hint = !required && (protectedPaths.has(file.absolutePath) || isProtectedCore(file, options)) && protectedHints++ < 3;
+      compactPositionGaps.set(gap, required || hint ? `Uncovered lines ${lines} in ${filePath}; read plan partial.` : null);
     }
   }
   return { gaps, compactPositionGaps };
@@ -213,16 +213,16 @@ export async function buildReadPlan(input: BuildReadPlanInput): Promise<ReadPlan
     ...configuredBudget,
     maxFiles: Math.max(configuredBudget.maxFiles, anchorFileCount)
   };
-  const shortlist = shortlistCandidates(input.files, input.options, selectionBudget.maxFiles, protectedPaths);
+  const callers = await callerPositionsByPath(input.files, input.javaIndex, input.callerMethodIds);
+  const shortlist = shortlistCandidates(input.files, input.options, selectionBudget.maxFiles, protectedPaths, callers);
   let rangeDeadlineGap: string | undefined;
   let rangeResults: IndexedReadRangeResult[] = [];
   let locatedFiles = shortlist.files;
   if (shortlist.files.length > 0) {
-    const located = await locateReadPlanCandidates({
+    const located = locateReadPlanCandidates({
       files: input.files,
       shortlist: shortlist.files,
-      javaIndex: input.javaIndex,
-      callerMethodIds: input.callerMethodIds,
+      callers,
       isAnchor: file => isAnchor(file, input.options)
     });
     locatedFiles = located.files;
@@ -233,7 +233,7 @@ export async function buildReadPlan(input: BuildReadPlanInput): Promise<ReadPlan
       rangeDeadlineGap = "Read-range query exceeded the request deadline; returning a file-only plan.";
     }
   }
-  const windows = materializeWindows(locatedFiles, rangeResults);
+  const windows = materializeReadWindows(locatedFiles, rangeResults);
   const units = buildReadUnits({
     windows,
     ids: input.ids,
@@ -241,15 +241,9 @@ export async function buildReadPlan(input: BuildReadPlanInput): Promise<ReadPlan
     priorityOf: v6ReadPriority
   });
   const retrievalBudget = retrievalBudgetFor(input.options.mode, selectionBudget);
-  const supplement: ReadPlanSupplement | undefined =
-    input.callerMethodIds?.length && rangeResults.some(entry => entry.callerRanges?.length) ? result => {
-      const isCore = (file: CandidateFile) => bucketOf(file, input.options, protectedPaths) === "core";
-      const selected = units.filter(unit => result.selectedCoordinateRangesByPath.has(unit.absolutePath));
-      const coreFull = selected.filter(unit => isCore(unit.file)).length >= BUCKET_RULES.core.max;
-      const testsFull = selected.filter(unit => unit.sourceSet === "test").length >= retrievalBudget.maxTestUnits;
-      appendCallerFallback(result, units, rangeResults, file =>
-        !isDeferredTest(file, input.options) && (!coreFull || !isCore(file)) && (!testsFull || file.sourceSet !== "test"));
-    } : undefined;
+  const supplement = rangeResults.some(entry => entry.callerRanges?.length)
+    ? callerSupplement({ units, rangeResults, options: input.options, protectedPaths, maxTestUnits: retrievalBudget.maxTestUnits })
+    : undefined;
   const result = selectTokenAwarePlan(windowsFromReadUnits(units), input.ids, input.options, selectionBudget, protectedPaths, supplement);
   const selectedUnits = selectedReadUnits(units, result.selectedPaths);
   const capGaps = retrievalBudgetOverflowGaps(selectedUnits, retrievalBudget);
@@ -364,7 +358,8 @@ function shortlistCandidates(
   files: readonly CandidateFile[],
   options: ImpactOptions,
   maxFiles: number,
-  protectedPaths: ReadonlySet<string>
+  protectedPaths: ReadonlySet<string>,
+  callers: ReadonlyMap<string, { confidence: number }>
 ): ShortlistResult {
   const limit = Math.max(1, maxFiles * SHORTLIST_MULTIPLIER);
   const ordered = sortedForV6Shortlist(files, options);
@@ -377,7 +372,8 @@ function shortlistCandidates(
       selected.add(file.absolutePath);
     }
   };
-  // Anchors and protected core cannot be displaced before the byte-aware pass.
+  // Reserve at most one plan's worth of slots for exact calls. Otherwise
+  // framework-only candidates can consume every slot before range pricing.
   ordered.filter(file => isAnchor(file, options)).forEach(add);
   const protectedCandidates = coverageFirst(ordered
     .filter(file => !isAnchor(file, options)
@@ -387,6 +383,11 @@ function shortlistCandidates(
       protectedCorePriority(right, options, calledPorts) - protectedCorePriority(left, options, calledPorts)
       || right.score - left.score
       || left.absolutePath.localeCompare(right.absolutePath)), file => file, options);
+  if (callers.size > 0) {
+    ordered.filter(file => callers.has(file.absolutePath) && !isDeferredTest(file, options))
+      .sort((left, right) => (callers.get(right.absolutePath)?.confidence ?? 0) - (callers.get(left.absolutePath)?.confidence ?? 0))
+      .slice(0, maxFiles).forEach(add);
+  }
   protectedCandidates.forEach(add);
   const omittedProtected = protectedCandidates.filter(file => !selected.has(file.absolutePath)).length;
   // Preserve early representation for each evidence bucket, but never force
@@ -402,28 +403,42 @@ function shortlistCandidates(
   return { files: shortlisted, omittedProtected };
 }
 
-function materializeWindows(files: readonly CandidateFile[], results: readonly IndexedReadRangeResult[]): CandidateWindow[] {
-  const byFile = new Map(results.map(result => [result.file, result]));
-  return files.map(file => {
-    const result = byFile.get(file.absolutePath);
-    const ranges = (result?.ranges || []).map(range => ({
-      startLine: range.startLine,
-      endLine: range.endLine,
-      reason: readRangeReason(range.kinds ?? [range.kind]),
-      estimatedBytes: range.estimatedBytes
-    }));
-    return {
-      file,
-      ranges,
-      coordinateRanges: (result?.ranges || []).map(range => range.range),
-      bytes: ranges.reduce((sum, range) => sum + range.estimatedBytes, 0),
-      extremeMethod: result?.extremeMethod === true,
-      rangeKinds: (result?.ranges || []).map(range => range.kind)
-    };
+type ReadPlanSupplement = (plan: Omit<ReadPlanBuildResult, "compactPositionGaps">) => void;
+
+function callerSupplement(input: {
+  units: ReadUnit[];
+  rangeResults: readonly IndexedReadRangeResult[];
+  options: ImpactOptions;
+  protectedPaths: ReadonlySet<string>;
+  maxTestUnits: number;
+}): ReadPlanSupplement {
+  const { units, rangeResults, options, protectedPaths, maxTestUnits } = input;
+  const preferCallers = options.taskKeywords.some(keyword =>
+    /^(?:callers?|call[ -]?sites?|调用方|调用者|调用点)$/i.test(keyword.trim()));
+  const isCore = (file: CandidateFile) => bucketOf(file, options, protectedPaths) === "core";
+  return result => includeCallerFragments(result, units, rangeResults, {
+    preferCallers,
+    isReplaceable: unit => {
+      const { file, mergedRanges } = unit;
+      if (isAnchor(file, options) || file.reasons.includes("typeGraph:implementation-lookup")) return false;
+      if (isSignatureOnly(file, options)) return preferCallers || mergedRanges.every(range => range.startLine === 1);
+      return file.positions.every(position => position.line === 1 && position.column === 1)
+        && mergedRanges.every(range => range.startLine === 1 && range.reason === "fixed-radius fallback");
+    },
+    canInclude: (unit, selected, victim) => {
+      if (isDeferredTest(unit.file, options)) return false;
+      const retained = [...selected.values()].filter(value => value !== victim);
+      return (!isCore(unit.file) || retained.filter(value => isCore(value.file)).length < BUCKET_RULES.core.max)
+        && (unit.sourceSet !== "test" || retained.filter(value => value.sourceSet === "test").length < maxTestUnits);
+    }
   });
 }
 
-type ReadPlanSupplement = (plan: Omit<ReadPlanBuildResult, "compactPositionGaps">) => void;
+function isSignatureOnly(file: CandidateFile, options: ImpactOptions): boolean {
+  const evidence = (file.plannerEvidence ?? []).filter(item => isProtectedCoreEvidence(item, options));
+  return evidence.length > 0 && evidence.every(item => item.kind === "METHOD_RELATION" || SECOND_HOP_IMPLEMENTATION_KINDS.has(item.kind));
+}
+
 function selectTokenAwarePlan(
   windows: readonly CandidateWindow[],
   ids: ReadonlyMap<string, string>,
@@ -756,13 +771,6 @@ function isAnchor(
     || options.anchors.some(anchor => anchor.file === file.absolutePath || anchor.file === file.path);
 }
 
-function isDeferredTest(
-  file: Pick<CandidateFile, "sourceSet">,
-  options: Pick<ImpactOptions, "testReadMode">
-): boolean {
-  return file.sourceSet === "test" && options.testReadMode === "defer";
-}
-
 function isProtectedCore(file: CandidateFile, options: Pick<ImpactOptions, "testReadMode" | "anchors">): boolean {
   if (file.sourceSet === "test" && options.testReadMode === "defer") return false;
   // Planner evidence retains the source of framework links.  A Spring call
@@ -856,18 +864,6 @@ function bucketOf(file: CandidateFile, options: ImpactOptions, protectedPaths: R
   if (file.categories.includes("framework") || file.reasons.some(reason => reason.startsWith("SPRING_") || reason.startsWith("MYBATIS_") || reason.startsWith("MAPSTRUCT_"))) return "framework";
   if (file.sourceSet === "test" || file.categories.some(category => category === "config" || category === "persistence" || category === "nonJava")) return "support";
   return "lexical";
-}
-
-function readRangeReason(kinds: readonly IndexedReadRangeResult["ranges"][number]["kind"][]): string {
-  return [...new Set(kinds.map(readRangeKindReason))].join("; ");
-}
-
-function readRangeKindReason(kind: IndexedReadRangeResult["ranges"][number]["kind"]): string {
-  if (kind === "method") return "AST method range";
-  if (kind === "type") return "AST owner type header";
-  if (kind === "xml-statement") return "MyBatis XML statement";
-  if (kind === "xml-resultMap") return "MyBatis XML resultMap";
-  return "fixed-radius fallback";
 }
 
 function sortedByReadPriority(files: readonly CandidateFile[], options: ImpactOptions): CandidateFile[] {

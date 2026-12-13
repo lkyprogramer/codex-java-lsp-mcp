@@ -12,6 +12,14 @@ import {
 import type { ToolContext } from "./context.js";
 import type { ImpactOptions, ImpactResult } from "../agent-types.js";
 
+test("public impact prefers bounded compact output with explicit standard and diagnostic still available", () => {
+  const schema = z.object(impactSchema);
+  assert.equal(schema.parse({ symbol: "Example" }).verbosity, "compact");
+  for (const verbosity of ["standard", "diagnostic"]) {
+    assert.equal(schema.parse({ symbol: "Example", verbosity }).verbosity, verbosity);
+  }
+});
+
 test("impact accepts one absolute deadline and rejects values above 15 seconds", () => {
   const good = z.object(impactSchema).safeParse({
     file: "src/main/java/demo/Demo.java",

@@ -38,6 +38,7 @@ export type QueryWorkerRequest = {
   limit: number;
   mode: EntitySearchMode;
   scope?: EntitySearchScope;
+  tableOnMiss?: boolean;
   maxPostings?: number;
   /** Absolute deadline (performance.timeOrigin + performance.now() ms). */
   deadlineAt?: number;
@@ -412,6 +413,7 @@ async function runWorker(): Promise<void> {
       const deadlineAt = request.deadlineAt;
       const result = conn.search.searchDetailed(request.task, request.limit, request.mode, {
         scope: request.scope,
+        tableOnMiss: request.tableOnMiss,
         budget: {
           maxPostings: request.maxPostings,
           remainingMs: deadlineAt === undefined ? () => Number.POSITIVE_INFINITY : () => deadlineAt - absoluteNow()

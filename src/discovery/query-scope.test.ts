@@ -13,6 +13,7 @@ import { DISCOVERY_DEFAULT_LIMIT, DISCOVERY_MAX_LIMIT, runStaticDiscovery } from
 import { symbolSchema, STATIC_QUERY_LIMIT_DESCRIPTION } from "../tools/symbol.js";
 import type { EntitySearchOptions } from "../java-index/entity-search.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
+import { probeLayout } from "../layout-probe.js";
 
 function client(roots: string[], state: "READY" | "BUILDING", calls: EntitySearchOptions[]): JavaIndexClientApi {
   return {
@@ -102,6 +103,87 @@ test("registered integrationTest queries select only their own indexed roots", a
     assert.equal(oldIndex.scopeState, "PARTIAL");
     assert.equal(oldIndex.stopReason, "index_partial");
     assert.equal(calls.length, 3);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("known unindexed roots make negative answers partial across module and source-set selectors", async () => {
+  const main = "apps/后台/src/main/java";
+  const it = "apps/后台/src/integrationTest/java";
+  const root = await layout([main, it, "other/src/main/java"], {
+    "settings.gradle.kts": 'project(":apps:backend-v2").projectDir = file("apps/后台")'
+  });
+  try {
+    const calls: EntitySearchOptions[] = [];
+    const args = { repoRoot: root, layout: probeLayout(root), query: "example.ExampleIT", searchMode: "exact" } as const;
+    const index = client([main, "other/src/main/java"], "READY", calls);
+    for (const filter of [
+      {},
+      { sourceSet: "integrationTest" },
+      { module: "后台" },
+      { module: "后台", sourceSet: "integrationTest" },
+      { module: "apps/后台", sourceSet: "integrationTest" },
+      { module: "backend-v2", sourceSet: "integrationTest" },
+      { module: ":apps:backend-v2", sourceSet: "integrationTest" }
+    ] as const) {
+      const result = await runStaticDiscovery(index, { ...args, ...filter });
+      assert.deepEqual([result.scopeState, result.stopReason, result.exact], ["PARTIAL", "index_partial", undefined], JSON.stringify(filter));
+    }
+    for (const filter of [{ module: "other" }, { sourceSet: "main" }] as const) {
+      const result = await runStaticDiscovery(index, { ...args, ...filter });
+      assert.deepEqual([result.scopeState, result.exact], ["READY", "miss"], JSON.stringify(filter));
+    }
+    const indexed = await runStaticDiscovery(client([main, it], "READY", calls), {
+      ...args, module: "backend-v2", sourceSet: "integrationTest"
+    });
+    assert.deepEqual(indexed.scope, { state: "RESOLVED", sourceRootIds: [it] });
+    assert.deepEqual(calls.at(-1)?.scope?.sourceRoots, [it]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ambiguity includes an unindexed project and lists the selectable paths without querying", async () => {
+  const main = "apps/a/src/main/java";
+  const indexedRoots = [main, "src/main/java"];
+  const root = await layout([...indexedRoots, "modules/b/src/integrationTest/java"], {
+    "settings.gradle.kts": [
+      'project(":apps:same").projectDir = file("apps/a")',
+      'project(":modules:same").projectDir = file("modules/b")',
+      '// project(":commented").projectDir = file("apps/a")',
+      'project(":outside").projectDir = file("../outside")',
+      'project(":absolute-outside").projectDir = file("/")'
+    ].join("\n")
+  });
+  try {
+    const calls: EntitySearchOptions[] = [];
+    const index = client(indexedRoots, "READY", calls);
+    const args = { repoRoot: root, layout: probeLayout(root), query: "example.ExampleIT", searchMode: "exact" } as const;
+    const ambiguous = await runStaticDiscovery(index, { ...args, module: "same", sourceSet: "main" });
+    assert.deepEqual(ambiguous.scope, { state: "EMPTY", reason: "AMBIGUOUS_MODULE", modulePaths: ["apps/a", "modules/b"] });
+    for (const module of ["commented", "outside", "absolute-outside"]) {
+      const unknown = await runStaticDiscovery(index, { ...args, module });
+      assert.deepEqual(unknown.scope, { state: "EMPTY", reason: "UNKNOWN_MODULE" });
+    }
+    assert.equal(calls.length, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("an integration-test root that appears after layout capture uses the resolved module directory", async () => {
+  const main = "apps/svc/src/main/java";
+  const root = await layout([main]);
+  try {
+    const cachedLayout = probeLayout(root);
+    await mkdir(path.join(root, "apps/svc/src/integrationTest/java"), { recursive: true });
+    const calls: EntitySearchOptions[] = [];
+    const result = await runStaticDiscovery(client([main], "READY", calls), {
+      repoRoot: root, layout: cachedLayout, query: "example.ExampleIT", module: "svc", sourceSet: "integrationTest"
+    });
+    assert.deepEqual([result.scopeState, result.stopReason, result.exact], ["PARTIAL", "index_partial", undefined]);
+    assert.equal(calls.length, 0);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

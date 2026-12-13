@@ -99,14 +99,14 @@ export function buildImpactResult(input: BuildImpactResultInput): ImpactResult |
     return withConvergedCostV6(payload, payload.cost.readBytes, payload.cost.suppressedRawBytes);
   }
   if (verbosity === "compact") {
-    let ordinaryCount = 0;
+    let summarized = 0;
     const gaps: string[] = [];
     for (const gap of payload.evidenceGaps) {
       const compact = input.compactPositionGaps.get(gap);
-      if (compact === null) ordinaryCount += 1;
+      if (compact === null) summarized += 1;
       else gaps.push(compact ?? shortEvidenceGap(gap));
     }
-    if (ordinaryCount > 0) gaps.push(`Unselected candidates with uncovered positions: ${ordinaryCount}. See diagnostic for paths and lines.`);
+    if (summarized > 0) gaps.push(`Unselected candidates with uncovered positions: ${summarized}. See diagnostic for paths and lines.`);
     payload.evidenceGaps = gaps;
   } else {
     payload.evidenceGaps = publicEvidenceGaps(payload.evidenceGaps, 3);

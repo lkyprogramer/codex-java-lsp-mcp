@@ -4,21 +4,17 @@
 //         refund" are text: the class name is a scope clue, not an early
 //         return condition.
 // pos: T04 - exact names and task intent must take different search routes.
-export type QueryIntent = "exact" | "text";
+import { parseExactSelector } from "../java-index/entity-search.js";
 
-const CODE_SHAPE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:[.$][A-Za-z_$][A-Za-z0-9_$]*)*(?:#[A-Za-z_$][A-Za-z0-9_$]*(?:\([^()]*\))?)?$/;
+export type QueryIntent = "exact" | "text";
 
 export function classifyQuery(raw: string, mode: "auto" | "exact" | "text" = "auto"): QueryIntent {
   const q = raw.trim();
   if (!q || q.length > 512) throw new Error("query length must be 1..512");
   if (mode !== "auto") return mode;
-  // Whitespace or CJK makes the query a task description, not a code shape:
-  // "rollback" alone is ambiguous, and CJK words must never be mistaken for
-  // Java identifiers.
-  if (/\s/.test(q) || /[\u3400-\u9fff]/.test(q)) return "text";
-  // Exact only for supported code shapes: dotted/owned/parenthesised
-  // identifiers, or ASCII Pascal/camelCase names. Complex generics are not
-  // supported and fall through to text rather than a faked exact match.
-  if (!CODE_SHAPE.test(q)) return "text";
-  return /[.#()]/.test(q) || /[A-Z]/.test(q) ? "exact" : "text";
+  // An owned method selector is code even with spaces in its parameter list.
+  if (q.includes("#")) return parseExactSelector(q).length > 0 ? "exact" : "text";
+  // Plain CJK words and mixed descriptions default to text.
+  if (/\s|[\u3400-\u9fff]/.test(q) || parseExactSelector(q).length === 0) return "text";
+  return /\./.test(q) || /[A-Z]/.test(q) ? "exact" : "text";
 }

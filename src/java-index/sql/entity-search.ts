@@ -26,11 +26,10 @@ import {
 } from "../entity-search.js";
 import { bindChunks, inClause, prepareCached, toSafeInt, withReadSnapshot, type IndexDatabase } from "./driver.js";
 import { asCount } from "./facts-store.js";
-import { decodeFacts } from "./rows.js";
+import { attachLocators, signatureFit } from "./entity-locators.js";
 import { symId, symText } from "./sym.js";
 import { searchDocStats } from "./search-docs.js";
 import { ENTITY_STATS_KEYS } from "./entity-tokens.js";
-import type { JavaMethodFacts, JavaTypeFacts } from "../index-types.js";
 
 const FIELD_IDENTIFIER = 0;
 const FIELD_CHUNK = 1;
@@ -365,39 +364,44 @@ function simpleNameHits(db: IndexDatabase, task: string, cap: number, scope?: Sc
 }
 
 /**
- * R07: an exact selector resolves as a WHOLE selector (parseExactSelector):
- * candidates come from the simple-name index, then must match every
- * qualifier segment. A miss is a miss: no word-level match and no fall
- * through to BM25. Several declarations for one selector are ambiguous.
+ * Exact selectors use the simple-name index before checking the owner and
+ * signature. The cap counts only declarations whose signature could fit.
  */
 function exactHits(
   db: IndexDatabase,
   task: string,
   cap: number,
   context: RouteContext
-): { hits: EntityHit[]; outcome: "match" | "miss" | "ambiguous"; visited: number } {
+): { hits: EntityHit[]; outcome?: "match" | "miss" | "ambiguous"; visited: number } {
   const scope = context.scope;
+  const alternatives = parseExactSelector(task);
   let visited = 0;
-  for (const alternative of parseExactSelector(task)) {
-    // R09: the deadline is checked before every alternative and between rows;
-    // an interrupted lookup reports no outcome (see searchDetailed).
-    if (expiredBefore(context)) return { hits: [], outcome: "miss", visited };
+  for (const alternative of alternatives) {
+    if (expiredBefore(context)) return { hits: [], visited };
     const found: EntityRow[] = [];
+    const parameters = alternative.kind === "method" ? alternative.parameters : undefined;
+    let uncertain = false;
     for (const row of prepareCached(
       db,
       `${ENTITY_SELECT} WHERE e.kind=? AND e.simple_name_lc=?${scope?.sql ?? ""}`
     ).iterate(alternative.kind, alternative.name.toLowerCase(), ...(scope?.params ?? [])) as Iterable<Record<string, SQLOutputValue>>) {
-      if (expiredBefore(context)) return { hits: [], outcome: "miss", visited };
+      if (expiredBefore(context)) return { hits: [], visited };
       visited += 1;
       const entity = loadEntityRow(db, row);
-      if (matchesExactSelector(alternative, entity)) found.push(entity);
+      if (!matchesExactSelector(alternative, entity)) continue;
+      if (parameters !== undefined) {
+        const fit = signatureFit(db, toSafeInt(row.sym), parameters);
+        if (fit === "no") continue;
+        uncertain ||= fit === "maybe";
+      }
+      found.push(entity);
     }
     if (found.length === 0) continue;
     found.sort((left, right) => left.entityId.localeCompare(right.entityId));
     const hits = found.slice(0, cap + 1).map(entity => toHit(entity, alternative.kind === "type" && alternative.qualifier === undefined ? "SIMPLE_NAME" : "FQN", 1));
-    return { hits, outcome: found.length > 1 ? "ambiguous" : "match", visited };
+    return { hits, outcome: found.length > 1 || uncertain ? "ambiguous" : "match", visited };
   }
-  return { hits: [], outcome: "miss", visited };
+  return alternatives.length > 0 ? { hits: [], outcome: "miss", visited } : { hits: [], visited };
 }
 
 // T07: corpus statistics are maintained by the writer (rebuildEntityDf)
@@ -640,49 +644,6 @@ function documentEvidence(db: IndexDatabase, docId: number): EntityHitEvidence |
   };
 }
 
-// T06: declaration locator enrichment for the discovery API. Point lookups
-// only (sym PK, then declaration row, then file row); a hit without a stored
-// range stays unlocatable instead of guessing a line.
-function attachLocators(db: IndexDatabase, hits: EntityHit[]): EntityHit[] {
-  const byEntity = new Map<string, EntityHit>();
-  for (const hit of hits) byEntity.set(hit.entityId, hit);
-  for (const hit of byEntity.values()) {
-    const sym = symId(db, hit.entityId);
-    if (sym === undefined) continue;
-    const fileRow = hit.kind === "type"
-      ? (prepareCached(db, "SELECT file_id AS fileId, facts FROM type WHERE sym=?").get(sym) as { fileId: SQLOutputValue; facts: SQLOutputValue } | undefined)
-      : (prepareCached(db, "SELECT file_id AS fileId, facts, arity FROM method WHERE sym=?").get(sym) as { fileId: SQLOutputValue; facts: SQLOutputValue; arity: SQLOutputValue } | undefined);
-    if (!fileRow) continue;
-    const declaration = hit.kind === "type"
-      ? (decodeFacts<JavaTypeFacts>(fileRow.facts) ?? undefined)
-      : (decodeFacts<JavaMethodFacts>(fileRow.facts) ?? undefined);
-    const range = declaration?.range;
-    if (range) {
-      // The locator is the name (an LSP selection); the head preview starts
-      // at the declaration's first line so annotations stay visible.
-      const selection = declaration?.nameRange?.start ?? range.start;
-      hit.line = selection.line;
-      hit.column = selection.column;
-      hit.declarationStartLine = range.start.line;
-    }
-    if (hit.kind === "method") {
-      const arity = (fileRow as { arity?: SQLOutputValue }).arity;
-      if (typeof arity !== "undefined") hit.signature = `${hit.simpleName}(${toSafeInt(arity)} args)`;
-    } else {
-      hit.signature = hit.fqn;
-    }
-    const file = prepareCached(db, "SELECT content_hash AS contentHash, source_root AS sourceRoot, module AS module FROM file WHERE id=?").get(toSafeInt(fileRow.fileId)) as
-      | { contentHash: SQLOutputValue; sourceRoot: SQLOutputValue; module: SQLOutputValue }
-      | undefined;
-    if (file) {
-      hit.contentHash = String(file.contentHash);
-      if (typeof file.sourceRoot === "string" && file.sourceRoot) hit.sourceRoot = file.sourceRoot;
-      if (typeof file.module === "string" && file.module) hit.module = file.module;
-    }
-  }
-  return hits;
-}
-
 export class SqlEntitySearch {
   constructor(private readonly db: IndexDatabase) {}
 
@@ -794,7 +755,7 @@ export class SqlEntitySearch {
       };
       // An interrupted exact lookup has no outcome: "miss" would claim the
       // selector does not exist.
-      if (exact && stop.reason !== "deadline") result.exact = exact;
+      if (exact && !stop.reason) result.exact = exact;
       if (stop.reason !== undefined) result.stopReason = stop.reason;
       return result;
     };
@@ -807,6 +768,14 @@ export class SqlEntitySearch {
         const found = exactHits(this.db, task, cap, context);
         return { value: found, visited: found.visited };
       });
+      // A qualified table can also be a Java selector. Only a completed
+      // automatic miss may try the literal table token in this same snapshot.
+      const table = (mode === "auto" || options.tableOnMiss) && exact.outcome === "miss" && !stop.reason ? qualifiedSqlTable(task) : undefined;
+      if (table) {
+        const matches = docHits(this.db, [table], cap + 1, context)
+          .filter(hit => hit.evidence?.sourceKind === "mybatis-table");
+        if (matches.length > 0) return finish(matches);
+      }
       return finish(exact.hits, exact.outcome);
     }
     const fetch = cap + 1;

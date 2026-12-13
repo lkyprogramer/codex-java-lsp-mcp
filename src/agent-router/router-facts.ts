@@ -196,10 +196,12 @@ export function anchorToSourceFacts(repoRoot: string, anchor: AnchorFacts): Java
 export function typeFactsToSourceFacts(
   repoRoot: string,
   type: JavaTypeFacts,
-  bundle?: JavaFileBundle
+  bundle?: JavaFileBundle,
+  projected?: JavaSourceFacts
 ): JavaSourceFacts {
-  if (bundle) {
-    const facts = bundleToSourceFacts(repoRoot, bundle);
+  const facts = projected ?? (bundle && bundleToSourceFacts(repoRoot, bundle));
+  if (facts) {
+    const own = new Set(type.methodIds);
     return {
       ...facts,
       typeName: type.simpleName,
@@ -209,9 +211,8 @@ export function typeFactsToSourceFacts(
       implementsTypes: type.implements.map(typeRefName).filter(Boolean),
       extendsType: type.extends.map(typeRefName).find(Boolean),
       annotations: type.annotations.map(item => item.name),
-      methods: bundle.methods
-        .filter(method => method.ownerTypeId === type.typeId)
-        .map(methodToFact),
+      // A file projection may also contain nested types with the same method name.
+      methods: facts.methods.filter(method => method.methodId !== undefined && own.has(method.methodId)),
       ...(type.range.start.line ? { typeStartLine: type.range.start.line } : {})
     };
   }

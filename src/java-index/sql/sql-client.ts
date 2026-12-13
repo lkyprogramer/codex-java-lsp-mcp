@@ -242,7 +242,7 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
     const mode = options.mode ?? "auto";
     if (isMemoryPath(this.dbPath)) {
       // Same physical budget as the worker path: never an unbounded scan.
-      return deps.search.searchDetailed(task, limit, mode, { scope: options.scope, budget: budget ?? {} });
+      return deps.search.searchDetailed(task, limit, mode, { scope: options.scope, tableOnMiss: options.tableOnMiss, budget: budget ?? {} });
     }
     // R09: the scan runs on the shared read-only query worker so a broad
     // query never blocks this event loop; the remaining time becomes one
@@ -255,6 +255,7 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
       limit,
       mode,
       scope: options.scope,
+      tableOnMiss: options.tableOnMiss,
       maxPostings: budget?.maxPostings,
       deadlineAt,
       idleMs: this.connIdleMs

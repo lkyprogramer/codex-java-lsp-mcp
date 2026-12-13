@@ -65,10 +65,12 @@ export function asImpactResult(result: ImpactResult | CompactImpact): ImpactResu
 export function toCompactImpact(payload: ImpactResultV6, verbosity: "standard" | "compact" = "standard"): CompactImpact {
   const byId = new Map(payload.files.map(file => [file.id, file]));
   const selected = new Map<string, CompactSpan[]>();
+  const callers = new Set<string>();
   for (const item of payload.readPlan) {
     const file = byId.get(item.fileId);
     const path = file?.path;
     if (!path) continue;
+    if (item.reason === "indexed caller lines") callers.add(path);
     const spans = selected.get(path) ?? [];
     for (const range of item.ranges) {
       spans.push({ s: range.startLine, e: range.endLine, b: range.estimatedBytes });
@@ -78,7 +80,7 @@ export function toCompactImpact(payload: ImpactResultV6, verbosity: "standard" |
   const contexts: CompactContext[] = payload.files.map(file => ({
     path: file.path,
     role: compactRole(file),
-    proof: compactProof(file),
+    proof: callers.has(file.path) ? [...new Set(["CALLS", ...compactProof(file)])].slice(0, 3) : compactProof(file),
     spans: selected.get(file.path) ?? []
   }));
   const slim = verbosity === "compact";

@@ -421,6 +421,7 @@ export class SnapshotJavaIndexClient implements JavaIndexClientApi {
       options = { ...options, budget: budget.forStage(Math.max(1, remaining)) };
     }
     return this.run({ op: "search", args: { task, limit: search.limit ?? ENTITY_SEARCH_DEFAULT_LIMIT, mode: search.mode ?? "auto",
+      ...(search.tableOnMiss ? { tableOnMiss: true } : {}),
       ...(search.scope ? { scope: search.scope } : {}), ...(search.budget?.maxPostings !== undefined ? { maxPostings: search.budget.maxPostings } : {}) } }, options);
   }
   async queryGraphReachable(fromRelativePath: string, maxHops: number, options?: JavaIndexRequestOptions): Promise<GraphReachable> {

@@ -3,6 +3,7 @@
 // pos: Static candidate collectors for AgentRouter (Task 22: async JavaIndex V2; Task 33
 //      moved collectPersistedSemanticCandidates onto the versioned semantic edge snapshot).
 import path from "node:path";
+import { rethrowIfTerminal } from "../runtime/intelligence-error.js";
 import { classifyPath } from "../repo-layout.js";
 import type { RoutingPolicy } from "../routing-policy.js";
 import type { RouterIndex } from "../java-index/router-java-index.js";
@@ -93,7 +94,8 @@ export async function collectTypeGraphCandidates(input: CollectCandidatesInput):
       anchorTypeId = anchorFacts.typeId;
       const caller = anchorFacts.methods.find(method => method.name === anchor.methodName);
       calleeNames = calleeNamesFromRelations(caller?.relations);
-    } catch {
+    } catch (error) {
+      rethrowIfTerminal(error);
       // A failed fact read must not prevent the ordinary type lookup; it only
       // means this candidate cannot claim the stronger implementation reason.
     }
@@ -140,7 +142,9 @@ export async function collectImportGraphCandidates(input: CollectImportGraphInpu
     let anchorFacts: JavaSourceFacts;
     try {
       anchorFacts = await javaIndex.factsFor(anchor.absolutePath, generation);
-    } catch {
+    } catch (error) {
+      rethrowIfTerminal(error);
+      // Unavailable imports affect this anchor only.
       continue;
     }
     metrics.scannedAnchors += 1;
@@ -203,7 +207,9 @@ export async function collectPersistedSemanticCandidates(
     let anchorSymbol: { symbolId: string } | undefined;
     try {
       anchorSymbol = await javaIndex.queryAnchor(anchor.absolutePath, anchor.line, anchor.column);
-    } catch {
+    } catch (error) {
+      rethrowIfTerminal(error);
+      // Record a missing semantic binding without suppressing other anchors.
       failedAnchors.push(anchor.id);
       continue;
     }

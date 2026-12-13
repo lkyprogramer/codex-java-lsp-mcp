@@ -207,6 +207,11 @@ export class WorkspaceTracker {
     await this.source.stop(timeoutMs);
   }
 
+  /** The most recent fenced layout, for detecting gaps in a held snapshot's coverage. */
+  latestLayout(): LayoutContext | undefined {
+    return this.layout;
+  }
+
   /** The tracker's truth for SnapshotStore.track(): plans with another root, generation or epoch are refused. */
   trackedState(): TrackedWorkspace {
     // INVALID_ROOT: the replacement (or a root that matches nothing) under a new generation refuses every plan.

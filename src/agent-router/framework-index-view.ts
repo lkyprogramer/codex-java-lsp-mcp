@@ -355,14 +355,14 @@ export function bundleToFrameworkFileFacts(bundle: JavaFileBundle): FrameworkFil
  * are reported in missingIds instead of silently omitted.
  */
 export function bundlesToRequestedDeclarations(
-  bundles: readonly JavaFileBundle[],
+  bundles: readonly (JavaFileBundle | FrameworkFileFacts)[],
   requestedIds: readonly string[]
 ): FrameworkDeclarations {
   const typesById = new Map<string, FrameworkTypeDeclaration>();
   const methodsById = new Map<string, FrameworkMethodDeclaration>();
   const fieldsById = new Map<string, FrameworkFieldDeclaration>();
   for (const bundle of bundles) {
-    const declarations = bundleToDeclarations(bundle);
+    const declarations = "file" in bundle ? bundleToDeclarations(bundle) : bundle;
     for (const type of declarations.types) typesById.set(type.typeId, type);
     for (const method of declarations.methods) methodsById.set(method.methodId, method);
     for (const field of declarations.fields) fieldsById.set(field.fieldId, field);

@@ -11,14 +11,15 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { classifyQuery } from "./query-intent.js";
 import { QueryTrace, type QueryStageTrace } from "./query-budget.js";
-import { redactPreviewLine } from "./search-document.js";
-import { resolveSearchScope, sourceRootRecordFromPath, type ModuleAliases, type ResolvedSearchScope, type SourceRootRecord, type DiscoverySourceSetFilter } from "./scope.js";
-import { JAVA_LAYOUT_SOURCE_SETS } from "../layout-probe.js";
+import { qualifiedSqlTable, redactPreviewLine } from "./search-document.js";
+import { resolveSearchScope, sourceRootRecordFromPath, type ModuleDirectories, type ResolvedSearchScope, type SourceRootRecord, type DiscoverySourceSetFilter } from "./scope.js";
+import { JAVA_LAYOUT_SOURCE_SETS, type LayoutContext } from "../layout-probe.js";
 import { publicModule } from "../repo-layout.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
 import {
   DISCOVERY_DEFAULT_LIMIT,
   ENTITY_SEARCH_MAX_LIMIT,
+  parseExactSelector,
   type DetailedEntitySearchResult,
   type EntityHit,
   type EntitySearchMode,
@@ -82,6 +83,7 @@ export type StaticDiscoveryArgs = {
   /** Default "head" (see DiscoveryPreviewMode). */
   preview?: DiscoveryPreviewMode;
   repoRoot: string;
+  layout?: LayoutContext;
   repoHash?: string;
   budget?: { remainingMs?: () => number };
   /** R09: return per-stage timings (status, SQL stages, preview). Off on the
@@ -243,7 +245,10 @@ function validateArgs(args: StaticDiscoveryArgs): { task: string; limit: number;
   // static index stores; an explicit exact request must say so instead of
   // returning zero hits that read as "symbol absent". Auto mode keeps the
   // text route: there the query is task intent, not an address.
-  if (searchMode === "exact" && /</.test(query)) {
+  if (searchMode === "exact" && parseExactSelector(query).length === 0) {
+    if (!query.includes("<") || query.includes("#")) {
+      throw new DiscoveryUnsupportedError("Use a Java type, Owner#method or Owner#method(Type,...) selector, or use searchMode=text.");
+    }
     const raw = query.replace(/<.*>/, "").trim();
     throw new DiscoveryUnsupportedError(
       `exact discovery cannot address parameterized shapes: the static index stores raw declarations, so "${query}" never matches. ` +
@@ -265,10 +270,8 @@ export function sourceRootRecords(coverage: ReadonlyArray<{ root: string }> | un
     .filter((record): record is SourceRootRecord => record !== undefined);
 }
 
-/** Maven artifactIds of the indexed module directories (read lazily, only
- *  when a module name matched no directory or layout name). Gradle project
- *  names are not read. */
-function mavenArtifactAliases(repoRoot: string, records: readonly SourceRootRecord[]): ModuleAliases {
+/** Maven artifactIds of known Java modules, read only for an unresolved Maven module name. */
+function mavenArtifactAliases(repoRoot: string, records: readonly SourceRootRecord[]): ReadonlyMap<string, readonly string[]> {
   const aliases = new Map<string, string[]>();
   for (const modulePath of new Set(records.map(record => record.modulePath))) {
     let pom: string;
@@ -286,13 +289,64 @@ function mavenArtifactAliases(repoRoot: string, records: readonly SourceRootReco
 
 /** The requested scope exists on disk but is not in the index coverage (a
  *  module added since the last index publish): EMPTY there is not complete. */
-function scopeOnDiskButUnindexed(repoRoot: string, module: string | undefined, sourceSet: DiscoverySourceSet | undefined): boolean {
-  const base = module === undefined || module.trim() === "" || module.trim() === "." ? "." : module.trim();
+function scopeOnDiskButUnindexed(repoRoot: string, modulePath: string, sourceSet: DiscoverySourceSet | undefined): boolean {
   const root = path.resolve(repoRoot);
-  const moduleDir = path.resolve(root, base);
+  const moduleDir = path.resolve(root, modulePath);
   const inside = path.relative(root, moduleDir);
-  if (inside.startsWith("..") || path.isAbsolute(inside)) return false;
+  if (inside === ".." || inside.startsWith(".." + path.sep) || path.isAbsolute(inside)) return false;
   return (sourceSet ? [sourceSet] : JAVA_LAYOUT_SOURCE_SETS).some(set => existsSync(path.join(moduleDir, "src", set, "java")));
+}
+
+function resolveDiscoveryScope(
+  coverage: ReadonlyArray<{ root: string }> | undefined,
+  args: StaticDiscoveryArgs
+): { resolved: ResolvedSearchScope; layoutCoverageGap: boolean } {
+  const records = sourceRootRecords(coverage);
+  const covered = new Set(records.filter(record => record.kind === "java").map(record => record.id));
+  const layout = args.layout;
+  const layoutRoots = [
+    ...layout?.sourceRoots.map(root => root.relativePath) ?? [],
+    ...layout?.unconfirmedSourceRoots ?? [],
+    ...layout?.symlinkedRoots ?? []
+  ];
+  const missing = sourceRootRecords(layoutRoots.filter(root => !covered.has(root)).map(root => ({ root })))
+    .filter(record => record.kind === "java");
+  if (args.module === undefined && args.sourceSet === undefined) {
+    return { resolved: { state: "UNSCOPED" }, layoutCoverageGap: missing.length > 0 };
+  }
+
+  // Resolve before intersecting with the snapshot. An unindexed module can
+  // make a short name ambiguous, even when only one path could yield a hit.
+  const known = [...records, ...missing];
+  let mavenAliases: ReadonlyMap<string, readonly string[]> | undefined;
+  const moduleDirectories: ModuleDirectories = (module, hasLayoutName) => {
+    const projects = layout?.gradleProjectDirectories;
+    if (projects) {
+      return projects.filter(({ projectPath }) => projectPath === module
+        || projectPath.slice(1) === module
+        || projectPath.split(":").at(-1) === module).map(project => project.modulePath);
+    }
+    if (hasLayoutName || layout?.layout === "gradle-multi") return [];
+    mavenAliases ??= mavenArtifactAliases(args.repoRoot, known);
+    return mavenAliases.get(module) ?? [];
+  };
+  const requested = resolveSearchScope(known, args, moduleDirectories);
+  if (requested.state === "RESOLVED") {
+    const indexed = requested.sourceRootIds.filter(id => covered.has(id));
+    return {
+      resolved: indexed.length > 0 ? { state: "RESOLVED", sourceRootIds: indexed } : { state: "EMPTY", reason: "NO_SOURCE_ROOT" },
+      layoutCoverageGap: indexed.length !== requested.sourceRootIds.length
+    };
+  }
+  if (requested.state !== "EMPTY" || requested.reason === "AMBIGUOUS_MODULE" || args.module === undefined) {
+    return { resolved: requested, layoutCoverageGap: false };
+  }
+  // The folder can appear before the tracker reads a new layout. Check the
+  // conventional root under the resolved directory, including short names and aliases.
+  const moduleScope = resolveSearchScope(known, { module: args.module }, moduleDirectories);
+  const firstRootId = moduleScope.state === "RESOLVED" ? moduleScope.sourceRootIds[0] : undefined;
+  const modulePath = known.find(record => record.id === firstRootId)?.modulePath ?? args.module.trim();
+  return { resolved: requested, layoutCoverageGap: scopeOnDiskButUnindexed(args.repoRoot, modulePath, args.sourceSet) };
 }
 
 type SourceRead =
@@ -481,16 +535,9 @@ export async function runStaticDiscovery(client: JavaIndexClientApi, args: Stati
   // built from, as an AND, BEFORE the query; the resolved roots are pushed
   // down into every SQL route ahead of postings budget, ranking and cap.
   const status = await traced(trace, "status", async () => ({ value: await client.status(), visited: 1 }));
-  const records = sourceRootRecords(status.coverage);
-  const resolved: ResolvedSearchScope = resolveSearchScope(records, {
-    module: args.module,
-    sourceSet: args.sourceSet
-  }, () => mavenArtifactAliases(args.repoRoot, records));
+  const { resolved, layoutCoverageGap } = resolveDiscoveryScope(status.coverage, args);
   if (resolved.state === "EMPTY") {
-    // EMPTY is a complete answer only for a READY index whose coverage
-    // already includes everything on disk for that scope.
-    const incomplete = status.state !== "READY"
-      || (resolved.reason !== "AMBIGUOUS_MODULE" && scopeOnDiskButUnindexed(args.repoRoot, args.module, args.sourceSet));
+    const incomplete = status.state !== "READY" || layoutCoverageGap;
     return {
       schemaVersion: DISCOVERY_SCHEMA_VERSION,
       repoHash: args.repoHash ?? "",
@@ -507,10 +554,12 @@ export async function runStaticDiscovery(client: JavaIndexClientApi, args: Stati
     };
   }
   // The query itself checks the same deadline on entry and at every stage.
+  const autoTable = intent === "exact" && (args.searchMode ?? "auto") === "auto" && qualifiedSqlTable(task) !== undefined;
   const result = await traced(trace, "query", async () => {
     const value = await client.querySearch(task, {
       limit,
       mode: intent,
+      ...(autoTable ? { tableOnMiss: true } : {}),
       ...(resolved.state === "RESOLVED" || resolved.state === "PARTIAL" ? { scope: { sourceRoots: resolved.sourceRootIds } } : {}),
       budget: remainingMs ? { remainingMs } : undefined
     });
@@ -520,7 +569,8 @@ export async function runStaticDiscovery(client: JavaIndexClientApi, args: Stati
     for (const stage of result.trace) trace.stages.push({ ...stage, operation: `sql:${stage.operation}` });
   }
   const endPreview = trace?.start("preview");
-  const ambiguousExact = intent === "exact" && (result.exact === "ambiguous" || result.hits.length > 1);
+  const javaSelector = intent === "exact" && !(autoTable && result.hits[0]?.evidence?.sourceKind === "mybatis-table");
+  const ambiguousExact = javaSelector && (result.exact === "ambiguous" || result.hits.length > 1);
   const reader = new RequestSourceReader(args.repoRoot, args.budget?.remainingMs);
   const candidates: DiscoveryCandidate[] = [];
   let droppedUnlocatable = 0;
@@ -625,7 +675,7 @@ export async function runStaticDiscovery(client: JavaIndexClientApi, args: Stati
   // another generation must not be stitched onto them as READY (K20).
   const changedDuringRequest = typeof status.indexedGeneration === "number" && status.indexedGeneration !== result.generation;
   const sourceChanged = droppedStale > 0 || staleEvidence > 0;
-  const partial = indexPartial || changedDuringRequest || result.truncated || result.stopReason !== undefined
+  const partial = indexPartial || layoutCoverageGap || changedDuringRequest || result.truncated || result.stopReason !== undefined
     || droppedUnlocatable > 0 || sourceChanged || unverified.size > 0 || resolved.state === "PARTIAL";
   // A scan that never opened a snapshot (expired before it ran, or rejected
   // by a full queue) observed no generation to compare; once a snapshot was
@@ -647,9 +697,11 @@ export async function runStaticDiscovery(client: JavaIndexClientApi, args: Stati
             ? "source_changed"
             : unverified.has("read_budget")
               ? "read_budget"
-              : resolved.state === "PARTIAL"
-                ? "layout_unknown"
-                : undefined;
+              : layoutCoverageGap
+                ? "index_partial"
+                : resolved.state === "PARTIAL"
+                  ? "layout_unknown"
+                  : undefined;
   return {
     schemaVersion: DISCOVERY_SCHEMA_VERSION,
     repoHash: args.repoHash ?? "",
@@ -658,9 +710,9 @@ export async function runStaticDiscovery(client: JavaIndexClientApi, args: Stati
     scopeState: partial ? "PARTIAL" : "READY",
     truncated: result.truncated,
     selectionLimited: result.selectionLimited === true,
-    // An interrupted exact lookup has no outcome ("miss" would claim the
-    // selector does not exist).
-    ...(intent === "exact" && (result.exact !== undefined || result.stopReason === undefined)
+    // A partial lookup cannot establish an exact miss.
+    ...(javaSelector && (!partial || (result.hits.length > 0 && !task.includes("(")))
+      && (result.exact !== undefined || result.stopReason === undefined)
       ? { exact: result.exact ?? (result.hits.length === 0 ? "miss" : result.hits.length > 1 ? "ambiguous" : "match") }
       : {}),
     ...(stopReason ? { stopReason } : {}),

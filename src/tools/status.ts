@@ -198,6 +198,24 @@ export function javaStatusFromMemory(
   const { resolved, context } = state;
   const sessionStatus = context?.session.status();
   const indexPreparation = state.indexPreparation && indexPreparationStatus(resolved.repoRoot, state.indexPreparation);
+  if (args.detail === undefined) {
+    const { labels, javaIndex } = state;
+    const backoff = sessionStatus?.restartBackoff;
+    return compact({
+      version: 2,
+      repoRoot: resolved.repoRoot,
+      repoHash: resolved.repoHash,
+      runtime: context ? "ACTIVE" : "NONE",
+      state: sessionStatus?.state ?? "NEW",
+      started: sessionStatus?.started ?? false,
+      restartBackoff: backoff?.consecutiveFailures || backoff?.blockedUntilExplicitReset ? backoff : undefined,
+      lsp: resolved.lsp && compact({ enabled: resolved.lsp.enabled, reason: resolved.lsp.reason }),
+      indexView: compact({ state: labels.state, snapshotId: labels.snapshotId }),
+      indexPreparation,
+      javaIndex: javaIndex && compact({ state: javaIndex.state, files: javaIndex.files,
+        coverage: summarizeCoverage(javaIndex), pendingBackground: javaIndex.pendingBackground })
+    });
+  }
   const full = compact({
     ...(sessionStatus ?? { state: "NEW", started: false }),
     repoRoot: resolved.repoRoot,

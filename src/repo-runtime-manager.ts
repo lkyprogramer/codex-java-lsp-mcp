@@ -489,13 +489,16 @@ export class RepoRuntimeManager {
     return withRequestView({
       owner, budget, signal, start, resolve: async () => entry.context.repoRoot,
       handler: async view => {
+        const workspace = owner.peek(entry.context.repoRoot);
+        const trackedLayout = workspace?.workspaceId === view.labels.workspaceId ? workspace?.tracker.latestLayout() : undefined;
         const runtime = view.snapshotId ? await this.snapshotRuntime(entry, view) : undefined;
         if (!runtime) return handler({ ...entry.context, indexView: view.labels,
           ...(view.labels.state === "NOT_READY" ? { indexPreparation: describeIndexPreparation(owner.peek(entry.context.repoRoot)?.status()) } : {}) }, view);
         runtime.users += 1;
         runtime.lastUsedAt = Date.now();
         try {
-          const context: ManagedToolContext = { ...entry.context, indexView: view.labels, javaIndexClient: runtime.javaIndexClient, javaIndex: runtime.javaIndex, router: runtime.router };
+          const context: ManagedToolContext = { ...entry.context, indexView: view.labels, javaIndexClient: runtime.javaIndexClient, javaIndex: runtime.javaIndex, router: runtime.router,
+            layout: trackedLayout ?? entry.context.layout };
           // Reads that carry no explicit options still run under this request's deadline and signal.
           let observed = false;
           const workspaceId = view.labels.workspaceId;
@@ -1195,6 +1198,7 @@ function createRuntime(
     repoHash: resolved.repoHash,
     aliases: resolved.aliases,
     layoutProfile: resolved.layoutProfile,
+    layout: shared.layout,
     lsp: resolved.lsp,
     worktree: resolved.worktree,
     session,

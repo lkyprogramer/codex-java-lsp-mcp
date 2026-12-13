@@ -15,6 +15,7 @@ import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { ToolContext } from "./context.js";
 import { javaSymbol, symbolNeedsJdt } from "./symbol.js";
 import { javaImpact } from "./impact.js";
+import { locateSymbol } from "./symbol-target.js";
 import { openIndexDb, close } from "../java-index/sql/driver.js";
 import { ensureSchema } from "../java-index/sql/schema.js";
 import { runSqlColdBuild } from "../index-builder/cold-build.js";
@@ -430,11 +431,41 @@ test("K25: exact FQN query returns a unique source-declaration with a usable loc
   }
 });
 
+test("static symbol query and impact target selection agree on method signatures", async () => {
+  const fixture = await buildFixture();
+  try {
+    await openFixtureClient(fixture);
+    const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
+    const context = makeContext(fixture.repoRoot, fixture.client, probe);
+    const query = (selector: string) => javaSymbol(context, args({ query: selector, searchMode: "exact", preview: "none" }));
+    const correct = "com.acme.OrderService#updateOrder(int)";
+    const incorrect = "com.acme.OrderService#updateOrder(String)";
+    const match = await query(correct) as { exact?: string; candidates: Array<{ declaration: { selection: { line: number; column: number } } }> };
+    assert.equal(match.exact, "match");
+    assert.equal(match.candidates.length, 1);
+    const located = await locateSymbol(context, correct);
+    assert.equal(located.ok, true);
+    if (located.ok) {
+      assert.deepEqual({ line: located.target.line, column: located.target.column }, match.candidates[0]?.declaration.selection);
+    }
+    const miss = await query(incorrect) as { exact?: string; candidates: unknown[] };
+    assert.deepEqual([miss.exact, miss.candidates.length], ["miss", 0]);
+    const impactMiss = await locateSymbol(context, incorrect);
+    assert.equal(impactMiss.ok, false);
+    if (!impactMiss.ok) assert.equal(impactMiss.miss.status, "NOT_FOUND");
+    assert.equal(probe.startCalls, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("K26: position/references keep the explicit JDT requirement", async () => {
   assert.equal(symbolNeedsJdt({ operation: "query" }), false, "default query backend is static");
   assert.equal(symbolNeedsJdt({ operation: "query", backend: "jdt" }), true);
   assert.equal(symbolNeedsJdt({ operation: "position" }), true);
   assert.equal(symbolNeedsJdt({ operation: "references" }), true);
+  const invalid = { operation: "references", detail: "locate" } as const;
+  assert.equal(symbolNeedsJdt(invalid), false, "a rejected locate request must never start JDT");
   assert.equal(symbolNeedsJdt({ operation: "evidence" }), false, "explicit evidence never starts JDT");
   assert.equal(symbolNeedsJdt({ operation: "evidence", backend: "jdt" }), false, "invalid evidence backend is rejected without starting JDT");
   assert.equal(symbolNeedsJdt({ query: "OrderService" }), false, "omitted operation infers query");

@@ -17,6 +17,8 @@ export type SourceRootInfo = {
   includesUnitTestOutput?: true;
 };
 
+export type GradleProjectDirectory = { projectPath: string; modulePath: string };
+
 export type LayoutContext = {
   layout: LayoutKind;
   layoutProfile: string;
@@ -24,6 +26,9 @@ export type LayoutContext = {
   resourceRoots: string[];
   broadRoots: string[];
   moduleBases: string[];
+  gradleProjectDirectories?: GradleProjectDirectory[];
+  /** Conventional integration-test roots whose registration the static probe could not verify. */
+  unconfirmedSourceRoots?: string[];
   /**
    * Source/resource roots reached through a symlink: neither indexed nor tracked. The tracker's
    * census never follows links, so discovery must not either; publishes report them as a
@@ -40,8 +45,12 @@ export function probeLayout(repoRoot: string, layoutProfile = "generic-java"): L
     if (symlinked) linked.add(relativePath);
     return symlinked === false;
   };
-  const moduleBases = moduleBaseRelatives(repoRoot);
-  const sourceRoots = sourceRootInfos(repoRoot, moduleBases, contentRoot);
+  const gradleProjectDirectories = readGradleProjectDirectories(repoRoot);
+  const moduleBases = [...new Set([
+    ...moduleBaseRelatives(repoRoot),
+    ...gradleProjectDirectories.map(project => project.modulePath).filter(dir => dir !== ".")
+  ])].sort();
+  const { sourceRoots, unconfirmedSourceRoots } = sourceRootInfos(repoRoot, moduleBases, contentRoot, gradleProjectDirectories);
   const resourceRoots = resourceRootInfos(moduleBases, contentRoot);
   return {
     layout: detectLayout(repoRoot, sourceRoots),
@@ -50,7 +59,9 @@ export function probeLayout(repoRoot: string, layoutProfile = "generic-java"): L
     resourceRoots,
     moduleBases: moduleBases.filter(base => throughSymlink(repoRoot, base) === false),
     broadRoots: broadRoots(repoRoot, sourceRoots),
-    ...(linked.size ? { symlinkedRoots: [...linked].sort() } : {})
+    ...(linked.size ? { symlinkedRoots: [...linked].sort() } : {}),
+    ...(gradleProjectDirectories.length ? { gradleProjectDirectories } : {}),
+    ...(unconfirmedSourceRoots.length ? { unconfirmedSourceRoots } : {})
   };
 }
 
@@ -108,41 +119,135 @@ function throughSymlink(repoRoot: string, relativePath: string): boolean | undef
   return false;
 }
 
-function sourceRootInfos(repoRoot: string, moduleBases: readonly string[], contentRoot: (relativePath: string) => boolean): SourceRootInfo[] {
-  const roots = new Map<string, SourceRootInfo>();
-  const addJavaRoots = (baseRelative: string, moduleName: string) => {
+function sourceRootInfos(
+  repoRoot: string,
+  moduleBases: readonly string[],
+  contentRoot: (relativePath: string) => boolean,
+  gradleProjectDirectories: readonly GradleProjectDirectory[]
+): Pick<Required<LayoutContext>, "sourceRoots" | "unconfirmedSourceRoots"> {
+  const sourceRoots: SourceRootInfo[] = [];
+  const unconfirmedSourceRoots: string[] = [];
+  let rootBuildSuites: Map<string, IntegrationSuite> | undefined;
+  for (const moduleDir of moduleBases) {
+    const module = moduleDir === "" ? "." : path.basename(moduleDir);
     for (const sourceSet of JAVA_LAYOUT_SOURCE_SETS) {
-      const relativePath = path.join(baseRelative, "src", sourceSet, "java");
-      const integration = sourceSet === "integrationTest" && isDirectory(path.join(repoRoot, relativePath))
-        ? readIntegrationTestSourceSet(repoRoot, baseRelative) : undefined;
-      if (sourceSet === "integrationTest" && !integration) continue;
-      if (contentRoot(relativePath)) roots.set(relativePath, { relativePath, module: moduleName, sourceSet, ...integration });
+      const relativePath = path.join(moduleDir, "src", sourceSet, "java");
+      if (sourceSet !== "integrationTest") {
+        if (contentRoot(relativePath)) sourceRoots.push({ relativePath, module, sourceSet });
+        continue;
+      }
+      if (!isDirectory(path.join(repoRoot, relativePath))) continue;
+      const local = readGradleScripts(repoRoot, moduleDir, "build").map(integrationSuite).find(suite => suite !== undefined);
+      rootBuildSuites ??= rootIntegrationSuites(repoRoot, gradleProjectDirectories);
+      const integration = local ?? rootBuildSuites.get(moduleDir);
+      if (!integration) unconfirmedSourceRoots.push(relativePath);
+      else if (contentRoot(relativePath)) sourceRoots.push({ relativePath, module, sourceSet, ...integration });
     }
-  };
-
-  for (const baseRelative of moduleBases) {
-    addJavaRoots(baseRelative, baseRelative === "" ? "." : path.basename(baseRelative));
   }
-  return [...roots.values()].sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+  return {
+    sourceRoots: sourceRoots.sort((left, right) => left.relativePath.localeCompare(right.relativePath)),
+    unconfirmedSourceRoots: unconfirmedSourceRoots.sort()
+  };
 }
 
-/** Support the module-local literal declarations used by Gradle Java builds. */
-function readIntegrationTestSourceSet(repoRoot: string, moduleDir: string): Pick<SourceRootInfo, "includesUnitTestOutput"> | undefined {
-  for (const marker of ["build.gradle", "build.gradle.kts"]) {
-    const relative = path.join(moduleDir, marker);
+type IntegrationSuite = Pick<SourceRootInfo, "includesUnitTestOutput">;
+
+const GRADLE_TOKENS = /"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|[{}]/g;
+
+function readGradleScripts(repoRoot: string, moduleDir: string, name: "build" | "settings"): string[] {
+  const scripts: string[] = [];
+  for (const suffix of [".gradle", ".gradle.kts"]) {
+    const relative = path.join(moduleDir, name + suffix);
     if (throughSymlink(repoRoot, relative) !== false) continue;
     try {
-      const source = readFileSync(path.join(repoRoot, relative), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-      const declaration = /^\s*(?:(?:val|def|var)\s+[\w$]+\s*=\s*)?sourceSets\s*\.\s*(?:create|register)\s*\(\s*(["'])integrationTest\1\s*\)(?:[^\S\n]*\{([^}]*))?/m.exec(source);
-      if (!declaration) continue;
-      // Observe only an explicit compile classpath addition in the literal source-set block.
-      const unitOutput = /^\s*compileClasspath\s*\+=\s*(?:sourceSets\.main\.get\(\)\.output\s*\+\s*)?sourceSets\.test\.get\(\)\.output\b/m;
-      return unitOutput.test(declaration[2] ?? "") ? { includesUnitTestOutput: true } : {};
+      const text = readFileSync(path.join(repoRoot, relative), "utf8");
+      scripts.push(text.replace(GRADLE_TOKENS, token => token.startsWith("/") || token.startsWith('"""')
+        ? token.replace(/[^\r\n]/g, " ") : token));
     } catch (error) {
       if (!isMissing(error)) throw error;
     }
   }
-  return undefined;
+  return scripts;
+}
+
+/** Literal projectDir assignments, including the Kotlin map/forEach idiom. */
+function readGradleProjectDirectories(repoRoot: string): GradleProjectDirectory[] {
+  const directories = new Map<string, string>();
+  const addProject = (project: string, directory: string) => {
+    const projectPath = ":" + project.replace(/^:/, "");
+    const modulePath = path.normalize(directory).replace(/\/+$/, "") || ".";
+    if (projectPath === ":" || projectPath.includes("/") || path.isAbsolute(directory)) return;
+    if (modulePath.split(path.sep).some(part => part === ".." || part === "src" || MODULE_DISCOVERY_IGNORED.has(part))) return;
+    if (throughSymlink(repoRoot, modulePath) === false && isDirectory(path.join(repoRoot, modulePath))) {
+      directories.set(projectPath, modulePath);
+    }
+  };
+  for (const source of readGradleScripts(repoRoot, "", "settings")) {
+    const direct = /^\s*project\(\s*(["'])([^"'$\\\r\n]+)\1\s*\)\s*\.\s*projectDir\s*=\s*file\(\s*(["'])([^"'$\\\r\n]+)\3\s*\)/gm;
+    for (const match of source.matchAll(direct)) addProject(match[2], match[4]);
+
+    const mappings = /^\s*(?:val|var)\s+(\w+)\s*=\s*mapOf\s*\(([^)]*)\)/gm;
+    const loops = /^\s*(\w+)\.forEach\s*\{\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*->\s*project\(\s*":\$\2"\s*\)\s*\.\s*projectDir\s*=\s*file\(\s*\3\s*\)\s*\}/gm;
+    const projectMaps = new Set([...source.matchAll(loops)].map(match => match[1]));
+    for (const match of source.matchAll(mappings)) {
+      if (!projectMaps.has(match[1])) continue;
+      const entries = /"([^"$\\\r\n]+)"\s+to\s+"([^"$\\\r\n]+)"/g;
+      for (const entry of match[2].matchAll(entries)) addProject(entry[1], entry[2]);
+    }
+  }
+  return [...directories].map(([projectPath, modulePath]) => ({ projectPath, modulePath }));
+}
+
+/** Immediate literal blocks, ignoring braces inside quoted strings and nested blocks. */
+function gradleBlocks(source: string, headers: RegExp): Array<{ match: RegExpMatchArray; body: string }> {
+  const blocks = new Map<number, number>();
+  let depth = 0;
+  let start = 0;
+  for (const token of source.matchAll(GRADLE_TOKENS)) {
+    if (token[0] === "{") {
+      if (depth === 0) start = token.index;
+      depth += 1;
+    } else if (token[0] === "}") {
+      depth -= 1;
+      if (depth === 0) blocks.set(start, token.index);
+    }
+  }
+  return [...source.matchAll(headers)].flatMap(match => {
+    const open = match.index + match[0].length - 1;
+    const end = blocks.get(open);
+    return end === undefined ? [] : [{ match, body: source.slice(open + 1, end) }];
+  });
+}
+
+/** Root declarations must bind a literal project path to the integration source set. */
+function rootIntegrationSuites(repoRoot: string, directories: readonly GradleProjectDirectory[]): Map<string, IntegrationSuite> {
+  const declared = new Map(directories.map(project => [project.projectPath, project.modulePath]));
+  const suites = new Map<string, IntegrationSuite>();
+  const register = (projectPath: string, body: string) => {
+    const suite = integrationSuite(body);
+    if (!suite) return;
+    const modulePath = declared.get(projectPath) ?? projectPath.slice(1).split(":").join(path.sep);
+    if (modulePath && modulePath !== ".") suites.set(modulePath, suite);
+  };
+  for (const source of readGradleScripts(repoRoot, "", "build")) {
+    for (const project of gradleBlocks(source, /^\s*(?:subprojects|allprojects)\s*\{/gm)) {
+      const conditions = /^\s*if\s*\(\s*path\s*==\s*(["'])(:[^"'$\\\r\n]+)\1\s*\)\s*\{/gm;
+      for (const branch of gradleBlocks(project.body, conditions)) register(branch.match[2], branch.body);
+      for (const dispatch of gradleBlocks(project.body, /^\s*when\s*\(\s*path\s*\)\s*\{/gm)) {
+        const branches = /^\s*(["'])(:[^"'$\\\r\n]+)\1\s*->\s*\{/gm;
+        for (const branch of gradleBlocks(dispatch.body, branches)) register(branch.match[2], branch.body);
+      }
+    }
+  }
+  return suites;
+}
+
+function integrationSuite(source: string): IntegrationSuite | undefined {
+  const declaration = /^\s*(?:(?:val|def|var)\s+[\w$]+\s*=\s*)?sourceSets\s*\.\s*(?:create|register)\s*\(\s*(["'])integrationTest\1\s*\)(?:[^\S\n]*\{([^}]*))?/m.exec(source);
+  if (!declaration) return undefined;
+  // Observe only the explicit compile classpath of the declared source set.
+  const unitOutput = /^\s*compileClasspath\s*\+=\s*(?:sourceSets\.main\.get\(\)\.output\s*\+\s*)?sourceSets\.test\.get\(\)\.output\b/m;
+  return unitOutput.test(declaration[2] ?? "") ? { includesUnitTestOutput: true } : {};
 }
 
 function resourceRootInfos(moduleBases: readonly string[], contentRoot: (relativePath: string) => boolean): string[] {

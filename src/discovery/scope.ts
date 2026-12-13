@@ -26,13 +26,14 @@ export type SourceRootRecord = {
 export type ResolvedSearchScope =
   | { state: "UNSCOPED" }
   | { state: "RESOLVED"; sourceRootIds: string[] }
-  | { state: "EMPTY"; reason: "UNKNOWN_MODULE" | "AMBIGUOUS_MODULE" | "NO_SOURCE_ROOT" }
+  | { state: "EMPTY"; reason: "UNKNOWN_MODULE" | "NO_SOURCE_ROOT" }
+  | { state: "EMPTY"; reason: "AMBIGUOUS_MODULE"; modulePaths: string[] }
   | { state: "PARTIAL"; reason: "LAYOUT_UNKNOWN"; sourceRootIds: string[] };
 
 export type SearchScopeRequest = { module?: string; sourceSet?: DiscoverySourceSetFilter };
 
-/** Build-declared module names (e.g. Maven artifactId) -> module directories. */
-export type ModuleAliases = ReadonlyMap<string, readonly string[]>;
+/** Build-declared project names to module directories. */
+export type ModuleDirectories = (module: string, hasLayoutName: boolean) => readonly string[];
 
 const POSIX = (value: string) => value.replaceAll("\\", "/").replace(/\/+$/, "");
 
@@ -66,7 +67,7 @@ export function sourceRootRecordFromPath(rootPath: string): SourceRootRecord | u
 export function resolveSearchScope(
   roots: readonly SourceRootRecord[],
   request: SearchScopeRequest,
-  aliases: ModuleAliases | (() => ModuleAliases) = new Map()
+  moduleDirectories?: ModuleDirectories
 ): ResolvedSearchScope {
   const module = request.module === undefined ? undefined : POSIX(request.module.trim()) || ".";
   const sourceSet = request.sourceSet;
@@ -79,21 +80,17 @@ export function resolveSearchScope(
   }
   let inModule = javaRoots;
   if (module !== undefined) {
-    // An exact module directory wins; a bare layout name that names several
-    // module directories (a/core, b/core) is ambiguous, never a union.
-    // Then a build-declared module name (Maven artifactId) whose directory
-    // differs from the name.
+    // An exact module directory wins. A bare name shared by several
+    // module directories is ambiguous even if only one has the requested source set.
     const byPath = javaRoots.filter(root => root.modulePath === module);
-    let byName = javaRoots.filter(root => root.module === module);
-    if (byPath.length === 0 && byName.length === 0) {
-      const aliasMap = typeof aliases === "function" ? aliases() : aliases;
-      const dirs = new Set(aliasMap.get(module) ?? []);
-      byName = javaRoots.filter(root => dirs.has(root.modulePath));
-    }
-    inModule = byPath.length > 0 ? byPath : byName;
-    if (inModule.length === 0) return { state: "EMPTY", reason: "UNKNOWN_MODULE" };
-    if (byPath.length === 0 && new Set(byName.map(root => root.modulePath)).size > 1) {
-      return { state: "EMPTY", reason: "AMBIGUOUS_MODULE" };
+    if (byPath.length > 0) {
+      inModule = byPath;
+    } else {
+      const paths = new Set(javaRoots.filter(root => root.module === module).map(root => root.modulePath));
+      for (const dir of moduleDirectories?.(module, paths.size > 0) ?? []) paths.add(dir);
+      if (paths.size > 1) return { state: "EMPTY", reason: "AMBIGUOUS_MODULE", modulePaths: [...paths].sort() };
+      inModule = javaRoots.filter(root => paths.has(root.modulePath));
+      if (inModule.length === 0) return { state: "EMPTY", reason: "UNKNOWN_MODULE" };
     }
   }
   const selected = sourceSet === undefined ? inModule : inModule.filter(root => root.sourceSet === sourceSet);

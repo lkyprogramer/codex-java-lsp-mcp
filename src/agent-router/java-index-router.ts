@@ -9,7 +9,7 @@ import { StringDecoder } from "node:string_decoder";
 import { probeLayout, type LayoutContext } from "../layout-probe.js";
 import { normalizeRepoFile } from "../repo-layout.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
-import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
+import { JavaIntelligenceError, rethrowIfTerminal } from "../runtime/intelligence-error.js";
 import { RgRunner } from "../search/rg-runner.js";
 import type { JavaIndexClientApi, JavaIndexOpenOptions, JavaIndexRequestOptions } from "../java-index/java-index-client-api.js";
 import { ENTITY_SEARCH_DEFAULT_LIMIT, type EntityHit } from "../java-index/entity-search.js";
@@ -469,7 +469,8 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     for (const bundle of bundles) {
       try {
         this.cacheBundle(bundle, generation);
-      } catch {
+      } catch (error) {
+        rethrowIfTerminal(error);
         // The caller still receives the validated worker result; an invalid
         // repository-relative identity is simply not admitted to local caches.
       }
@@ -820,6 +821,7 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
       ? bundle.file.generation !== generation
       : generation !== snapshotGeneration || bundle.file.generation > generation) return false;
     const absolutePath = normalizeRepoFile(this.repoRoot, bundle.file.relativePath);
+    if (snapshotGeneration !== undefined && this.frameworkFactsByPath.get(absolutePath)?.generation === generation) return true;
     this.frameworkFactsByPath.set(absolutePath, { generation, facts: bundleToFrameworkFileFacts(bundle) });
     if (bundle.file.parseState === "COMPLETE") {
       this.factsByPath.set(absolutePath, { generation, facts: bundleToSourceFacts(this.repoRoot, bundle) });
@@ -1028,6 +1030,21 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     return undefined;
   }
 
+  /** Only a sealed snapshot allows reuse after raw bundle eviction. */
+  private heldProjections<T>(paths: string[], source: Map<string, { generation: number; facts: T }>): Map<string, T> {
+    const held = new Map<string, T>();
+    const { budget, signal, onStaticRead } = this.currentRequestOptions();
+    if (this.client.snapshotId === undefined || !budget) return held;
+    if (signal?.aborted) throw new JavaIntelligenceError("CANCELLED", "Index request cancelled");
+    budget.throwIfExpired("java-index.held-projections");
+    for (const file of paths) {
+      const entry = source.get(file);
+      if (entry?.generation === this.generation) held.set(file, entry.facts);
+    }
+    if (held.size) onStaticRead?.();
+    return held;
+  }
+
   private async typesToFacts(
     types: readonly JavaTypeFacts[],
     preserveInputOrder = false,
@@ -1045,21 +1062,17 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
       }));
     }
     const absolutePaths = [...byPath.keys()].map(relative => path.resolve(this.repoRoot, relative));
-    const bundles = absolutePaths.length > 0
-      ? await this.queryFiles(absolutePaths)
-      : [];
+    const held = this.heldProjections(absolutePaths, this.factsByPath);
+    const missing = absolutePaths.filter(file => !held.has(file));
+    const bundles = missing.length ? await this.queryFiles(missing) : [];
     const bundleByRelative = new Map(bundles.map(bundle => [bundle.file.relativePath, bundle]));
     const facts: JavaSourceFacts[] = [];
     for (const [relativePath, type] of byPath) {
       const bundle = bundleByRelative.get(relativePath);
-      if (bundle) {
-        // Definition lookup already paid to transfer the complete bundle.
-        // Retain the ordinary file facts as well as returning the
-        // type-specific projection, so final ranking does not immediately
-        // issue the same QUERY_FILES request again.
-        this.cacheBundle(bundle, this.generation);
-      }
-      facts.push(typeFactsToSourceFacts(this.repoRoot, type, bundle));
+      const absolute = path.resolve(this.repoRoot, relativePath);
+      const cached = bundle && this.factsByPath.get(absolute);
+      const projected = cached?.generation === this.generation ? cached.facts : held.get(absolute);
+      facts.push(typeFactsToSourceFacts(this.repoRoot, type, bundle, projected));
     }
     return preserveInputOrder
       ? facts
@@ -1080,11 +1093,12 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
         .sort((left, right) => (left.path || left.absolutePath).localeCompare(right.path || right.absolutePath))
         .slice(0, limit);
     }
-    const bundles = await this.queryFiles(absolutePaths);
-    const facts = bundles
-      .map(bundle => bundleToSourceFacts(this.repoRoot, bundle));
-    for (const fact of facts) {
-      this.factsByPath.set(fact.absolutePath, { generation: this.generation, facts: fact });
+    const held = this.heldProjections(absolutePaths, this.factsByPath);
+    const missing = absolutePaths.filter(file => !held.has(file));
+    const facts = [...held.values()];
+    for (const bundle of missing.length ? await this.queryFiles(missing) : []) {
+      const cached = this.factsByPath.get(path.resolve(this.repoRoot, bundle.file.relativePath));
+      facts.push(cached?.generation === this.generation ? cached.facts : bundleToSourceFacts(this.repoRoot, bundle));
     }
     return facts
       .sort((left, right) => (left.path || left.absolutePath).localeCompare(right.path || right.absolutePath))
@@ -1172,23 +1186,7 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     });
   }
 
-  /**
-   * Batch-hydrates arbitrary type/method/field ids (e.g. resolvedCallees'
-   * targetId values) into their declarations. Every hydratable id names its
-   * file: a v2 owner embeds its path ("type:v2:<path>#<fqn>"), a
-   * "type-local:<path>:.." owner its path and position. A pre-v2 "type:<fqn>"
-   * id names no declaration and is reported missing; a name is resolved with
-   * typesByName first. All paths converge on a single batched queryFiles()
-   * call, mirroring typesToFacts()'s group-by-file-then-hydrate-once pattern.
-   *
-   * Bounded at both ends: more than MAX_DECLARATION_IDS_PER_CALL ids are never even
-   * looked up (reported via `truncated`, not silently accepted), and if the
-   * looked-up ids still resolve to more than MAX_DECLARATION_PATHS distinct
-   * files, only the first MAX_DECLARATION_PATHS (by id order) are fetched -
-   * ids whose file got excluded that way land in `missingIds`, same as a
-   * genuinely-absent id, since which specific ids that affects depends on an
-   * arbitrary file-count cutoff, not on anything meaningful about those ids.
-   */
+  /** Bound ids before paths. Unaddressable and over-budget declarations stay in missingIds. */
   async declarationsById(ids: readonly string[]): Promise<FrameworkDeclarations> {
     await this.ensureOpened(this.generation);
     const uniqueIds = unique([...ids]);
@@ -1201,10 +1199,10 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     }
     const boundedPaths = [...relativePaths].slice(0, MAX_DECLARATION_PATHS);
     const absolutePaths = boundedPaths.map(relative => path.resolve(this.repoRoot, relative));
-    const bundles = absolutePaths.length > 0
-      ? await this.queryFiles(absolutePaths)
-      : [];
-    const result = bundlesToRequestedDeclarations(bundles, boundedIds);
+    const held = this.heldProjections(absolutePaths, this.frameworkFactsByPath);
+    const missing = absolutePaths.filter(file => !held.has(file));
+    const bundles = missing.length ? await this.queryFiles(missing) : [];
+    const result = bundlesToRequestedDeclarations([...held.values(), ...bundles], boundedIds);
     return {
       ...result,
       missingIds: [...result.missingIds, ...uniqueIds.slice(MAX_DECLARATION_IDS_PER_CALL)],

@@ -47,6 +47,14 @@ test("exact search with generics throws a structured unsupported-shape error", a
   assert.equal(calls.length, 0, "the unsupported shape must fail before any search executes");
 });
 
+test("unsupported explicit signatures cannot establish an exact miss", async () => {
+  const calls: string[] = [];
+  await assert.rejects(() => runStaticDiscovery(fakeClient(calls), {
+    query: "Order#save(String", searchMode: "exact", repoRoot: "/tmp"
+  }), DiscoveryUnsupportedError);
+  assert.deepEqual(calls, []);
+});
+
 test("auto mode with generics stays on the text route instead of erroring", async () => {
   const calls: string[] = [];
   const result = await runStaticDiscovery(fakeClient(calls), {

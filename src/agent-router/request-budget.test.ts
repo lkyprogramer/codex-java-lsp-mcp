@@ -263,4 +263,19 @@ test("live semantic timeouts share one bounded stage budget and leave time for t
   assert.equal(result.freshness.changedDuringRequest, true);
   assert.equal(JSON.stringify(result).includes("selectedCoordinateRangesByPath"), false, "exact benchmark coordinates must not leak into ImpactResultV6");
   assert.equal(requestBudget.expired(), false, "the router must retain a bounded finalization reserve");
+
+  const tail = DeadlineBudget.fromTimeout(450, () => 0);
+  const short = await router.impact({
+    anchors: [{ file, line: 1, column: 14 }], mode: "balanced", profile: "service",
+    semanticPolicy: "fast", semanticTimeoutMs: 400, testReadMode: "defer",
+    focusModules: [], excludeModules: [], taskKeywords: [], crossModulePolicy: "auto", verbosity: "compact"
+  }, {
+    requestId: "static-reserve-test", repoRoot: root, repoHash: "fixture", budget: tail, generation: 2,
+    cacheReadAllowed: true, cacheWriteAllowed: true, negativeLookupAllowed: false,
+    freshnessMode: "NORMAL", mode: "balanced", startedAtMs: 0
+  });
+  assert.ok("contexts" in short);
+  assert.ok(short.contexts.some(item => item.spans.length > 0));
+  assert.ok(short.unresolved.some(gap => /framework.*partial/i.test(gap)), "optional work must leave a visible gap");
+  assert.equal(tail.remainingMs(), 450, "reserving finalization cannot change the parent deadline");
 });

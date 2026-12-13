@@ -8,6 +8,7 @@ import type { RouterIndex } from "../java-index/router-java-index.js";
 import { JdtlsSession } from "../jdtls-session.js";
 import type { WorktreeIdentity } from "../worktree-identity.js";
 import type { IndexPreparation } from "../runtime/index-readiness.js";
+import type { LayoutContext } from "../layout-probe.js";
 
 export type ToolContext = {
   repoRoot: string;
@@ -15,6 +16,7 @@ export type ToolContext = {
   repoHash?: string;
   aliases?: string[];
   layoutProfile?: string;
+  layout?: LayoutContext;
   worktree?: WorktreeIdentity;
   lsp?: {
     enabled: boolean;
