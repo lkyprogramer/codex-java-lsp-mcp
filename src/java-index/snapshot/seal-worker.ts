@@ -17,7 +17,7 @@ export type VerificationPlan = { tables: VerificationTable[]; pageSize: number }
 
 export type SealStep =
   | { step: "checkpoint"; source: string }
-  | { step: "verification-plan"; source: string }
+  | { step: "verification-plan"; source: string; singleReader: boolean }
   | { step: "verify-parts"; source: string; tasks: VerificationTask[]; cursor: SharedArrayBuffer }
   | { step: "manifest"; source: string; sealed: { snapshotId: string; bytes: number; pageSize: number } }
   /** A delta candidate before publish: build census and the rows this build wrote, then its manifest (contract §2.7, plan B). */
@@ -82,6 +82,8 @@ function run(input: SealStep): unknown {
       const names = ["sqlite_schema", ...(db.prepare("SELECT name FROM main.sqlite_schema WHERE type='table' ORDER BY name").all() as Array<{ name: string }>).map(row => row.name)];
       const logical = new Set(logicalTableNames(db));
       const tables = names.map(name => {
+        // A single reader cannot balance work. Avoid scanning all tables just to order them.
+        if (input.singleReader) return { name, logical: logical.has(name), weight: 0 };
         const columns = db.prepare(`PRAGMA main.table_info(${quote(name)})`).all() as Array<{ name: string }>;
         const facts = columns.some(column => column.name === "facts");
         const size = db.prepare(`SELECT count(*) AS n${facts ? ', coalesce(sum(length(facts)), 0) AS bytes' : ''} FROM main.${quote(name)}`).get() as { n: number; bytes?: number };
@@ -104,6 +106,7 @@ function run(input: SealStep): unknown {
         if (!compatibleDeltaBase(db)) throw new Error("seal: incomplete build (census, pipeline or schema)");
       } else {
         integrity(db, `PRAGMA main.integrity_check('${task.table.replaceAll("'", "''")}')`);
+        if (Atomics.load(cursor, 1) !== 0) break;
         if (task.logical) validateLogicalTable(db, task.table);
       }
       checked.push(task);

@@ -939,3 +939,56 @@ test("the background verifier checks only served snapshots, stops a superseded c
   verifier.enqueue(fourth.snapshotId);
   assert.deepEqual(verifier.status(), { pending: [], current: undefined }, "a stopped verifier takes no work");
 });
+
+test("an unrelated enqueue cannot postpone a due snapshot verification", async t => {
+  const { SnapshotVerifier, VERIFY_DELAY_MS } = await import("./snapshot-verifier.js");
+  const { store } = await openStore(await cacheRoot());
+  const first = await store.publish(plan(fixture.a), await jobFrom(store, fixture.a));
+  const second = await store.publish(nextPlan(fixture.b, 1, 2), await deltaJob(store, first.snapshotId, fixture.b, "cap-00000002"));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const verifier = new SnapshotVerifier(store);
+  try {
+    verifier.enqueue(second.snapshotId);
+    now = VERIFY_DELAY_MS - 1;
+    t.mock.timers.tick(now);
+    verifier.enqueue(first.snapshotId);
+    now++;
+    t.mock.timers.tick(1);
+    assert.equal(verifier.status().current, second.snapshotId);
+  } finally {
+    await verifier.stop();
+  }
+});
+
+test("continuous replacements skip stale snapshots but keep the original verification deadline", async t => {
+  const { SnapshotVerifier, VERIFY_MAX_WAIT_MS } = await import("./snapshot-verifier.js");
+  const { store } = await openStore(await cacheRoot());
+  const first = await store.publish(plan(fixture.a), await jobFrom(store, fixture.a));
+  const second = await store.publish(nextPlan(fixture.b, 1, 2), await deltaJob(store, first.snapshotId, fixture.b, "cap-00000002"));
+  const third = await store.publish(nextPlan(fixture.a, 2, 3), await deltaJob(store, second.snapshotId, fixture.a, "cap-00000003"));
+  const fourth = await store.publish(nextPlan(fixture.b, 3, 4), await deltaJob(store, third.snapshotId, fixture.b, "cap-00000004"));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const skipped: string[] = [];
+  const verifier = new SnapshotVerifier(store, { onEvent: event => {
+    if (event.outcome === "skipped") skipped.push(event.snapshotId);
+  } });
+  const advance = (ms: number) => { now += ms; t.mock.timers.tick(ms); };
+  try {
+    verifier.enqueue(second.snapshotId, first.snapshotId);
+    advance(20_000);
+    verifier.enqueue(third.snapshotId, second.snapshotId);
+    advance(20_000);
+    verifier.enqueue(fourth.snapshotId, third.snapshotId);
+    advance(VERIFY_MAX_WAIT_MS - now - 1);
+    assert.deepEqual(skipped, [second.snapshotId, third.snapshotId]);
+    assert.deepEqual(verifier.status(), { pending: [fourth.snapshotId], current: undefined });
+    advance(1);
+    assert.equal(verifier.status().current, fourth.snapshotId);
+  } finally {
+    await verifier.stop();
+  }
+});

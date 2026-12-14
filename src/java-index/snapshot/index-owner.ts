@@ -286,7 +286,7 @@ export class IndexOwner {
 
   /** @internal WorkspaceIndex reports its publishes here. */
   published(event: PublishEvent): void {
-    if (!this.store.verification(event.snapshotId)) this.verifier.enqueue(event.snapshotId);
+    this.verifier.enqueue(event.snapshotId, event.previousSnapshotId);
     for (const listener of this.publishListeners) {
       try { listener(event); } catch { /* a consumer failure never undoes a publish */ }
     }

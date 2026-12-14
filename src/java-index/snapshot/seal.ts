@@ -158,7 +158,7 @@ export type SealTimings = { checkpointMs?: number; verifyMs?: number; hashMs?: n
 export async function verifyDatabaseFile(file: string, options: { workers?: number; signal?: AbortSignal; faultAt?: FaultHook; timings?: SealTimings } = {}): Promise<{ bytes: number; pageSize: number; sha256: string }> {
   const timings = options.timings ?? {};
   const at = performance.now();
-  const plan = await runSealStep<VerificationPlan>({ step: "verification-plan", source: file }, options.signal);
+  const plan = await runSealStep<VerificationPlan>({ step: "verification-plan", source: file, singleReader: options.workers === 1 }, options.signal);
   await options.faultAt?.("verification-planned");
   const tasks: VerificationTask[] = [{ kind: "global" }, ...plan.tables.map(table => ({ kind: "table" as const, table: table.name, logical: table.logical })), { kind: "common" }];
   assertVerificationComplete(plan.tables, await runVerificationTasks(file, tasks, { workers: options.workers, signal: options.signal }));
