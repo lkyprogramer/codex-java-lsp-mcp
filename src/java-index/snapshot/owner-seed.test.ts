@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, cp, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import test, { type TestContext } from "node:test";
+import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
@@ -14,6 +13,7 @@ import type { BuildSchedulerEvent } from "../../index-builder/build-scheduler.js
 import type { BuilderJob } from "../../index-builder/incremental.js";
 import { close, openImmutableIndexDb } from "../sql/driver.js";
 import { logicalDigest } from "../sql/logical-export.js";
+import { ownerFixture } from "../../test-support/owner-fixture.js";
 import { IndexOwner, MAX_SEED_CANDIDATES, type IndexOwnerOptions, type OwnerEvent } from "./index-owner.js";
 import { PUBLICATION_HISTORY_FILE, type SnapshotPublication } from "./publication-history.js";
 import { readSnapshotContent } from "./seal.js";
@@ -43,27 +43,14 @@ async function until<T>(probe: () => T | undefined | false, label: string, timeo
   }
 }
 
-async function base(t: TestContext): Promise<string> {
-  const dir = await realpath(await mkdtemp(path.join(tmpdir(), "ilv2-owner-seed-")));
-  t.after(async () => {
-    const writable = async (current: string): Promise<void> => {
-      await chmod(current, 0o755).catch(() => undefined);
-      for (const entry of await readdir(current, { withFileTypes: true }).catch(() => [])) if (entry.isDirectory()) await writable(path.join(current, entry.name));
-    };
-    await writable(dir);
-    await rm(dir, { recursive: true, force: true });
-  });
-  return dir;
-}
-
 /** An owner whose builder starts are recorded per workspace root. */
-async function openOwner(t: TestContext, cacheRoot: string, options: Partial<IndexOwnerOptions> = {}) {
+async function openOwner(owners: IndexOwner[], cacheRoot: string, options: Partial<IndexOwnerOptions> = {}) {
   const sources = fakeSources();
   const events: OwnerEvent[] = [];
   const jobs: Array<{ repoRoot: string; job: BuilderJob }> = [];
   const owner = await IndexOwner.open({ cacheRoot, trackerSource: root => sources.factory(root), roundDelayMs: 5, gcCycleMs: 60_000,
     onEvent: event => events.push(event), startBuild: input => { jobs.push({ repoRoot: input.repoRoot, job: input.job }); return startBuildProcess(input); }, ...options });
-  t.after(() => owner.stop());
+  owners.push(owner);
   return { owner, sources, events, jobs, jobsFor: (root: string) => jobs.filter(job => job.repoRoot === root).map(job => job.job) };
 }
 
@@ -100,7 +87,7 @@ async function addMethod(root: string, name: string): Promise<void> {
 }
 
 test("a clean worktree without the main checkout's empty roots binds the sibling's sealed snapshot", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
   const twin = path.join(dir, "twin");
   await mkdir(path.join(main, "empty-module"));
@@ -114,7 +101,7 @@ test("a clean worktree without the main checkout's empty roots binds the sibling
   await mkdir(path.join(main, "empty-module", "src/main/resources"), { recursive: true });
   git("worktree", "add", "--detach", twin);
   assert.equal(existsSync(path.join(twin, "empty-module", "src")), false);
-  const ctx = await openOwner(t, path.join(dir, "cache"));
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
   const first = await bound(ctx, main);
   assert.deepEqual(ctx.jobsFor(main).map(job => job.kind), ["full"]);
   const second = await bound(ctx, twin);
@@ -132,8 +119,8 @@ test("a clean worktree without the main checkout's empty roots binds the sibling
 });
 
 test("an exact twin of the latest sibling seed-binds after the candidate limit is exceeded", async t => {
-  const dir = await base(t);
-  const ctx = await openOwner(t, path.join(dir, "cache"));
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
   const siblings: Array<{ root: string } & Awaited<ReturnType<typeof bound>>> = [];
   for (let index = 0; index <= MAX_SEED_CANDIDATES; index += 1) {
     const root = await repo(dir, `candidate-${index}`);
@@ -168,11 +155,11 @@ test("an exact twin of the latest sibling seed-binds after the candidate limit i
 });
 
 test("a worktree one file away seeds a delta from the sibling's base: only that file is rebuilt, and the result equals its own full", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
   const branch = await repo(dir, "branch");
   await addMethod(branch, "seededOnlyHere");
-  const ctx = await openOwner(t, path.join(dir, "cache"));
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
   const first = await bound(ctx, main);
   const second = await bound(ctx, branch);
   assert.notEqual(second.binding.snapshotId, first.binding.snapshotId);
@@ -183,7 +170,7 @@ test("a worktree one file away seeds a delta from the sibling's base: only that 
   assert.equal(ctx.owner.store.binding(first.workspace.workspaceId)?.snapshotId, first.binding.snapshotId);
   assert.ok(existsSync(path.join(ctx.owner.store.layout.snapshots, first.binding.snapshotId)));
   // An independent full of the same tree (another store) is logically equal to the seeded delta.
-  const independent = await openOwner(t, path.join(dir, "cache-full"));
+  const independent = await openOwner(owners, path.join(dir, "cache-full"));
   const full = await bound(independent, branch);
   assert.deepEqual(independent.jobsFor(branch).map(job => job.kind), ["full"]);
   assert.equal(second.binding.contentManifestId, full.binding.contentManifestId);
@@ -191,9 +178,9 @@ test("a worktree one file away seeds a delta from the sibling's base: only that 
 });
 
 test("a mapper XML edit is a path delta of that file, not a census rescan, and equals its own full", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
-  const ctx = await openOwner(t, path.join(dir, "cache"));
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
   const first = await bound(ctx, main);
   const xmlRel = "src/main/resources/mapper/ItemMapper.xml";
   const file = path.join(main, xmlRel);
@@ -203,17 +190,17 @@ test("a mapper XML edit is a path delta of that file, not a census rescan, and e
   assert.deepEqual(ctx.jobsFor(main).slice(1), [{ kind: "refresh", generation: 2, changed: [xmlRel], deleted: [], buildKey: first.binding.buildKey }]);
   assert.equal(rounds(ctx, first.workspace.workspaceId).at(-1)!.kind, "delta");
   const published = ctx.owner.store.binding(first.workspace.workspaceId)!;
-  const independent = await openOwner(t, path.join(dir, "cache-full"));
+  const independent = await openOwner(owners, path.join(dir, "cache-full"));
   const full = await bound(independent, main);
   assert.equal(published.contentManifestId, full.binding.contentManifestId);
   assert.equal(digestOf(ctx.owner, published.snapshotId), digestOf(independent.owner, full.binding.snapshotId));
 });
 
 test("K21: after a sealed seed, an XML-only edit and delete in the twin serve the twin's own content", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
   const twin = await repo(dir, "twin");
-  const ctx = await openOwner(t, path.join(dir, "cache"));
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
   const first = await bound(ctx, main);
   const seeded = await bound(ctx, twin);
   assert.equal(seeded.binding.snapshotId, first.binding.snapshotId, "the twin starts from the sibling's sealed snapshot");
@@ -229,7 +216,7 @@ test("K21: after a sealed seed, an XML-only edit and delete in the twin serve th
   const twinRounds = () => rounds(ctx, seeded.workspace.workspaceId).filter(round => round.outcome === "published");
   const sameAsOwnFull = async (label: string) => {
     const published = ctx.owner.store.binding(seeded.workspace.workspaceId)!;
-    const independent = await openOwner(t, path.join(dir, `cache-full-${label}`));
+    const independent = await openOwner(owners, path.join(dir, `cache-full-${label}`));
     const full = await bound(independent, twin);
     assert.equal(published.contentManifestId, full.binding.contentManifestId, `${label}: the twin's capture`);
     assert.equal(digestOf(ctx.owner, published.snapshotId), digestOf(independent.owner, full.binding.snapshotId), `${label}: equals the twin's own full`);
@@ -262,7 +249,7 @@ test("K21: after a sealed seed, an XML-only edit and delete in the twin serve th
 });
 
 test("a sibling under another buildKey is never a seed base: the worktree builds its own full", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
   const other = await repo(dir, "other-build");
   for (const [root, version] of [[main, "17"], [other, "21"]]) {
@@ -271,7 +258,7 @@ test("a sibling under another buildKey is never a seed base: the worktree builds
     await writeFile(path.join(moduleDir, "pom.xml"),
       `<project><properties><maven.compiler.release>${version}</maven.compiler.release></properties></project>`);
   }
-  const ctx = await openOwner(t, path.join(dir, "cache"));
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
   const first = await bound(ctx, main);
   const second = await bound(ctx, other);
   assert.notEqual(second.binding.buildKey, first.binding.buildKey);
@@ -281,7 +268,7 @@ test("a sibling under another buildKey is never a seed base: the worktree builds
 });
 
 test("a worktree with an old build key uses a compatible sibling while the full slot is busy", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
   const exact = await repo(dir, "exact");
   const edited = await repo(dir, "edited");
@@ -290,7 +277,7 @@ test("a worktree with an old build key uses a compatible sibling while the full 
   const currentPom = (await readFile(pom, "utf8")).replace("</project>", "  <!-- current configuration -->\n</project>");
   await writeFile(pom, currentPom);
   await writeFile(path.join(blocker, "pom.xml"), currentPom.replace("current configuration", "different configuration"));
-  const ctx = await openOwner(t, path.join(dir, "cache"), { startBuild: input => {
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { startBuild: input => {
     ctx.jobs.push({ repoRoot: input.repoRoot, job: input.job });
     if (input.repoRoot !== blocker) return startBuildProcess(input);
     return { child: spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }),
@@ -341,10 +328,10 @@ test("a worktree with an old build key uses a compatible sibling while the full 
 });
 
 test("a snapshot bound by a seeded twin survives its first workspace's next publish and every sweep", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
   const twin = await repo(dir, "twin");
-  const ctx = await openOwner(t, path.join(dir, "cache"));
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
   const first = await bound(ctx, main);
   const second = await bound(ctx, twin);
   assert.equal(second.binding.snapshotId, first.binding.snapshotId);
@@ -360,9 +347,9 @@ test("a snapshot bound by a seeded twin survives its first workspace's next publ
 });
 
 test("a bound workspace whose build-file bytes changed (same layout) gets a new buildKey from a rescan delta on its own base", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
-  const ctx = await openOwner(t, path.join(dir, "cache"));
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
   const first = await bound(ctx, main);
   const pom = path.join(main, "pom.xml");
   await writeFile(pom, (await readFile(pom, "utf8")).replace("</project>", "  <!-- changed build input -->\n</project>"));
@@ -383,9 +370,9 @@ test("a bound workspace whose build-file bytes changed (same layout) gets a new 
 });
 
 test("a bound workspace whose build inputs moved its layout gets an explicit full on an empty job, never a rescan delta", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
-  const ctx = await openOwner(t, path.join(dir, "cache"));
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
   const first = await bound(ctx, main);
   // A new active source root changes the layout fingerprint the base recorded: its facts (source roots,
   // modules) no longer describe the workspace, so the owner decides the full before cloning anything.
@@ -408,9 +395,9 @@ test("a bound workspace whose build inputs moved its layout gets an explicit ful
 });
 
 test("a reopened workspace whose binding carries a later generation keeps publishing: the new tracker starts at that generation", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
-  const ctx = await openOwner(t, path.join(dir, "cache"));
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
   const first = await bound(ctx, main);
   const pom = path.join(main, "pom.xml");
   await writeFile(pom, (await readFile(pom, "utf8")).replace("</project>", "  <!-- changed build input -->\n</project>"));
@@ -430,10 +417,10 @@ test("a reopened workspace whose binding carries a later generation keeps publis
 });
 
 test("a delta that ran out its job deadline is followed by a full, not by the same delta again", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
   let failed = 0;
-  const ctx = await openOwner(t, path.join(dir, "cache"), { startBuild: input => {
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { startBuild: input => {
     ctx.jobs.push({ repoRoot: input.repoRoot, job: input.job });
     if (input.job.kind !== "refresh" || failed > 0) return startBuildProcess(input);
     failed += 1;
@@ -454,9 +441,9 @@ test("a delta that ran out its job deadline is followed by a full, not by the sa
 });
 
 test("publication history reports a full builder that escalated after cloning the comparison base", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
-  const ctx = await openOwner(t, path.join(dir, "cache"), { startBuild: input => {
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { startBuild: input => {
     if (input.job.kind !== "refresh") return startBuildProcess(input);
     return {
       child: spawn(process.execPath, ["-e", ""], { stdio: "ignore" }),
@@ -480,8 +467,6 @@ test("publication history reports a full builder that escalated after cloning th
 });
 
 test("a divergent builder census publishes usable content but owes a full hash before confirming freshness", async t => {
-  const dir = await base(t);
-  const main = await repo(dir, "main");
   let race = false;
   let hold = false;
   let release!: () => void;
@@ -490,7 +475,9 @@ test("a divergent builder census publishes usable content but owes a full hash b
   const children: ReturnType<typeof startBuildProcess>["child"][] = [];
   // Release a paused follow-up before the owner's after hook waits for it.
   t.after(release);
-  const ctx = await openOwner(t, path.join(dir, "cache"), {
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
+  const main = await repo(dir, "main");
+  const ctx = await openOwner(owners, path.join(dir, "cache"), {
     faultAt: async stage => { if (hold && stage === "round-full-hash") await gate; },
     startBuild: input => {
       ctx.jobs.push({ repoRoot: input.repoRoot, job: input.job });
@@ -536,15 +523,15 @@ test("a divergent builder census publishes usable content but owes a full hash b
 });
 
 test("a builder that reads a later build key is refused without clearing hints, then retries the stable environment", async t => {
-  const dir = await base(t);
-  const main = await repo(dir, "main");
   let race = false;
   let hold = false;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const children: ReturnType<typeof startBuildProcess>["child"][] = [];
   t.after(release);
-  const ctx = await openOwner(t, path.join(dir, "cache"), {
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
+  const main = await repo(dir, "main");
+  const ctx = await openOwner(owners, path.join(dir, "cache"), {
     faultAt: async stage => { if (hold && stage.startsWith("round-")) await gate; },
     startBuild: input => {
       ctx.jobs.push({ repoRoot: input.repoRoot, job: input.job });
@@ -586,9 +573,9 @@ test("a builder that reads a later build key is refused without clearing hints, 
 });
 
 test("a delta publish is verified in the background; a FAILED verdict takes the workspace out of service until a full rebuild", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
-  const ctx = await openOwner(t, path.join(dir, "cache"), { verifyDelayMs: 300 });
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { verifyDelayMs: 300 });
   const first = await bound(ctx, main);
   const id = first.workspace.workspaceId;
   assert.equal(first.workspace.status().verified, true, "a full seal is verified before it is bound");
@@ -636,4 +623,19 @@ test("a delta publish is verified in the background; a FAILED verdict takes the 
   assert.equal(ctx.owner.store.isVerified(rebuilt.snapshotId), true);
   assert.equal(rebuilt.bindingVersion, ctx.owner.store.bindingVersionOf(id));
   assert.equal((await publications(ctx.owner)).at(-1)?.fullReason, "verification-failed");
+});
+
+test("owner teardown stops trackers before removing their cache directory", async t => {
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
+  const cacheRoot = path.join(dir, "cache");
+  let cachePresentAtStop = false;
+  const ctx = await openOwner(owners, cacheRoot, { trackerSource: () => async () => ({
+    epoch: randomBytes(16).toString("hex"), fence: async () => {}, closed: new Promise<void>(() => undefined),
+    stop: async () => { cachePresentAtStop = existsSync(cacheRoot); }
+  }) });
+  await bound(ctx, await repo(dir, "main"));
+  t.after(() => {
+    assert.equal(cachePresentAtStop, true);
+    assert.equal(existsSync(dir), false);
+  });
 });

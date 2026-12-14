@@ -1,0 +1,24 @@
+{
+  "minimumPass": [
+    1780,
+    851
+  ],
+  "skipped": [
+    1,
+    11
+  ],
+  "skips": [
+    "48-hour GC unbinds one real linked worktree and its next static MCP query reuses the shared snapshot # SKIP",
+    "G11 recorded evidence completes the gate only after verified supplementation # SKIP No recorded evidence plan selected",
+    "G11 system loop on isolated lishu-v2 run copies # SKIP ILV2_MAC11_INPUTS names the frozen input record list",
+    "MAC-10 LIVE adapter on the frozen dataset: real corpora, product server, readiness wait and oracle with a scripted model # SKIP ILV2_MAC10_DATASET is not set",
+    "MAC-10 chain: frozen dataset, stable oracles, six pinned dev tasks through native and product, paired compare # SKIP ILV2_MAC10_DATASET is not set",
+    "MAC12 actual seal worker task timeline # SKIP MAC12 actual seal task trace not selected",
+    "MAC12 bounded verification compares actual complete seal publication # SKIP MAC12 complete seal comparison not selected",
+    "MAC12 complete integrity partition costs on a registered database # SKIP MAC12 integrity cost profile not selected",
+    "MAC12 facts decoder allocation costs on a registered database # SKIP MAC12 decoder allocation profile not selected",
+    "MAC12 posting reference validation alternatives # SKIP MAC12 reference alternatives not selected",
+    "MAC12 remaining seal validation check costs # SKIP MAC12 check profile not selected",
+    "MAC12 seal validation preserves data checks without an unused logical manifest # SKIP MAC12 paired comparison not selected"
+  ]
+}

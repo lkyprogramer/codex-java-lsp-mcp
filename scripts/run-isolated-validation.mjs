@@ -347,6 +347,7 @@ async function main() {
   if (cleanupError) throw cleanupError;
   if (inventory) {
     const sealedRelease = await writeReleaseSeal(directory, { candidate: candidateRoot, inventory, profile: cli.profile, identity });
+    await writeFile(path.join(directory, "seal-proof.json"), JSON.stringify(sealedRelease) + "\n", { flag: "wx", mode: 0o600 });
     console.log(JSON.stringify({ sealedRelease }));
   }
 }

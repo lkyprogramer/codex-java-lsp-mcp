@@ -4,6 +4,7 @@
 
 | 脚本 | 用途 | 入口 |
 |---|---|---|
+| `ilv2-mac-release.mjs` | 正式候选一次验收、复核和原地升级 | [发布流程](../README.md#mac-17-安装合同) |
 | `check-repo-hygiene.mjs` | 仓库卫生门禁（基线模式） | `gate:pr`、AGENTS.md |
 | `ci-runtime-manifest.mjs` | CI 上为 runner 的 Node 生成 runtime manifest | `.github/workflows/gates.yml` |
 

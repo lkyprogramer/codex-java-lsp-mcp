@@ -1079,6 +1079,10 @@ if [[ "$SEALED_UPGRADE" == "true" ]]; then
   UPGRADE_FROM_RELEASE="$("$NODE_BIN" "$SCRIPT_DIR/scripts/ilv2-mac-sealed-release.mjs" --validate-upgrade-target \
     "$RUNTIME_DIR" "$LAUNCH_AGENT_PLIST" "$LOG_DIR" "$JAVA_LSP_CACHE_BASE" "$JAVA_LSP_OWNERSHIP_BASE" \
     "$LAUNCH_AGENT_LABEL" "$HTTP_PORT" "$HTTP_CANARY_PORT")"
+  if [[ -n "${ILV2_EXPECTED_RELEASE:-}" && "$UPGRADE_FROM_RELEASE" != "$ILV2_EXPECTED_RELEASE" ]]; then
+    echo "Production release changed since readiness check." >&2
+    exit 2
+  fi
 fi
 trap cleanup_installer EXIT
 mkdir -p "$RUNTIME_DIR" "$RELEASES_DIR" "$STATE_DIR" "$LAUNCH_AGENTS_DIR" "$LOG_DIR"

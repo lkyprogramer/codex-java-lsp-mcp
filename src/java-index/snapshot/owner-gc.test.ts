@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { cp, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import test, { type TestContext } from "node:test";
+import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { ownerFixture } from "../../test-support/owner-fixture.js";
 import { IndexOwner, type IndexOwnerOptions, type OwnerEvent } from "./index-owner.js";
 import { FSEVENT_FLAGS, type TrackerSourceFactory } from "./workspace-tracker.js";
 
@@ -37,24 +37,11 @@ async function until<T>(probe: () => T | undefined | false, label: string, timeo
   }
 }
 
-async function base(t: TestContext): Promise<string> {
-  const dir = await realpath(await mkdtemp(path.join(tmpdir(), "ilv2-owner-gc-")));
-  t.after(async () => {
-    const writable = async (current: string): Promise<void> => {
-      await chmod(current, 0o755).catch(() => undefined);
-      for (const entry of await readdir(current, { withFileTypes: true }).catch(() => [])) if (entry.isDirectory()) await writable(path.join(current, entry.name));
-    };
-    await writable(dir);
-    await rm(dir, { recursive: true, force: true });
-  });
-  return dir;
-}
-
-async function openOwner(t: TestContext, cacheRoot: string, options: Partial<IndexOwnerOptions> = {}) {
+async function openOwner(owners: IndexOwner[], cacheRoot: string, options: Partial<IndexOwnerOptions> = {}) {
   const sources = fakeSources();
   const events: OwnerEvent[] = [];
   const owner = await IndexOwner.open({ cacheRoot, trackerSource: root => sources.factory(root), roundDelayMs: 5, onEvent: event => events.push(event), ...options });
-  t.after(() => owner.stop());
+  owners.push(owner);
   return { owner, sources, events, sweeps: () => events.filter(event => event.type === "sweep") };
 }
 
@@ -71,10 +58,10 @@ async function bound(ctx: Awaited<ReturnType<typeof openOwner>>, root: string) {
 }
 
 test("the owner's first sweep removes what a dead incarnation left, before any workspace starts, and nothing else", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-gc-");
   const cacheRoot = path.join(dir, "cache");
   const root = await repo(dir, "repo");
-  const first = await openOwner(t, cacheRoot);
+  const first = await openOwner(owners, cacheRoot);
   const { binding } = await bound(first, root);
   // A sealed candidate and an open job of the first incarnation, then it is gone (stop never finishes them).
   const sealedJob = await first.owner.store.createJob({ workspaceId: binding.workspaceId, captureId: "cap-dead-00001" });
@@ -90,7 +77,7 @@ test("the owner's first sweep removes what a dead incarnation left, before any w
   const legacy = path.join(cacheRoot, "repos", "legacy", "index.sqlite");
   for (const file of [service, legacy, path.join(cacheRoot, "mac1", "owner", "owner.lock")]) { await mkdir(path.dirname(file), { recursive: true }); await writeFile(file, "keep"); }
 
-  const second = await openOwner(t, cacheRoot, { gcCycleMs: 60_000 });
+  const second = await openOwner(owners, cacheRoot, { gcCycleMs: 60_000 });
   const [sweep] = await until(() => second.sweeps().length > 0 && second.sweeps(), "recovery sweep");
   assert.equal(sweep!.type === "sweep" && sweep.error, undefined);
   const report = sweep!.type === "sweep" ? sweep.report! : undefined;
@@ -104,10 +91,10 @@ test("the owner's first sweep removes what a dead incarnation left, before any w
 });
 
 test("without the owner lock (gc: false) no cycle ever runs: a live process's jobs and unbound candidates stay", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-gc-");
   const cacheRoot = path.join(dir, "cache");
   const root = await repo(dir, "repo");
-  const live = await openOwner(t, cacheRoot);
+  const live = await openOwner(owners, cacheRoot);
   const { binding } = await bound(live, root);
   const job = await live.owner.store.createJob({ workspaceId: binding.workspaceId, captureId: "cap-live-00001" });
   const lease = live.owner.store.acquire(binding.snapshotId, "base");
@@ -116,7 +103,7 @@ test("without the owner lock (gc: false) no cycle ever runs: a live process's jo
   const candidate = await live.owner.store.seal(job);
   const openJob = await live.owner.store.createJob({ workspaceId: binding.workspaceId, captureId: "cap-live-00002" });
 
-  const unlocked = await openOwner(t, cacheRoot, { gc: false, gcCycleMs: 20 });
+  const unlocked = await openOwner(owners, cacheRoot, { gc: false, gcCycleMs: 20 });
   assert.equal(await unlocked.owner.sweep(), undefined, "an explicit cycle is refused too");
   await delay(200);
   assert.deepEqual(unlocked.sweeps(), []);
@@ -125,9 +112,9 @@ test("without the owner lock (gc: false) no cycle ever runs: a live process's jo
 });
 
 test("a superseded snapshot under a held lease survives every cycle and goes within two cycles of the release", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-gc-");
   const root = await repo(dir, "repo");
-  const ctx = await openOwner(t, path.join(dir, "cache"), { gcCycleMs: 150 });
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { gcCycleMs: 150 });
   const { binding: first } = await bound(ctx, root);
   const held = ctx.owner.store.acquire(first.snapshotId, "request");
   const file = path.join(root, serviceRel);
@@ -145,13 +132,13 @@ test("a superseded snapshot under a held lease survives every cycle and goes wit
 });
 
 test("a retired workspace whose root was replaced loses binding and snapshot; a retired live one keeps them", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-gc-");
   const replacedRoot = await repo(dir, "replaced");
   const liveRoot = await repo(dir, "live");
   // Distinct content: an identical twin would be seeded onto the same snapshot (MAC-11).
   const liveService = path.join(liveRoot, serviceRel);
   await writeFile(liveService, `${await readFile(liveService, "utf8")}\n// live\n`);
-  const ctx = await openOwner(t, path.join(dir, "cache"), { gcCycleMs: 60_000 });
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { gcCycleMs: 60_000 });
   const replaced = await bound(ctx, replacedRoot);
   const live = await bound(ctx, liveRoot);
   await ctx.owner.retire(replacedRoot);
@@ -171,9 +158,9 @@ test("a retired workspace whose root was replaced loses binding and snapshot; a 
 });
 
 test("the periodic full hash falls due on a FRESH workspace: STALE until a full-hash round confirms it", async t => {
-  const dir = await base(t);
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-gc-");
   const root = await repo(dir, "repo");
-  const ctx = await openOwner(t, path.join(dir, "cache"), { gcCycleMs: 60_000, fullHashIntervalMs: 5_000 });
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { gcCycleMs: 60_000, fullHashIntervalMs: 5_000 });
   const { workspace } = await bound(ctx, root);
   const roundsBefore = ctx.events.filter(event => event.type === "round").length;
   const staleSeen = await until(() => workspace.trackerStatus() === "STALE" || undefined, "periodic hash owed", 10_000);

@@ -102,12 +102,22 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile co
 
 已有 ILV2 owner 可用 `./install-runtime.sh --upgrade --sealed-release <seal.json> <sha256>` 原地升级。安装器先校验封存候选，再用隔离端口 smoke，通过后切换固定端口。升级与回滚保留缓存和私有 Gradle home。[2026-11-18 生产升级与 stats 验收](docs/index-lifecycle-v2/mac/mac-17/production-upgrade-2026-11-18.md) · [2026-11-17 生产切换与 JDT 冷启动记录](docs/index-lifecycle-v2/mac/mac-17/production-upgrade-2026-11-17.md)。
 
-升级步骤（每次相同）：
+正式验收和上线共用一个候选。使用干净的 main 发布 checkout、冻结的 `ILV2_NODE_BIN` 和 `ILV2_RUNTIME_MANIFEST`，保留同一登记的 `ILV2_RUN_ROOT`，不设 `JAVA_LSP_ISOLATED_VALIDATION`。见[运行根登记](docs/deep/ilv2-mac-manual/verification.md)和[封存复用、失败定位和耗时基线](docs/index-lifecycle-v2/mac/mac-17/release-latency.md)。
 
-1. 在干净的 main checkout 上用冻结 Node 执行 `npm ci --include=dev`（scripts 套件需要 ESLint）。
-2. 在新登记的运行根子 shell 中（见 `docs/deep/ilv2-mac-manual/verification.md`；设置 `ILV2_TOOLCHAINS`、`ILV2_CODESIGN_IDENTITY`、`ILV2_CODESIGN_KEYCHAIN`，不设 `JAVA_LSP_ISOLATED_VALIDATION`）运行 `scripts/run-isolated-validation.mjs --seal-release --name upgrade --profile full`，取输出 `sealedRelease` 的 `path` 和 `sha256`。
-3. 同一子 shell 中运行 `./install-runtime.sh --upgrade --sealed-release <path> <sha256>`。`ILV2_RUNTIME_MANIFEST` 可不设：升级默认使用 `<runtime>/state/runtime.json`，传入字节相同的冻结 manifest 也会映射到该路径。
-4. `daemonctl.sh status`、`smoke`、`stats --since 1d`；给该提交打 `prod-YYYY-MM-DD` tag。回滚用 `daemonctl.sh rollback-release`。
+1. 正式验收时设好 `ILV2_TOOLCHAINS`、`JAVA_HOME`、`ILV2_CODESIGN_IDENTITY`、`ILV2_CODESIGN_KEYCHAIN`，指定 `TMPDIR="$ILV2_RUN_ROOT/tmp"` 和 `ILV2_EVIDENCE_ROOT="$ILV2_RUN_ROOT/raw"`。传入完整提交，执行一次：
+
+   ```sh
+   sh scripts/run-isolated-node.sh scripts/ilv2-mac-release.mjs prepare "$SHA"
+   ```
+
+   入口已包含 npm ci、hygiene、lint、签名 full 的编译、测试和 stdio smoke。保存输出的完整 SHA 和 `sealedRelease.sha256`，保留运行根、发布 checkout 和依赖。重复 prepare 只复核已有成功回执。
+2. 获准上线后在相同发布环境中直接传入已验收的 SHA 和摘要：
+
+   ```sh
+   sh scripts/run-isolated-node.sh scripts/ilv2-mac-release.mjs deploy "$SHA" "$SEAL_SHA256"
+   ```
+
+   缺少回执或身份不符时停止，不触发重新构建。安装器负责切换前后两次 smoke。切换后核对业务查询及 `daemonctl.sh stats --since 1d`，按授权单独打标签。回滚用 `daemonctl.sh rollback-release`。
 
 历史[索引就绪修复与单次真实验收](docs/index-lifecycle-v2/mac/mac-17/index-ready-fix-acceptance.md)通过：启动事务在原 120 秒预算内等待只读索引屏障，再提交 READY（历史验收口径；`07c6ccf` 起索引屏障改为导入后独立的 600 秒预算，见上文设计边界）。17 项定向检查和唯一真实语义验收通过。客户端 106.150 秒 READY，首次引用 430.448 ms。历史正式 G17 FAIL 保留，候选供本地审查，尚未部署。
 
