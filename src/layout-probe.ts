@@ -15,6 +15,7 @@ export type SourceRootInfo = {
   module: string;
   sourceSet: JavaLayoutSourceSet;
   includesUnitTestOutput?: true;
+  testFixtureRoots?: string[];
 };
 
 export type GradleProjectDirectory = { projectPath: string; modulePath: string };
@@ -128,12 +129,17 @@ function sourceRootInfos(
   const sourceRoots: SourceRootInfo[] = [];
   const unconfirmedSourceRoots: string[] = [];
   let rootBuildSuites: Map<string, IntegrationSuite> | undefined;
+  const fixtures = gradleFixtureRoots(repoRoot, moduleBases, gradleProjectDirectories);
   for (const moduleDir of moduleBases) {
     const module = moduleDir === "" ? "." : path.basename(moduleDir);
-    for (const sourceSet of JAVA_LAYOUT_SOURCE_SETS) {
+    for (const sourceSet of [...JAVA_LAYOUT_SOURCE_SETS, "testFixtures"] as const) {
       const relativePath = path.join(moduleDir, "src", sourceSet, "java");
       if (sourceSet !== "integrationTest") {
-        if (contentRoot(relativePath)) sourceRoots.push({ relativePath, module, sourceSet });
+        if (sourceSet === "testFixtures" && !fixtures.providers.has(relativePath)) continue;
+        if (contentRoot(relativePath)) {
+          const testFixtureRoots = sourceSet === "test" ? fixtures.consumers.get(moduleDir) : undefined;
+          sourceRoots.push({ relativePath, module, sourceSet: sourceSet === "testFixtures" ? "test" : sourceSet, ...(testFixtureRoots?.length ? { testFixtureRoots } : {}) });
+        }
         continue;
       }
       if (!isDirectory(path.join(repoRoot, relativePath))) continue;
@@ -148,6 +154,44 @@ function sourceRootInfos(
     sourceRoots: sourceRoots.sort((left, right) => left.relativePath.localeCompare(right.relativePath)),
     unconfirmedSourceRoots: unconfirmedSourceRoots.sort()
   };
+}
+
+/** Only literal plugin/dependency declarations are evidence of fixture classpath visibility. */
+function gradleFixtureRoots(
+  repoRoot: string, moduleBases: readonly string[], directories: readonly GradleProjectDirectory[]
+): { providers: Set<string>; consumers: Map<string, string[]> } {
+  const modulesWithTests = moduleBases.filter(moduleDir =>
+    ["test", "testFixtures"].some(set => isDirectory(path.join(repoRoot, moduleDir, "src", set, "java"))));
+  const scriptsByModule = new Map(modulesWithTests.map(moduleDir => [moduleDir, readGradleScripts(repoRoot, moduleDir, "build")]));
+  const providers = new Set<string>();
+  const consumers = new Map<string, string[]>();
+  const projectDirectories = new Map(directories.map(project => [project.projectPath, project.modulePath]));
+  const fixtureRoot = (moduleDir: string) => path.join(moduleDir, "src", "testFixtures", "java");
+  for (const [moduleDir, scripts] of scriptsByModule) {
+    if (isDirectory(path.join(repoRoot, fixtureRoot(moduleDir))) && scripts.some(hasFixturePlugin)) providers.add(fixtureRoot(moduleDir));
+  }
+  for (const [moduleDir, scripts] of scriptsByModule) {
+    const visible = new Set<string>();
+    if (providers.has(fixtureRoot(moduleDir))) visible.add(fixtureRoot(moduleDir));
+    for (const script of scripts) {
+      for (const block of gradleBlocks(script, /^\s*dependencies\s*\{/gm)) {
+        const dependency = /(?:^|[;\n])\s*testImplementation\s*\(?\s*testFixtures\s*\(\s*project\s*\(\s*(["'])(:[^"'$\\\r\n]+)\1\s*\)\s*\)/g;
+        for (const match of block.body.matchAll(dependency)) {
+          const projectDir = projectDirectories.get(match[2]) ?? match[2].slice(1).split(":").join(path.sep);
+          const root = fixtureRoot(projectDir);
+          if (providers.has(root)) visible.add(root);
+        }
+      }
+    }
+    if (visible.size) consumers.set(moduleDir, [...visible].sort());
+  }
+  return { providers, consumers };
+}
+
+function hasFixturePlugin(script: string): boolean {
+  return gradleBlocks(script, /^\s*plugins\s*\{/gm).some(block =>
+    /(?:^|[;\n])\s*(?:`java-test-fixtures`|id\s*\(?\s*["']java-test-fixtures["']\s*\)?)(?![^\n;]*apply\s+false)/m.test(block.body)
+  ) || /^\s*apply\s+plugin\s*:\s*(["'])java-test-fixtures\1/m.test(script);
 }
 
 type IntegrationSuite = Pick<SourceRootInfo, "includesUnitTestOutput">;

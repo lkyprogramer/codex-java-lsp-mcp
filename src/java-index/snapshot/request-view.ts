@@ -354,6 +354,11 @@ export class SnapshotJavaIndexClient implements JavaIndexClientApi {
     if (typeIds.length === 0) return [];
     return this.run({ op: "methodsWithParameterTypes", args: { typeIds, limit } }, options);
   }
+  async queryRouterFacts(files: string[], options?: JavaIndexRequestOptions) {
+    const relativePaths = files.map(file => this.toRelative(file)).filter((value): value is string => value !== undefined);
+    return this.run({ op: "routerFacts", args: { repoRoot: this.repoRoot, relativePaths } }, options);
+  }
+
   /** The snapshot is sealed, so a bundle read once is reused; only paths not yet held go to a query worker. */
   async queryFiles(files: string[], options?: JavaIndexRequestOptions): Promise<JavaFileBundle[]> {
     const relativePaths = files.map(file => this.toRelative(file)).filter((value): value is string => value !== undefined);

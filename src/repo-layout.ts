@@ -153,7 +153,7 @@ export function classifyPath(repoRoot: string, filePath: string, options?: { exa
   const sourceSetIndex = parts.findIndex((part, index) => parts[index - 1] === "src");
   if (sourceSetIndex >= 0) {
     const sourceSet = parts[sourceSetIndex];
-    context.sourceSet = sourceSet === "integrationTest" && !options?.exactSourceSet ? "test" : sourceSet;
+    context.sourceSet = (sourceSet === "integrationTest" || sourceSet === "testFixtures") && !options?.exactSourceSet ? "test" : sourceSet;
   }
 
   for (const layer of ["interfaces", "application", "domain", "infrastructure", "controller", "service", "repository", "mapper", "entity", "dto", "vo"]) {

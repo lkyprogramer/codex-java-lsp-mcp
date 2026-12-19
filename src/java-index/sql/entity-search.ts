@@ -525,7 +525,8 @@ function docHits(
   db: IndexDatabase,
   queryTokens: readonly string[],
   cap: number,
-  context: RouteContext = { work: { examined: 0 } }
+  context: RouteContext = { work: { examined: 0 } },
+  diversifyTable = false
 ): EntityHit[] {
   if (expiredBefore(context)) return [];
   const tokenBySym = queryTokenSyms(db, queryTokens);
@@ -547,10 +548,10 @@ function docHits(
   if (postingTokens.length === 0) return [];
   const docs = staged(context, "postings:document", () => {
     // docId -> { tfByToken, docLen, declarationSym }
-    const byDoc = new Map<number, { tf: Map<string, number>; docLen: number; declarationSym: number }>();
+    const byDoc = new Map<number, { tf: Map<string, number>; docLen: number; declarationSym: number; sourcePathSym: number }>();
     let visited = 0;
     const scope = context.scope;
-    const columns = `SELECT t.doc_id AS docId, t.tf AS tf, d.token_len AS docLen, d.declaration_sym AS declarationSym
+    const columns = `SELECT t.doc_id AS docId, t.tf AS tf, d.token_len AS docLen, d.declaration_sym AS declarationSym, d.source_path_sym AS sourcePathSym
            FROM search_doc_token t JOIN search_doc d ON d.id=t.doc_id`;
     const source: PostingSource = {
       key: row => toSafeInt(postingValue(row, 0, "docId")),
@@ -576,7 +577,7 @@ function docHits(
       if (!billPosting(context)) return false;
       visited += 1;
       const docId = toSafeInt(postingValue(row, 0, "docId"));
-      const bucket = byDoc.get(docId) ?? { tf: new Map<string, number>(), docLen: toSafeInt(postingValue(row, 2, "docLen")), declarationSym: toSafeInt(postingValue(row, 3, "declarationSym")) };
+      const bucket = byDoc.get(docId) ?? { tf: new Map<string, number>(), docLen: toSafeInt(postingValue(row, 2, "docLen")), declarationSym: toSafeInt(postingValue(row, 3, "declarationSym")), sourcePathSym: toSafeInt(postingValue(row, 4, "sourcePathSym")) };
       bucket.tf.set(tokenBySym.get(tokenSym)!, toSafeInt(postingValue(row, 1, "tf")));
       byDoc.set(docId, bucket);
       return true;
@@ -585,7 +586,7 @@ function docHits(
   });
   if (docs.size === 0) return [];
   return staged(context, "rank:document", () => {
-    const bestByDeclaration = new Map<number, { score: number; docId: number }>();
+    const bestByDeclaration = new Map<number, ScoredDocument>();
     for (const [docId, bucket] of docs) {
       const score = bm25Score(queryTokens, bucket.tf, bucket.docLen, avgdl, dfByToken, stats.docCount);
       if (score <= 0) continue;
@@ -593,12 +594,13 @@ function docHits(
       // Allocation order changes on incremental replacement. Only a tie needs
       // these two point lookups; compare original identity values, not sym IDs.
       if (!current || score > current.score || (score === current.score && earlierDocumentIdentity(db, docId, current.docId))) {
-        bestByDeclaration.set(bucket.declarationSym, { score, docId });
+        bestByDeclaration.set(bucket.declarationSym, { sym: bucket.declarationSym, score, docId, sourcePathSym: bucket.sourcePathSym });
       }
     }
-    const scored = [...bestByDeclaration].map(([sym, best]) => ({ sym, score: best.score, docId: best.docId }));
+    const scored = [...bestByDeclaration.values()];
     // Declarations without an entity row never resolve, as before.
-    const top = selectTop(scored, cap, syms => entityIds(db, syms, context));
+    const resolveIds = (syms: number[]) => entityIds(db, syms, context);
+    const top = diversifyTable ? selectTableTop(scored, cap, resolveIds) : selectTop(scored, cap, resolveIds);
     const rows = entityRows(db, top.map(item => item.sym));
     const out: EntityHit[] = [];
     for (const item of top) {
@@ -609,6 +611,34 @@ function docHits(
     }
     return { value: out, visited: scored.length };
   });
+}
+
+type ScoredDocument = { sym: number; score: number; docId: number; sourcePathSym: number };
+
+/** One best declaration per Mapper source file, then refill by the original
+ * score/ID order. Only the scanned candidates compete; evidence and locators
+ * still load for at most cap hits. */
+function selectTableTop(
+  scored: ScoredDocument[],
+  cap: number,
+  resolveIds: (syms: number[]) => ReadonlyMap<number, string | undefined>
+): Array<ScoredDocument & { entityId: string }> {
+  const ids = resolveIds(scored.map(item => item.sym));
+  const bestByPath = new Map<number, ScoredDocument & { entityId: string }>();
+  for (const item of scored) {
+    const entityId = ids.get(item.sym);
+    if (entityId === undefined) continue;
+    const best = bestByPath.get(item.sourcePathSym);
+    if (!best || item.score > best.score ||
+      (item.score === best.score && entityId.localeCompare(best.entityId) < 0)) {
+      bestByPath.set(item.sourcePathSym, { ...item, entityId });
+    }
+  }
+  const representatives = selectTop([...bestByPath.values()], cap, () => ids);
+  if (representatives.length === cap) return representatives;
+  const selected = new Set(representatives.map(item => item.sym));
+  const remaining = scored.filter(item => !selected.has(item.sym));
+  return representatives.concat(selectTop(remaining, cap - representatives.length, () => ids));
 }
 
 function earlierDocumentIdentity(db: IndexDatabase, candidate: number, current: number): boolean {
@@ -772,7 +802,7 @@ export class SqlEntitySearch {
       // automatic miss may try the literal table token in this same snapshot.
       const table = (mode === "auto" || options.tableOnMiss) && exact.outcome === "miss" && !stop.reason ? qualifiedSqlTable(task) : undefined;
       if (table) {
-        const matches = docHits(this.db, [table], cap + 1, context)
+        const matches = docHits(this.db, [table], cap + 1, context, true)
           .filter(hit => hit.evidence?.sourceKind === "mybatis-table");
         if (matches.length > 0) return finish(matches);
       }
@@ -781,7 +811,7 @@ export class SqlEntitySearch {
     const fetch = cap + 1;
     const table = qualifiedSqlTable(task);
     if (table) {
-      const matches = docHits(this.db, [table], fetch, context);
+      const matches = docHits(this.db, [table], fetch, context, true);
       if (matches.length > 0) return finish(matches);
     }
     const identifier = rankBm25(this.db, task, 0, "BM25_IDENTIFIER", fetch, context);

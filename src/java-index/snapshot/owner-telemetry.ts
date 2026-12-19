@@ -9,7 +9,48 @@ import { createWriteStream, writeFile, type WriteStream } from "node:fs";
 import { Session } from "node:inspector/promises";
 import path from "node:path";
 import { monitorEventLoopDelay, PerformanceObserver, constants } from "node:perf_hooks";
-import type { OwnerEvent } from "./index-owner.js";
+import type { BuilderHeartbeat } from "../../index-builder/build-process.js";
+import type { PrepareOutcome } from "../../telemetry/request-diagnostics.js";
+import type { FullBuildReason } from "./publication-history.js";
+import type { SealTimings } from "./seal.js";
+import type { SweepReport } from "./snapshot-store.js";
+import type { VerificationEvent } from "./snapshot-verifier.js";
+
+export type RoundDetail = {
+  actualBuildMode?: "full" | "delta" | "none";
+  fullReason?: FullBuildReason;
+  kind?: "noop" | "seed-bind" | "full" | "delta" | "rescan";
+  /** The sibling snapshot a workspace without a binding of its own was judged against (seed). */
+  seedFrom?: string;
+  changed?: number;
+  deleted?: number;
+  hashed?: number;
+  statted?: number;
+  snapshotId?: string;
+  bindingVersion?: number;
+  /** Epoch ms of the binding commit. */
+  boundAt?: number;
+  /** The builder's captured content differs from the tracker's verified census (the binding is the builder's; a later round reconciles). */
+  censusDiverged?: boolean;
+  /** Owner-side stage wall times (ms): verify, sibling seed scan, base clone, scheduler submit (queue + build), publish (seal + bind). */
+  timings?: { verifyMs?: number; seedMs?: number; cloneMs?: number; buildMs?: number; publishMs?: number; seal?: SealTimings };
+};
+
+export type OwnerEvent =
+  | ({ type: "round"; workspaceId: string; mode: string; outcome: "noop" | "published" | "failed"; elapsedMs: number; error?: string } & RoundDetail)
+  /** One request's freshness prepare: `none` when nothing was owed at entry; `covered` once the entry-time hints are committed. */
+  | { type: "prepare"; workspaceId: string; waitedMs: number; outcome: PrepareOutcome }
+  | { type: "reclaimed"; snapshotId: string }
+  /** One GC cycle; `error` when the cycle stopped early (its deletions so far stand). */
+  | { type: "sweep"; report?: SweepReport; elapsedMs: number; error?: string }
+  | { type: "pool"; event: unknown }
+  | { type: "scheduler"; event: unknown }
+  /** A builder's liveness line (contract §2.6), at most one per second. */
+  | { type: "builder"; workspaceId: string; pid?: number; beat: BuilderHeartbeat }
+  /** Diagnosis only: a live builder whose work counter has not moved for STALL_DIAGNOSIS_MS. Its job deadline still decides termination. */
+  | { type: "stall"; workspaceId: string; pid?: number; stage: string; work: number; sinceMs: number }
+  /** A background full verification of a published snapshot (contract §2.7, plan B). */
+  | VerificationEvent;
 
 const PROCESS_SAMPLE_MS = 5000;
 /** A window whose event loop stalled this long keeps its CPU profile (sampled every PROFILE_INTERVAL_US). */

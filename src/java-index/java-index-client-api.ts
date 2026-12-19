@@ -100,6 +100,12 @@ export type EvidenceAnchor = { declarationId: string; kind: "TYPE" | "METHOD"; r
 export type EvidenceSource = { relativePath: string; contentHash: string; startLine: number; endLine: number; sourceKind: string; relation: "result-map-type" | "declaration-document" | "java-declaration" };
 export type EvidenceSourcesResult = { generation: number; anchor?: EvidenceAnchor; sources: EvidenceSource[]; partial: boolean; reasons: string[] };
 
+export type RouterFileProjection = {
+  generation: number;
+  source: import("./router-facts.js").JavaSourceFacts;
+  framework: import("./framework-index-view.js").FrameworkFileFacts;
+};
+
 export interface JavaIndexClientApi {
   /** Present only when all reads are pinned to this sealed snapshot. */
   readonly snapshotId?: string;
@@ -139,6 +145,8 @@ export interface JavaIndexClientApi {
     requestOptions?: JavaIndexRequestOptions
   ): Promise<Array<{ methodId: string; callees: IndexedReference[] }>>;
   queryMethodsWithParameterTypes(typeIds: string[], limit: number, requestOptions?: JavaIndexRequestOptions): Promise<string[]>;
+  /** Sealed snapshot workers can project both fact views before transferring a large dependency batch. */
+  queryRouterFacts?(files: string[], requestOptions?: JavaIndexRequestOptions): Promise<RouterFileProjection[]>;
   queryFiles(files: string[], requestOptions?: JavaIndexRequestOptions): Promise<JavaFileBundle[]>;
   queryReadRanges(
     requests: IndexedReadRangeRequest[],

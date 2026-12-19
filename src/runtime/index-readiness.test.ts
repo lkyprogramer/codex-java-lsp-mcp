@@ -64,3 +64,16 @@ test("the request boundary reports a cold build and preserves cancellation, dead
   await assert.rejects(withIndexReadiness({ ...context, indexView: { state: "STALE" } }, () => Promise.reject(partial)), error => error === partial);
   assert.equal(await withIndexReadiness(context, () => Promise.resolve("result")), "result");
 });
+
+test("recovery distinguishes a seed check from queued and running builds without hiding backoff", () => {
+  for (const [phase, minimum] of [["checking", 1000], ["seed", 1000], ["queued", 5000], ["delta", 3000], ["full", 15000], ["publishing", 1000]] as const) {
+    const status = { roundInFlight: true, phase };
+    const prep = describeIndexPreparation(status);
+    assert.deepEqual(prep, { state: "BUILDING", phase });
+    const advice = new IndexNotReadyError("/repos/测试", prep, new Error("waiting")).recovery;
+    assert.equal(advice.retryAfterMs, minimum);
+    assert.match(advice.instructions, /rg -n -F/);
+    assert.equal(new IndexNotReadyError("/repos/测试", { ...prep, retryInMs: 300000 }, new Error()).recovery.retryAfterMs, 300000);
+    assert.deepEqual(describeIndexPreparation({ ...status, roundInFlight: false }), { state: "SCHEDULED" });
+  }
+});

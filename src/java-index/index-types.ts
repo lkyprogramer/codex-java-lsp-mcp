@@ -153,6 +153,7 @@ export type JavaFileFacts = {
   module: string;
   sourceSet: JavaSourceSet;
   includesUnitTestOutput?: true;
+  testFixtureRoots?: string[];
   packageName: string;
   imports: JavaImportFact[];
   topLevelTypeIds: string[];

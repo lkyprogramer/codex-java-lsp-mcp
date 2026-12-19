@@ -16,7 +16,7 @@ import type { SnapshotManifest } from "../sql/snapshot-manifest.js";
 import { BINDING_FILE, BINDING_FORMAT, readBinding, removeStaleBindingTmp, sameRoot, workspaceDir, writeBinding, type RootIdentity, type WorkspaceBinding } from "./binding.js";
 import { recordSnapshotPublication, type PublicationDetails } from "./publication-history.js";
 import { assertId, DB_FILE, mac1Layout, MANIFEST_FILE, newSnapshotId, readSealedManifest, readVerification, sealJobDatabase, syncDir, verificationEntries,
-  verificationFile, verifyDatabaseFile, writeVerification, type FaultHook, type Mac1Layout, type SealTimings, type VerificationRecord } from "./seal.js";
+  verificationFile, verifyDatabaseFile, writeVerification, type FaultHook, type Mac1Layout, type SealTimings, type SeedDigest, type VerificationRecord } from "./seal.js";
 
 /**
  * Retained seed bases in all, one per workspace: the snapshot it left on its last switch beyond the
@@ -237,23 +237,28 @@ export class SnapshotStore {
    * Distinct snapshots that other workspaces bind under `buildKey`: the sealed bases a workspace without
    * a binding of its own may seed from. Content is judged by hash against its own capture, never assumed.
    */
-  seedCandidates(workspaceId: string, buildKey: string, root?: Pick<RootIdentity, "canonicalRoot" | "ino">): string[] {
+  seedCandidates(workspaceId: string, buildKey: string, root?: Pick<RootIdentity, "canonicalRoot" | "ino">, contentManifestId?: string): string[] {
     const own = this.bindings.get(workspaceId)?.snapshotId;
     // Retained seeds first, newest first (the snapshot a workspace left on a branch switch), then siblings.
     const retained = [...this.retained].reverse()
       .filter(([id, entry]) => id !== own && entry.buildKey === buildKey && !this.failed(id) && !this.reclaiming.has(id))
       .map(([id]) => id);
     const ids = new Set<string>();
+    const exact = new Set<string>();
     // After the retained seeds, the same checkout under an earlier workspaceId (its volume renumbered:
     // renumberedGraceMs): its snapshot is the likeliest zero-diff seed, and the scan is bounded (MAX_SEED_CANDIDATES).
     const own2 = root ? [...this.bindings].filter(([id, binding]) => id !== workspaceId && binding.buildKey === buildKey
       && !this.failed(binding.snapshotId) && binding.root.canonicalRoot === root.canonicalRoot && binding.root.ino === root.ino)
       .map(([, binding]) => binding.snapshotId) : [];
     // Verified or not: a FAILED verdict quarantines every binding on the snapshot and fails what was cloned from it.
-    for (const [id, binding] of this.bindings) if (id !== workspaceId && binding.buildKey === buildKey && !this.failed(binding.snapshotId)) ids.add(binding.snapshotId);
+    for (const [id, binding] of this.bindings) if (id !== workspaceId && binding.buildKey === buildKey && !this.failed(binding.snapshotId)) {
+      ids.add(binding.snapshotId);
+      // Only a ranking hint. The owner still rebases by hash and bindVerified checks the sealed file.
+      if (binding.contentManifestId === contentManifestId) exact.add(binding.snapshotId);
+    }
     // The scan is bounded: prefer larger time-prefixed IDs so old siblings cannot permanently
     // exclude later bases. This is a locality heuristic; content hashes still decide reuse.
-    return [...new Set([...retained, ...own2, ...[...ids].sort().reverse()])];
+    return [...new Set([...exact, ...retained, ...own2, ...[...ids].sort().reverse()])];
   }
 
   /**
@@ -480,10 +485,10 @@ export class SnapshotStore {
    * A verified snapshot's file is re-hashed against its verdict; an unverified one is shared as
    * it is served, and its verdict, when it comes, applies to every binding on it.
    */
-  async bindVerified(plan: BindPlan, snapshotId: string, publication?: PublicationDetails): Promise<WorkspaceBinding> {
+  async bindVerified(plan: BindPlan, snapshotId: string, publication?: PublicationDetails, seedDigest?: SeedDigest): Promise<WorkspaceBinding> {
     const lease = this.acquire(snapshotId, "candidate-scan");
     try {
-      const manifest = await readSealedManifest(this.layout, snapshotId, { verifyFile: this.verdicts.has(snapshotId) });
+      const manifest = await readSealedManifest(this.layout, snapshotId, { verifyFile: this.verdicts.has(snapshotId), seedDigest });
       return await this.serial(async () => {
         this.checkPlan(plan);
         this.checkContent(plan, manifest);

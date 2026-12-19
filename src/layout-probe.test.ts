@@ -179,3 +179,26 @@ test("probeLayout follows literal Gradle project directories and root path-speci
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("probeLayout discovers only declared Gradle fixtures and records explicit test dependencies", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-layout-fixtures-"));
+  try {
+    for (const module of ["modules/common", "modules/unused", "apps/manager"]) {
+      await mkdir(path.join(root, module, "src/testFixtures/java"), { recursive: true });
+      await mkdir(path.join(root, module, "src/test/java"), { recursive: true });
+    }
+    await writeFile(path.join(root, "modules/common/build.gradle.kts"), "plugins { `java-test-fixtures` }");
+    await writeFile(path.join(root, "modules/unused/build.gradle.kts"), "// plugins { `java-test-fixtures` }");
+    await writeFile(path.join(root, "apps/manager/build.gradle.kts"), 'dependencies { testImplementation(testFixtures(project(":modules:common"))) }');
+    const layout = probeLayout(root);
+    assert.deepEqual(layout.sourceRoots.filter(r => r.relativePath.endsWith("src/testFixtures/java")), [
+      { relativePath: "modules/common/src/testFixtures/java", module: "common", sourceSet: "test" }
+    ]);
+    assert.deepEqual(layout.sourceRoots.find(r => r.relativePath === "apps/manager/src/test/java")?.testFixtureRoots,
+      ["modules/common/src/testFixtures/java"]);
+    assert.deepEqual(layout.sourceRoots.find(r => r.relativePath === "modules/common/src/test/java")?.testFixtureRoots,
+      ["modules/common/src/testFixtures/java"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

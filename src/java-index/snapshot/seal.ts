@@ -15,6 +15,8 @@ import { Worker } from "node:worker_threads";
 import { syncDir, syncFile, writeFileAtomic } from "../../atomic-file.js";
 import { OWNER_STORE_DIR } from "../../repo-layout.js";
 import { parseSnapshotManifest, type ContentEntry, type SnapshotManifest } from "../sql/snapshot-manifest.js";
+import { statKey } from "../source-capture.js";
+import type { HashSourcesStep } from "./source-hash-worker.js";
 import type { SealStep, VerificationPlan, VerificationTable, VerificationTask } from "./seal-worker.js";
 
 export const DB_FILE = "index.sqlite";
@@ -42,7 +44,7 @@ export { syncDir, syncFile, writeFileAtomic } from "../../atomic-file.js";
 
 async function fileSha256(file: string, signal?: AbortSignal): Promise<string> {
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file, signal ? { signal } : {})) hash.update(chunk as Buffer);
+  for await (const chunk of createReadStream(file, { signal, highWaterMark: 1024 * 1024 })) hash.update(chunk as Buffer);
   return hash.digest("hex");
 }
 
@@ -74,12 +76,15 @@ function releaseSealWorker(): void {
 }
 
 /** Reply AND actual exit(0) are required; a reply never releases a live worker's permit. */
-export async function runSealStep<T>(input: SealStep, signal?: AbortSignal): Promise<T> {
+export async function runSealStep<T>(input: SealStep | HashSourcesStep, signal?: AbortSignal): Promise<T> {
   await acquireSealWorker(signal);
   try {
     signal?.throwIfAborted();
     return await new Promise<T>((resolve, reject) => {
-      const worker = new Worker(new URL("./seal-worker.js", import.meta.url), { workerData: input, execArgv: ["--disable-warning=ExperimentalWarning"] });
+      const options = { workerData: input, execArgv: ["--disable-warning=ExperimentalWarning"] };
+      const worker = input.step === "hash-sources" || input.step === "seed-digest"
+        ? new Worker(new URL("./source-hash-worker.js", import.meta.url), options)
+        : new Worker(new URL("./seal-worker.js", import.meta.url), options);
       workers.add(worker);
       peakWorkers = Math.max(peakWorkers, workers.size);
       let replies = 0, value: T, failure: unknown;
@@ -239,8 +244,16 @@ export async function sealJobDatabase(layout: Mac1Layout, jobDir: string, option
   return manifest;
 }
 
+export type SeedDigest = { file: string; key: string; sha256: string };
+
+/** Overlap one verified sibling's mandatory digest with the first workspace census.
+ * Never reuse the result after this round or if the file identity/stat key changed. */
+export async function hashSeedFile(file: string, signal: AbortSignal): Promise<SeedDigest> {
+  return runSealStep<SeedDigest>({ step: "seed-digest", file }, signal);
+}
+
 /** Strictly read a sealed snapshot's manifest; `verifyFile` also requires its VERIFIED record and re-hashes the database against it. */
-export async function readSealedManifest(layout: Mac1Layout, snapshotId: string, options: { verifyFile?: boolean } = {}): Promise<SnapshotManifest> {
+export async function readSealedManifest(layout: Mac1Layout, snapshotId: string, options: { verifyFile?: boolean; seedDigest?: SeedDigest } = {}): Promise<SnapshotManifest> {
   assertId("snapshotId", snapshotId);
   const directory = path.join(layout.snapshots, snapshotId);
   const manifest = parseSnapshotManifest(JSON.parse(await readFile(path.join(directory, MANIFEST_FILE), "utf8")));
@@ -254,7 +267,10 @@ export async function readSealedManifest(layout: Mac1Layout, snapshotId: string,
   if (options.verifyFile) {
     const record = await readVerification(layout, snapshotId);
     if (record?.result !== "VERIFIED") throw new Error(`snapshot ${snapshotId}: not verified`);
-    if (record.bytes !== info.size || await fileSha256(file) !== record.sha256) throw new Error(`snapshot ${snapshotId}: database digest mismatch`);
+    const prior = options.seedDigest;
+    const digest = prior?.file === file && prior.key === statKey(await stat(file, { bigint: true }))
+      ? prior.sha256 : await fileSha256(file);
+    if (record.bytes !== info.size || digest !== record.sha256) throw new Error(`snapshot ${snapshotId}: database digest mismatch`);
   }
   return manifest;
 }

@@ -24,6 +24,8 @@ export type RequestDiagnostics = {
   prepareOutcome?: PrepareOutcome;
   bindingVersion?: number;
   handlerRemainingMs?: number;
+  callerCandidates?: number;
+  callerOmitted?: number;
   failureStage?: RequestStage;
   resultKind?: ImpactResultKind;
 };
@@ -44,6 +46,8 @@ export function parseRequestDiagnostics(row: Record<string, unknown>): RequestDi
     prepareOutcome: oneOf("prepareOutcome", PREPARE_OUTCOMES),
     bindingVersion: nonNegativeInt("bindingVersion"),
     handlerRemainingMs: nonNegativeInt("handlerRemainingMs", 15_000),
+    callerCandidates: nonNegativeInt("callerCandidates"),
+    callerOmitted: nonNegativeInt("callerOmitted"),
     failureStage: oneOf("failureStage", REQUEST_STAGES),
     resultKind: oneOf("resultKind", IMPACT_RESULT_KINDS)
   };

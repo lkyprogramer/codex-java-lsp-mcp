@@ -47,11 +47,11 @@ export function sourceRootRecordFromPath(rootPath: string): SourceRootRecord | u
   const parts = relativePath.split("/");
   const src = parts.lastIndexOf("src");
   const set = src >= 0 ? parts[src + 1] : undefined;
-  if (set !== "main" && set !== "test" && set !== "integrationTest") return undefined;
+  if (set !== "main" && set !== "test" && set !== "integrationTest" && set !== "testFixtures") return undefined;
   const modulePath = src <= 0 ? "." : parts.slice(0, src).join("/");
   const module = modulePath === "." ? "." : modulePath.split("/").pop()!;
   const kind = parts[src + 2] === "resources" ? "resource" : "java";
-  return { id: relativePath, relativePath, module, modulePath, sourceSet: set, kind };
+  return { id: relativePath, relativePath, module, modulePath, sourceSet: set === "testFixtures" ? "test" : set, kind };
 }
 
 /**

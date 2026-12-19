@@ -4,6 +4,7 @@ import { captureSource, type SourceCapture } from "../java-index/source-capture.
 import { captureCensus, finishCaptureCensus, type CaptureCensusEntry } from "./capture-census.js";
 import { realpath } from "node:fs/promises";
 import { cpus } from "node:os";
+import { setImmediate } from "node:timers/promises";
 import path from "node:path";
 import { probeLayout } from "../layout-probe.js";
 import { buildStaticEdges, resolveFileRefs } from "../java-index/edge-builder.js";
@@ -103,9 +104,13 @@ function commitProgress(db: IndexDatabase, progress: BuildProgress): IndexCounts
   return refreshIndexCounts(db);
 }
 
-function afterCommit(progress: BuildProgress, options: SqlColdBuildOptions): void {
+async function afterCommit(progress: BuildProgress, options: SqlColdBuildOptions): Promise<void> {
   options.onProgress?.(progress);
   if (options.shouldAbort?.(progress)) throw new Error("injected abort");
+  // Captured-source parsing can run entirely in promise microtasks. Native
+  // tree-sitter trees and node-cache entries are released by N-API finalizers,
+  // which need an event-loop turn to run between committed batches.
+  await setImmediate();
 }
 
 export async function runSqlColdBuild(options: SqlColdBuildOptions): Promise<SqlColdBuildResult> {
@@ -240,7 +245,7 @@ export async function runSqlColdBuild(options: SqlColdBuildOptions): Promise<Sql
         recordStats(db, "java", observedStats(bundles));
         return commitProgress(db, { phase: "declare", done: existingPaths(db).size, total });
       });
-      afterCommit({ phase: "declare", done: next.files, total }, options);
+      await afterCommit({ phase: "declare", done: next.files, total }, options);
     }
   }
 
@@ -260,7 +265,7 @@ export async function runSqlColdBuild(options: SqlColdBuildOptions): Promise<Sql
     commitProgress(db, next);
     return next;
   });
-  if (declared) afterCommit(progress, options);
+  if (declared) await afterCommit(progress, options);
 
   const resolveStart=performance.now();
   const store = new SqlFactsStore(db);
@@ -295,7 +300,7 @@ export async function runSqlColdBuild(options: SqlColdBuildOptions): Promise<Sql
       commitProgress(db, next);
       return next;
     });
-    afterCommit(progress, options);
+    await afterCommit(progress, options);
   }
 
   stages.resolve={files:discovered.length,javaFiles:discovered.length,elapsedMs:performance.now()-resolveStart};

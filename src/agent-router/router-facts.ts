@@ -193,6 +193,18 @@ export function anchorToSourceFacts(repoRoot: string, anchor: AnchorFacts): Java
   };
 }
 
+export function projectTypeLookups(
+  root: string, types: ReadonlyMap<string, JavaTypeFacts>,
+  projections: ReadonlyMap<string, JavaSourceFacts> | undefined, preserveInputOrder: boolean
+): JavaSourceFacts[] {
+  const facts = [...types].map(([relative, type]) => projections
+    ? typeFactsToSourceFacts(root, type, undefined, projections.get(path.resolve(root, relative)))
+    : typeFactsToSourceFacts(root, { ...type, fileId: relative }));
+  return !projections || preserveInputOrder
+    ? facts
+    : facts.sort((a, b) => (a.path || a.absolutePath).localeCompare(b.path || b.absolutePath));
+}
+
 export function typeFactsToSourceFacts(
   repoRoot: string,
   type: JavaTypeFacts,

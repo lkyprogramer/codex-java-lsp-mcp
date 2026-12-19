@@ -19,9 +19,10 @@ export function resolvedTypeIdentity(ref: JavaTypeRef): string | undefined {
 /** Where a declaration (or the code referring to one) is compiled. */
 export type DeclarationLocation = {
   module: string;
-  sourceSet: JavaSourceSet | "integrationTest";
+  sourceSet: JavaSourceSet | "integrationTest" | "testFixtures";
   sourceRoot?: string;
   includesUnitTestOutput?: true;
+  testFixtureRoots?: string[];
 };
 
 export type TypeRegistryView = {
@@ -41,13 +42,15 @@ export type TypeRegistryView = {
   methodsByOwnerTypeId: { get(ownerTypeId: string, name?: string): readonly JavaMethodFacts[] | undefined };
 };
 
-export function locationOfFile(file: Pick<JavaFileFacts, "module" | "sourceSet" | "sourceRoot" | "includesUnitTestOutput">): DeclarationLocation {
+export function locationOfFile(file: Pick<JavaFileFacts, "module" | "sourceSet" | "sourceRoot" | "includesUnitTestOutput" | "testFixtureRoots">): DeclarationLocation {
   // Impact classifies all tests together. Java name binding observes the actual compile source set.
   const sourceSet = file.sourceSet === "test" && /(?:^|\/)src\/integrationTest\/java$/.test(file.sourceRoot)
-    ? "integrationTest" : file.sourceSet;
+    ? "integrationTest"
+    : file.sourceSet === "test" && /(?:^|\/)src\/testFixtures\/java$/.test(file.sourceRoot) ? "testFixtures" : file.sourceSet;
   return {
     module: file.module, sourceSet, sourceRoot: file.sourceRoot,
-    ...(file.includesUnitTestOutput ? { includesUnitTestOutput: true } : {})
+    ...(file.includesUnitTestOutput ? { includesUnitTestOutput: true } : {}),
+    ...(file.testFixtureRoots?.length ? { testFixtureRoots: file.testFixtureRoots } : {})
   };
 }
 
@@ -115,7 +118,7 @@ export type DeclarationSelection =
  * several declarations of one FQN, using only facts the layout proves:
  *  - the referring module's own source set first; a test source set then
  *    sees its module's main sources; main never sees test;
- *  - another module's test sources are never visible;
+ *  - other modules' fixtures are visible only with an explicit test dependency;
  *  - another module's main sources (inter-module dependencies are not
  *    known) and declarations with an unknown location come last.
  * The first non-empty tier decides: one candidate binds, several stay
@@ -127,6 +130,10 @@ export function declarationVisible(from: DeclarationLocation | undefined, target
   if (!from || !target) return true;
   if (!isKnownSourceSet(from.sourceSet) || !isKnownSourceSet(target.sourceSet)) return true;
   if (target.sourceSet === "main") return true;
+  if (target.sourceSet === "testFixtures") {
+    return (from.sourceSet === "testFixtures" && from.sourceRoot === target.sourceRoot)
+      || (from.sourceSet === "test" && target.sourceRoot !== undefined && from.testFixtureRoots?.includes(target.sourceRoot) === true);
+  }
   return target.module === from.module && (
     from.sourceSet === target.sourceSet ||
     (from.sourceSet === "integrationTest" && target.sourceSet === "test" && from.includesUnitTestOutput === true)
@@ -134,7 +141,7 @@ export function declarationVisible(from: DeclarationLocation | undefined, target
 }
 
 function isKnownSourceSet(sourceSet: DeclarationLocation["sourceSet"]): boolean {
-  return sourceSet === "main" || sourceSet === "test" || sourceSet === "integrationTest";
+  return sourceSet === "main" || sourceSet === "test" || sourceSet === "integrationTest" || sourceSet === "testFixtures";
 }
 
 export function selectVisibleDeclaration(
@@ -153,13 +160,13 @@ export function selectVisibleDeclaration(
       continue;
     }
     if (target.module === from.module) {
-      if (target.sourceSet === from.sourceSet) tiers[0]!.push(typeId);
+      if (target.sourceSet === from.sourceSet && declarationVisible(from, target)) tiers[0]!.push(typeId);
       else if (declarationVisible(from, target)) tiers[1]!.push(typeId);
       // Other test source sets are not visible without classpath evidence.
-    } else if (target.sourceSet === "main") {
+    } else if (declarationVisible(from, target)) {
       tiers[2]!.push(typeId);
     }
-    // another module's test sources: not visible.
+    // Ordinary tests of other modules remain invisible.
   }
   for (const tier of tiers) {
     if (tier.length === 1) return { kind: "unique", typeId: tier[0]! };

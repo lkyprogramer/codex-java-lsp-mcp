@@ -2,7 +2,7 @@
 // output: Preparation state and explicit recovery instructions for MCP callers.
 // pos: Shared readiness contract for java_status and cold static-query errors.
 import type { JavaIndexStatus } from "../java-index/index-types.js";
-import type { IndexOwner } from "../java-index/snapshot/index-owner.js";
+import type { IndexOwner, PreparationPhase } from "../java-index/snapshot/index-owner.js";
 import { withRequestView, type ViewLabels } from "../java-index/snapshot/request-view.js";
 import type { LayoutContext } from "../layout-probe.js";
 import type { ManagedToolContext } from "../repo-runtime-manager.js";
@@ -12,18 +12,20 @@ import { JavaIntelligenceError, rethrowIfTerminal } from "./intelligence-error.j
 
 export type IndexPreparation = {
   state: "NOT_STARTED" | "SCHEDULED" | "BUILDING" | "RETRYING" | "UNAVAILABLE";
+  phase?: PreparationPhase;
   lastError?: string;
   retryInMs?: number;
 };
 
 export function describeIndexPreparation(
-  workspace?: { roundInFlight: boolean; lastError?: string; retryInMs?: number },
+  workspace?: { roundInFlight: boolean; phase?: PreparationPhase; lastError?: string; retryInMs?: number },
   unavailable?: string
 ): IndexPreparation {
   if (unavailable !== undefined) return { state: "UNAVAILABLE", lastError: unavailable };
   if (!workspace) return { state: "NOT_STARTED" };
   return {
     state: workspace.roundInFlight ? "BUILDING" : workspace.lastError ? "RETRYING" : "SCHEDULED",
+    ...(workspace.roundInFlight && workspace.phase ? { phase: workspace.phase } : {}),
     ...(workspace.lastError !== undefined ? { lastError: workspace.lastError } : {}),
     ...(workspace.retryInMs !== undefined ? { retryInMs: workspace.retryInMs } : {})
   };
@@ -78,9 +80,10 @@ export function indexPreparationStatus(repoRoot: string, preparation: IndexPrepa
   if (preparation.state === "UNAVAILABLE") {
     return { ...preparation, instructions: "The static index owner is unavailable. Inspect lastError and use native search while diagnosing it." };
   }
+  const delay = { checking: 1000, seed: 1000, queued: 5000, full: 15000, delta: 3000, publishing: 1000 };
   return {
-    ...preparation, nextAction: indexStatusCheck(repoRoot), retryAfterMs: Math.max(1000, preparation.retryInMs ?? 0),
-    instructions: "Use native search while waiting retryAfterMs, then check nextAction. When indexView.snapshotId exists and its state is FRESH or STALE, retry the original tool call with its original arguments. If still waiting, inspect indexPreparation.lastError and continue with native search."
+    ...preparation, nextAction: indexStatusCheck(repoRoot), retryAfterMs: Math.max(delay[preparation.phase ?? "checking"], preparation.retryInMs ?? 0),
+    instructions: "Use native search in repoRoot now (rg -n -F -- '<name>' .). Check nextAction after retryAfterMs. Retry the original tool call with its original arguments when indexView.snapshotId exists and state is FRESH or STALE. Otherwise inspect indexPreparation.lastError."
   };
 }
 

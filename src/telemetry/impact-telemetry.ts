@@ -60,6 +60,7 @@ export type ToolCounterRecord = RequestDiagnostics & {
 export type ImpactDetailRecord = RequestDiagnostics & {
   ts: string; tool: string; repoHash: string; mode?: string; verbosity?: string;
   /** Absent when the answer carried no cost (a failure, or no real impact run): unknown, never zero. */
+  phaseMs?: Record<string, number>;
   anchorsCount: number; readPlanItems: number; plannedSourceBytes?: number; estimatedTokens?: number;
   /** coldPath is true for phase-evidenced cold work and, flagged by coldPathHeuristic, for a slow call without it. */
   elapsedMs: number; coldPath: boolean; coldPathHeuristic?: boolean; error: boolean;
@@ -101,6 +102,20 @@ export function buildToolCounter(input: {
   };
 }
 
+function allowedPhaseCosts(phaseMs: Record<string, unknown>) {
+  const costs: Record<string, number> = {};
+  for (const name of ["resolveAnchors", "importGraph", "typeReference", "rg", "frameworkEvidence", "relationshipEvidence", "buildReadPlan"]) {
+    const duration = known(phaseMs[name]);
+    if (duration !== undefined && duration >= 0) costs[name] = ms(duration);
+  }
+  return Object.keys(costs).length ? { phaseMs: costs } : {};
+}
+
+function targetCount(args: Record<string, unknown>): number {
+  if (Array.isArray(args.anchors)) return args.anchors.length;
+  return typeof args.symbol === "string" || (typeof args.file === "string" && args.line != null) ? 1 : 0;
+}
+
 export function buildImpactDetail(input: {
   args: unknown; value: unknown; elapsedMs: number; error: boolean; now?: Date; errorCode?: string;
 }): ImpactDetailRecord {
@@ -131,7 +146,8 @@ export function buildImpactDetail(input: {
     repoHash: resolveRepoHash(args, value),
     mode: str(args.mode),
     verbosity: str(args.verbosity),
-    anchorsCount: Array.isArray(args.anchors) ? args.anchors.length : typeof args.file === "string" && args.line != null ? 1 : 0,
+    anchorsCount: targetCount(args),
+    ...allowedPhaseCosts(phaseMs),
     readPlanItems: readPlanItemCount(value),
     ...(plannedSourceBytes !== undefined ? { plannedSourceBytes } : {}),
     ...(estimatedTokens !== undefined ? { estimatedTokens } : {}),

@@ -85,6 +85,7 @@ export async function computeBuildFingerprintEntries(repoRoot: string, layout: L
   }
   for (const sourceRoot of activeSources) {
     entries.push(`sourceRoot:${sourceRoot.relativePath}:${sourceRoot.module}:${sourceRoot.sourceSet}`);
+    for (const fixture of sourceRoot.testFixtureRoots ?? []) entries.push(`sourceRootFixture:${sourceRoot.relativePath}:${fixture}`);
     if (sourceRoot.includesUnitTestOutput) entries.push(`sourceRootTestOutput:${sourceRoot.relativePath}`);
   }
   for (const resourceRoot of layout.resourceRoots) {

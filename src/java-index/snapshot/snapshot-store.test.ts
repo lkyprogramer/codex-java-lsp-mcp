@@ -369,6 +369,10 @@ test("zero-diff binds an existing snapshot to another workspace only after full 
   assert.deepEqual([bound.snapshotId, bound.bindingVersion, bound.root], [first.snapshotId, 1, fixture.otherRoot]);
   assert.deepEqual(await snapshotsOf(root), [first.snapshotId]);
   assert.equal(store.leaseCount(first.snapshotId), 0);
+  // A digest captured during census is stale after any write, even one of the same size.
+  const { seedDigest } = await import("./source-hash-worker.js");
+  const checked = seedDigest(store.snapshotPath(first.snapshotId));
+  assert.equal(checked.sha256, sha(checked.file));
   // A file that no longer matches its manifest digest is never bound.
   const third = "ws-gamma-0001";
   store.track(third, { root: fixture.otherRoot, workspaceGeneration: 1, trackerEpoch: "epoch-gamma" });
@@ -380,6 +384,8 @@ test("zero-diff binds an existing snapshot to another workspace only after full 
   await chmod(path.join(dir, DB_FILE), 0o444);
   await chmod(dir, 0o555);
   await assert.rejects(store.bindVerified(otherPlan(fixture.a, { workspaceId: third, trackerEpoch: "epoch-gamma" }), first.snapshotId), /digest mismatch/);
+  await assert.rejects(store.bindVerified(otherPlan(fixture.a, { workspaceId: third, trackerEpoch: "epoch-gamma" }),
+    first.snapshotId, undefined, checked), /digest mismatch/);
   assert.equal(store.binding(third), undefined);
 });
 

@@ -487,3 +487,14 @@ test("static discovery telemetry records only exact outcome and usable source co
   ]);
   assert.doesNotMatch(JSON.stringify(rows), /私有符号|A\.java|source text|redacted text/);
 });
+
+test("impact records a symbol anchor and allowed phase costs without query text or arbitrary phase names", () => {
+  const row = buildImpactDetail({
+    args: { symbol: "PrivateController#秘密" },
+    value: { metrics: { phaseMs: { frameworkEvidence: 22.8, privateText: 99, buildReadPlan: -1 } } },
+    elapsedMs: 58, error: false
+  });
+  assert.equal(row.anchorsCount, 1);
+  assert.deepEqual(Reflect.get(row, "phaseMs"), { frameworkEvidence: 23 });
+  assert.doesNotMatch(JSON.stringify(row), /privateText|PrivateController|秘密/);
+});

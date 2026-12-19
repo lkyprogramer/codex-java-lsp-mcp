@@ -2,8 +2,9 @@
 // output: One range request per shortlisted file, with indexed caller positions when available.
 import type { CandidateFile, ImpactOptions, RouterPosition } from "../../agent-types.js";
 import type { RouterIndex } from "../../java-index/router-java-index.js";
+import { noteTelemetryRequest } from "../../telemetry/impact-telemetry.js";
 import { rethrowIfTerminal } from "../../runtime/intelligence-error.js";
-import type { IndexedReadRangeRequest, IndexedReadRangeResult } from "../../java-index/index-types.js";
+import type { IndexedCallerReadRange, IndexedReadRangeRequest, IndexedReadRangeResult } from "../../java-index/index-types.js";
 import type { SourceRange } from "../../runtime/source-range.js";
 import type { ReadPlanBuildResult } from "../read-plan.js";
 import { selectedReadUnits } from "./read-unit-builder.js";
@@ -21,6 +22,24 @@ type LocateCandidatesInput = {
 };
 
 type CallerPositions = { ranges: SourceRange[]; confidence: number };
+/** Count only bounded, indexed sites among the candidate files. No query or source in telemetry. */
+export function noteCallerCoverage(callers: Map<string, CallerPositions>, selected: readonly ReadUnit[]): void {
+  if (!callers.size) return;
+  const windows = new Map(selected.map(unit => [unit.absolutePath, unit.mergedRanges]));
+  let callerCandidates = 0, callerOmitted = 0;
+  for (const [file, positions] of callers) for (const { start, end } of positions.ranges) {
+    callerCandidates++;
+    const last = end.column === 1 && end.line > start.line ? end.line - 1 : end.line;
+    if (!windows.get(file)?.some(range => range.startLine <= start.line && range.endLine >= last)) callerOmitted++;
+  }
+  noteTelemetryRequest({ callerCandidates, callerOmitted });
+}
+
+type CallerPolicy = {
+  readonly isReplaceable: (unit: ReadUnit) => boolean;
+  readonly canInclude: (unit: ReadUnit, selected: ReadonlyMap<string, ReadUnit>, victim?: ReadUnit) => boolean;
+  readonly preferCallers: boolean;
+};
 
 export function locateReadPlanCandidates(input: LocateCandidatesInput): {
   files: CandidateFile[];
@@ -148,13 +167,13 @@ export function includeCallerFragments(
   result: Omit<ReadPlanBuildResult, "compactPositionGaps">,
   units: ReadUnit[],
   ranges: readonly IndexedReadRangeResult[],
-  policy: {
-    readonly isReplaceable: (unit: ReadUnit) => boolean;
-    readonly canInclude: (unit: ReadUnit, selected: ReadonlyMap<string, ReadUnit>, victim?: ReadUnit) => boolean;
-    readonly preferCallers: boolean;
-  }
+  policy: CallerPolicy
 ): void {
   if (result.budgetExceededByAnchor) return;
+  if (policy.preferCallers) {
+    includeExplicitCallerFragments(result, units, ranges, policy);
+    return;
+  }
   const selected = new Map(selectedReadUnits(units, result.selectedPaths).map(unit => [unit.absolutePath, unit]));
   const callerRanges = new Map(ranges.filter(entry => entry.callerRanges?.length).map(entry => [entry.file, entry.callerRanges]));
   const coordinates = new Map(result.selectedCoordinateRangesByPath);
@@ -165,10 +184,9 @@ export function includeCallerFragments(
     const calls = callerRanges.get(unit.absolutePath);
     if (!calls) continue;
     const current = selected.get(unit.absolutePath);
-    if (current && !(policy.preferCallers && incidentalImporter(unit) && calls.length === 1
-      && calls[0] && calls[0].estimatedBytes < current.estimatedBytes)) continue;
+    if (current) continue;
     const remainingBytes = result.maxReadBytes - result.totalBytes;
-    const canAppend = result.items.length < result.maxFiles && (!usedSpareSlot || policy.preferCallers)
+    const canAppend = result.items.length < result.maxFiles && !usedSpareSlot
       && policy.canInclude(unit, selected);
     const spare = !current && canAppend ? calls.find(range => range.estimatedBytes <= remainingBytes) : undefined;
     const victim = spare ? undefined : current ?? replaceable.find(candidate => selected.has(candidate.absolutePath)
@@ -211,6 +229,167 @@ export function includeCallerFragments(
     result.totalBytes += estimatedBytes;
   }
   result.selectedCoordinateRangesByPath = coordinates;
+}
+
+/** Keep the first implementation and all concrete positions. A generic header
+ * from a later lookup can yield its slot to an explicit incoming call. */
+export function callerReplacement(
+  units: ReadUnit[], paths: string[], prefer: boolean,
+  match: { anchor(file: CandidateFile): boolean; signature(file: CandidateFile): boolean; implementation(kind: string): boolean }
+): CallerPolicy["isReplaceable"] {
+  const lookup = (file: CandidateFile) => file.reasons.includes("typeGraph:implementation-lookup");
+  const first = prefer ? paths.find(path => units.some(unit => unit.absolutePath === path && lookup(unit.file))) : undefined;
+  return ({ file, mergedRanges }) => {
+    if (match.anchor(file)) return false;
+    const head = file.positions.every(position => position.line === 1 && position.column === 1);
+    if (lookup(file)) return prefer && file.absolutePath !== first && head && mergedRanges.every(range => range.startLine === 1);
+    if (prefer) return !file.reasons.includes("implementation")
+      && !file.plannerEvidence?.some(evidence => match.implementation(evidence.kind)
+        || evidence.kind === "DEFINITION" || evidence.kind === "TYPEHIERARCHY");
+    if (match.signature(file)) return mergedRanges.every(range => range.startLine === 1);
+    return head && mergedRanges.every(range => range.startLine === 1 && range.reason === "fixed-radius fallback");
+  };
+}
+
+type CallerPlan = Omit<ReadPlanBuildResult, "compactPositionGaps">;
+
+function covers(
+  spans: readonly { startLine: number; endLine: number }[],
+  call: IndexedCallerReadRange
+): boolean {
+  return spans.some(span => span.startLine <= call.startLine && span.endLine >= call.endLine);
+}
+
+function callerLineUnit(
+  unit: ReadUnit,
+  calls: readonly IndexedCallerReadRange[],
+  base?: ReadUnit
+): ReadUnit {
+  const spans = calls.map(({ startLine, endLine, estimatedBytes }) => ({
+    startLine, endLine, estimatedBytes, reason: "indexed caller lines"
+  }));
+  const mergedRanges = [...(base?.mergedRanges ?? []), ...spans];
+  return {
+    ...unit,
+    primaryRanges: [...(base?.primaryRanges ?? []), ...spans],
+    contextRanges: base?.contextRanges ?? [],
+    mergedRanges,
+    coordinateRanges: [...(base?.coordinateRanges ?? []), ...calls.map(call => call.range)],
+    estimatedBytes: mergedRanges.reduce((bytes, span) => bytes + span.estimatedBytes, 0),
+    extremeMethod: base?.extremeMethod ?? false
+  };
+}
+
+/** Explicit incoming-call requests can spend weak context slots on all priced invocations. */
+function includeExplicitCallerFragments(
+  result: CallerPlan,
+  units: ReadUnit[],
+  ranges: readonly IndexedReadRangeResult[],
+  policy: CallerPolicy
+): void {
+  const selected = new Map(selectedReadUnits(units, result.selectedPaths).map(unit => [unit.absolutePath, unit]));
+  const callers = new Map(ranges.filter(entry => entry.callerRanges?.length).map(entry => [entry.file, entry.callerRanges]));
+  const coordinates = new Map(result.selectedCoordinateRangesByPath);
+  const remove = (victim: ReadUnit) => {
+    const at = result.selectedPaths.indexOf(victim.absolutePath);
+    result.items.splice(at, 1);
+    result.selectedPaths.splice(at, 1);
+    delete result.marginalUtilityBySelectedFile[victim.relativePath];
+    selected.delete(victim.absolutePath);
+    coordinates.delete(victim.absolutePath);
+    result.totalBytes -= victim.estimatedBytes;
+  };
+  // Recover selected files first so all later replacements see their actual cost.
+  const ordered = [...units.entries()].sort((left, right) =>
+    Number(selected.has(right[1].absolutePath)) - Number(selected.has(left[1].absolutePath)));
+  for (const [index, unit] of ordered) {
+    const calls = callers.get(unit.absolutePath);
+    if (!calls?.length) continue;
+    const current = selected.get(unit.absolutePath);
+    const narrow = current && incidentalImporter(current) && policy.isReplaceable(current)
+      && calls.reduce((bytes, call) => bytes + call.estimatedBytes, 0) < current.estimatedBytes;
+    if (current && !narrow && calls.every(call => covers(current.mergedRanges, call))) continue;
+    const base = current && !policy.isReplaceable(current) ? current : undefined;
+    const needed = [...calls].sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine)
+      .filter((call, i, orderedCalls) => !covers(base?.mergedRanges ?? [], call) && !covers(orderedCalls.slice(0, i), call));
+    if (!needed.length) continue;
+    const victims = [...selected.values()].reverse().filter(candidate =>
+      candidate !== current && !callers.has(candidate.absolutePath) && policy.isReplaceable(candidate));
+    const proposal = affordableCallerUnit({ unit, current, base, needed, victims, selected, result, policy });
+    if (!proposal) continue;
+    const { fragment, removed } = proposal;
+    // Never trade away a previously covered invocation to fit a partial fragment.
+    if (current && calls.some(call => covers(current.mergedRanges, call) && !covers(fragment.mergedRanges, call))) continue;
+    const insertion = current ? result.selectedPaths.indexOf(current.absolutePath) : result.items.length;
+    if (current) remove(current);
+    for (const victim of removed) remove(victim);
+    units[index] = fragment;
+    result.items.splice(insertion, 0, {
+      fileId: unit.fileId, ranges: fragment.mergedRanges, priority: unit.priority,
+      estimatedBytes: fragment.estimatedBytes, reason: "indexed caller lines",
+      expectedEvidence: ["CALLS", ...unit.evidenceKeys.filter(key => key !== "CALLS")].slice(0, 4)
+    });
+    result.marginalUtilityBySelectedFile[unit.relativePath] = selectionUtility(fragment, [...selected.values()]);
+    result.selectedPaths.splice(insertion, 0, unit.absolutePath);
+    selected.set(unit.absolutePath, fragment);
+    coordinates.set(unit.absolutePath, fragment.coordinateRanges);
+    result.totalBytes += fragment.estimatedBytes;
+  }
+  // Once actual calls are readable, an unrelated file head adds cost even when
+  // there is a spare slot. Never trim an anchor, a real position or a caller.
+  if ([...selected.values()].some(unit => callers.get(unit.absolutePath)?.some(call => covers(unit.mergedRanges, call)))) {
+    for (const unit of selected.values()) {
+      if (!callers.has(unit.absolutePath) && policy.isReplaceable(unit)
+        && unit.file.positions.every(position => position.line === 1 && position.column === 1)
+        && unit.mergedRanges.every(range => range.startLine === 1)) remove(unit);
+    }
+  }
+  result.selectedCoordinateRangesByPath = coordinates;
+}
+
+function affordableCallerUnit(input: {
+  unit: ReadUnit;
+  current?: ReadUnit;
+  base?: ReadUnit;
+  needed: IndexedCallerReadRange[];
+  victims: ReadUnit[];
+  selected: ReadonlyMap<string, ReadUnit>;
+  result: CallerPlan;
+  policy: CallerPolicy;
+}): { fragment: ReadUnit; removed: ReadUnit[] } | undefined {
+  const { unit, current, base, needed, victims, selected, result, policy } = input;
+  const retained = new Map(selected);
+  if (current) retained.delete(current.absolutePath);
+  let available = result.maxReadBytes - result.totalBytes + (current?.estimatedBytes ?? 0);
+  const removed: ReadUnit[] = [];
+  const all = callerLineUnit(unit, needed, base);
+  const canInclude = () => retained.size < result.maxFiles && policy.canInclude(unit, retained);
+  for (const victim of victims) {
+    if (all.estimatedBytes <= available && canInclude()) break;
+    removed.push(victim);
+    retained.delete(victim.absolutePath);
+    available += victim.estimatedBytes;
+  }
+  if (!canInclude()) return undefined;
+  const affordable: IndexedCallerReadRange[] = [];
+  let remaining = available - (base?.estimatedBytes ?? 0);
+  for (const call of needed) {
+    if (call.estimatedBytes > remaining) continue;
+    affordable.push(call);
+    remaining -= call.estimatedBytes;
+  }
+  if (!affordable.length) return undefined;
+  const fragment = callerLineUnit(unit, affordable, base);
+  // Return unnecessary victims if only a subset of calls could fit.
+  while (removed.length > 0) {
+    const last = removed.at(-1);
+    if (!last || fragment.estimatedBytes > available - last.estimatedBytes) break;
+    retained.set(last.absolutePath, last);
+    if (!canInclude()) break;
+    removed.pop();
+    available -= last.estimatedBytes;
+  }
+  return { fragment, removed };
 }
 
 function samePosition(left: RouterPosition, right: RouterPosition): boolean {

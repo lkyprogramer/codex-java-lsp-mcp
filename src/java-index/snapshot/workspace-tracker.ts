@@ -10,7 +10,8 @@ import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { BUILD_MARKER_RELATIVE_PATHS, computeInputFingerprints } from "../build-fingerprint.js";
 import { IGNORED_DIRECTORY_NAMES, ignoredJavaDirectory, javaSourceRoot, resourceMemberRoot } from "../manifest.js";
-import { hashSourceWithin } from "../source-capture.js";
+import { runSealStep, sealWorkerUsage, SEAL_WORKER_LIMIT } from "./seal.js";
+import { hashSourceWithin, isMissing, statKey, type SourceHash } from "../source-capture.js";
 import { probeLayoutOffThread, type LayoutContext } from "../../layout-probe.js";
 import { MacFSEvents } from "../../mac-platform/fsevents.js";
 import { contentManifestIdOf, currentBuildKey, type ContentEntry } from "../sql/snapshot-manifest.js";
@@ -508,7 +509,27 @@ export class WorkspaceTracker {
         await eachLimited(await walkMembers(root, walked, round.layout), VERIFY_READS, found => read(found.path, found.kind, walked !== prefix));
       }
     } else {
-      await eachLimited(await walkMembers(root, "", round.layout), VERIFY_READS, found => read(found.path, found.kind));
+      const files = await walkMembers(root, "", round.layout);
+      // Bounded readers amortize per-file libuv round trips on large cold trees. Never queue
+      // a census behind a running integrity check. The per-read race hook needs the serial seam.
+      const available = SEAL_WORKER_LIMIT - sealWorkerUsage().active;
+      if (round.mode === "full-hash" && files.length >= 1024 && !this.options.afterRead && available >= 2) {
+        const size = Math.ceil(files.length / available);
+        const batches = Array.from({ length: available }, (_, i) => files.slice(i * size, (i + 1) * size));
+        await eachLimited(batches, available, async batch => {
+          const hashes = await runSealStep<SourceHash[]>({ step: "hash-sources", root, paths: batch.map(file => file.path) });
+          for (const { index, hash, key } of hashes) {
+            const member = batch[index];
+            if (!member) throw new Error("invalid source census index");
+            entries.set(member.path, { ...member, hash });
+            if (key) this.cache.set(member.path, { hash, key }); else this.cache.delete(member.path);
+          }
+          counts.hashed += hashes.length;
+          counts.statted += hashes.length;
+        });
+      } else {
+        await eachLimited(files, VERIFY_READS, found => read(found.path, found.kind));
+      }
       // A full walk saw every member: stat keys of paths that are gone are dropped, so the cache never outgrows the census.
       for (const cached of [...this.cache.keys()]) if (!entries.has(cached)) this.cache.delete(cached);
     }
@@ -567,10 +588,6 @@ export class WorkspaceTracker {
   }
 }
 
-function statKey(info: { size: bigint; mtimeNs: bigint; ctimeNs: bigint; ino: bigint; dev: bigint }): StatKey {
-  return `${info.size}:${info.mtimeNs}:${info.ctimeNs}:${info.ino}:${info.dev}`;
-}
-
 /**
  * A request's fence (flush) may wait this long. A fence that times out fails the native stream, so the
  * request path never uses a shorter limit than dispatch (5 s): a helper that is merely slow under load
@@ -592,11 +609,6 @@ async function eachLimited<T>(items: readonly T[], limit: number, work: (item: T
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
   if (failure) throw failure.error;
-}
-
-function isMissing(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return code === "ENOENT" || code === "ENOTDIR";
 }
 
 /**
@@ -707,33 +719,34 @@ async function walkMembers(root: string, prefix: string, layout: LayoutContext):
   const seen = new Set<string>();
   // Level by level, VERIFY_READS directories at a time: one directory after another left the
   // threadpool idle (a 2394-directory tree took 240-400 ms that way, about 45 ms overlapped).
-  const walk = async (start: string): Promise<void> => {
-    for (let level = [start]; level.length > 0;) {
-      const next: string[] = [];
-      await eachLimited(level, VERIFY_READS, async relative => {
-        let entries;
-        try { entries = await readdir(path.join(root, relative), { withFileTypes: true }); } catch (error) { if (isMissing(error)) return; throw error; }
-        for (const entry of entries) {
-          const child = relative ? `${relative}/${entry.name}` : entry.name;
-          if (entry.isDirectory()) {
-            if (IGNORED_DIRECTORY_NAMES.has(entry.name) && (ignoredJavaDirectory(entry.name)
-              || !layout.sourceRoots.some(source => child.startsWith(source.relativePath + "/")))) continue;
-            next.push(child);
-          }
-          else if (entry.isFile() && !seen.has(child)) {
-            const kind = memberKind(child, layout);
-            if (kind) { seen.add(child); found.push({ path: child, kind }); }
-          }
-        }
-      });
-      level = next;
-    }
-  };
-  for (const start of starts) {
+  const directories: string[] = [];
+  await eachLimited(starts, VERIFY_READS, async start => {
     const info = await lstat(path.join(root, start)).catch(() => undefined);
-    if (!info) continue;
-    if (info.isDirectory()) await walk(start);
-    else if (info.isFile() && memberKind(start, layout) && !seen.has(start)) { seen.add(start); found.push({ path: start, kind: memberKind(start, layout)! }); }
+    if (info?.isDirectory()) directories.push(start);
+    else if (info?.isFile() && !seen.has(start)) {
+      const kind = memberKind(start, layout);
+      if (kind) { seen.add(start); found.push({ path: start, kind }); }
+    }
+  });
+  for (let level = directories; level.length > 0;) {
+    const next: string[] = [];
+    await eachLimited(level, VERIFY_READS, async relative => {
+      let entries;
+      try { entries = await readdir(path.join(root, relative), { withFileTypes: true }); } catch (error) { if (isMissing(error)) return; throw error; }
+      for (const entry of entries) {
+        const child = relative ? `${relative}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          if (IGNORED_DIRECTORY_NAMES.has(entry.name) && (ignoredJavaDirectory(entry.name)
+            || !layout.sourceRoots.some(source => child.startsWith(source.relativePath + "/")))) continue;
+          next.push(child);
+        }
+        else if (entry.isFile() && !seen.has(child)) {
+          const kind = memberKind(child, layout);
+          if (kind) { seen.add(child); found.push({ path: child, kind }); }
+        }
+      }
+    });
+    level = next;
   }
   return found.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 }

@@ -51,6 +51,15 @@ test("qualified table text returns annotation lines and binds only the MyBatis m
     const javaRoot = path.join(repoRoot, "src/main/java/com/acme");
     await mkdir(javaRoot, { recursive: true });
     await writeFile(path.join(javaRoot, "ReviewMapper.java"), SOURCE);
+    const otherRoot = path.join(repoRoot, "src/main/java/com/zeta");
+    await mkdir(otherRoot, { recursive: true });
+    await writeFile(path.join(otherRoot, "ZetaReviewMapper.java"), `package com.zeta;
+import org.apache.ibatis.annotations.Select;
+public interface ZetaReviewMapper {
+    @Select("SELECT * FROM ai.review_execution JOIN ai.other_table ON 1=1")
+    Object loadOther();
+}
+`);
     const dbPath = path.join(repoRoot, "index.sqlite");
     const db = openIndexDb(dbPath);
     try {
@@ -62,7 +71,16 @@ test("qualified table text returns annotation lines and binds only the MyBatis m
     const client = new SqlJavaIndexClient(repoRoot, dbPath);
     try {
       await client.open(1);
-      const { hits } = await client.querySearch("ai.review_execution", { mode: "text", limit: 2 });
+      for (const mode of ["auto", "text"] as const) {
+        const diverse = await client.querySearch("ai.review_execution", { mode, limit: 2 });
+        assert.deepEqual(diverse.hits.map(hit => hit.simpleName), ["load", "loadOther"], mode);
+        assert.equal(diverse.selectionLimited, true);
+        const full = await client.querySearch("ai.review_execution", { mode, limit: 3 });
+        assert.deepEqual(full.hits.map(hit => hit.simpleName), ["load", "loadOther", "remove"], mode);
+        assert.equal(full.selectionLimited, false);
+      }
+      const { hits } = await client.querySearch("ai.review_execution", { mode: "text", limit: 2,
+        scope: { sourceRoots: ["src/main/java/com/acme"] } });
       assert.deepEqual(hits.map(hit => [hit.simpleName, hit.line, hit.evidence?.startLine, hit.evidence?.endLine, hit.evidence?.sourceKind]),
         [["load", 13, 9, 9, "mybatis-table"], ["remove", 16, 15, 15, "mybatis-table"]]);
       const result = await runStaticDiscovery(client, { repoRoot, query: "AI.REVIEW_EXECUTION", searchMode: "text", limit: 1 });

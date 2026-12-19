@@ -39,6 +39,56 @@ test("delta-comment-with-nested-types-keeps-dependent-closure-local",async()=>{
  await runSqlColdBuild({repoRoot:repo,db:full});assert.equal(logicalDigest(db).digest,logicalDigest(full).digest);
  }finally{close(db);close(full);await rm(repo,{recursive:true,force:true});}
 });
+test("delta-multiline-annotation-position-keeps-dependent-closure-local", async () => {
+ const repo=await mkdtemp(path.join(tmpdir(),"pipeline-annotation-lines-"));const db=openIndexDb(":memory:"),full=openIndexDb(":memory:");ensureSchema(db);ensureSchema(full);
+ try {
+  await mkdir(path.join(repo,"src/main/java"),{recursive:true});
+  const api="package demo; class Api { @Deprecated\n(since = \"1\") public int value() { return 1; } }";
+  await writeFile(path.join(repo,"src/main/java/Api.java"),api);
+  await writeFile(path.join(repo,"src/main/java/Use.java"),"package demo; class Use { int call(Api a) { return a.value(); } }");
+  await runSqlColdBuild({repoRoot:repo,db});
+  assert.equal(readBundle(db,"src/main/java/Api.java")?.methods[0]?.annotations[0]?.argumentsStartLine,2);
+  await writeFile(path.join(repo,"src/main/java/Api.java"),"// 中文\n"+api);
+  const result=await applyBuilderJob({repoRoot:repo,db,job:{kind:"refresh",changed:["src/main/java/Api.java"]}});
+  assert.equal(result.ok,true,result.error);
+  assert.equal(result.stages?.mode,"delta");
+  assert.equal(readBundle(db,"src/main/java/Api.java")?.methods[0]?.annotations[0]?.argumentsStartLine,3);
+  await runSqlColdBuild({repoRoot:repo,db:full});
+  assert.equal(logicalDigest(db).digest,logicalDigest(full).digest);
+  assert.deepEqual(result.stages?.resolve.closure,{changed:1});
+ }finally{close(db);close(full);await rm(repo,{recursive:true,force:true});}
+});
+test("377 position-only inputs stay below the 800-file closure limit despite 424 callers", async () => {
+ const repo=await mkdtemp(path.join(tmpdir(),"pipeline-large-position-"));const db=openIndexDb(":memory:"),full=openIndexDb(":memory:");ensureSchema(db);ensureSchema(full);
+ const java=(name:string)=>`src/main/java/${name}.java`;
+ const write=(name:string,source:string)=>writeFile(path.join(repo,java(name)),source);
+ try {
+  await mkdir(path.join(repo,"src/main/java"),{recursive:true});
+  const api="package demo; class Api { @Deprecated\n(since = \"1\") public int value() { return 1; } }";
+  const others=Array.from({length:376},(_,i)=>`Other${i}`);
+  const callers=Array.from({length:424},(_,i)=>`Use${i}`);
+  for(const name of others) await write(name,`package demo; class ${name} {}`);
+  for(const name of callers) await write(name,`package demo; class ${name} { long call(Api a) { return a.value(); } }`);
+  await write("Api",api);
+  await runSqlColdBuild({repoRoot:repo,db});
+  for(const name of others) await write(name,`// 中文\npackage demo; class ${name} {}`);
+  await write("Api","// 中文\n"+api);
+  const changed=[java("Api"),...others.map(java)];
+  const result=await applyBuilderJob({repoRoot:repo,db,escalation:"report",job:{kind:"refresh",changed}});
+  assert.equal(result.ok,true,result.error);
+  assert.equal(result.stages?.mode,"delta");
+  assert.deepEqual(result.stages?.resolve.closure,{changed:377});
+  await runSqlColdBuild({repoRoot:repo,db:full});
+  assert.equal(logicalDigest(db).digest,logicalDigest(full).digest);
+  // An actual signature change must still include its 424 callers and reject the over-limit batch.
+  await write("Api",api.replace("int value","long value"));
+  for(const name of others) await write(name,`package demo; class ${name} {}`);
+  const rejected=await applyBuilderJob({repoRoot:repo,db,escalation:"report",job:{kind:"refresh",changed}});
+  assert.equal(rejected.ok,false);
+  assert.match(rejected.escalation ?? "",/dependency closure 801 > 800 files/);
+  assert.equal(logicalDigest(db).digest,logicalDigest(full).digest);
+ }finally{close(db);close(full);await rm(repo,{recursive:true,force:true});}
+});
 test("delta-preserves-valid-files-while-repairing-recorded-gap",async()=>{
  const repo=await mkdtemp(path.join(tmpdir(),"pipeline-gap-"));const db=openIndexDb(":memory:");ensureSchema(db);
  try{
@@ -378,8 +428,13 @@ test("unchanged captured input preserves graph and document rows while visiting 
  const writes=recordWrites(db);const result=await applyBuilderJob({repoRoot:repo,db,job:{kind:"refresh",changed:[relative]}});
  assert.equal(result.ok,true,result.error);assert.equal(result.stages?.mode,"delta");assert.deepEqual([result.stages?.graphSearch.graphFiles,result.stages?.graphSearch.documentFiles],[1,1]);
  const tables=changed(writes);for(const table of ["kg_node","kg_node_owner","kg_edge","kg_edge_owner","entity","search_doc","search_doc_token"]) assert.equal(tables[table],undefined,table);
- // Export changes enqueue B, but its resolved facts/static edges are identical: only A rewrites.
  await writeFile(path.join(repo,relative),"class A { int value() { return 1; } void extra() {} }");
+ const unrelated=await applyBuilderJob({repoRoot:repo,db,job:{kind:"refresh",changed:[relative]}});
+ assert.equal(unrelated.ok,true,unrelated.error);
+ assert.equal(unrelated.stages?.resolve.files,1,"adding extra() cannot change value()");
+ assert.deepEqual([unrelated.stages?.graphSearch.graphFiles,unrelated.stages?.graphSearch.documentFiles],[1,1]);
+ // An annotation change on the actual target enqueues B. Its resolved facts/static edges are identical: only A rewrites.
+ await writeFile(path.join(repo,relative),"class A { @Deprecated int value() { return 1; } void extra() {} }");
  const moved=await applyBuilderJob({repoRoot:repo,db,job:{kind:"refresh",changed:[relative]}});assert.equal(moved.ok,true,moved.error);assert.equal(moved.stages?.resolve.files,2);assert.deepEqual([moved.stages?.graphSearch.graphFiles,moved.stages?.graphSearch.documentFiles],[1,1]);
  await runSqlColdBuild({repoRoot:repo,db:full});assert.equal(logicalDigest(db).digest,logicalDigest(full).digest);assertIndexInvariants(db);
  }finally{close(db);close(full);await rm(repo,{recursive:true,force:true});}
@@ -645,4 +700,64 @@ test("integrationTest resolves declared unit test output and rebuilds when its c
     close(db);
     await rm(repo, { recursive: true, force: true });
   }
+});
+
+test("constructor-only references stay out of the closure while two unchanged main declarations keep the fallback ambiguous", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "pipeline-stable-ctors-"));
+  const db = openIndexDb(":memory:");
+  ensureSchema(db);
+  const file = (name: string) => `src/main/java/${name}.java`;
+  const write = (name: string, text: string) => writeFile(path.join(root, file(name)), text);
+  try {
+    await mkdir(path.join(root, "src/main/java"), { recursive: true });
+    for (const pkg of ["one", "two", "three"]) await write(pkg, `package ${pkg}; class Query {}`);
+    for (let index = 0; index < 401; index++) {
+      await write(`Client${index}`, `package client; class Client${index} { Object build() { return new Query(); } }`);
+    }
+    await write("Ref", "package ref; class Ref { Query value; }");
+    await write("Uses", "package use; import three.*; class Uses { Object build() { return new Query(); } }");
+    await runSqlColdBuild({ repoRoot: root, db });
+    for (const [pkg, expected] of [["three", 2], ["two", 403]] as const) {
+      await rm(path.join(root, file(pkg)));
+      const delta = await applyBuilderJob({ repoRoot: root, db, job: { kind: "refresh", deleted: [file(pkg)] } });
+      assert.equal(delta.stages?.mode, "delta", delta.error);
+      const oracle = openIndexDb(":memory:");
+      try {
+        ensureSchema(oracle);
+        await runSqlColdBuild({ repoRoot: root, db: oracle });
+        assert.equal(logicalDigest(db).digest, logicalDigest(oracle).digest);
+      } finally { close(oracle); }
+      assert.equal(delta.stages?.resolve.closure?.names, expected);
+    }
+  } finally { close(db); await rm(root, { recursive: true, force: true }); }
+});
+
+test("overload changes refresh matching receivers and method references without waking imports of unrelated methods", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "pipeline-overload-references-"));
+  const db = openIndexDb(":memory:");
+  ensureSchema(db);
+  const java = (name: string) => `src/main/java/demo/${name}.java`;
+  const write = (name: string, text: string) => writeFile(path.join(repo, java(name)), `package demo; ${text}`);
+  const api = (extra: string) => `class Api { int find(int n) {return n;} int size(){return 0;} ${extra} }`;
+  try {
+    await mkdir(path.dirname(path.join(repo, java("Api"))), { recursive: true });
+    await write("Api", api(""));
+    await write("Call", "class Call { int call(Api api) { return api.find(1); } }");
+    await write("Reference", "class Reference { Object ref(Api api) { return api::find; } }");
+    await write("Other", "class Other { int other(Api api) { return api.size(); } }");
+    await write("Holder", "class Holder { Api api; }");
+    await runSqlColdBuild({ repoRoot: repo, db });
+    for (const extra of ["int find(String s) {return 2;}", ""]) {
+      await write("Api", api(extra));
+      const result = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "refresh", changed: [java("Api")] } });
+      assert.equal(result.stages?.mode, "delta", result.error);
+      const oracle = openIndexDb(":memory:");
+      try {
+        ensureSchema(oracle);
+        await runSqlColdBuild({ repoRoot: repo, db: oracle });
+        assert.equal(logicalDigest(db).digest, logicalDigest(oracle).digest);
+      } finally { close(oracle); }
+      assert.equal(result.stages?.resolve.files, 3, "only Api, Call and Reference need resolution");
+    }
+  } finally { close(db); await rm(repo, { recursive: true, force: true }); }
 });

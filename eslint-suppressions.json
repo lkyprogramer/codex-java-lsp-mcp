@@ -894,7 +894,7 @@
   },
   "src/java-index/snapshot/workspace-tracker.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 6
+      "count": 5
     },
     "complexity": {
       "count": 1

@@ -60,7 +60,7 @@ import {
   bundleToSourceFacts,
   fallbackSourceFacts,
   MAX_FACTS_FOR_FILES,
-  typeFactsToSourceFacts,
+  projectTypeLookups,
   type FactsForFileItem,
   type FactsForFilesResult,
   type JavaMethodFact,
@@ -1045,6 +1045,31 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     return held;
   }
 
+  /** Import and reference lookups consume the two projections, never raw call/edge rows. */
+  private async lookupFacts(paths: string[]): Promise<Map<string, JavaSourceFacts>> {
+    const held = this.heldProjections(paths, this.factsByPath);
+    const missing = paths.filter(file => !held.has(file));
+    if (!missing.length) return held;
+    const generation = this.generation;
+    if (this.client.snapshotId !== undefined && this.client.queryRouterFacts) {
+      const projected = await this.client.queryRouterFacts(missing, this.currentRequestOptions());
+      for (const { generation: captured, source, framework } of projected) {
+        const file = source.absolutePath;
+        held.set(file, source);
+        if (generation !== this.client.localStatus().indexedGeneration || captured > generation) continue;
+        this.frameworkFactsByPath.set(file, { generation, facts: framework });
+        if (framework.coverage === "COMPLETE") this.factsByPath.set(file, { generation, facts: source });
+      }
+    } else {
+      for (const bundle of await this.queryFiles(missing)) {
+        const file = path.resolve(this.repoRoot, bundle.file.relativePath);
+        const cached = this.factsByPath.get(file);
+        held.set(file, cached?.generation === generation ? cached.facts : bundleToSourceFacts(this.repoRoot, bundle));
+      }
+    }
+    return held;
+  }
+
   private async typesToFacts(
     types: readonly JavaTypeFacts[],
     preserveInputOrder = false,
@@ -1055,28 +1080,9 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
       const relativePath = relativePathOfFileId(type.fileId);
       if (!byPath.has(relativePath)) byPath.set(relativePath, type);
     }
-    if (!hydrate) {
-      return [...byPath.entries()].map(([relativePath, type]) => typeFactsToSourceFacts(this.repoRoot, {
-        ...type,
-        fileId: relativePath
-      }));
-    }
-    const absolutePaths = [...byPath.keys()].map(relative => path.resolve(this.repoRoot, relative));
-    const held = this.heldProjections(absolutePaths, this.factsByPath);
-    const missing = absolutePaths.filter(file => !held.has(file));
-    const bundles = missing.length ? await this.queryFiles(missing) : [];
-    const bundleByRelative = new Map(bundles.map(bundle => [bundle.file.relativePath, bundle]));
-    const facts: JavaSourceFacts[] = [];
-    for (const [relativePath, type] of byPath) {
-      const bundle = bundleByRelative.get(relativePath);
-      const absolute = path.resolve(this.repoRoot, relativePath);
-      const cached = bundle && this.factsByPath.get(absolute);
-      const projected = cached?.generation === this.generation ? cached.facts : held.get(absolute);
-      facts.push(typeFactsToSourceFacts(this.repoRoot, type, bundle, projected));
-    }
-    return preserveInputOrder
-      ? facts
-      : facts.sort((left, right) => (left.path || left.absolutePath).localeCompare(right.path || right.absolutePath));
+    const paths = [...byPath.keys()].map(relative => path.resolve(this.repoRoot, relative));
+    const projections = hydrate ? await this.lookupFacts(paths) : undefined;
+    return projectTypeLookups(this.repoRoot, byPath, projections, preserveInputOrder);
   }
 
   private async referencesToFacts(
@@ -1093,14 +1099,8 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
         .sort((left, right) => (left.path || left.absolutePath).localeCompare(right.path || right.absolutePath))
         .slice(0, limit);
     }
-    const held = this.heldProjections(absolutePaths, this.factsByPath);
-    const missing = absolutePaths.filter(file => !held.has(file));
-    const facts = [...held.values()];
-    for (const bundle of missing.length ? await this.queryFiles(missing) : []) {
-      const cached = this.factsByPath.get(path.resolve(this.repoRoot, bundle.file.relativePath));
-      facts.push(cached?.generation === this.generation ? cached.facts : bundleToSourceFacts(this.repoRoot, bundle));
-    }
-    return facts
+    const projections = await this.lookupFacts(absolutePaths);
+    return [...projections.values()]
       .sort((left, right) => (left.path || left.absolutePath).localeCompare(right.path || right.absolutePath))
       .slice(0, limit);
   }

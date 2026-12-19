@@ -1,19 +1,22 @@
-import type { JavaFileBundle, JavaTypeFacts } from "../java-index/index-types.js";
+import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts } from "../java-index/index-types.js";
 import { bindChunks, inClause, prepareCached, toSafeInt, type IndexDatabase } from "../java-index/sql/driver.js";
 import { SqlFactsStore } from "../java-index/sql/facts-store.js";
-import { readBundle } from "../java-index/sql/rows.js";
+import { decodeFacts } from "../java-index/sql/rows.js";
 import { symId } from "../java-index/sql/sym.js";
 import { MAX_DISPATCH, dispatchMethodShape, dispatchTypeShape } from "../java-knowledge/call-resolver.js";
 
 /** What other files' resolution reads from a declaration: all but its body and positions. */
-const INTERFACE_IGNORED = new Set(["range", "nameRange", "bodyRange", "capturedSignature", "leadingComments", "callSites", "localTypes"]);
+const INTERFACE_IGNORED = new Set(["range", "nameRange", "bodyRange", "argumentsStartLine", "capturedSignature", "leadingComments", "callSites", "localTypes"]);
 
-/** Compare the resolved interface of each declaration. Keeping methodIds and
- * fieldIds on its owner invalidates type users when overloads/members appear
- * or vanish, including callers whose ambiguous call has no method edge. */
+// A method list change does not change the binding of the owner type. Direct
+// method edges and receiverCallerPaths below cover changed overloads, including
+// ambiguous sites without a method edge. Field changes still invalidate the owner.
+const TYPE_EXPORT_IGNORED = new Set([...INTERFACE_IGNORED, "methodIds"]);
+
+/** Compare the resolved interface of each declaration. */
 export function changedExportIds(before: JavaFileBundle | undefined, after: JavaFileBundle | undefined): { oldIds: string[]; newIds: string[] } {
   const declarations = (bundle: JavaFileBundle | undefined) => new Map([
-    ...(bundle?.types ?? []).map(type => [type.typeId, shapeOf(type, INTERFACE_IGNORED)] as const),
+    ...(bundle?.types ?? []).map(type => [type.typeId, shapeOf(type, TYPE_EXPORT_IGNORED)] as const),
     ...(bundle?.methods ?? []).map(method => [method.methodId, shapeOf(method, INTERFACE_IGNORED)] as const),
     ...(bundle?.fields ?? []).map(field => [field.fieldId, shapeOf(field, INTERFACE_IGNORED)] as const)
   ]);
@@ -122,14 +125,27 @@ function receiverCallerPaths(
     }
     if (keys.size > 0 && !receiverKeys.has(receiver)) receiverKeys.set(receiver, keys);
   }
-  return dependentPathsForSymbols(db, [...receiverKeys.keys()], exclude).filter(relativePath =>
-    readBundle(db, relativePath)?.methods.some(method => method.callSites.some(site => {
-      const resolution = site.receiverDeclaredType?.resolution;
-      if (site.kind !== "METHOD_INVOCATION" || resolution?.state !== "RESOLVED_REPO") return false;
-      const receiver = symId(db, resolution.typeId);
-      const keys = receiver === undefined ? undefined : receiverKeys.get(receiver);
-      return keys === "*" || keys?.has(callKey(site.name, site.arity));
-    })));
+  // Only the sites are needed. Loading the whole bundle holds all unrelated edges
+  // and declarations of every consumer until this delta finishes.
+  const methods = prepareCached(db, "SELECT m.facts FROM method m JOIN file f ON f.id=m.file_id WHERE f.path=?");
+  const affected = (site: JavaMethodFacts["callSites"][number]) => {
+    const resolution = site.receiverDeclaredType?.resolution;
+    if (resolution?.state !== "RESOLVED_REPO" || (site.kind !== "METHOD_INVOCATION" && site.kind !== "METHOD_REFERENCE")) return false;
+    const receiver = symId(db, resolution.typeId);
+    const keys = receiver === undefined ? undefined : receiverKeys.get(receiver);
+    if (!keys || keys === "*") return keys === "*";
+    // Method references require a unique name even across different arities.
+    return site.kind === "METHOD_REFERENCE"
+      ? [...keys].some(key => key.startsWith(`${site.name}/`))
+      : keys.has(callKey(site.name, site.arity));
+  };
+  return dependentPathsForSymbols(db, [...receiverKeys.keys()], exclude).filter(relativePath => {
+    for (const row of methods.iterate(relativePath)) {
+      if (row.facts === undefined) throw new Error("missing method facts");
+      if (decodeFacts<JavaMethodFacts>(row.facts).callSites.some(affected)) return true;
+    }
+    return false;
+  });
 }
 
 export function dependentPaths(db: IndexDatabase, ids: readonly string[], exclude: ReadonlySet<string>): string[] {

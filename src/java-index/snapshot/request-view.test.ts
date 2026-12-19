@@ -688,8 +688,10 @@ test("a per-call budget or signal only narrows the request's own", { timeout: 18
 
 test("a snapshot client reads each file bundle once and serves it frozen across requests", { timeout: 180_000 }, async t => {
   const fetches: string[][] = [];
+  const projectionFetches: string[][] = [];
   const ctx = await setup(t, { queryTestBlockMs: request => {
     if (request.op === "files") fetches.push([...(request as QueryRequest<"files">).args.relativePaths]);
+    if (request.op === "routerFacts") projectionFetches.push([...(request as QueryRequest<"routerFacts">).args.relativePaths]);
     return undefined;
   } });
   await bound(ctx);
@@ -762,9 +764,11 @@ test("a snapshot client reads each file bundle once and serves it frozen across 
       return { types, declarations };
     });
     fetches.length = 0;
+    projectionFetches.length = 0;
     const initial = await query();
     assert.deepEqual(await query(), initial);
-    assert.deepEqual(fetches, [[serviceRel]], "same-snapshot type and framework projections reuse one file transfer");
+    assert.deepEqual(projectionFetches, [[serviceRel]], "same-snapshot type and framework projections reuse one transfer");
+    assert.deepEqual(fetches, [], "projected reads never transfer the raw file bundle");
     await assert.rejects(router.withRequestOptions({ budget: view.budget, signal: AbortSignal.abort() },
       () => router.declarationsById([initial.declarations.types[0]?.typeId ?? ""])),
     (error: JavaIntelligenceError) => error.code === "CANCELLED");
@@ -887,4 +891,27 @@ test("a start that lands after stop() stops its own source and is never adopted"
   assert.equal(sourceStops, 1, "stop() waited for the landing start, which stopped its own source");
   assert.equal(ctx.owner.peek(ctx.repo), undefined);
   assert.ok(!ctx.events.some(event => event.type === "round" || event.type === "scheduler"), "no round or build ran for the unadopted start");
+});
+
+test("sealed lookup projections equal both raw projections and honor budget, cancellation and missing files", async t => {
+  const ctx = await setup(t);
+  await bound(ctx);
+  const { bundleToFrameworkFileFacts } = await import("../framework-index-view.js");
+  const { bundleToSourceFacts } = await import("../router-facts.js");
+  await request(ctx, ctx.repo, 20_000, async view => {
+    const client = clientFor(view, await view.snapshotStatus());
+    const paths = [serviceRel, "src/main/java/缺少.java", orderRel].map(file => path.join(ctx.repo, file));
+    const raw = await client.queryFiles(paths, { budget: view.budget });
+    const projected = await client.queryRouterFacts(paths, { budget: view.budget });
+    assert.equal(projected.length, 2);
+    assert.deepEqual(projected, raw.map(bundle => ({
+      generation: bundle.file.generation, source: bundleToSourceFacts(ctx.repo, bundle),
+      framework: bundleToFrameworkFileFacts(bundle)
+    })));
+    await assert.rejects(client.queryRouterFacts(paths, { budget: view.budget, signal: AbortSignal.abort() }), { code: "CANCELLED" });
+    let now = 0;
+    const expired = DeadlineBudget.fromTimeout(1, () => now);
+    now = 2;
+    await assert.rejects(client.queryRouterFacts(paths, { budget: expired }), { code: "DEADLINE_EXCEEDED" });
+  }).run;
 });

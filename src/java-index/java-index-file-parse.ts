@@ -17,6 +17,7 @@ export type JavaSourceLayout = {
   module: string;
   sourceSet: JavaSourceSet;
   includesUnitTestOutput?: true;
+  testFixtureRoots?: string[];
 };
 
 /**
@@ -35,12 +36,14 @@ export function deriveJavaSourceLayout(
     .split(path.sep)
     .join("/");
   const module = context.module && context.module !== "." ? context.module : "";
-  const sourceSet: JavaSourceSet = context.sourceSet === "integrationTest" ? "test"
+  const sourceSet: JavaSourceSet = context.sourceSet === "integrationTest" || context.sourceSet === "testFixtures" ? "test"
     : context.sourceSet === "main" || context.sourceSet === "test" ? context.sourceSet : "unknown";
   const sourceRoot = resolveSourceRoot(relativePath, module, context.sourceSet, layout);
   const includesUnitTestOutput = context.sourceSet === "integrationTest"
     && layout?.sourceRoots.some(root => root.relativePath === sourceRoot && root.includesUnitTestOutput);
-  return { absolutePath, relativePath, sourceRoot, module, sourceSet, ...(includesUnitTestOutput ? { includesUnitTestOutput: true } : {}) };
+  const testFixtureRoots = layout?.sourceRoots.find(root => root.relativePath === sourceRoot)?.testFixtureRoots;
+  return { absolutePath, relativePath, sourceRoot, module, sourceSet, ...(includesUnitTestOutput ? { includesUnitTestOutput: true } : {}),
+    ...(testFixtureRoots?.length ? { testFixtureRoots } : {}) };
 }
 
 export function resolveSourceRoot(
@@ -86,7 +89,7 @@ export async function parseJavaSourceFile(args: {
     args.inputPath,
     args.layout
   );
-  const { absolutePath, relativePath, sourceRoot, module, sourceSet, includesUnitTestOutput } = sourceLayout;
+  const { absolutePath, relativePath, sourceRoot, module, sourceSet, includesUnitTestOutput, testFixtureRoots } = sourceLayout;
   let capture = args.capture;
   if (capture) {
     if (capture.repoRoot !== args.resolvedRepoRoot || capture.inputPath !== absolutePath) throw new Error("Captured source binding mismatch");
@@ -112,6 +115,7 @@ export async function parseJavaSourceFile(args: {
         module,
         sourceSet,
         ...(includesUnitTestOutput ? { includesUnitTestOutput } : {}),
+        ...(testFixtureRoots?.length ? { testFixtureRoots } : {}),
         packageName: "",
         imports: [],
         topLevelTypeIds: [],
@@ -161,7 +165,8 @@ function parseCaptured(
   }
   return {
     ...extracted,
-    file: { ...extracted.file, ...(layout.includesUnitTestOutput ? { includesUnitTestOutput: true } : {}) },
+    file: { ...extracted.file, ...(layout.includesUnitTestOutput ? { includesUnitTestOutput: true } : {}),
+      ...(layout.testFixtureRoots?.length ? { testFixtureRoots: layout.testFixtureRoots } : {}) },
     edges: [],
     ...(capture.observed ? { observed: capture.observed } : {})
   };

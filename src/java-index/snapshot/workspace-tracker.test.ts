@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -682,4 +682,28 @@ test("a full-stat signal during a path round survives it, and an abandoned perio
     assert.equal((await cycle(ctx, { noop: true })).round.mode, "full-hash");
     assert.equal(ctx.tracker.hasWork(), false);
   } finally { await teardown(ctx); }
+});
+
+test("a large full hash agrees with individual reads, including Unicode, empty files and escaped subtrees", async t => {
+  const ctx = await setup({}, async repo => {
+    const dir = path.join(repo, "src/main/java");
+    for (let i = 0; i < 1000; i++) writeFileSync(path.join(dir, `试卷${i}.java`), i ? `class 试卷${i} {}` : "");
+  });
+  t.after(async () => { await ctx.tracker.stop(); await teardown(ctx); });
+  const initial = await dispatch(ctx);
+  const snapshot = await verify(ctx, initial);
+  assert.equal(snapshot.hashed, MEMBERS + 1000);
+  for (const [relative, entry] of snapshot.entries) {
+    const hash = createHash("sha256").update(readFileSync(path.join(ctx.repo, relative))).digest("hex");
+    assert.equal(entry.hash, hash);
+  }
+  const { runSealStep } = await import("./seal.js");
+  const paths = [serviceRel, "gone.java", "src/main/java", "link.java"];
+  await symlink(path.join(ctx.repo, serviceRel), path.join(ctx.repo, "link.java"));
+  const matches = await runSealStep<Array<{ index: number; key: string }>>({ step: "hash-sources", root: ctx.repo, paths });
+  assert.deepEqual(matches.map(match => match.index), [0]);
+  assert.ok(matches[0]?.key);
+  await writeFile(path.join(ctx.base, "external.java"), "class Outside {}");
+  await symlink(ctx.base, path.join(ctx.repo, "escape"));
+  await assert.rejects(runSealStep({ step: "hash-sources", root: ctx.repo, paths: ["escape/external.java"] }), /outside repo root/);
 });

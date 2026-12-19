@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { open, realpath } from "node:fs/promises";
-import type { BigIntStats } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, type BigIntStats } from "node:fs";
 import type { FileStat } from "./index-types.js";
 export type SourceCapture = { readonly repoRoot: string; readonly inputPath: string; readonly bytes: Buffer; readonly contentHash: string; readonly observed?: FileStat };
 export async function sourcePathWithinRoot(repoRoot: string, absolutePath: string): Promise<string> {
  return resolvedWithin(await realpath(repoRoot), absolutePath);
 }
 async function resolvedWithin(root: string, absolutePath: string): Promise<string> {
- const resolved = await realpath(absolutePath);
+ return checkedPath(root, absolutePath, await realpath(absolutePath));
+}
+function checkedPath(root: string, absolutePath: string, resolved: string): string {
  const relative = path.relative(root, resolved);
  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`Source resolves outside repo root: ${absolutePath}`);
  return resolved;
@@ -39,4 +41,37 @@ export async function hashSourceWithin(canonicalRoot: string, absolutePath: stri
 
 export function fileStatOf(info: BigIntStats): FileStat {
  return { size: Number(info.size), mtimeNs: String(info.mtimeNs), ctimeNs: String(info.ctimeNs), ino: String(info.ino), dev: String(info.dev) };
+}
+
+export function statKey(info: { size: bigint; mtimeNs: bigint; ctimeNs: bigint; ino: bigint; dev: bigint }): string {
+  return `${info.size}:${info.mtimeNs}:${info.ctimeNs}:${info.ino}:${info.dev}`;
+}
+
+export function isMissing(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+export type SourceHash = { index: number; hash: string; key?: string };
+
+/** Worker only. Like hashSourceWithin, verify the path under the canonical root before reading it.
+ * A change during capture still contributes its bytes but never populates the stat cache. */
+export function hashSourcesSync(root: string, paths: readonly string[]): SourceHash[] {
+  const result: SourceHash[] = [];
+  for (const [index, relative] of paths.entries()) {
+    const absolute = path.join(root, relative);
+    try {
+      const before = lstatSync(absolute, { bigint: true });
+      if (!before.isFile()) continue;
+      const file = checkedPath(root, absolute, realpathSync.native(absolute));
+      const hash = createHash("sha256").update(readFileSync(file)).digest("hex");
+      const key = statKey(before);
+      const after = lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
+      result.push({ index, hash, ...(after && statKey(after) === key ? { key } : {}) });
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+      // A deleted member is absent from this census. Its wake-up also survives the round cut.
+    }
+  }
+  return result;
 }

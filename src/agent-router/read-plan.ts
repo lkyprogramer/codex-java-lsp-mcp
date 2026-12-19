@@ -20,7 +20,7 @@ import { hasProtectedStructuralSignal } from "./ranking-signals.js";
 import { selectWithEvidenceBudget } from "./read-plan-budget.js";
 import { evidenceKeys, hasNovelEvidence as fileHasNovelEvidence } from "./retrieval/evidence-features.js";
 import {
-  callerPositionsByPath, includeCallerFragments, isDeferredTest, locateReadPlanCandidates, materializeReadWindows
+  callerPositionsByPath, callerReplacement, noteCallerCoverage, includeCallerFragments, isDeferredTest, locateReadPlanCandidates, materializeReadWindows
 } from "./retrieval/candidate-positions.js";
 import { buildReadUnits, selectedReadUnits, windowsFromReadUnits } from "./retrieval/read-unit-builder.js";
 import {
@@ -246,6 +246,7 @@ export async function buildReadPlan(input: BuildReadPlanInput): Promise<ReadPlan
     : undefined;
   const result = selectTokenAwarePlan(windowsFromReadUnits(units), input.ids, input.options, selectionBudget, protectedPaths, supplement);
   const selectedUnits = selectedReadUnits(units, result.selectedPaths);
+  noteCallerCoverage(callers, selectedUnits);
   const capGaps = retrievalBudgetOverflowGaps(selectedUnits, retrievalBudget);
   const extraLedger: ClassifiedEvidenceGap[] = [];
   if (capGaps.length > 0) {
@@ -418,17 +419,15 @@ function callerSupplement(input: {
   const isCore = (file: CandidateFile) => bucketOf(file, options, protectedPaths) === "core";
   return result => includeCallerFragments(result, units, rangeResults, {
     preferCallers,
-    isReplaceable: unit => {
-      const { file, mergedRanges } = unit;
-      if (isAnchor(file, options) || file.reasons.includes("typeGraph:implementation-lookup")) return false;
-      if (isSignatureOnly(file, options)) return preferCallers || mergedRanges.every(range => range.startLine === 1);
-      return file.positions.every(position => position.line === 1 && position.column === 1)
-        && mergedRanges.every(range => range.startLine === 1 && range.reason === "fixed-radius fallback");
-    },
+    isReplaceable: callerReplacement(units, result.selectedPaths, preferCallers, {
+      anchor: file => isAnchor(file, options),
+      signature: file => isSignatureOnly(file, options),
+      implementation: kind => FIRST_HOP_IMPLEMENTATION_KINDS.has(kind)
+    }),
     canInclude: (unit, selected, victim) => {
       if (isDeferredTest(unit.file, options)) return false;
       const retained = [...selected.values()].filter(value => value !== victim);
-      return (!isCore(unit.file) || retained.filter(value => isCore(value.file)).length < BUCKET_RULES.core.max)
+      return (preferCallers || !isCore(unit.file) || retained.filter(value => isCore(value.file)).length < BUCKET_RULES.core.max)
         && (unit.sourceSet !== "test" || retained.filter(value => value.sourceSet === "test").length < maxTestUnits);
     }
   });

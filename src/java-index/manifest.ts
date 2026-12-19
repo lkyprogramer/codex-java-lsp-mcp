@@ -56,9 +56,13 @@ export type DiscoveredJavaFile = {
 export function javaSourceRoot(relativePath: string, layout: Pick<LayoutContext, "sourceRoots">): string | undefined {
   const normalized = relativePath.replace(/\\/g, "/");
   if (!normalized.endsWith(".java")) return undefined;
-  const root = layout.sourceRoots.map(item => item.relativePath.replace(/\\/g, "/"))
-    .sort((left, right) => right.length - left.length || left.localeCompare(right))
-    .find(item => normalized.startsWith(`${item}/`));
+  // One longest-prefix pass instead of normalizing and sorting every root per file.
+  let root: string | undefined;
+  for (const { relativePath: raw } of layout.sourceRoots) {
+    if (root && raw.length <= root.length) continue;
+    const candidate = raw.includes("\\") ? raw.replaceAll("\\", "/") : raw;
+    if (normalized.startsWith(candidate) && normalized[candidate.length] === "/") root = candidate;
+  }
   if (!root) return undefined;
   return normalized.slice(root.length + 1).split("/").slice(0, -1).some(ignoredJavaDirectory) ? undefined : root;
 }

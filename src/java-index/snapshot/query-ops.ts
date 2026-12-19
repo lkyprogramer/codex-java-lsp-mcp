@@ -11,7 +11,9 @@ import { readIndexCounts, readMeta, readSourceRootCounts } from "../../index-bui
 import { DELTA_DEPTH_META, EXTRACTOR_VERSION_META, LAYOUT_FINGERPRINT_META } from "../build-fingerprint.js";
 import { schemaVersionsMatch } from "../sql/schema.js";
 import type { DetailedEntitySearchResult, EntityHit, EntitySearchMode, EntitySearchScope } from "../entity-search.js";
-import type { EvidenceSourcesResult } from "../java-index-client-api.js";
+import { bundleToFrameworkFileFacts } from "../framework-index-view.js";
+import { bundleToSourceFacts } from "../router-facts.js";
+import type { EvidenceSourcesResult, RouterFileProjection } from "../java-index-client-api.js";
 import { resolvedPathWithinRepo } from "../java-index-file-parse.js";
 import type {
   AnchorFacts,
@@ -69,6 +71,7 @@ export type QueryOps = {
   callees: { args: { methodId: string; limit: number }; result: IndexedReference[] };
   calleesBatch: { args: { methodIds: string[]; limit: number }; result: Array<{ methodId: string; callees: IndexedReference[] }> };
   methodsWithParameterTypes: { args: { typeIds: string[]; limit: number }; result: string[] };
+  routerFacts: { args: { repoRoot: string; relativePaths: string[] }; result: RouterFileProjection[] };
   files: { args: { relativePaths: string[] }; result: JavaFileBundle[] };
   readRanges: { args: { repoRoot: string; requests: ReadRangeRequest[] }; result: IndexedReadRangeResult[] };
   myBatisResource: { args: { relativePath: string }; result: MyBatisMapperResourceFacts | undefined };
@@ -234,6 +237,11 @@ const OPS: Impl = {
   callees: (conn, { methodId, limit }) => conn.store.callees(methodId, limit),
   calleesBatch: (conn, { methodIds, limit }) => methodIds.map(methodId => ({ methodId, callees: conn.store.callees(methodId, limit) })),
   methodsWithParameterTypes: (conn, { typeIds, limit }) => typeIds.length === 0 ? [] : conn.store.methodsWithParameterTypes(typeIds, limit),
+  routerFacts: (conn, { repoRoot, relativePaths }) => conn.store.files(relativePaths).map(bundle => ({
+    generation: bundle.file.generation,
+    source: bundleToSourceFacts(repoRoot, bundle),
+    framework: bundleToFrameworkFileFacts(bundle)
+  })),
   files: (conn, { relativePaths }) => conn.store.files(relativePaths),
   readRanges: async (conn, { repoRoot, requests }) => Promise.all(requests.map(async request => {
     const bundle = request.relativePath.endsWith(".java") ? conn.store.files([request.relativePath])[0] : undefined;

@@ -121,6 +121,30 @@ test("sql cold build table counts match JavaIndexStore", async () => {
   }
 });
 
+test("sql cold build yields to native finalizers between declaration batches", async () => {
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    let commits = 0;
+    let callbacks = 0;
+    await runSqlColdBuild({
+      repoRoot: fixturesRoot,
+      db,
+      batchSize: 1,
+      onProgress(progress) {
+        if (progress.phase !== "declare") return;
+        assert.equal(callbacks, commits, "the prior batch must yield to the event loop");
+        commits += 1;
+        setImmediate(() => { callbacks += 1; });
+      }
+    });
+    assert.ok(commits > 1);
+    assert.equal(callbacks, commits);
+  } finally {
+    close(db);
+  }
+});
+
 test("sql cold build resumes resolve after an injected abort", async () => {
   const store = await memoryStoreFromFixtures();
   const dir = await mkdtemp(path.join(tmpdir(), "iod-cold-"));

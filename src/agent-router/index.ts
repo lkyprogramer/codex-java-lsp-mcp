@@ -37,7 +37,7 @@ import {
 } from "./impact-metrics.js";
 import { runRgSection } from "./rg-execution.js";
 import { summaryFromSearchResult, type RgCommandSummary } from "./rg-plan.js";
-import { noteImpactStage } from "../telemetry/impact-telemetry.js";
+import { noteImpactStage, noteTelemetryHydratePhases } from "../telemetry/impact-telemetry.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import type { RepoChangeBatch } from "../repo-generation.js";
 import type { RequestContext } from "../runtime/request-context.js";
@@ -417,6 +417,7 @@ export class AgentRouter {
     // Lombok completeness) so generation/coverage changes remain observable.
     const sourceAfter = await timed(phaseMs, "sourceStatusAfter", async () => this.javaIndex.routerStatus(true));
 
+    noteTelemetryHydratePhases(phaseMs);
     return buildImpactResult({
       startedAt,
       phaseMs,

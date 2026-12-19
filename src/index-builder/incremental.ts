@@ -183,13 +183,16 @@ function nameDependentPaths(
   // Package-visible candidates need no bundle read here. Repo-wide graph
   // lookups are checked after resolution, against both old and final facts.
   const paths = new Map<string, ReadonlySet<string>>();
+  // Reading additional declarations is worthwhile for broad name postings. A small
+  // job already has room for their normal conservative re-resolution.
+  const ambiguous = candidates.size > DELTA_INPUT_LIMIT ? stableConstructorAmbiguity(db, visibleFrom.keys(), exclude) : new Set<string>();
   for (const [relativePath, candidate] of candidates) {
     if (candidate.packages.has(candidate.packageName) || candidate.packages.has("")) {
       paths.set(relativePath, candidate.names);
       continue;
     }
     const bundle = read(relativePath);
-    const repoWide = [...candidate.names].some(name => bindsByRepoWideName(bundle, name));
+    const repoWide = [...candidate.names].some(name => bindsByRepoWideName(bundle, name, ambiguous.has(name)));
     if (repoWide) { paths.set(relativePath, candidate.names); continue; }
     const text = JSON.stringify(bundle ?? null);
     if ([...candidate.packages].some(packageName => text.includes(`${packageName}.`) || text.includes(`"${packageName}"`))) paths.set(relativePath, candidate.names);
@@ -197,8 +200,26 @@ function nameDependentPaths(
   return paths;
 }
 
+/** Constructor sites keep only the simple name. Outside the declaring/importing
+ * packages their repo fallback cannot create a CONSTRUCTS edge if at least two
+ * untouched main types are visible both before and after the edit. Stored type
+ * refs still need every candidate ID, even when they remain ambiguous. */
+function stableConstructorAmbiguity(db: IndexDatabase, names: Iterable<string>, exclude: ReadonlySet<string>): Set<string> {
+  const stable = new Set<string>();
+  const store = new SqlFactsStore(db);
+  const lookup = prepareCached(db, "SELECT f.path AS path FROM type t JOIN file f ON f.id=t.file_id WHERE t.simple_name=?");
+  for (const name of names) {
+    let count = 0;
+    for (const { path } of lookup.all(name) as Array<{ path: string }>) {
+      if (exclude.has(path) || store.file(path)?.sourceSet !== "main") continue;
+      if (++count === 2) { stable.add(name); break; }
+    }
+  }
+  return stable;
+}
+
 /** Whether `bundle` binds `name` by a repo-wide simple-name lookup, or not at all: any declaration of `name` can change that. */
-function bindsByRepoWideName(bundle: JavaFileBundle | undefined, name: string): boolean {
+function bindsByRepoWideName(bundle: JavaFileBundle | undefined, name: string, constructorAmbiguous = false): boolean {
   const visit = (value: unknown, parentKey?: string): boolean => {
     if (!value || typeof value !== "object") return false;
     if (Array.isArray(value)) return value.some(item => visit(item, parentKey));
@@ -209,7 +230,7 @@ function bindsByRepoWideName(bundle: JavaFileBundle | undefined, name: string): 
       && (resolution.state === "AMBIGUOUS" || resolution.state === "UNRESOLVED" || resolution.state === "TYPE_VARIABLE"
         || resolution.strategy === "REPO_UNIQUE_SIMPLE_NAME")) return true;
     // `new N()` and `@N` are resolved from their text when edges are built; the facts keep no resolution for them.
-    if (record.kind === "CONSTRUCTOR_INVOCATION" && record.name === name) return true;
+    if (!constructorAmbiguous && record.kind === "CONSTRUCTOR_INVOCATION" && record.name === name) return true;
     if (parentKey === "annotations" && record.name === name && record.qualifiedName === undefined) return true;
     return Object.entries(record).some(([key, child]) => visit(child, key));
   };
@@ -279,6 +300,8 @@ function grow(rewritten: Set<string>, log: ClosureLog, rule: string, paths: Iter
     rewritten.add(relativePath);
     log[rule] = (log[rule] ?? 0) + 1;
   }
+  // Once a rule exceeds the closure budget, no subsequent rule can shrink it.
+  if (rewritten.size > DELTA_CLOSURE_LIMIT) throw new DeltaEscalation(closureSummary(rewritten, log));
 }
 function closureSummary(rewritten: ReadonlySet<string>, log: ClosureLog): string {
   return `dependency closure ${rewritten.size} > ${DELTA_CLOSURE_LIMIT} files (${Object.entries(log).map(([rule, files]) => `${rule} ${files}`).join(", ")})`;
@@ -348,7 +371,6 @@ function resolveClosure(
     for (const item of moved) for (const type of item.after?.types ?? []) for (const ref of [...type.extends, ...type.implements]) {
       if (ref.resolution.state === "RESOLVED_REPO" && changedTypes.has(ref.resolution.typeId) && changedTypes.get(ref.resolution.typeId) !== item.path) next.add(item.path);
     }
-    if (rewritten.size > DELTA_CLOSURE_LIMIT) throw new DeltaEscalation(closureSummary(rewritten, log));
     pending = [...next].filter(relativePath => !gone.has(relativePath)).sort();
   }
 }
@@ -571,11 +593,15 @@ async function applyParsedRefreshRows(
       namedInputs.set(relativePath, bundle);
       return bundle;
     });
+    // Name postings also visit unrelated constructors. Release negative probes before resolution.
+    for (const path of namedInputs.keys()) if (!named.has(path)) {
+      namedInputs.delete(path);
+      forgetBundle(db, path);
+    }
     grow(rewritten, log, "names", named.keys());
     const xml = xmlTypeDependentPaths(db, declaredBefore, declaredAfter, exclude);
     grow(rewritten, log, "xml", xml);
     for (const relativePath of [...xml, ...namespaceDeclarers(db, declaredBefore, declaredAfter)]) bindingMoved.add(relativePath);
-    if (rewritten.size > DELTA_CLOSURE_LIMIT) throw new DeltaEscalation(closureSummary(rewritten, log));
   });
   await stages?.onStage?.("parse-declare");
     const resolveStart=performance.now();
@@ -604,7 +630,6 @@ async function applyParsedRefreshRows(
       const dispatch = dispatchDependents(db, moves, new Set(deleted));
       grow(rewritten, log, "dispatch", dispatch);
       for (const relativePath of dispatch) regraph.add(relativePath);
-      if (rewritten.size > DELTA_CLOSURE_LIMIT) throw new DeltaEscalation(closureSummary(rewritten, log));
       ordered=[...rewritten].sort();
     });
     if(stages) stages.resolve={files:ordered.length,elapsedMs:performance.now()-resolveStart,closure:log,edgeFiles:edged.length};

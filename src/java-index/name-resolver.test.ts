@@ -578,3 +578,18 @@ test("integrationTest resolves within its own Gradle source set, separately from
   assert.equal(declarationVisible(unit, integration), false);
   assert.equal(declarationVisible(integration, main), true);
 });
+
+test("Gradle fixtures are visible only to the declared test source sets", () => {
+  const fixtureRoot = "modules/common/src/testFixtures/java";
+  const fixture = locationOfFile({ module: "common", sourceSet: "test", sourceRoot: fixtureRoot });
+  const unit = locationOfFile({ module: "manager", sourceSet: "test", sourceRoot: "apps/manager/src/test/java", testFixtureRoots: [fixtureRoot] });
+  const main = locationOfFile({ module: "manager", sourceSet: "main", sourceRoot: "apps/manager/src/main/java" });
+  const unrelated = locationOfFile({ module: "other", sourceSet: "test", sourceRoot: "apps/other/src/test/java" });
+  const providerUnit = locationOfFile({ module: "common", sourceSet: "test", sourceRoot: "modules/common/src/test/java" });
+  assert.equal(declarationVisible(unit, fixture), true);
+  assert.deepEqual(selectVisibleDeclaration(["fixture"], unit, () => fixture), { kind: "unique", typeId: "fixture" });
+  assert.equal(declarationVisible(main, fixture), false);
+  assert.equal(declarationVisible(unrelated, fixture), false);
+  assert.equal(declarationVisible(unit, providerUnit), false);
+  assert.equal(declarationVisible(fixture, providerUnit), false);
+});

@@ -151,7 +151,15 @@ test("an exact twin of the latest sibling seed-binds after the candidate limit i
     assert.equal(ctx.owner.store.binding(sibling.workspace.workspaceId)?.snapshotId, sibling.binding.snapshotId,
       "older sibling bindings remain available throughout candidate selection");
   }
-  assert.equal((await readdir(ctx.owner.store.layout.snapshots)).length, snapshotIds.size, "the twin creates no new snapshot");
+  const oldest = siblings.at(0);
+  assert.ok(oldest);
+  const oldPath = path.join(dir, "oldest-twin");
+  await cp(oldest.root, oldPath, { recursive: true });
+  const oldTwin = await realpath(oldPath);
+  const match = await bound(ctx, oldTwin);
+  assert.deepEqual(ctx.jobsFor(oldTwin), [], "an exact manifest match outside the recent scan must avoid a needless delta");
+  assert.equal(match.binding.snapshotId, oldest.binding.snapshotId);
+  assert.equal((await readdir(ctx.owner.store.layout.snapshots)).length, snapshotIds.size, "the twins create no new snapshots");
 });
 
 test("a worktree one file away seeds a delta from the sibling's base: only that file is rebuilt, and the result equals its own full", async t => {
