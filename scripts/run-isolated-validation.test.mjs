@@ -9,6 +9,33 @@ import { setTimeout as delay } from "node:timers/promises";
 import { sha256 } from "./ilv2-mac-contracts.mjs";
 import { isolatedValidationEnvironment, validationIdentity, verifyValidationIdentity, validationResultDirectory, recordValidationCommand, registeredReuseRoot, verifyNativeToolchain, tapCounts, appendValidationIndex } from "./run-isolated-validation.mjs";
 
+test("full requires an explicit purpose before creating a broker or reusing a patched candidate", async () => {
+  const sha = "a".repeat(40);
+  const full = ["--profile", "full"];
+  const release = [...full, "--release-sha", sha];
+  for (const [args, message] of [
+    [full, /--release-sha.*--development-only/],
+    [["--name", "full", ...full, "--reuse", "/missing"], /--release-sha.*--development-only/],
+    [[...full, "--release-sha", sha.slice(0, 12)], /40/],
+    [[...release, "--development-only"], /--release-sha/],
+    [[...release, "--reuse", "/missing"], /--release-sha/],
+    [[...release, "--env", "EXAMPLE=1"], /--release-sha/],
+    [[...release, "--", "node", "extra.js"], /--release-sha/],
+    [["--profile", "compile", "--release-sha", sha], /--release-sha/],
+    [release, /registered formal run required/],
+    [[...full, "--development-only"], /run-root\.txt/]
+  ]) {
+    // Neither an unregistered development broker nor a formal release can start in this environment.
+    await assert.rejects(promisify(execFile)(process.execPath, ["scripts/run-isolated-validation.mjs", ...args], {
+      env: { ...process.env, ILV2_RUN_ROOT: "/missing", JAVA_LSP_ISOLATED_VALIDATION: "1" }
+    }), error => {
+      assert.match(error.stderr, message);
+      assert.doesNotMatch(error.stderr, /broker-root-created/);
+      return true;
+    });
+  }
+});
+
 test("isolated validation never inherits or accepts overrides for active LSP state directories", () => {
   const root = "/tmp/v32-isolated";
   const env = isolatedValidationEnvironment(root, {

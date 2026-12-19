@@ -102,15 +102,17 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile co
 
 已有 ILV2 owner 可用 `./install-runtime.sh --upgrade --sealed-release <seal.json> <sha256>` 原地升级。安装器先校验封存候选，再用隔离端口 smoke，通过后切换固定端口。升级与回滚保留缓存和私有 Gradle home。[2026-11-18 生产升级与 stats 验收](docs/index-lifecycle-v2/mac/mac-17/production-upgrade-2026-11-18.md) · [2026-11-17 生产切换与 JDT 冷启动记录](docs/index-lifecycle-v2/mac/mac-17/production-upgrade-2026-11-17.md)。
 
-正式验收和上线共用一个候选。使用干净的 main 发布 checkout、冻结的 `ILV2_NODE_BIN` 和 `ILV2_RUNTIME_MANIFEST`，保留同一登记的 `ILV2_RUN_ROOT`，不设 `JAVA_LSP_ISOLATED_VALIDATION`。见[运行根登记](docs/deep/ilv2-mac-manual/verification.md)和[封存复用、失败定位和耗时基线](docs/index-lifecycle-v2/mac/mac-17/release-latency.md)。
+**发布只在验收时跑一次签名 full。** 迭代先做定向验证。准备完整验收时先取得本地提交授权，把本次变更固定到 main。未授权时在 full 前询问。使用独立、干净的 main 发布 checkout，保留原工作区的无关文件。签名验收不安装、不推送。
+
+使用冻结的 `ILV2_NODE_BIN` 和 `ILV2_RUNTIME_MANIFEST`，不设 `JAVA_LSP_ISOLATED_VALIDATION`。同一完整 SHA 优先恢复已登记的 `ILV2_RUN_ROOT`，首次验收可用 `$ILV2_WORK_ROOT/runs/upgrade/$SHA`。见[运行根登记](docs/deep/ilv2-mac-manual/verification.md)和[封存复用、失败定位和耗时基线](docs/index-lifecycle-v2/mac/mac-17/release-latency.md)。
 
 1. 正式验收时设好 `ILV2_TOOLCHAINS`、`JAVA_HOME`、`ILV2_CODESIGN_IDENTITY`、`ILV2_CODESIGN_KEYCHAIN`，指定 `TMPDIR="$ILV2_RUN_ROOT/tmp"` 和 `ILV2_EVIDENCE_ROOT="$ILV2_RUN_ROOT/raw"`。传入完整提交，执行一次：
 
    ```sh
-   sh scripts/run-isolated-node.sh scripts/ilv2-mac-release.mjs prepare "$SHA"
+   sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile full --release-sha "$SHA"
    ```
 
-   入口已包含 npm ci、hygiene、lint、签名 full 的编译、测试和 stdio smoke。保存输出的完整 SHA 和 `sealedRelease.sha256`，保留运行根、发布 checkout 和依赖。重复 prepare 只复核已有成功回执。
+   该命令直接调用 `ilv2-mac-release.mjs prepare`，包含 npm ci、hygiene、lint、编译、稳定签名、全部 dist 和脚本测试及 stdio smoke。无需再串跑本地 compile、PR 或其他 full。确认 `seal-result.json` 为 PASS，保存输出的 `gitSha`、`receipt` 路径和 `sealedRelease.sha256`，保留运行根、发布 checkout 和依赖。同一运行根重复验收只复核成功回执。若提交或产物发生变化，原回执不能用于新候选。
 2. 获准上线后在相同发布环境中直接传入已验收的 SHA 和摘要：
 
    ```sh
@@ -367,12 +369,14 @@ npm run cache:harvest -- --apply
 > compile-cache 和 warning-output 变量。`npm run ...` 仅是可信开发环境下的快捷入口，
 > 不能作为在线 runtime 并存时的正式证据。
 
-在线服务运行期间的本地开发验证：
+开发阶段按需选择编译或定向测试。准备发布时直接走[签名验收](#mac-17-安装合同)。
 
 ```bash
 sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile compile
-sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile full
+sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile targeted -- node --test scripts/ilv2-mac-release.test.mjs
 ```
+
+仅需开发全测时显式使用 `--profile full --development-only`。它和 `npm test`、v4 nightly/release 工程门均不生成生产回执。裸 `--profile full` 会在创建候选前提示选择用途，开发补丁、`--reuse` 和额外命令不能混入签名验收。
 
 依赖缺失或需要执行 `npm ci` 时，先创建不被在线 runtime 使用的独立 clone；只有在确认
 当前 checkout 未被在线 runtime 使用时，才执行 `npm ci`、生产构建 `npm run build` 或清理命令。
@@ -468,13 +472,7 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile ta
 - 保持改动小而可审阅；不要为单次需求提前抽象。
 - 不要扩大 5 个 public tools 的工具面，除非 issue 或设计说明给出明确需求。
 - 优先补定向测试：repo 解析、worktree 继承、资源限制、JDK 解析、JavaIndex coverage/freshness、tool handler 行为。
-- 提交前至少运行：
-
-```bash
-sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile compile
-sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile full
-```
-
+- 独立 PR 走 `gate:pr`。发布提交在定向验证通过且获得本地提交授权后生成，按 [MAC-17 安装合同](#mac-17-安装合同) 一次完成正式验收。验收失败不得发布。
 - 贡献代码默认按 Apache License 2.0 授权，除非贡献者在提交中明确说明更严格且兼容的授权边界。
 
 ## 许可证

@@ -146,7 +146,7 @@ async function install(proof, sha, target, before, signal) {
   return after.current;
 }
 
-async function main([mode, sha, digest, ...rest], signal) {
+export async function runRelease([mode, sha, digest, ...rest], signal) {
   const root = process.env.ILV2_RUN_ROOT;
   requireValue(!process.env.JAVA_LSP_ISOLATED_VALIDATION && root && path.isAbsolute(root) && await realpath(root) === root
     && (await readFile(path.join(root, "run-root.txt"), "utf8")).trim() === root, "registered formal run required");
@@ -181,7 +181,7 @@ async function main([mode, sha, digest, ...rest], signal) {
     installed = before?.current;
     await verifySealedRelease(proof.path, proof.sha256, installed, true);
   }
-  console.log(JSON.stringify({ action, gitSha: sha, sealedRelease: proof, installed, tap: accepted.tap }));
+  console.log(JSON.stringify({ action, gitSha: sha, receipt: file, sealedRelease: proof, installed, tap: accepted.tap }));
 }
 
-if (isMain(import.meta.url)) runCli(({ signal }) => main(process.argv.slice(2), signal));
+if (isMain(import.meta.url)) runCli(({ signal }) => runRelease(process.argv.slice(2), signal));

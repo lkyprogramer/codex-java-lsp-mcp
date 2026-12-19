@@ -9,7 +9,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { captureCandidatePatch } from "./run-three-repo-cold-matrix.mjs";
-import { createRegisteredBrokerRoot, verifyRuntime, managedPath, readJson, writeJson, contains, execute } from "./ilv2-mac-contracts.mjs";
+import { createRegisteredBrokerRoot, verifyRuntime, managedPath, readJson, writeJson, contains, execute, runCli } from "./ilv2-mac-contracts.mjs";
 import { assertReleaseInventory, releaseInventory, writeReleaseSeal } from "./ilv2-mac-sealed-release.mjs";
 import {
   bindCandidateNodeCommand,
@@ -247,6 +247,14 @@ export async function registeredReuseRoot(runRoot, brokerRoot) {
 async function main() {
   const cli = parseCli(process.argv.slice(2));
   if (cli.help) return printUsage();
+  if (cli.releaseSha) {
+    // Enter preparation before allocating a broker. An existing receipt must only be verified.
+    const { runRelease } = await import("./ilv2-mac-release.mjs");
+    return runCli(({ signal }) => runRelease(["prepare", cli.releaseSha], signal));
+  }
+  if (cli.profile === "full" && !cli.sealRelease) {
+    console.error("Development-only full: this run will not produce a deployable release.");
+  }
   if (cli.sealRelease && (!process.env.ILV2_RUN_ROOT || cli.profile === "compile")) {
     throw new Error("release sealing requires a registered run and acceptance commands");
   }
@@ -359,7 +367,8 @@ function parseCli(args) {
   let profile = "targeted";
   let keep = false;
   let sealRelease = false;
-  let reuse, name;
+  let developmentOnly = false;
+  let reuse, name, releaseSha;
   const environment = {};
   for (let index = 0; index < optionArgs.length; index += 1) {
     const arg = optionArgs[index];
@@ -370,6 +379,14 @@ function parseCli(args) {
     }
     if (arg === "--seal-release") {
       sealRelease = true;
+      continue;
+    }
+    if (arg === "--development-only") {
+      developmentOnly = true;
+      continue;
+    }
+    if (arg === "--release-sha") {
+      releaseSha = optionArgs[++index] ?? "";
       continue;
     }
     if (arg === "--profile") {
@@ -391,8 +408,20 @@ function parseCli(args) {
     }
     throw new Error(`unknown argument: ${arg}`);
   }
+  if (releaseSha !== undefined) {
+    if (args.length !== 4 || profile !== "full" || !/^[a-f0-9]{40}$/.test(releaseSha)) {
+      throw new Error("formal acceptance requires only --profile full --release-sha <40-hex main commit>");
+    }
+    return { releaseSha };
+  }
   if (!new Set(["compile", "targeted", "full"]).has(profile)) {
     throw new Error("--profile must be compile, targeted or full");
+  }
+  if (developmentOnly && (profile !== "full" || sealRelease)) {
+    throw new Error("--development-only requires an unsealed full");
+  }
+  if (profile === "full" && !developmentOnly && !sealRelease) {
+    throw new Error("use --profile full --release-sha <40-hex main commit> for signed acceptance, or --development-only for a non-deployable full");
   }
   if (profile === "targeted" && command.length === 0) throw new Error("targeted validation requires a command after --");
   return { profile, keep, reuse, name, environment, command, sealRelease };
@@ -421,7 +450,8 @@ function capture(command, args) {
 }
 
 function printUsage() {
-  console.log("Usage: node scripts/run-isolated-validation.mjs [--keep | --reuse BROKER_ROOT] [--name UNIQUE_NAME] [--seal-release] --profile compile|full | --profile targeted -- COMMAND [ARGS...]");
+  console.log("Signed acceptance: --profile full --release-sha <40-hex main commit>");
+  console.log("Development: [--keep | --reuse BROKER_ROOT] [--name UNIQUE_NAME] --profile compile | --profile full --development-only | --profile targeted -- COMMAND [ARGS...]");
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

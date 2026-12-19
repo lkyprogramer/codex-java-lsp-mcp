@@ -51,7 +51,9 @@ Tier-0不产生证据，不得写入task-result。Tier-1是下文的broker：每
 )
 ```
 
-示例是一个既有定向测试；新任务换成其真实测试文件。若任务明确要求全源码测试，参数写成`'dist/**/*.test.js'`；脚本套件写成`'scripts/*.test.mjs'`。**glob必须加引号**，作为一个argv交给候选中的Node展开，不能让bash/zsh先在源checkout里枚举陈旧dist。具体文件列表逐个引用。compile/full任务只替换子shell最后的broker调用为`--profile compile`或`--profile full`，删去`--`及其后子命令；不逐项重复全跑。
+示例是一个既有定向测试。新任务换成其真实测试文件。若任务明确要求全源码测试，参数写成`'dist/**/*.test.js'`，脚本套件写成`'scripts/*.test.mjs'`。**glob必须加引号**，作为一个argv交给候选中的Node展开，不能让bash/zsh先在源checkout里枚举陈旧dist。具体文件列表逐个引用。仅编译时换成 `--profile compile`，仅开发全测时换成 `--profile full --development-only`，删去 `--` 及其后子命令。
+
+准备发布时先取得本地提交授权，在干净 main 发布 checkout 按 [MAC-17 安装合同](../../../README.md#mac-17-安装合同) 运行一次 `--profile full --release-sha "$SHA"`。保留正式运行根与签名回执，不沿用开发隔离标记、补丁或 `--reuse`，不再另跑普通 full。
 
 已登记的broker保留至统一收尾。后续命令在同一任务子shell中增加`--reuse <输出的validationRoot> --name <唯一名称>`，复用已冻结candidate；源码、runtime、native/build/dist与依赖身份不符时拒绝执行，不静默重建。名称重复拒绝覆盖证据。构建路径不再嵌入native guard身份；两目录相同二进制与真实预加载的定向证明只在相关native/builder变更时运行，其他定向测试不反复双构建。正式G14 full仍按该卡要求执行。
 

@@ -39,13 +39,13 @@ export const GATE_PROFILES = {
   nightly: {
     description: "nightly: isolated full (unit tests + script tests + stdio smoke)",
     steps: [
-      { args: ["scripts/run-isolated-validation.mjs", "--profile", "full"] }
+      { args: ["scripts/run-isolated-validation.mjs", "--profile", "full", "--development-only"] }
     ]
   },
   release: {
     description: "release: isolated full plus HTTP five-tool smoke",
     steps: [
-      { args: ["scripts/run-isolated-validation.mjs", "--profile", "full"] },
+      { args: ["scripts/run-isolated-validation.mjs", "--profile", "full", "--development-only"] },
       {
         args: [
           "scripts/run-isolated-validation.mjs",

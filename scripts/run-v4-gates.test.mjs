@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { GATE_PROFILES } from "./run-v4-gates.mjs";
 
-const FULL_ARGV = ["scripts/run-isolated-validation.mjs", "--profile", "full"];
+const FULL_ARGV = ["scripts/run-isolated-validation.mjs", "--profile", "full", "--development-only"];
 
 test("PR, nightly, and release gate profiles execute different work", () => {
   const pr = JSON.stringify(GATE_PROFILES.pr.steps);

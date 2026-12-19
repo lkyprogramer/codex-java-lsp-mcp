@@ -4,7 +4,7 @@
 
 ## 准备正式候选
 
-按 [README 的 MAC-17 流程](../../../../README.md#mac-17-安装合同)和[长时间验证规范](../../../deep/ilv2-mac-manual/long-running-validation.md)执行。迭代时按仓库约定验证。获得本地提交授权并确定待发布的干净 main 提交后，用 `prepare "$SHA"` 一次完成依赖安装、hygiene、lint 和带稳定签名的 full。无需为同一候选另跑相同的编译和测试。准备任务只到封存，不能自动调用安装器。改动候选后需要重新验收。
+按 [README 的 MAC-17 流程](../../../../README.md#mac-17-安装合同)和[长时间验证规范](../../../deep/ilv2-mac-manual/long-running-validation.md)执行。迭代用定向测试。在 full 前取得本地提交授权，确定待发布的干净 main 提交。先查该 SHA 是否已有验收运行根。用 `--profile full --release-sha "$SHA"` 直接进入 `prepare "$SHA"`，一次完成依赖安装、hygiene、lint 和带稳定签名的 full。同一候选无需再串跑本地 compile、PR 或开发 full。准备任务只到封存，不能自动调用安装器。改动候选后需要重新验收。
 
 在持久运行根保存完整提交、候选路径、冻结环境、`validation-index.jsonl`、测试结果、原跳过清单、`sealed-release.json` 及封存时输出的 SHA-256。独立保存可信回执，不能事后重算文件摘要当作预期值。保留候选和依赖，单独复制 seal 文件无法复用。不要把普通开发 full、targeted 或不同轮的部分成功拼成正式验收。
 
@@ -23,6 +23,8 @@
 - **测试结束后卡住**。检查 `hookFailed`、`ENOTEMPTY`、最后一条 TAP 和进程树。Node 22.16.0 按注册顺序运行同一测试的 after 钩子，前面的钩子抛错会阻断后续钩子。先放行暂停点、等待所有 Owner 退出，再删除临时目录。避免递归遍历仍在回收的 jobs。
 
 ## 实测基线
+
+2026-12-19 的 `a5c0b1fe901d` 在提交前先跑了开发 full（826.47 秒），候选带 142106 字节补丁、临时签名，没有封存证明。提交后正式验收又用 861.09 秒。虽然 476 个编译后的 JS 文件相同，原生签名和构建身份不同。安装本身用 14.13 秒。当前入口在创建候选前要求明确用途，正式验收成功后用原回执直接上线。
 
 本机 `ilv2-mac/runs/upgrade/*/results/step-*.json` 的六次成功样本，单位为秒。安装含候选验证与切换，不能当作停机时长。
 

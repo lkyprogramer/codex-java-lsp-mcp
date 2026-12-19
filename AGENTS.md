@@ -34,5 +34,6 @@
 ## 测试与验证
 
 - Mac 长时间验收预计超过 5 分钟、涉及多道工程门或需要索引冷启动时，执行前阅读 [Mac 长时间测试验证规范](docs/deep/ilv2-mac-manual/long-running-validation.md)。按规范准备后台脚本、阶段日志和终态交接。需要自动接续时，将 Heartbeat 绑定到当前对话。
-- 迭代中运行 `npm run gate:pr`；提交前按 README 运行 compile 与 full 两个 profile（在线 runtime 并存时，`npm run` 不能作为正式证据，见 README）。
+- 迭代用定向测试，独立 PR 按 `gate:pr` 验证。准备上线或要求完整验收时，先确认本地提交授权。尚未授权时先做定向验证，在 full 前询问，不默认跑开发 full。用户明确只要开发全测时才用 `--development-only`。
+- 发布验收按 [README](README.md#mac-17-安装合同) 在已授权的干净 main 提交上执行一次 `--profile full --release-sha "$SHA"`。它包含 hygiene、lint、编译、两组测试和 stdio smoke，同一候选不再串跑本地 compile、PR 或普通 full。保留并交接发布 checkout、运行根、完整 SHA、`seal-result.json` 与封存摘要。上线另需授权，只用原回执 deploy，禁止自动补跑。在线 runtime 并存时 `npm run` 不能作为正式证据。
 - 汇报时区分：已运行并通过 / 已运行但失败（附错误）/ 未运行（说明原因）。

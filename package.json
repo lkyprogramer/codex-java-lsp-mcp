@@ -11,7 +11,7 @@
     "build": "sh scripts/run-isolated-node.sh scripts/build-macos-native.mjs --build",
     "build:isolated": "sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile compile",
     "clean": "rm -rf dist",
-    "test": "sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile full",
+    "test": "sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile full --development-only",
     "benchmark:agent-impact": "sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile targeted -- node scripts/run-isolated-jdt-benchmark.mjs",
     "benchmark:agent-summary": "node scripts/summarize-impact-benchmark.mjs",
     "benchmark:three-repo-matrix": "sh scripts/run-isolated-node.sh scripts/run-three-repo-cold-matrix.mjs",
