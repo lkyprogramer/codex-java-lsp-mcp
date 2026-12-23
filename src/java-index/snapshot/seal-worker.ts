@@ -50,6 +50,7 @@ export function deltaScopes(db: DatabaseSync): Map<string, string | undefined> {
   const owners = `(SELECT value FROM json_each('${JSON.stringify([...ownerPaths].flatMap(path => symId(db, path) ?? []))}'))`;
   return new Map<string, string | undefined>([["file", `t.id IN ${files}`], ["type", `t.file_id IN ${files}`], ["field", `t.file_id IN ${files}`],
     ["method", `t.file_id IN ${files}`], ["edge", `t.file_id IN ${files}`], ["type_ref_name", `t.file_id IN ${files}`],
+    ["file_fact_marker", `t.file_id IN ${files}`],
     ["kg_node", `t.sym IN (SELECT node_sym FROM main.kg_node_owner WHERE owner_sym IN ${owners})`], ["kg_node_owner", `t.owner_sym IN ${owners}`],
     ["kg_edge", `t.id IN (SELECT edge_id FROM main.kg_edge_owner WHERE owner_sym IN ${owners})`], ["kg_edge_owner", `t.owner_sym IN ${owners}`],
     ["mybatis_resource", undefined]]);

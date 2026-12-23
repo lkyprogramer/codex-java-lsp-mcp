@@ -198,7 +198,7 @@ test("a line-shift-only delta rewrites no graph row, entity, posting or type-nam
  const writes=recordWrites(db);
  const result=await applyBuilderJob({repoRoot:repo,db,job:{kind:"refresh",changed:["src/main/java/A.java"]}});assert.equal(result.ok,true,result.error);
  const tables=changed(writes);
- for(const table of ["kg_node","kg_node_owner","kg_edge","kg_edge_owner","entity","entity_token","entity_df","search_doc_token","search_doc_df","type_ref_name"]) assert.equal(tables[table],undefined,`${table}: ${JSON.stringify(tables)}`);
+ for(const table of ["kg_node","kg_node_owner","kg_edge","kg_edge_owner","entity","entity_token","entity_df","search_doc_token","search_doc_df","type_ref_name","file_fact_marker"]) assert.equal(tables[table],undefined,`${table}: ${JSON.stringify(tables)}`);
  assert.ok(tables.file && tables.search_doc,"the moved ranges are still written");
  assertIndexInvariants(db);
  const full=openIndexDb(":memory:");ensureSchema(full);try{await runSqlColdBuild({repoRoot:repo,db:full});assert.equal(logicalDigest(db).digest,logicalDigest(full).digest);}finally{close(full);}

@@ -1,6 +1,7 @@
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import type { SQLOutputValue } from "node:sqlite";
 import type {
+  JavaAnnotationFact,
   JavaFieldFacts,
   JavaFileBundle,
   JavaFileFacts,
@@ -319,6 +320,7 @@ export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: 
     }
     const insertRefName = prepareCached(db, "INSERT OR IGNORE INTO type_ref_name(name_sym, file_id) VALUES (?, ?)");
     for (const name of names) insertRefName.run(name, id);
+    syncFileFactMarkers(db, id, bundle, existing !== undefined);
     return id;
   });
 }
@@ -429,6 +431,51 @@ export function deleteResourceScan(db: IndexDatabase, relativePath: string): voi
   prepareCached(db, "DELETE FROM resource_scan WHERE path=?").run(relativePath);
 }
 
+export const FACT_MARKER_IMPORT = 0;
+export const FACT_MARKER_ANNOTATION = 1;
+
+function addAnnotationMarkers(target: Set<string>, items: readonly JavaAnnotationFact[] | undefined): void {
+  if (!items) return;
+  for (const item of items) {
+    if (typeof item.qualifiedName === "string") target.add(item.qualifiedName);
+  }
+}
+
+export function fileFactMarkers(bundle: JavaFileBundle): { imports: Set<string>; annotations: Set<string> } {
+  const imports = new Set<string>();
+  for (const entry of bundle.file.imports) {
+    if (typeof entry.qualifiedName === "string") imports.add(entry.qualifiedName);
+  }
+  const annotations = new Set<string>();
+  for (const type of bundle.types) addAnnotationMarkers(annotations, type.annotations);
+  for (const field of bundle.fields) addAnnotationMarkers(annotations, field.annotations);
+  for (const method of bundle.methods) {
+    addAnnotationMarkers(annotations, method.annotations);
+    for (const parameter of method.parameters) addAnnotationMarkers(annotations, parameter.annotations);
+  }
+  return { imports, annotations };
+}
+
+function syncFileFactMarkers(db: IndexDatabase, fileId: number, bundle: JavaFileBundle, existed: boolean): number {
+  const { imports, annotations } = fileFactMarkers(bundle);
+  let changes = 0;
+  if (existed) {
+    const deleteMarker = prepareCached(db, "DELETE FROM file_fact_marker WHERE kind=? AND name=? AND file_id=?");
+    for (const stored of prepareCached(db, "SELECT kind, name FROM file_fact_marker WHERE file_id=?").all(fileId)) {
+      const kind = toSafeInt(stored.kind);
+      const name = typeof stored.name === "string" ? stored.name : "";
+      const wanted = kind === FACT_MARKER_IMPORT ? imports : kind === FACT_MARKER_ANNOTATION ? annotations : undefined;
+      if (!wanted || !wanted.delete(name)) {
+        changes += Number(deleteMarker.run(kind, name, fileId).changes);
+      }
+    }
+  }
+  const insertMarker = prepareCached(db, "INSERT OR IGNORE INTO file_fact_marker(kind, name, file_id) VALUES (?, ?, ?)");
+  for (const name of imports) changes += Number(insertMarker.run(FACT_MARKER_IMPORT, name, fileId).changes);
+  for (const name of annotations) changes += Number(insertMarker.run(FACT_MARKER_ANNOTATION, name, fileId).changes);
+  return changes;
+}
+
 const REF_IDENTIFIER = /[A-Za-z_$][A-Za-z0-9_$]*/g;
 
 /**
@@ -511,6 +558,7 @@ export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): bo
       const blob = encodeFacts(method.facts);
       count(updateMethod.run(blob, method.arity, internSym(db, method.methodId), blob, method.arity));
     }
+    changes += syncFileFactMarkers(db, id, bundle, true);
     return changes > 0;
   });
 }

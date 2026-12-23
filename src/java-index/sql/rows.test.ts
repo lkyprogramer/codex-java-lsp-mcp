@@ -13,8 +13,8 @@ import { extractMyBatisMapperFacts } from "../mybatis-xml-extractor.js";
 import { createJavaParserBackend } from "../java-parser-backend.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
 import { close, openIndexDb, withTransaction } from "./driver.js";
-import { ensureSchema } from "./schema.js";
-import { beginBundleMemo, endBundleMemo, forgetBundle, readBundle, readMyBatisResource, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
+import { ensureSchema, SCHEMA_VERSION } from "./schema.js";
+import { beginBundleMemo, endBundleMemo, FACT_MARKER_ANNOTATION, FACT_MARKER_IMPORT, forgetBundle, readBundle, readMyBatisResource, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
@@ -315,7 +315,9 @@ const TEXT_BLOB_ALLOW = new Set([
   "source_root_coverage.root", "source_root_coverage.state",
   // R08 review: one row per resource XML ever examined (same shape as
   // mybatis_resource's path/hash), so reconcile can skip unchanged XML.
-  "resource_scan.path", "resource_scan.content_hash"
+  "resource_scan.path", "resource_scan.content_hash",
+  // v14: indexed import and annotation qualified names for bounded prefix lookups.
+  "file_fact_marker.name"
 ]);
 
 test("schema v5 has no facts on reconstructable tables and no extra TEXT/BLOB columns", () => {
@@ -459,5 +461,166 @@ test("T02: the same FQN in main and test source sets keeps source-set-isolated i
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("schema v14 creates file_fact_marker and keeps markers synced across writeBundle, updateBundleFacts, and DELETE FROM file", async () => {
+  assert.equal(SCHEMA_VERSION, 14);
+  const [sample] = await parseFixtures();
+  assert.ok(sample);
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const tableRow = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='file_fact_marker'").get() as { sql?: string } | undefined;
+    const indexRow = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='file_fact_marker_file'").get() as { sql?: string } | undefined;
+    assert.ok(tableRow?.sql?.includes("WITHOUT ROWID"), "file_fact_marker is WITHOUT ROWID");
+    assert.ok(indexRow?.sql?.includes("file_fact_marker(file_id)"), "file_fact_marker_file indexes file_id");
+
+    const rel = "src/main/java/demo/Markers.java";
+    const fileId = `file:${rel}`;
+    const typeId = `type:v2:${rel}#demo.Markers`;
+    const fieldId = `field:v3:${typeId}#repo`;
+    const methodId = `method:v3:${typeId}#handle(java.lang.String)`;
+    const range = { start: { line: 1, column: 1 }, end: { line: 1, column: 10 } };
+    const typeRef = {
+      text: "String",
+      simpleName: "String",
+      qualifiedName: "java.lang.String",
+      typeArguments: [],
+      arrayDepth: 0,
+      resolution: { state: "EXTERNAL" as const, qualifiedName: "java.lang.String", strategy: "JAVA_LANG" as const }
+    };
+    const makeBundle = (opts: {
+      imports: string[];
+      typeAnn?: string;
+      fieldAnn?: string;
+      methodAnn?: string;
+      paramAnn?: string;
+      generation: number;
+    }): JavaFileBundle => ({
+      file: {
+        ...sample.file,
+        fileId,
+        relativePath: rel,
+        imports: opts.imports.map((qualifiedName, i) => ({
+          qualifiedName,
+          wildcard: false,
+          static: false,
+          range: { start: { line: 2 + i, column: 1 }, end: { line: 2 + i, column: 30 } }
+        })),
+        topLevelTypeIds: [typeId],
+        allTypeIds: [typeId],
+        generation: opts.generation
+      },
+      types: [{
+        typeId,
+        fqn: "demo.Markers",
+        simpleName: "Markers",
+        kind: "class",
+        fileId,
+        range,
+        modifiers: ["public"],
+        annotations: opts.typeAnn ? [{ name: "T", qualifiedName: opts.typeAnn, range }, { name: "Unresolved", range }] : [],
+        typeParameters: [],
+        extends: [],
+        implements: [],
+        permits: [],
+        fieldIds: [fieldId],
+        methodIds: [methodId],
+        confidence: 1
+      }],
+      fields: [{
+        fieldId,
+        ownerTypeId: typeId,
+        name: "repo",
+        type: typeRef,
+        modifiers: ["private"],
+        annotations: opts.fieldAnn ? [{ name: "F", qualifiedName: opts.fieldAnn, range }] : [],
+        range
+      }],
+      methods: [{
+        methodId,
+        ownerTypeId: typeId,
+        name: "handle",
+        constructor: false,
+        signatureKey: "handle(java.lang.String)",
+        range,
+        modifiers: ["public"],
+        annotations: opts.methodAnn ? [{ name: "M", qualifiedName: opts.methodAnn, range }] : [],
+        typeParameters: [],
+        returnType: typeRef,
+        parameters: [{
+          name: "input",
+          type: typeRef,
+          varargs: false,
+          annotations: opts.paramAnn ? [{ name: "P", qualifiedName: opts.paramAnn, range }] : [],
+          range
+        }],
+        throws: [],
+        callSites: [],
+        localTypes: []
+      }],
+      edges: []
+    });
+
+    const markers = () => (db.prepare("SELECT kind, name FROM file_fact_marker ORDER BY kind, name").all() as Array<{ kind: number; name: string }>)
+      .map(row => [Number(row.kind), row.name]);
+
+    const initial = makeBundle({
+      imports: ["org.springframework.stereotype.Service", "org.springframework.stereotype.Service", "java.util.List"],
+      typeAnn: "org.springframework.stereotype.Service",
+      fieldAnn: "org.springframework.beans.factory.annotation.Autowired",
+      methodAnn: "org.springframework.web.bind.annotation.GetMapping",
+      paramAnn: "org.springframework.web.bind.annotation.RequestParam",
+      generation: 1
+    });
+    writeBundle(db, initial);
+    assert.deepEqual(markers(), [
+      [FACT_MARKER_IMPORT, "java.util.List"],
+      [FACT_MARKER_IMPORT, "org.springframework.stereotype.Service"],
+      [FACT_MARKER_ANNOTATION, "org.springframework.beans.factory.annotation.Autowired"],
+      [FACT_MARKER_ANNOTATION, "org.springframework.stereotype.Service"],
+      [FACT_MARKER_ANNOTATION, "org.springframework.web.bind.annotation.GetMapping"],
+      [FACT_MARKER_ANNOTATION, "org.springframework.web.bind.annotation.RequestParam"]
+    ]);
+
+    // updateBundleFacts with identical markers reports no changes.
+    assert.equal(updateBundleFacts(db, initial), false);
+
+    // updateBundleFacts adding/replacing resolved annotation qualifiedName updates only the diff.
+    const resolved = makeBundle({
+      imports: ["java.util.List"],
+      typeAnn: "org.apache.ibatis.annotations.Mapper",
+      fieldAnn: "org.springframework.beans.factory.annotation.Autowired",
+      methodAnn: "org.apache.ibatis.annotations.Select",
+      paramAnn: "org.apache.ibatis.annotations.Param",
+      generation: 2
+    });
+    assert.equal(updateBundleFacts(db, resolved), true);
+    assert.deepEqual(markers(), [
+      [FACT_MARKER_IMPORT, "java.util.List"],
+      [FACT_MARKER_ANNOTATION, "org.apache.ibatis.annotations.Mapper"],
+      [FACT_MARKER_ANNOTATION, "org.apache.ibatis.annotations.Param"],
+      [FACT_MARKER_ANNOTATION, "org.apache.ibatis.annotations.Select"],
+      [FACT_MARKER_ANNOTATION, "org.springframework.beans.factory.annotation.Autowired"]
+    ]);
+
+    // writeBundle on existing file removes deleted markers and adds new ones.
+    const edited = makeBundle({
+      imports: ["com.example.Custom"],
+      typeAnn: "com.example.CustomAnn",
+      generation: 3
+    });
+    writeBundle(db, edited);
+    assert.deepEqual(markers(), [
+      [FACT_MARKER_IMPORT, "com.example.Custom"],
+      [FACT_MARKER_ANNOTATION, "com.example.CustomAnn"]
+    ]);
+
+    // DELETE FROM file cascades to file_fact_marker with zero orphans.
+    db.prepare("DELETE FROM file WHERE path=?").run(rel);
+    assert.deepEqual(markers(), []);
+  } finally {
+    close(db);
   }
 });

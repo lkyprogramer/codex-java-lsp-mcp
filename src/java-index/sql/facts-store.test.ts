@@ -407,3 +407,215 @@ test("methodsNamed equals owner filtering for overloads, constructors, local own
  assert.equal(store.methodsNamed(owner.typeId,"find").length,1);assert.deepEqual(store.methodsNamed(owner.typeId,"finder"),[]);
  }finally{close(db);await rm(repo,{recursive:true,force:true});}
 });
+
+test("repositoryFactMarkers uses indexed markers without decompressing facts blobs and preserves LRU cache", async () => {
+  const [sample] = await loadResolvedBundles();
+  assert.ok(sample);
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const rel = "src/main/java/demo/Preflight.java";
+    const fileId = javaFileId(rel);
+    const typeId = `type:v2:${rel}#demo.Preflight`;
+    const fieldId = `field:v3:${typeId}#dep`;
+    const methodId = `method:v3:${typeId}#run(java.lang.String)`;
+    const range = { start: { line: 1, column: 1 }, end: { line: 1, column: 12 } };
+    const typeRef: JavaTypeRef = {
+      text: "String",
+      simpleName: "String",
+      qualifiedName: "java.lang.String",
+      typeArguments: [],
+      arrayDepth: 0,
+      resolution: { state: "EXTERNAL", qualifiedName: "java.lang.String", strategy: "JAVA_LANG" }
+    };
+    const buildBundle = (opts: {
+      imports: string[];
+      typeAnn?: string;
+      fieldAnn?: string;
+      methodAnn?: string;
+      paramAnn?: string;
+      externalEdgeAnn?: string;
+      generation: number;
+    }): JavaFileBundle => ({
+      file: {
+        ...sample.file,
+        fileId,
+        relativePath: rel,
+        imports: opts.imports.map((qualifiedName, idx) => ({
+          qualifiedName,
+          wildcard: false,
+          static: false,
+          range: { start: { line: 2 + idx, column: 1 }, end: { line: 2 + idx, column: 20 } }
+        })),
+        topLevelTypeIds: [typeId],
+        allTypeIds: [typeId],
+        generation: opts.generation
+      },
+      types: [{
+        typeId,
+        fqn: "demo.Preflight",
+        simpleName: "Preflight",
+        kind: "class",
+        fileId,
+        range,
+        modifiers: ["public"],
+        annotations: opts.typeAnn ? [{ name: "T", qualifiedName: opts.typeAnn, range }] : [],
+        typeParameters: [],
+        extends: [],
+        implements: [],
+        permits: [],
+        fieldIds: [fieldId],
+        methodIds: [methodId],
+        confidence: 1
+      }],
+      fields: [{
+        fieldId,
+        ownerTypeId: typeId,
+        name: "dep",
+        type: typeRef,
+        modifiers: ["private"],
+        annotations: opts.fieldAnn ? [{ name: "F", qualifiedName: opts.fieldAnn, range }] : [],
+        range
+      }],
+      methods: [{
+        methodId,
+        ownerTypeId: typeId,
+        name: "run",
+        constructor: false,
+        signatureKey: "run(java.lang.String)",
+        range,
+        modifiers: ["public"],
+        annotations: opts.methodAnn ? [{ name: "M", qualifiedName: opts.methodAnn, range }] : [],
+        typeParameters: [],
+        returnType: typeRef,
+        parameters: [{
+          name: "arg",
+          type: typeRef,
+          varargs: false,
+          annotations: opts.paramAnn ? [{ name: "P", qualifiedName: opts.paramAnn, range }] : [],
+          range
+        }],
+        throws: [],
+        callSites: [],
+        localTypes: []
+      }],
+      edges: opts.externalEdgeAnn ? [{
+        edgeId: "synthetic:annotated",
+        fromId: typeId,
+        toId: `external:${opts.externalEdgeAnn}`,
+        kind: "ANNOTATED_WITH",
+        confidence: 1,
+        range,
+        sourceFile: rel,
+        generation: opts.generation,
+        resolution: { kind: "AST_EXPLICIT" }
+      }] : []
+    });
+
+    const store = new SqlFactsStore(db);
+
+    // Empty database returns false even for empty string prefixes.
+    assert.deepEqual(store.repositoryFactMarkers([], []), { importPrefixFound: false, annotationPrefixFound: false });
+    assert.deepEqual(store.repositoryFactMarkers([""], [""]), { importPrefixFound: false, annotationPrefixFound: false });
+
+    // Write bundle with imports, type/field/method/parameter annotations, non-ASCII, and \uFFFF edge cases.
+    writeBundle(db, buildBundle({
+      imports: ["org.springframework.stereotype.Service", "pkg.\uFFFFtail", "pkg.😀emoji"],
+      typeAnn: "org.springframework.stereotype.Service",
+      fieldAnn: "javax.inject.Inject",
+      methodAnn: "org.apache.ibatis.annotations.Select",
+      paramAnn: "org.apache.ibatis.annotations.Param",
+      externalEdgeAnn: "com.external.only.EdgeMarker",
+      generation: 1
+    }));
+
+    assert.deepEqual(store.repositoryFactMarkers(["org.springframework."], ["org.springframework."]), {
+      importPrefixFound: true,
+      annotationPrefixFound: true
+    });
+    assert.deepEqual(store.repositoryFactMarkers(["org.mybatis."], ["javax.inject."]), {
+      importPrefixFound: false,
+      annotationPrefixFound: true
+    });
+    assert.deepEqual(store.repositoryFactMarkers([], ["org.apache.ibatis.annotations.Select"]), {
+      importPrefixFound: false,
+      annotationPrefixFound: true
+    });
+    assert.deepEqual(store.repositoryFactMarkers([], ["org.apache.ibatis.annotations.Param"]), {
+      importPrefixFound: false,
+      annotationPrefixFound: true
+    });
+    // ANNOTATED_WITH external: edge fallback works when no annotation marker matches.
+    assert.deepEqual(store.repositoryFactMarkers([], ["com.external.only."]), {
+      importPrefixFound: false,
+      annotationPrefixFound: true
+    });
+    // Empty string prefix matches when any marker of that kind exists.
+    assert.deepEqual(store.repositoryFactMarkers([""], [""]), {
+      importPrefixFound: true,
+      annotationPrefixFound: true
+    });
+    // UTF-16 boundary (\uFFFF) and surrogate pair (non-ASCII) prefixes match accurately.
+    assert.deepEqual(store.repositoryFactMarkers(["pkg.\uFFFF"], []), {
+      importPrefixFound: true,
+      annotationPrefixFound: false
+    });
+    assert.deepEqual(store.repositoryFactMarkers(["pkg.😀"], []), {
+      importPrefixFound: true,
+      annotationPrefixFound: false
+    });
+    assert.deepEqual(store.repositoryFactMarkers(["pkg.\uFFFFnope", "pkg.😎"], []), {
+      importPrefixFound: false,
+      annotationPrefixFound: false
+    });
+
+    // Populate LRU cache, then corrupt facts blobs in SQLite:
+    // 1) If repositoryFactMarkers decoded any facts blob, inflateRawSync would throw.
+    // 2) If repositoryFactMarkers cleared the LRU cache, reading the cached file/type afterwards would hit the corrupted DB blob and throw.
+    const cachedFile = store.filesByPath.get(rel);
+    const cachedType = store.typesById.get(typeId);
+    assert.ok(cachedFile);
+    assert.ok(cachedType);
+
+    db.exec("UPDATE file SET facts=x'00'; UPDATE type SET facts=x'00'; UPDATE field SET facts=x'00'; UPDATE method SET facts=x'00';");
+
+    // Absent prefixes: zero blob decompressions.
+    assert.deepEqual(store.repositoryFactMarkers(["org.mybatis."], ["org.mybatis."]), {
+      importPrefixFound: false,
+      annotationPrefixFound: false
+    });
+    // Present prefixes: zero blob decompressions.
+    assert.deepEqual(store.repositoryFactMarkers(["org.springframework."], ["org.apache.ibatis."]), {
+      importPrefixFound: true,
+      annotationPrefixFound: true
+    });
+    // LRU cache entries remain intact (still return the previously cached objects without touching corrupted DB blobs).
+    assert.equal(store.filesByPath.get(rel), cachedFile);
+    assert.equal(store.typesById.get(typeId), cachedType);
+
+    // Re-write clean bundle via updateBundleFacts and verify updated markers.
+    const updated = buildBundle({
+      imports: ["java.util.List"],
+      typeAnn: "org.mybatis.spring.annotation.MapperScan",
+      generation: 2
+    });
+    assert.equal(updateBundleFacts(db, updated), true);
+    assert.deepEqual(store.repositoryFactMarkers(["org.springframework."], ["org.springframework."]), {
+      importPrefixFound: false,
+      annotationPrefixFound: false
+    });
+    assert.deepEqual(store.repositoryFactMarkers(["java.util."], ["org.mybatis."]), {
+      importPrefixFound: true,
+      annotationPrefixFound: true
+    });
+
+    // Deleting the file cascades marker removal so prefixes no longer match.
+    db.prepare("DELETE FROM file WHERE path=?").run(rel);
+    assert.deepEqual(store.repositoryFactMarkers(["java.util."], ["org.mybatis.", "com.external.only."]), {
+      importPrefixFound: false,
+      annotationPrefixFound: false
+    });
+  } finally {
+    close(db);
+  }
+});
