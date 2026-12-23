@@ -9,12 +9,11 @@
 //      scripts/run-three-repo-cold-matrix.mjs's worktree pattern), not a real active checkout:
 //      this tool starts a real jdtls process against it.
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { open, rename, rm } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { writeFileAtomic } from "../atomic-file.js";
 import {
   JdtlsSession,
   type JdtFirstTouchSessionTrace,
@@ -473,20 +472,7 @@ Anchor position (required, no golden-scenario loader of its own):
 
 /** Writes an artifact through a same-directory temporary file so readers never see partial JSON. */
 export async function writeJsonAtomically(target: string, payload: string): Promise<void> {
-  const output = path.resolve(target);
-  const temporary = path.join(path.dirname(output), `.${path.basename(output)}.${process.pid}.${randomUUID()}.tmp`);
-  try {
-    const handle = await open(temporary, "wx", 0o600);
-    try {
-      await handle.writeFile(payload, "utf8");
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await rename(temporary, output);
-  } finally {
-    await rm(temporary, { force: true }).catch(() => undefined);
-  }
+  await writeFileAtomic(path.resolve(target), payload, 0o600);
 }
 
 async function main(): Promise<void> {

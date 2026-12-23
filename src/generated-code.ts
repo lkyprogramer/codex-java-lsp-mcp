@@ -4,6 +4,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { canonicalPath, isWithin } from "./path-utils.js";
 
 export type GeneratedCodeStatus = {
   lombok: {
@@ -84,33 +85,55 @@ function resolveLombokJar(buildText: string): string | undefined {
   if (process.env.JAVA_LSP_LOMBOK_JAR && existsSync(process.env.JAVA_LSP_LOMBOK_JAR)) {
     return process.env.JAVA_LSP_LOMBOK_JAR;
   }
-  const version = buildText.match(/org\.projectlombok:lombok:([A-Za-z0-9_.-]+)/)?.[1]
-    || buildText.match(/<artifactId>\s*lombok\s*<\/artifactId>[\s\S]{0,200}<version>\s*([^<]+)\s*<\/version>/)?.[1]
-    || buildText.match(/lombokVersion\s*=\s*["']([^"']+)["']/)?.[1];
-  return version ? findMavenLombok(version) || findGradleLombok(version) : findLatestLombok();
+  const rawVersion = buildText.match(/org\.projectlombok:lombok:((?:(?!\.\.)[A-Za-z0-9_.-])+)/)?.[1]
+    || buildText.match(/<artifactId>\s*lombok\s*<\/artifactId>[\s\S]{0,200}<version>\s*((?:(?!\.\.)[^</\\])+?)\s*<\/version>/)?.[1]
+    || buildText.match(/lombokVersion\s*=\s*["']\s*((?:(?!\.\.)[^"'/\\])+?)\s*["']/)?.[1];
+  const version = rawVersion?.trim();
+  if (version && isVersionLike(version)) {
+    return findMavenLombok(version) || findGradleLombok(version);
+  }
+  return findLatestLombok();
+}
+
+function mavenLombokCacheRoot(): string {
+  return path.join(homedir(), ".m2", "repository", "org", "projectlombok", "lombok");
+}
+
+function gradleLombokCacheRoot(): string {
+  return path.join(homedir(), ".gradle", "caches", "modules-2", "files-2.1", "org.projectlombok", "lombok");
 }
 
 function findMavenLombok(version: string): string | undefined {
-  const file = path.join(homedir(), ".m2", "repository", "org", "projectlombok", "lombok", version, `lombok-${version}.jar`);
-  return existsSync(file) ? file : undefined;
+  if (!isVersionLike(version)) return undefined;
+  const cacheRoot = mavenLombokCacheRoot();
+  const file = path.join(cacheRoot, version, `lombok-${version}.jar`);
+  if (!existsSync(cacheRoot) || !existsSync(file) || !statSync(file).isFile()) {
+    return undefined;
+  }
+  return isWithin(cacheRoot, file) ? file : undefined;
 }
 
 function findGradleLombok(version: string): string | undefined {
-  const dir = path.join(homedir(), ".gradle", "caches", "modules-2", "files-2.1", "org.projectlombok", "lombok", version);
-  return findJar(dir);
+  if (!isVersionLike(version)) return undefined;
+  const cacheRoot = gradleLombokCacheRoot();
+  const dir = path.join(cacheRoot, version);
+  if (!existsSync(cacheRoot) || !existsSync(dir) || !isWithin(cacheRoot, dir)) {
+    return undefined;
+  }
+  return findJar(dir, cacheRoot);
 }
 
 function findLatestLombok(): string | undefined {
-  const m2 = path.join(homedir(), ".m2", "repository", "org", "projectlombok", "lombok");
-  if (existsSync(m2)) {
+  const m2 = mavenLombokCacheRoot();
+  if (existsSync(m2) && statSync(m2).isDirectory()) {
     const versions = readdirSync(m2).filter(isVersionLike).sort(compareVersionsDesc);
     for (const version of versions) {
       const jar = findMavenLombok(version);
       if (jar) return jar;
     }
   }
-  const gradle = path.join(homedir(), ".gradle", "caches", "modules-2", "files-2.1", "org.projectlombok", "lombok");
-  if (!existsSync(gradle)) return undefined;
+  const gradle = gradleLombokCacheRoot();
+  if (!existsSync(gradle) || !statSync(gradle).isDirectory()) return undefined;
   for (const version of readdirSync(gradle).filter(isVersionLike).sort(compareVersionsDesc)) {
     const jar = findGradleLombok(version);
     if (jar) return jar;
@@ -132,13 +155,24 @@ export function compareVersionsDesc(a: string, b: string): number {
   return 0;
 }
 
-function findJar(dir: string): string | undefined {
-  if (!existsSync(dir) || !statSync(dir).isDirectory()) return undefined;
+function findJar(dir: string, cacheRoot: string, visited = new Set<string>()): string | undefined {
+  if (!existsSync(dir) || !isWithin(cacheRoot, dir) || !statSync(dir).isDirectory()) {
+    return undefined;
+  }
+  const canonicalDir = canonicalPath(dir);
+  if (visited.has(canonicalDir)) {
+    return undefined;
+  }
+  visited.add(canonicalDir);
   for (const entry of readdirSync(dir)) {
     const file = path.join(dir, entry);
-    if (isLombokAgentJar(file)) return file;
-    if (statSync(file).isDirectory()) {
-      const found = findJar(file);
+    if (!existsSync(file) || !isWithin(cacheRoot, file)) {
+      continue;
+    }
+    const stats = statSync(file);
+    if (stats.isFile() && isLombokAgentJar(file)) return file;
+    if (stats.isDirectory()) {
+      const found = findJar(file, cacheRoot, visited);
       if (found) return found;
     }
   }

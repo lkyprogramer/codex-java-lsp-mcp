@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { AliasRegistry } from "./alias-registry.js";
 import { canonicalPath, isWithin, repoHash } from "./path-utils.js";
-import { RepoResolver } from "./repo-resolver.js";
+import { RepoResolver, resolveRegisterAliasCommand } from "./repo-resolver.js";
 
 test("isWithin respects path segment boundaries", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-root-"));
@@ -56,7 +56,58 @@ test("resolver returns enable hint for unregistered repos", async () => {
 
   assert.equal(resolved.lsp.enabled, false);
   assert.equal(resolved.lsp.matchedBy, "unregistered");
-  assert.match(resolved.lsp.enableHint || "", /register-alias\.sh --enable-lsp/);
+  assert.match(resolved.lsp.enableHint || "", /register-alias\.sh'? --enable-lsp/);
+});
+
+test("resolver formats enableHint with shell-quoted absolute register-alias.sh when runtime env is set", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-hint-中文-"));
+  await mkdir(path.join(root, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(root, "pom.xml"), "<project></project>");
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({ aliases: [] }));
+  const registry = new AliasRegistry(config);
+  await registry.reloadIfChanged();
+  const resolver = new RepoResolver(registry);
+
+  const prevRuntime = process.env.CODEX_JAVA_LSP_RUNTIME_DIR;
+  const prevState = process.env.JAVA_LSP_SERVICE_STATE_ROOT;
+  try {
+    process.env.CODEX_JAVA_LSP_RUNTIME_DIR = "/Users/dev/Library/Application Support/codex-java-lsp-ilv2";
+    delete process.env.JAVA_LSP_SERVICE_STATE_ROOT;
+    const fromRuntime = await resolver.resolve({ repoRoot: root });
+    assert.equal(
+      fromRuntime.lsp.enableHint,
+      `'/Users/dev/Library/Application Support/codex-java-lsp-ilv2/register-alias.sh' --enable-lsp <id> '${canonicalPath(root)}'`
+    );
+
+    delete process.env.CODEX_JAVA_LSP_RUNTIME_DIR;
+    process.env.JAVA_LSP_SERVICE_STATE_ROOT = "/Users/dev/Library/Application Support/codex-java-lsp-ilv2/state/";
+    const fromState = await resolver.resolve({ repoRoot: root });
+    assert.equal(
+      fromState.lsp.enableHint,
+      `'/Users/dev/Library/Application Support/codex-java-lsp-ilv2/register-alias.sh' --enable-lsp <id> '${canonicalPath(root)}'`
+    );
+
+    delete process.env.CODEX_JAVA_LSP_RUNTIME_DIR;
+    delete process.env.JAVA_LSP_SERVICE_STATE_ROOT;
+    const fallback = await resolver.resolve({ repoRoot: root });
+    assert.equal(
+      fallback.lsp.enableHint,
+      `./register-alias.sh --enable-lsp <id> '${canonicalPath(root)}'`
+    );
+  } finally {
+    if (prevRuntime === undefined) delete process.env.CODEX_JAVA_LSP_RUNTIME_DIR;
+    else process.env.CODEX_JAVA_LSP_RUNTIME_DIR = prevRuntime;
+    if (prevState === undefined) delete process.env.JAVA_LSP_SERVICE_STATE_ROOT;
+    else process.env.JAVA_LSP_SERVICE_STATE_ROOT = prevState;
+  }
+
+  assert.equal(
+    resolveRegisterAliasCommand({ CODEX_JAVA_LSP_RUNTIME_DIR: "/Users/o'neil/Library/Application Support/codex-java-lsp-ilv2" }),
+    `'/Users/o'\\''neil/Library/Application Support/codex-java-lsp-ilv2/register-alias.sh'`
+  );
+  assert.equal(resolveRegisterAliasCommand({ CODEX_JAVA_LSP_RUNTIME_DIR: "relative/path" }), "./register-alias.sh");
+  assert.equal(resolveRegisterAliasCommand({}), "./register-alias.sh");
 });
 
 test("resolver reports where the repo root came from", async () => {
@@ -108,6 +159,44 @@ test("daemon resolver accepts root-relative files but rejects root escape and mi
     () => resolver.resolve({ repoRoot: root, files: ["src/main/java/Demo.java", "../outside.java"] }),
     /outside resolved repo root/
   );
+});
+
+test("daemon resolver rejects nonexistent selector files under an escaping symlink", async () => {
+  const root = await javaRepo("java-lsp-symlink-selector-");
+  const outside = await mkdtemp(path.join(tmpdir(), "java-lsp-symlink-outside-"));
+  await symlink(outside, path.join(root, "escape"), "dir");
+  const registry = await emptyRegistry(root);
+  const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
+
+  await assert.rejects(
+    () => resolver.resolve({ repoRoot: root, file: path.join(root, "escape", "Missing.java") }),
+    /Selector file is outside resolved repo root/
+  );
+});
+
+test("resolver does not inherit LSP enablement for nonexistent directories under an escaping symlink", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-symlink-enablement-"));
+  const outside = await mkdtemp(path.join(tmpdir(), "java-lsp-symlink-enablement-outside-"));
+  await symlink(outside, path.join(root, "escape"), "dir");
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({
+    aliases: [
+      { id: "demo", root, lspEnabled: true, layoutProfile: "generic-java" }
+    ]
+  }));
+
+  const registry = new AliasRegistry(config);
+  await registry.reloadIfChanged();
+  const resolver = new RepoResolver(registry);
+  const escapedDir = path.join(root, "escape", "nonexistent-sub");
+
+  const enablement = await resolver.resolveEnablement(escapedDir);
+  assert.equal(enablement.enabled, false);
+  assert.equal(enablement.matchedBy, "unregistered");
+
+  const resolved = await resolver.resolve({ repoRoot: escapedDir });
+  assert.equal(resolved.lsp.enabled, false);
+  assert.equal(resolved.lsp.matchedBy, "unregistered");
 });
 
 test("daemon resolver rejects conflicting root identities", async () => {

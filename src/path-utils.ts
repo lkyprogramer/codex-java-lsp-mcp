@@ -14,10 +14,7 @@ export function canonicalPath(value: string): string {
 }
 
 export function isWithin(root: string, candidate: string): boolean {
-  const canonicalRoot = canonicalPath(root);
-  const canonicalCandidate = canonicalPath(candidate);
-  const relative = path.relative(canonicalRoot, canonicalCandidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return isPotentiallyWithin(root, candidate);
 }
 
 /**
