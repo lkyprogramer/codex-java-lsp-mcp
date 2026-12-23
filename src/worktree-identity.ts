@@ -4,7 +4,7 @@
 // pos: The single owner of Git common-dir discovery. repoHash is the correctness
 //      identity for caches/JDT; familyHash is ONLY for lease/seed/sweep scoping.
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { canonicalPath, repoHash as hashRepoPath } from "./path-utils.js";
@@ -80,6 +80,63 @@ export async function resolveWorktreeIdentity(inputRoot: string): Promise<Worktr
     return { repoRoot, repoHash, isLinkedWorktree: false };
   }
   return { repoRoot, repoHash, familyHash, isLinkedWorktree: familyHash !== hashRepoPath(path.join(repoRoot, ".git")) };
+}
+
+/**
+ * Bidirectionally verifies that a candidate identity is a linked Git worktree
+ * registered by the trusted repository's `gitCommonDir`.
+ *
+ * A forged `.git` file inside an untrusted directory can cause `git rev-parse`
+ * to report an allowlisted repo's `gitCommonDir` (or an existing worktree's
+ * `gitDir`), so allowlist inheritance must confirm that:
+ *  1. `identity.isLinkedWorktree` is true and `identity.gitDir` is a direct
+ *     child of `<trustedCommonDir>/worktrees`.
+ *  2. `<identity.repoRoot>/.git` is a regular file (not a symlink).
+ *  3. `<identity.gitDir>/gitdir` exists as a regular file and resolves
+ *     canonically back to `<identity.repoRoot>/.git`.
+ */
+export function isVerifiedLinkedWorktree(identity: WorktreeIdentity, trustedCommonDir: string): boolean {
+  if (!identity.isLinkedWorktree || !identity.gitDir || !identity.gitCommonDir) {
+    return false;
+  }
+  const canonicalCommonDir = canonicalPath(trustedCommonDir);
+  if (canonicalPath(identity.gitCommonDir) !== canonicalCommonDir) {
+    return false;
+  }
+  const worktreesDir = path.join(canonicalCommonDir, "worktrees");
+  if (!existsSync(worktreesDir)) {
+    return false;
+  }
+  const canonicalWorktreesDir = canonicalPath(worktreesDir);
+  const canonicalGitDir = canonicalPath(identity.gitDir);
+  if (path.dirname(canonicalGitDir) !== canonicalWorktreesDir) {
+    return false;
+  }
+  try {
+    const canonicalRepoRoot = canonicalPath(identity.repoRoot);
+    const expectedDotGit = path.join(canonicalRepoRoot, ".git");
+    if (!lstatSync(expectedDotGit).isFile()) {
+      return false;
+    }
+    const gitdirPointerFile = path.join(canonicalGitDir, "gitdir");
+    if (!statSync(gitdirPointerFile).isFile()) {
+      return false;
+    }
+    const rawTarget = readFileSync(gitdirPointerFile, "utf8").trim();
+    if (!rawTarget || rawTarget.includes("\n") || rawTarget.includes("\r")) {
+      return false;
+    }
+    const resolvedTarget = path.isAbsolute(rawTarget)
+      ? rawTarget
+      : path.resolve(canonicalGitDir, rawTarget);
+    if (!existsSync(resolvedTarget) || !lstatSync(resolvedTarget).isFile()) {
+      return false;
+    }
+    return canonicalPath(resolvedTarget) === expectedDotGit;
+  } catch {
+    // Missing, pruned, or unreadable worktree metadata fails closed.
+    return false;
+  }
 }
 
 /** Destructive GC requires fresh Git evidence about this exact root, without the family-hash fallback. */

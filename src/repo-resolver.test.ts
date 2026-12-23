@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -169,6 +169,81 @@ test("resolver lets Git worktrees inherit enablement without sharing runtime ide
   assert.equal(resolved.worktree.repoRoot, resolved.repoRoot);
   assert.equal(resolved.worktree.repoHash, resolved.repoHash);
   assert.equal(resolved.worktree.isLinkedWorktree, true);
+});
+
+test("resolver rejects forged .git file pointing to an allowlisted repo's .git directory", { skip: !hasGit() }, async () => {
+  const allowedRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-forged-direct-allowed-"));
+  const untrustedRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-forged-direct-untrusted-"));
+  await mkdir(path.join(allowedRoot, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(allowedRoot, "pom.xml"), "<project></project>");
+  await writeFile(path.join(allowedRoot, "src", "main", "java", "Demo.java"), "class Demo {}\n");
+  git(allowedRoot, ["init"]);
+  git(allowedRoot, ["add", "."]);
+  git(allowedRoot, ["-c", "user.name=Codex", "-c", "user.email=codex@example.invalid", "commit", "-m", "init"]);
+
+  await mkdir(path.join(untrustedRoot, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(untrustedRoot, "pom.xml"), "<project></project>");
+  await writeFile(path.join(untrustedRoot, ".git"), `gitdir: ${path.join(allowedRoot, ".git")}\n`);
+
+  const config = path.join(allowedRoot, "projects.json");
+  await writeFile(config, JSON.stringify({
+    aliases: [
+      { id: "allowed", root: allowedRoot, lspEnabled: true, layoutProfile: "maven-reactor" }
+    ]
+  }));
+
+  const registry = new AliasRegistry(config);
+  await registry.reloadIfChanged();
+  const resolved = await new RepoResolver(registry).resolve({ repoRoot: untrustedRoot });
+
+  assert.equal(resolved.lsp.enabled, false);
+  assert.equal(resolved.lsp.matchedBy, "unregistered");
+});
+
+test("resolver rejects forged .git file pointing to another legitimate worktree's admin dir", { skip: !hasGit() }, async () => {
+  const allowedRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-forged-wt-allowed-"));
+  const legitWorktree = `${allowedRoot}-legit`;
+  const untrustedRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-forged-wt-untrusted-"));
+  await mkdir(path.join(allowedRoot, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(allowedRoot, "pom.xml"), "<project></project>");
+  await writeFile(path.join(allowedRoot, "src", "main", "java", "Demo.java"), "class Demo {}\n");
+  git(allowedRoot, ["init"]);
+  git(allowedRoot, ["add", "."]);
+  git(allowedRoot, ["-c", "user.name=Codex", "-c", "user.email=codex@example.invalid", "commit", "-m", "init"]);
+  git(allowedRoot, ["worktree", "add", "-b", "legit", legitWorktree]);
+
+  const config = path.join(allowedRoot, "projects.json");
+  await writeFile(config, JSON.stringify({
+    aliases: [
+      { id: "allowed", root: allowedRoot, lspEnabled: true, layoutProfile: "maven-reactor" }
+    ]
+  }));
+
+  const registry = new AliasRegistry(config);
+  await registry.reloadIfChanged();
+  const resolver = new RepoResolver(registry);
+
+  const legitResolved = await resolver.resolve({ repoRoot: legitWorktree });
+  assert.equal(legitResolved.lsp.enabled, true);
+  assert.equal(legitResolved.lsp.matchedBy, "git-worktree-family");
+  assert.ok(legitResolved.worktree.gitDir, "expected legitimate worktree to have a gitDir");
+
+  await mkdir(path.join(untrustedRoot, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(untrustedRoot, "pom.xml"), "<project></project>");
+  await writeFile(path.join(untrustedRoot, ".git"), `gitdir: ${legitResolved.worktree.gitDir}\n`);
+
+  const forgedResolved = await resolver.resolve({ repoRoot: untrustedRoot });
+  assert.equal(forgedResolved.lsp.enabled, false);
+  assert.equal(forgedResolved.lsp.matchedBy, "unregistered");
+
+  const symlinkedUntrustedRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-forged-symlink-untrusted-"));
+  await mkdir(path.join(symlinkedUntrustedRoot, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(symlinkedUntrustedRoot, "pom.xml"), "<project></project>");
+  await symlink(path.join(legitWorktree, ".git"), path.join(symlinkedUntrustedRoot, ".git"));
+
+  const symlinkedResolved = await resolver.resolve({ repoRoot: symlinkedUntrustedRoot });
+  assert.equal(symlinkedResolved.lsp.enabled, false);
+  assert.equal(symlinkedResolved.lsp.matchedBy, "unregistered");
 });
 
 function hasGit(): boolean {

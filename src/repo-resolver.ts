@@ -7,7 +7,7 @@ import path from "node:path";
 import { AliasRegistry, type ProjectAliasConfig } from "./alias-registry.js";
 import { canonicalPath, isWithin } from "./path-utils.js";
 import { findRepoRoot } from "./repo-layout.js";
-import { WorktreeIdentityCache, type WorktreeIdentity } from "./worktree-identity.js";
+import { isVerifiedLinkedWorktree, WorktreeIdentityCache, type WorktreeIdentity } from "./worktree-identity.js";
 
 export type RepoSelector = {
   projectId?: string;
@@ -103,7 +103,10 @@ export class RepoResolver {
       const familyMatches: ProjectAliasConfig[] = [];
       for (const alias of enabledAliases) {
         const aliasIdentity = await this.identities.resolve(alias.root);
-        if (aliasIdentity.gitCommonDir === identity.gitCommonDir) familyMatches.push(alias);
+        if (aliasIdentity.gitCommonDir === identity.gitCommonDir
+          && isVerifiedLinkedWorktree(identity, aliasIdentity.gitCommonDir)) {
+          familyMatches.push(alias);
+        }
       }
       if (familyMatches.length === 1) {
         return {
