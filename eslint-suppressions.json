@@ -1174,11 +1174,6 @@
       "count": 3
     }
   },
-  "src/repo-resolver.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
   "src/repo-runtime-manager.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 16

@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { familyHashFromGitFiles, leaseFamilyKey, resolveWorktreeIdentity, WorktreeIdentityCache } from "./worktree-identity.js";
+import {
+  familyHashFromGitFiles,
+  isRegisteredWorktreeOf,
+  leaseFamilyKey,
+  resolveWorktreeIdentity,
+  WorktreeIdentityCache
+} from "./worktree-identity.js";
 import { canonicalPath } from "./path-utils.js";
 import { createGitWorktreeFamily } from "./test-support/git-worktree.test.js";
 
@@ -72,3 +78,73 @@ test("the identity cache resolves a root once and can be invalidated", async () 
   assert.notEqual(first, third, "invalidate forces a fresh resolution");
   assert.equal((await third).repoHash, (await first).repoHash);
 });
+
+test("resolveWorktreeIdentity scrubs inherited Git directory override variables", async () => {
+  const fixture = await createGitWorktreeFamily();
+  const plainDir = canonicalPath(mkdtempSync(path.join(tmpdir(), "wt-scrub-")));
+  const saved = {
+    GIT_DIR: process.env.GIT_DIR,
+    GIT_COMMON_DIR: process.env.GIT_COMMON_DIR,
+    GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+    GIT_INDEX_FILE: process.env.GIT_INDEX_FILE
+  };
+  try {
+    process.env.GIT_DIR = path.join(fixture.primary, ".git");
+    process.env.GIT_COMMON_DIR = path.join(fixture.primary, ".git");
+    process.env.GIT_WORK_TREE = plainDir;
+    process.env.GIT_INDEX_FILE = path.join(fixture.primary, ".git", "index");
+
+    const identity = await resolveWorktreeIdentity(plainDir);
+    assert.equal(identity.repoRoot, plainDir);
+    assert.equal(identity.gitDir, undefined);
+    assert.equal(identity.gitCommonDir, undefined);
+    assert.equal(identity.isLinkedWorktree, false);
+  } finally {
+    restoreEnv("GIT_DIR", saved.GIT_DIR);
+    restoreEnv("GIT_COMMON_DIR", saved.GIT_COMMON_DIR);
+    restoreEnv("GIT_WORK_TREE", saved.GIT_WORK_TREE);
+    restoreEnv("GIT_INDEX_FILE", saved.GIT_INDEX_FILE);
+  }
+});
+
+test("isRegisteredWorktreeOf accepts genuine linked worktrees, subdirectories, and symlinks, and rejects spoofed .git files", async () => {
+  const fixture = await createGitWorktreeFamily();
+  const linked = await resolveWorktreeIdentity(fixture.linked);
+  assert.equal(await isRegisteredWorktreeOf(fixture.primary, linked), true);
+
+  const nestedDir = path.join(fixture.linked, "src", "main", "java");
+  const nestedIdentity = await resolveWorktreeIdentity(nestedDir);
+  assert.equal(await isRegisteredWorktreeOf(fixture.primary, nestedIdentity), true);
+
+  const linkBase = mkdtempSync(path.join(tmpdir(), "wt-symlink-"));
+  const symlinkPath = path.join(linkBase, "linked-alias");
+  symlinkSync(fixture.linked, symlinkPath);
+  const symlinkIdentity = await resolveWorktreeIdentity(symlinkPath);
+  assert.equal(await isRegisteredWorktreeOf(fixture.primary, symlinkIdentity), true);
+
+  // Spoofed .git pointing to primary .git directory
+  const spoofPrimary = mkdtempSync(path.join(tmpdir(), "wt-spoof-primary-"));
+  writeFileSync(path.join(spoofPrimary, ".git"), `gitdir: ${path.join(fixture.primary, ".git")}\n`);
+  const spoofPrimaryIdentity = await resolveWorktreeIdentity(spoofPrimary);
+  assert.equal(spoofPrimaryIdentity.isLinkedWorktree, false);
+  assert.equal(await isRegisteredWorktreeOf(fixture.primary, spoofPrimaryIdentity), false);
+
+  // Spoofed .git pointing to another linked worktree's gitdir under .git/worktrees/<name>
+  const spoofLinked = mkdtempSync(path.join(tmpdir(), "wt-spoof-linked-"));
+  assert.ok(linked.gitDir, "linked worktree must have gitDir");
+  writeFileSync(path.join(spoofLinked, ".git"), `gitdir: ${linked.gitDir}\n`);
+  const spoofLinkedIdentity = await resolveWorktreeIdentity(spoofLinked);
+  assert.equal(spoofLinkedIdentity.isLinkedWorktree, true);
+  assert.equal(await isRegisteredWorktreeOf(fixture.primary, spoofLinkedIdentity), false);
+
+  // Spoofed subdirectory inside a directory with a spoofed .git file
+  const spoofNested = path.join(spoofLinked, "sub");
+  mkdirSync(spoofNested, { recursive: true });
+  const spoofNestedIdentity = await resolveWorktreeIdentity(spoofNested);
+  assert.equal(await isRegisteredWorktreeOf(fixture.primary, spoofNestedIdentity), false);
+});
+
+function restoreEnv(key: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}
