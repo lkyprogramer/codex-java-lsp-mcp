@@ -12,6 +12,7 @@ import {
   symmetricTypeRelationDelta
 } from "./ranking-signals.js";
 import { simpleTypeName } from "./candidate-helpers.js";
+import { rethrowIfTerminal } from "../runtime/intelligence-error.js";
 
 export async function structuralDeltas(
   javaIndex: RouterIndex,
@@ -48,7 +49,9 @@ export async function structuralDeltas(
       typeSymmetric: symmetricTypeRelationDelta(anchorFacts, candidateFacts),
       kind: kindPairingDelta(anchorFacts, candidateFacts, anchor.profile)
     };
-  } catch {
+  } catch (error) {
+    rethrowIfTerminal(error);
+    // Non-terminal candidate fact failures degrade to zero structural deltas so ranking can proceed.
     return zero;
   }
 }
@@ -73,7 +76,9 @@ export async function methodRelationDelta(
       method = await javaIndex.methodAt(anchor.absolutePath, anchor.line, generation);
       methodCache?.set(cacheKey, method);
     }
-  } catch {
+  } catch (error) {
+    rethrowIfTerminal(error);
+    // Non-terminal anchor method lookup failures degrade to zero method-relation delta.
     return 0;
   }
   const candidateFacts = await cachedFacts(javaIndex, candidate.absolutePath, generation, factsCache);
@@ -104,7 +109,9 @@ async function cachedFacts(
     const facts = await javaIndex.factsFor(absolutePath, generation);
     factsCache?.set(absolutePath, facts);
     return facts;
-  } catch {
+  } catch (error) {
+    rethrowIfTerminal(error);
+    // Non-terminal fact lookup failures cache a miss so subsequent candidates do not repeat the failed query.
     factsCache?.set(absolutePath, undefined);
     return undefined;
   }
