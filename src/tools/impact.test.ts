@@ -11,6 +11,7 @@ import {
 } from "./impact.js";
 import type { ToolContext } from "./context.js";
 import type { ImpactOptions, ImpactResult } from "../agent-types.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 
 test("public impact prefers bounded compact output with explicit standard and diagnostic still available", () => {
   const schema = z.object(impactSchema);
@@ -119,6 +120,26 @@ test("java_impact carries the request's held view labels, counted in resultBytes
   assert.equal(out.cost.resultBytes, Buffer.byteLength(JSON.stringify(out), "utf8"));
   const bare = await javaImpact(contextFor("standard"), args("standard")) as ImpactResult & { indexView?: unknown };
   assert.equal(Object.hasOwn(bare, "indexView"), false, "no view, no labels");
+});
+
+test("java_impact semanticPolicy=required throws JDT_CONFIG_ERROR with both reason and enableHint", async () => {
+  const context: ToolContext = {
+    ...contextFor("compact"),
+    lsp: {
+      enabled: false,
+      matchedBy: "conflict",
+      effectiveRepoRoot: "/tmp/demo",
+      reason: "Multiple enabled aliases (a, b) share this Git common-dir; configure this worktree explicitly.",
+      enableHint: "Register this worktree explicitly with /abs/register-alias.sh --enable-lsp <id> /tmp/demo or disable conflicting aliases in projects.json."
+    }
+  };
+  await assert.rejects(
+    () => javaImpact(context, { ...args("compact"), semanticPolicy: "required" }),
+    error => error instanceof JavaIntelligenceError
+      && error.code === "JDT_CONFIG_ERROR"
+      && error.message.includes(context.lsp?.reason ?? "")
+      && error.message.includes(context.lsp?.enableHint ?? "")
+  );
 });
 
 function capturingContext(seen: ImpactOptions[]): ToolContext {

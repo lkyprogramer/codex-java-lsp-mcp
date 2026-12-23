@@ -7,6 +7,7 @@ import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { defaultDeadlineMs, MAX_REQUEST_DEADLINE_MS, type RequestContext } from "../runtime/request-context.js";
 import type { ViewLabels } from "../java-index/snapshot/request-view.js";
 import { noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
+import { lspDisabledError } from "../repo-resolver.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { ToolContext } from "./context.js";
 import { waitStaticIndexReady } from "./symbol.js";
@@ -81,10 +82,10 @@ export async function javaImpact(
   const parsed = z.object(impactSchema).parse(args);
   const action = parsed.action ?? "analyze";
   if (action !== "analyze") {
-    throw new Error("java_impact action=continue is not available");
+    throw new JavaIntelligenceError("INVALID_INPUT", "java_impact action=continue is not available.");
   }
   if (parsed.semanticPolicy === "required" && context.lsp && !context.lsp.enabled) {
-    throw new Error(context.lsp.enableHint || "This repo is not LSP-enabled.");
+    throw lspDisabledError(context.lsp);
   }
   const semanticPolicy = context.lsp?.enabled ? parsed.semanticPolicy : "fast";
   let anchors: ImpactAnchorInput[];

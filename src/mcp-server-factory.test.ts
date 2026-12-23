@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
@@ -196,10 +197,12 @@ test("protocol factory creates independent servers over one shared application",
     const globalShutdown = await second.client.callTool({ name: "java_runtime", arguments: { action: "shutdown", all: true } });
     assert.equal(globalShutdown.isError, true);
     assert.match(toolText(globalShutdown), /not available on the shared daemon/);
+    assert.deepEqual(globalShutdown._meta, { errorCode: "INVALID_INPUT" });
 
     const implicitQuery = await second.client.callTool({ name: "java_symbol", arguments: { query: "Demo" } });
     assert.equal(implicitQuery.isError, true);
     assert.match(toolText(implicitQuery), /requires an explicit repoRoot/);
+    assert.deepEqual(implicitQuery._meta, { errorCode: "INVALID_INPUT" });
   } finally {
     await second.client.close();
     await application.close();
@@ -243,9 +246,36 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
     assert.equal(status.isError, undefined);
     assert.equal(JSON.parse(toolText(status)).indexPreparation.state, "UNAVAILABLE");
 
-    const uncoded = await client.callTool({ name: "java_symbol", arguments: { query: "Sample" } });
+    const missingSelector = await client.callTool({ name: "java_symbol", arguments: { query: "Sample" } });
+    assert.equal(missingSelector.isError, true);
+    assert.match(toolText(missingSelector), /requires an explicit repoRoot/);
+    assert.deepEqual(missingSelector._meta, { errorCode: "INVALID_INPUT" });
+
+    const outsideRepo = await client.callTool({ name: "java_symbol", arguments: { repoRoot, query: "Sample", file: "../outside.java" } });
+    assert.equal(outsideRepo.isError, true);
+    assert.match(toolText(outsideRepo), /outside resolved repo root/);
+    assert.deepEqual(outsideRepo._meta, { errorCode: "OUTSIDE_REPO" });
+
+    const lspDisabledDiag = await client.callTool({ name: "java_diagnostics", arguments: { repoRoot, files: ["Sample.java"] } });
+    assert.equal(lspDisabledDiag.isError, true);
+    assert.deepEqual(lspDisabledDiag._meta, { errorCode: "JDT_CONFIG_ERROR" });
+    assert.match(toolText(lspDisabledDiag), /lspEnabled=false|not LSP-enabled/);
+    assert.match(toolText(lspDisabledDiag), /register-alias\.sh'? --enable-lsp sample /);
+
+    const lspDisabledImpact = await client.callTool({
+      name: "java_impact",
+      arguments: { repoRoot, file: "Sample.java", line: 1, column: 1, semanticPolicy: "required" }
+    });
+    assert.equal(lspDisabledImpact.isError, true);
+    assert.deepEqual(lspDisabledImpact._meta, { errorCode: "JDT_CONFIG_ERROR" });
+    assert.equal(toolText(lspDisabledImpact), toolText(lspDisabledDiag));
+
+    t.mock.method(runtimes, "statusOnly", async () => {
+      throw new Error("unexpected internal failure");
+    });
+    const uncoded = await client.callTool({ name: "java_status", arguments: { repoRoot, start: false } });
     assert.equal(uncoded.isError, true);
-    assert.match(toolText(uncoded), /requires an explicit repoRoot/);
+    assert.equal(toolText(uncoded), "unexpected internal failure");
     assert.equal(uncoded._meta, undefined);
   } finally {
     await client.close();
@@ -361,11 +391,13 @@ test("register wrapper records a counter line without changing java_status bytes
     assert.equal(unresolvedLine.repoHash, undefined);
     assert.equal(unresolvedLine.indexState, undefined);
     assert.equal(unresolvedLine.failureStage, "status.resolve");
+    assert.equal(unresolvedLine.errorCode, "INVALID_INPUT");
     assert.equal(impactLine.scope, "repo");
     assert.equal(impactLine.repoHash, "");
     assert.equal(impactLine.effectiveDeadlineMs, 15_000);
     assert.equal(impactLine.deadlineSource, "explicit");
     assert.equal(impactLine.failureStage, "runtime.repo-resolve");
+    assert.equal(impactLine.errorCode, "INVALID_INPUT");
     assert.doesNotMatch(JSON.stringify([line, scopedLine, unresolvedLine, impactLine]), /未知|私有符号/);
 
     process.env.JAVA_LSP_TELEMETRY = "0";
@@ -788,6 +820,64 @@ test("MAC13 public symbolId survives an unrelated publish, misses after a signat
     };
     await writable(base);
     await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("aborting an in-flight MCP request returns CANCELLED in _meta.errorCode", { timeout: 10000 }, async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "java-lsp-factory-cancel-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root, "pom.xml"), "<project></project>");
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({ aliases: [] }));
+  const registry = new AliasRegistry(config);
+  const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
+  const runtimes = new RepoRuntimeManager(resolver, { index: false, gradleDomain: false, transportMode: "streamable_http" },
+    undefined, undefined, new NoopCrossProcessLeaseStore());
+  const application = new JavaLspApplication({ transportMode: "streamable_http", registry, resolver, runtimes,
+    cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] }) });
+  await application.initialize();
+
+  const started = deferred<void>();
+  const release = deferred<void>();
+  const finished = deferred<void>();
+  t.mock.method(runtimes, "statusOnly", async () => {
+    started.resolve();
+    try {
+      await release.promise;
+      return {};
+    } finally {
+      finished.resolve();
+    }
+  });
+
+  type ToolCallback = (args: unknown, extra: { signal?: AbortSignal }) => Promise<{
+    isError?: boolean;
+    content: Array<{ type: "text"; text: string }>;
+    _meta?: { errorCode?: string };
+  }>;
+  let statusCallback: ToolCallback | undefined;
+  const originalRegister = McpServer.prototype.registerTool;
+  t.mock.method(McpServer.prototype, "registerTool", function (this: McpServer, name: string, cfg: unknown, cb: ToolCallback) {
+    if (name === "java_status") statusCallback = cb;
+    return originalRegister.call(this, name, cfg as never, cb as never);
+  });
+
+  try {
+    createMcpServer(application, { transportMode: "streamable_http" });
+    assert.ok(statusCallback);
+    const controller = new AbortController();
+    const pending = statusCallback({ repoRoot: root, start: false }, { signal: controller.signal });
+    await started.promise;
+    controller.abort();
+    const result = await pending;
+    assert.equal(result.isError, true);
+    assert.equal(toolText(result), "MCP request was cancelled.");
+    assert.deepEqual(result._meta, { errorCode: "CANCELLED" });
+  } finally {
+    release.resolve();
+    await finished.promise;
+    while (application.state().activeRequests > 0) await Promise.resolve();
+    await application.close();
   }
 });
 

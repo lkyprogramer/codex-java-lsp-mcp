@@ -6,7 +6,9 @@ import path from "node:path";
 import { test } from "node:test";
 import { AliasRegistry } from "./alias-registry.js";
 import { canonicalPath, isWithin, repoHash } from "./path-utils.js";
-import { RepoResolver, resolveRegisterAliasCommand } from "./repo-resolver.js";
+import { findRepoRoot, normalizeRepoFile } from "./repo-layout.js";
+import { lspDisabledError, RepoResolver, resolveRegisterAliasCommand } from "./repo-resolver.js";
+import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
 
 test("isWithin respects path segment boundaries", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-root-"));
@@ -135,9 +137,10 @@ test("daemon resolver rejects cwd and relative-file fallback", async () => {
   const registry = await emptyRegistry(root);
   const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
 
-  await assert.rejects(() => resolver.resolve({}), /requires an explicit repoRoot/);
-  await assert.rejects(() => resolver.resolve({ repoRoot: "relative-repo" }), /repoRoot to be an absolute path/);
-  await assert.rejects(() => resolver.resolve({ file: "src/main/java/Demo.java" }), /when file paths are relative/);
+  await assert.rejects(() => resolver.resolve({}), error => isCoded(error, "INVALID_INPUT", /requires an explicit repoRoot/));
+  await assert.rejects(() => resolver.resolve({ repoRoot: "relative-repo" }), error => isCoded(error, "INVALID_INPUT", /repoRoot to be an absolute path/));
+  await assert.rejects(() => resolver.resolve({ file: "src/main/java/Demo.java" }), error => isCoded(error, "INVALID_INPUT", /when file paths are relative/));
+  await assert.rejects(() => resolver.resolve({ projectId: "missing" }), error => isCoded(error, "INVALID_INPUT", /Unknown projectId: missing/));
 });
 
 test("daemon resolver accepts root-relative files but rejects root escape and mixed roots", async () => {
@@ -153,11 +156,11 @@ test("daemon resolver accepts root-relative files but rejects root escape and mi
   assert.equal(resolved.repoRoot, canonicalPath(root));
   await assert.rejects(
     () => resolver.resolve({ repoRoot: root, file: path.join(sibling, "Outside.java") }),
-    /outside resolved repo root/
+    error => isCoded(error, "OUTSIDE_REPO", /outside resolved repo root/)
   );
   await assert.rejects(
     () => resolver.resolve({ repoRoot: root, files: ["src/main/java/Demo.java", "../outside.java"] }),
-    /outside resolved repo root/
+    error => isCoded(error, "OUTSIDE_REPO", /outside resolved repo root/)
   );
 });
 
@@ -209,7 +212,7 @@ test("daemon resolver rejects conflicting root identities", async () => {
 
   await assert.rejects(
     () => resolver.resolve({ repoRoot: root, projectId: "demo" }),
-    /mutually exclusive/
+    error => isCoded(error, "INVALID_INPUT", /mutually exclusive/)
   );
 });
 
@@ -259,6 +262,59 @@ test("resolver lets Git worktrees inherit enablement without sharing runtime ide
   assert.equal(resolved.worktree.repoHash, resolved.repoHash);
   assert.equal(resolved.worktree.isLinkedWorktree, true);
 });
+
+test("resolver reports conflict reason and absolute enableHint when multiple enabled aliases share a Git common-dir", { skip: !hasGit() }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-conflict-"));
+  const worktreeA = `${root}-a`;
+  const worktreeB = `${root}-b`;
+  await mkdir(path.join(root, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(root, "pom.xml"), "<project></project>");
+  await writeFile(path.join(root, "src", "main", "java", "Demo.java"), "class Demo {}\n");
+  git(root, ["init"]);
+  git(root, ["add", "."]);
+  git(root, ["-c", "user.name=Codex", "-c", "user.email=codex@example.invalid", "commit", "-m", "init"]);
+  git(root, ["worktree", "add", "-b", "branch-a", worktreeA]);
+  git(root, ["worktree", "add", "-b", "branch-b", worktreeB]);
+
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({
+    aliases: [
+      { id: "main", root, lspEnabled: true },
+      { id: "wt-a", root: worktreeA, lspEnabled: true }
+    ]
+  }));
+
+  const registry = new AliasRegistry(config);
+  await registry.reloadIfChanged();
+  const resolved = await new RepoResolver(registry).resolve({ repoRoot: worktreeB });
+
+  assert.equal(resolved.lsp.enabled, false);
+  assert.equal(resolved.lsp.matchedBy, "conflict");
+  assert.match(resolved.lsp.reason || "", /Multiple enabled aliases \(main, wt-a\) share this Git common-dir/);
+  assert.match(resolved.lsp.enableHint || "", /register-alias\.sh'? --enable-lsp/);
+  assert.ok((resolved.lsp.enableHint || "").includes(resolveRegisterAliasCommand()));
+  const error = lspDisabledError(resolved.lsp);
+  assert.equal(error.code, "JDT_CONFIG_ERROR");
+  assert.ok(error.message.includes(resolved.lsp.reason || ""));
+  assert.ok(error.message.includes(resolved.lsp.enableHint || ""));
+});
+
+test("findRepoRoot and normalizeRepoFile throw classified JavaIntelligenceError", async () => {
+  const emptyDir = await mkdtemp(path.join(tmpdir(), "java-lsp-no-root-"));
+  const previousCwd = process.cwd();
+  try {
+    process.chdir(emptyDir);
+    assert.throws(() => findRepoRoot(), error => isCoded(error, "INVALID_INPUT", /Unable to locate Java repo root/));
+  } finally {
+    process.chdir(previousCwd);
+  }
+  const repo = await javaRepo("java-lsp-normalize-");
+  assert.throws(() => normalizeRepoFile(repo, "../outside.java"), error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/));
+});
+
+function isCoded(error: unknown, code: JavaIntelligenceError["code"], pattern: RegExp): boolean {
+  return error instanceof JavaIntelligenceError && error.code === code && pattern.test(error.message);
+}
 
 function hasGit(): boolean {
   return spawnSync("git", ["--version"], { encoding: "utf8" }).status === 0;

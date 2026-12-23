@@ -27,6 +27,14 @@ import { compact, describeFile, describeLocation, detailSchema, isDiagnosticDeta
 export const SYMBOL_LIMIT_MAX = 300;
 export const STATIC_QUERY_LIMIT_DESCRIPTION =
   `limit 1..${DISCOVERY_MAX_LIMIT} (default ${DISCOVERY_DEFAULT_LIMIT}; larger is rejected; selectionLimited=true means more matched)`;
+const SYMBOL_QUERY_EXAMPLE =
+  'Example: {"operation":"query","query":"OrderService#create"} or {"operation":"query","query":"OrderService","module":"order"}.';
+const SYMBOL_TARGET_EXAMPLE =
+  'Examples: {"operation":"query","query":"OrderService#create"}, {"operation":"position","file":"src/main/java/com/example/OrderService.java","line":12,"column":15}, {"operation":"position","symbolId":"jsym:mac1:..."}, or {"operation":"references","symbolId":"jsym:mac1:..."}.';
+const SYMBOL_REFERENCES_EXAMPLE =
+  'Example: {"operation":"references","file":"src/main/java/com/example/OrderService.java","line":12,"column":15} or {"operation":"references","symbolId":"jsym:mac1:..."}.';
+const SYMBOL_EVIDENCE_EXAMPLE =
+  'Example: {"operation":"evidence","file":"src/main/java/com/example/OrderService.java","line":12,"column":15} or {"operation":"evidence","symbolId":"jsym:mac1:..."}.';
 
 export const symbolSchema = {
   projectId: z.string().min(1).optional(),
@@ -123,29 +131,14 @@ export async function javaSymbol(
     return javaSymbol(context, { ...args, symbolId: undefined, operation, file: located.target.relativePath, line: located.target.line, column: located.target.column }, request);
   }
   if (operation === "evidence") {
-    if (!args.file || !args.line || !args.column) {
-      throw new Error("java_symbol operation=evidence requires file/line/column of a located Java type or method.");
-    }
-    if (args.backend === "jdt") {
-      throw new Error("java_symbol operation=evidence uses the static index, not backend=jdt.");
-    }
-    const client = context.javaIndexClient;
-    if (!client) throw new Error("java_symbol operation=evidence requires the on-disk Java index.");
-    await waitStaticIndexReady(client, request?.budget);
-    return staticResultForView(await withPublicIdentity(await runEvidenceUnit(client, {
-      repoRoot: context.repoRoot,
-      file: args.file,
-      line: args.line,
-      column: args.column,
-      budget: request?.budget
-    }), context, request), context, request);
+    return javaSymbolEvidence(context, args, request);
   }
   if (operation === "references") {
     return javaSymbolReferences(context, args, request);
   }
   if (operation === "query") {
     if (!args.query) {
-      throw new Error("java_symbol operation=query requires query.");
+      throw new JavaIntelligenceError("INVALID_INPUT", `java_symbol operation=query requires query. ${SYMBOL_QUERY_EXAMPLE}`);
     }
     const backend = args.backend ?? "static";
     // Scope is a static-index contract: refuse what a backend would silently ignore.
@@ -160,7 +153,8 @@ export async function javaSymbol(
     if (backend !== "jdt") {
       const client = context.javaIndexClient;
       if (!client) {
-        throw new Error("java_symbol operation=query backend=static requires the on-disk Java index; open the repository first.");
+        throw new JavaIntelligenceError("INDEX_PARTIAL",
+          'java_symbol operation=query backend=static requires the on-disk Java index, which is unavailable in this runtime. Check java_status(start=false) or pass {"operation":"query","backend":"jdt","query":"OrderService"} if JDT is enabled.');
       }
       // A cold repo may still be building its snapshot; the static route waits
       // for the index to become servable instead of answering "not open",
@@ -209,7 +203,8 @@ export async function javaSymbol(
     };
   }
   if (!args.file || !args.line || !args.column) {
-    throw new Error("java_symbol requires either query, or file/line/column, or operation=references with file/line/column.");
+    throw new JavaIntelligenceError("INVALID_INPUT",
+      `java_symbol requires a target: query, file/line/column, or symbolId. ${SYMBOL_TARGET_EXAMPLE}`);
   }
   const file = normalizeRepoFile(context.repoRoot, args.file);
   // symbolContext() degrades every failure to an absent field: a closed semantic domain is reported, not hidden.
@@ -333,6 +328,30 @@ function staticResultForView(result: DiscoveryResult | EvidenceUnitResult | Outl
   return { ...rest, ...labels, scopeState, stopReason, ...(exact && exact !== "miss" ? { exact } : {}) };
 }
 
+async function javaSymbolEvidence(context: ToolContext, args: SymbolArgs, request?: SymbolRequest): Promise<unknown> {
+  if (!args.file || !args.line || !args.column) {
+    throw new JavaIntelligenceError("INVALID_INPUT",
+      `java_symbol operation=evidence requires file/line/column or symbolId of a located Java type or method. ${SYMBOL_EVIDENCE_EXAMPLE}`);
+  }
+  if (args.backend === "jdt") {
+    throw new JavaIntelligenceError("INVALID_INPUT",
+      `java_symbol operation=evidence uses the static index, not backend=jdt; omit backend or pass backend="static". ${SYMBOL_EVIDENCE_EXAMPLE}`);
+  }
+  const client = context.javaIndexClient;
+  if (!client) {
+    throw new JavaIntelligenceError("INDEX_PARTIAL",
+      "java_symbol operation=evidence requires the on-disk Java index, which is unavailable in this runtime. Check java_status(start=false) for index readiness.");
+  }
+  await waitStaticIndexReady(client, request?.budget);
+  return staticResultForView(await withPublicIdentity(await runEvidenceUnit(client, {
+    repoRoot: context.repoRoot,
+    file: args.file,
+    line: args.line,
+    column: args.column,
+    budget: request?.budget
+  }), context, request), context, request);
+}
+
 /**
  * operation=outline (post-ILV2 Q03): bounded declarations of one indexed file, static only.
  * Accepts file, nearLine, limit and detail; anything that names another route is refused.
@@ -349,7 +368,10 @@ async function javaSymbolOutline(context: ToolContext, args: SymbolArgs, request
   const limit = requireOutlineLimit(args.limit);
   requireOutlineNearLine(args.nearLine);
   const client = context.javaIndexClient;
-  if (!client) throw new Error("java_symbol operation=outline requires the on-disk Java index.");
+  if (!client) {
+    throw new JavaIntelligenceError("INDEX_PARTIAL",
+      "java_symbol operation=outline requires the on-disk Java index, which is unavailable in this runtime. Check java_status(start=false) for index readiness.");
+  }
   const started = isDiagnosticDetail(args.detail) ? performance.now() : undefined;
   const indexNotReady = context.indexView?.state === "NOT_READY";
   if (!indexNotReady) await waitStaticIndexReady(client, request?.budget);
@@ -410,7 +432,8 @@ async function javaSymbolReferences(
   request?: Pick<RequestContext, "budget">
 ): Promise<unknown> {
   if (!args.file || !args.line || !args.column) {
-    throw new Error("java_symbol operation=references requires file/line/column.");
+    throw new JavaIntelligenceError("INVALID_INPUT",
+      `java_symbol operation=references requires file/line/column or symbolId. ${SYMBOL_REFERENCES_EXAMPLE}`);
   }
   const file = normalizeRepoFile(context.repoRoot, args.file);
   const limit = clampLimit(args.limit);
