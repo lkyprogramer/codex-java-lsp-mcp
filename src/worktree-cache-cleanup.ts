@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import { writeFileAtomicSync } from "./atomic-file.js";
 import { observeRuntimeLeaseLiveness } from "./cross-process-lease.js";
 import { killOwnedProcessTree, listProcesses } from "./jdt-process-tree.js";
@@ -25,6 +26,12 @@ import {
   type RepoOwnershipMetadata,
   type RepoOwnerTransport
 } from "./repo-ownership-lease.js";
+import type {
+  CacheJanitorWorkerRequest,
+  CacheJanitorWorkerResponse,
+  SerializedWorktreeCacheCleanupFailure,
+  SerializedWorktreeCacheCleanupOptions
+} from "./worktree-cache-cleanup-worker.js";
 
 const DAY_MS = 86400000;
 const HOUR_MS = 3600000;
@@ -117,6 +124,60 @@ export type WorktreeCacheCleanupOptions = {
   reportFailure?: (failure: WorktreeCacheCleanupFailure) => void;
   removeCacheRoot?: (cacheRoot: string) => void;
 };
+
+export type CacheJanitorWorkerRunOptions = {
+  signal?: AbortSignal;
+  unref?: boolean;
+};
+
+const CACHE_JANITOR_ABORT_CODE = "CACHE_JANITOR_ABORTED";
+
+export function isCacheJanitorAbortError(error: unknown): boolean {
+  return typeof error === "object"
+    && error !== null
+    && "code" in error
+    && (error as { code?: unknown }).code === CACHE_JANITOR_ABORT_CODE;
+}
+
+/**
+ * Run `reapAbandonedWorkspaceJdtls()` inside an ephemeral worker thread so `ps`
+ * subprocesses and `Atomics.wait` sleeps do not block the main event loop.
+ */
+export async function reapAbandonedWorkspaceJdtlsOffThread(
+  cacheBase?: string,
+  runOptions: CacheJanitorWorkerRunOptions = {}
+): Promise<number> {
+  const response = await runCacheJanitorWorker(
+    { op: "reap", ...(cacheBase !== undefined ? { cacheBase } : {}) },
+    runOptions
+  );
+  if (!response.ok || response.op !== "reap") {
+    throw workerResponseError(response);
+  }
+  return response.killed;
+}
+
+/**
+ * Run `cleanupStaleWorktreeCaches()` inside an ephemeral worker thread so
+ * synchronous filesystem walks, `rmSync`, lease checks, and `ps` calls do not
+ * stall the main event loop.
+ */
+export async function cleanupStaleWorktreeCachesOffThread(
+  options: WorktreeCacheCleanupOptions = {},
+  runOptions: CacheJanitorWorkerRunOptions = {}
+): Promise<WorktreeCacheCleanupResult> {
+  const response = await runCacheJanitorWorker(
+    { op: "cleanup", options: serializeCleanupOptions(options) },
+    runOptions
+  );
+  if (!response.ok || response.op !== "cleanup") {
+    throw workerResponseError(response);
+  }
+  for (const failure of response.failures) {
+    reportCleanupFailure(options, deserializeFailure(failure));
+  }
+  return response.result;
+}
 
 export function touchRepoCache(repoRoot: string, extra: RepoCacheTouch = {}): void {
   try {
@@ -728,4 +789,98 @@ function processLiveness(pid: number, expectedIdentity?: string): "alive" | "dea
     return "unknown";
   }
   return currentIdentity === expectedIdentity ? "alive" : "dead";
+}
+
+function serializeCleanupOptions(
+  options: WorktreeCacheCleanupOptions
+): SerializedWorktreeCacheCleanupOptions {
+  return {
+    ...(options.cacheBase !== undefined ? { cacheBase: options.cacheBase } : {}),
+    ...(options.ownershipBase !== undefined ? { ownershipBase: options.ownershipBase } : {}),
+    ...(options.leaseBase !== undefined ? { leaseBase: options.leaseBase } : {}),
+    ...(options.now !== undefined ? { now: options.now } : {}),
+    ...(options.ttlDays !== undefined ? { ttlDays: options.ttlDays } : {}),
+    ...(options.unpinnedMaxDirs !== undefined ? { unpinnedMaxDirs: options.unpinnedMaxDirs } : {}),
+    ...(options.unpinnedMaxBytes !== undefined ? { unpinnedMaxBytes: options.unpinnedMaxBytes } : {}),
+    ...(options.noMetaGraceMs !== undefined ? { noMetaGraceMs: options.noMetaGraceMs } : {}),
+    ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+    ...(options.protectedRepoRoots !== undefined
+      ? { protectedRepoRoots: [...options.protectedRepoRoots] }
+      : {}),
+    ...(options.protectedCacheDirNames !== undefined
+      ? { protectedCacheDirNames: [...options.protectedCacheDirNames] }
+      : {}),
+    ...(options.transport !== undefined ? { transport: options.transport } : {})
+  };
+}
+
+function deserializeFailure(
+  failure: SerializedWorktreeCacheCleanupFailure
+): WorktreeCacheCleanupFailure {
+  const err = new Error(failure.errorMessage);
+  if (failure.errorName) err.name = failure.errorName;
+  if (failure.errorStack) err.stack = failure.errorStack;
+  if (failure.errorCode) {
+    Object.assign(err, { code: failure.errorCode });
+  }
+  return {
+    phase: failure.phase,
+    repoRoot: failure.repoRoot,
+    cacheRoot: failure.cacheRoot,
+    lockPath: failure.lockPath,
+    error: err
+  };
+}
+
+function createJanitorAbortError(): Error {
+  return Object.assign(new Error("cache janitor worker aborted"), { code: CACHE_JANITOR_ABORT_CODE });
+}
+
+function workerResponseError(response: CacheJanitorWorkerResponse): Error {
+  if (!response.ok) {
+    return Object.assign(
+      new Error(response.errorMessage),
+      response.errorCode ? { code: response.errorCode } : {}
+    );
+  }
+  return new Error(`unexpected cache janitor worker response op=${response.op}`);
+}
+
+function runCacheJanitorWorker(
+  request: CacheJanitorWorkerRequest,
+  runOptions: CacheJanitorWorkerRunOptions
+): Promise<CacheJanitorWorkerResponse> {
+  if (runOptions.signal?.aborted) {
+    return Promise.reject(createJanitorAbortError());
+  }
+  const worker = new Worker(
+    new URL("./worktree-cache-cleanup-worker.js", import.meta.url),
+    { execArgv: ["--disable-warning=ExperimentalWarning"] }
+  );
+  if (runOptions.unref) {
+    worker.unref();
+  }
+  return new Promise<CacheJanitorWorkerResponse>((resolve, reject) => {
+    let settled = false;
+    const finish = (outcome: { ok: true; value: CacheJanitorWorkerResponse } | { ok: false; error: Error }) => {
+      if (settled) return;
+      settled = true;
+      runOptions.signal?.removeEventListener("abort", onAbort);
+      void worker.terminate();
+      if (outcome.ok) resolve(outcome.value);
+      else reject(outcome.error);
+    };
+    const onAbort = () => finish({ ok: false, error: createJanitorAbortError() });
+    runOptions.signal?.addEventListener("abort", onAbort, { once: true });
+    worker.on("message", (reply: CacheJanitorWorkerResponse) => {
+      finish({ ok: true, value: reply });
+    });
+    worker.on("error", error => {
+      finish({ ok: false, error: error instanceof Error ? error : new Error(String(error)) });
+    });
+    worker.on("exit", code => {
+      finish({ ok: false, error: new Error(`cache janitor worker exited with code ${code}`) });
+    });
+    worker.postMessage(request);
+  });
 }

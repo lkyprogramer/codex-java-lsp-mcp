@@ -7,8 +7,9 @@ import { RepoRuntimeManager, type IndexOwnerSource } from "./repo-runtime-manage
 import { RepoOwnershipManager, type RepoOwnershipProvider, type RepoOwnerTransport } from "./repo-ownership-lease.js";
 import { canonicalPath, repoHash } from "./path-utils.js";
 import {
-  cleanupStaleWorktreeCaches,
-  reapAbandonedWorkspaceJdtls,
+  cleanupStaleWorktreeCachesOffThread,
+  isCacheJanitorAbortError,
+  reapAbandonedWorkspaceJdtlsOffThread,
   type WorktreeCacheCleanupOptions,
   type WorktreeCacheCleanupResult
 } from "./worktree-cache-cleanup.js";
@@ -30,7 +31,7 @@ export type JavaLspApplicationOptions = {
   projectsConfigPath?: string;
   resolverOptions?: RepoResolverOptions;
   ownership?: RepoOwnershipProvider;
-  cleanup?: (options: WorktreeCacheCleanupOptions) => WorktreeCacheCleanupResult;
+  cleanup?: (options: WorktreeCacheCleanupOptions) => WorktreeCacheCleanupResult | Promise<WorktreeCacheCleanupResult>;
   cacheJanitorIntervalMs?: number;
   /** The index owner source for the default runtime manager (false: no index, for JDT-only tests). */
   index?: IndexOwnerSource;
@@ -42,10 +43,13 @@ export class JavaLspApplication {
   readonly resolver: RepoResolver;
   readonly runtimes: RepoRuntimeManager;
 
-  private readonly cleanup: (options: WorktreeCacheCleanupOptions) => WorktreeCacheCleanupResult;
+  private readonly customCleanup?: (
+    options: WorktreeCacheCleanupOptions
+  ) => WorktreeCacheCleanupResult | Promise<WorktreeCacheCleanupResult>;
   private readonly cacheJanitorIntervalMs: number;
   private readonly createdAt = Date.now();
   private readonly idleWaiters = new Set<() => void>();
+  private readonly activeJanitorControllers = new Set<AbortController>();
   private initializePromise?: Promise<WorktreeCacheCleanupResult>;
   private closePromise?: Promise<void>;
   private forceClosePromise?: Promise<void>;
@@ -54,6 +58,7 @@ export class JavaLspApplication {
   private activeRequests = 0;
   private currentState: JavaLspApplicationState = "created";
   private cacheJanitorTimer?: NodeJS.Timeout;
+  private cacheJanitorInFlight = false;
 
   constructor(options: JavaLspApplicationOptions = {}) {
     this.transportMode = options.transportMode ?? "stdio";
@@ -75,7 +80,7 @@ export class JavaLspApplication {
       undefined,
       options.ownership ?? new RepoOwnershipManager({ transport: this.transportMode })
     );
-    this.cleanup = options.cleanup ?? (cleanupOptions => cleanupStaleWorktreeCaches(cleanupOptions));
+    this.customCleanup = options.cleanup;
     this.cacheJanitorIntervalMs = normalizeCacheJanitorIntervalMs(
       options.cacheJanitorIntervalMs ?? cacheJanitorIntervalMs()
     );
@@ -99,13 +104,17 @@ export class JavaLspApplication {
         await this.runtimes.initialize?.();
         await this.registry.reloadIfChanged();
         try {
-          reapAbandonedWorkspaceJdtls();
+          await this.runWithJanitorAbort(signal => reapAbandonedWorkspaceJdtlsOffThread(undefined, { signal }));
         } catch (error) {
-          console.error("[codex-java-lsp] abandoned JDT reap failed", error);
+          if (!isCacheJanitorAbortError(error)) {
+            console.error("[codex-java-lsp] abandoned JDT reap failed", error);
+          }
         }
-        const result = this.runCacheJanitor();
-        this.currentState = "ready";
-        this.startCacheJanitor();
+        const result = await this.runCacheJanitor();
+        if (this.currentState === "created") {
+          this.currentState = "ready";
+          this.startCacheJanitor();
+        }
         return result;
       });
     }
@@ -285,17 +294,36 @@ export class JavaLspApplication {
     }
   }
 
-  private runCacheJanitor(): WorktreeCacheCleanupResult {
+  private async runCacheJanitor(periodic = false): Promise<WorktreeCacheCleanupResult> {
     try {
       const retained = this.retainedRepoRoots();
-      return this.cleanup({
+      const cleanupOptions: WorktreeCacheCleanupOptions = {
         protectedRepoRoots: this.lspEnabledPinRoots(),
         protectedCacheDirNames: this.activeCacheDirNames(retained),
         transport: this.transportMode
-      });
+      };
+      if (this.customCleanup) {
+        return await this.customCleanup(cleanupOptions);
+      }
+      return await this.runWithJanitorAbort(signal =>
+        cleanupStaleWorktreeCachesOffThread(cleanupOptions, { signal, unref: periodic })
+      );
     } catch (error) {
+      if (isCacheJanitorAbortError(error)) {
+        return { scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [], reclaimedFiles: 0 };
+      }
       console.error("[codex-java-lsp] cache janitor failed", error);
       return { scanned: 0, removed: 0, skipped: 0, failures: 1, removedDirs: [], reclaimedFiles: 0 };
+    }
+  }
+
+  private async runWithJanitorAbort<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    this.activeJanitorControllers.add(controller);
+    try {
+      return await operation(controller.signal);
+    } finally {
+      this.activeJanitorControllers.delete(controller);
     }
   }
 
@@ -323,23 +351,38 @@ export class JavaLspApplication {
       return;
     }
     this.cacheJanitorTimer = setInterval(() => {
-      if (this.currentState === "ready") {
-        void this.registry.reloadIfChanged().then(() => {
-          if (this.currentState === "ready") {
-            this.runCacheJanitor();
-          }
-        }).catch(() => undefined);
+      if (this.currentState !== "ready" || this.cacheJanitorInFlight) {
+        return;
       }
+      this.cacheJanitorInFlight = true;
+      void this.runPeriodicCacheJanitor().finally(() => {
+        this.cacheJanitorInFlight = false;
+      });
     }, this.cacheJanitorIntervalMs);
     this.cacheJanitorTimer.unref?.();
   }
 
-  private stopCacheJanitor(): void {
-    if (!this.cacheJanitorTimer) {
-      return;
+  private async runPeriodicCacheJanitor(): Promise<void> {
+    try {
+      await this.registry.reloadIfChanged();
+      if (this.currentState !== "ready") {
+        return;
+      }
+      await this.runCacheJanitor(true);
+    } catch {
+      // Best-effort periodic sweep; registry reload failures must not crash the daemon.
     }
-    clearInterval(this.cacheJanitorTimer);
-    this.cacheJanitorTimer = undefined;
+  }
+
+  private stopCacheJanitor(): void {
+    if (this.cacheJanitorTimer) {
+      clearInterval(this.cacheJanitorTimer);
+      this.cacheJanitorTimer = undefined;
+    }
+    for (const controller of this.activeJanitorControllers) {
+      controller.abort();
+    }
+    this.activeJanitorControllers.clear();
   }
 }
 

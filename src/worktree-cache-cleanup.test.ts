@@ -12,7 +12,15 @@ import {
   processStartIdentityForPid,
   type RepoOwnershipLease
 } from "./repo-ownership-lease.js";
-import { cleanupStaleWorktreeCaches, touchRepoCache, unsafeCacheBase } from "./worktree-cache-cleanup.js";
+import {
+  cleanupStaleWorktreeCaches,
+  cleanupStaleWorktreeCachesOffThread,
+  isCacheJanitorAbortError,
+  reapAbandonedWorkspaceJdtlsOffThread,
+  touchRepoCache,
+  unsafeCacheBase
+} from "./worktree-cache-cleanup.js";
+import { executeCacheJanitorWorkerRequest } from "./worktree-cache-cleanup-worker.js";
 import { repoCacheRoot } from "./repo-layout.js";
 import type { WorktreeIdentity } from "./worktree-identity.js";
 
@@ -864,6 +872,128 @@ test("cleanupStaleWorktreeCaches removes dead runtime lease directories", async 
   } finally {
     await rm(cacheBase, { recursive: true, force: true });
   }
+});
+
+test("executeCacheJanitorWorkerRequest handles cleanup and reap requests", async t => {
+  const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-worker-req-"));
+  const pinRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-worker-pin-中文-"));
+  const expiredRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-worker-exp-"));
+  t.after(() => Promise.all([
+    rm(cacheBase, { recursive: true, force: true }),
+    rm(pinRoot, { recursive: true, force: true }),
+    rm(expiredRoot, { recursive: true, force: true })
+  ]));
+  const now = Date.parse("2026-06-21T00:00:00.000Z");
+  await writeMeta(cacheBase, "pin", {
+    repoRoot: pinRoot,
+    lastRequestAt: new Date(now - 5 * 86400000).toISOString()
+  });
+  await writeMeta(cacheBase, "retained-dir", {
+    repoRoot: expiredRoot,
+    lastRequestAt: new Date(now - 5 * 86400000).toISOString()
+  });
+  await writeMeta(cacheBase, "expired", {
+    repoRoot: expiredRoot,
+    lastRequestAt: new Date(now - 5 * 86400000).toISOString()
+  });
+
+  const cleanupReply = executeCacheJanitorWorkerRequest({
+    op: "cleanup",
+    options: {
+      cacheBase,
+      now,
+      protectedRepoRoots: [pinRoot],
+      protectedCacheDirNames: ["retained-dir"],
+      transport: "streamable_http"
+    }
+  });
+  assert.equal(cleanupReply.ok, true);
+  assert.equal(cleanupReply.op, "cleanup");
+  assert.equal(cleanupReply.result.scanned, 3);
+  assert.equal(cleanupReply.result.removed, 1);
+  assert.equal(cleanupReply.result.skipped, 2);
+  assert.equal(cleanupReply.result.failures, 0);
+  assert.equal(existsSync(path.join(cacheBase, "expired")), false);
+  assert.equal(existsSync(path.join(cacheBase, "pin")), true);
+  assert.equal(existsSync(path.join(cacheBase, "retained-dir")), true);
+
+  const reapReply = executeCacheJanitorWorkerRequest({ op: "reap", cacheBase });
+  assert.deepEqual(reapReply, { ok: true, op: "reap", killed: 0 });
+});
+
+test("cleanupStaleWorktreeCachesOffThread matches eviction, protection, dryRun, and reap semantics", async t => {
+  const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-offthread-cache-"));
+  const ownershipBase = path.join(cacheBase, ".ownership");
+  const pinRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-offthread-pin-"));
+  const freshRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-offthread-fresh-"));
+  const expiredRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-offthread-expired-"));
+  t.after(() => Promise.all([
+    rm(cacheBase, { recursive: true, force: true }),
+    rm(pinRoot, { recursive: true, force: true }),
+    rm(freshRoot, { recursive: true, force: true }),
+    rm(expiredRoot, { recursive: true, force: true })
+  ]));
+  const now = Date.parse("2026-06-21T00:00:00.000Z");
+  await writeMeta(cacheBase, "dead", { repoRoot: "/tmp/java-lsp-offthread-missing" });
+  await writeMeta(cacheBase, "pin", {
+    repoRoot: pinRoot,
+    lastRequestAt: new Date(now - 5 * 86400000).toISOString()
+  });
+  await writeMeta(cacheBase, "fresh", {
+    repoRoot: freshRoot,
+    lastRequestAt: new Date(now - 86400000).toISOString()
+  });
+  await writeMeta(cacheBase, "expired", {
+    repoRoot: expiredRoot,
+    lastRequestAt: new Date(now - 4 * 86400000).toISOString()
+  });
+
+  const dryResult = await cleanupStaleWorktreeCachesOffThread({
+    cacheBase,
+    ownershipBase,
+    now,
+    dryRun: true,
+    protectedRepoRoots: new Set([pinRoot])
+  });
+  assert.equal(dryResult.scanned, 4);
+  assert.equal(dryResult.removed, 2);
+  assert.equal(dryResult.failures, 0);
+  assert.equal(existsSync(path.join(cacheBase, "dead")), true);
+
+  const result = await cleanupStaleWorktreeCachesOffThread({
+    cacheBase,
+    ownershipBase,
+    now,
+    protectedRepoRoots: new Set([pinRoot])
+  });
+  assert.equal(result.scanned, 4);
+  assert.equal(result.removed, 2);
+  assert.equal(result.skipped, 1);
+  assert.equal(result.failures, 0);
+  assert.equal(existsSync(path.join(cacheBase, "dead")), false);
+  assert.equal(existsSync(path.join(cacheBase, "expired")), false);
+  assert.equal(existsSync(path.join(cacheBase, "pin")), true);
+  assert.equal(existsSync(path.join(cacheBase, "fresh")), true);
+
+  const reaped = await reapAbandonedWorkspaceJdtlsOffThread(cacheBase);
+  assert.equal(reaped, 0);
+});
+
+test("cleanupStaleWorktreeCachesOffThread aborts cleanly via AbortSignal", async t => {
+  const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-offthread-abort-"));
+  t.after(() => rm(cacheBase, { recursive: true, force: true }));
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    () => cleanupStaleWorktreeCachesOffThread({ cacheBase }, { signal: preAborted.signal }),
+    isCacheJanitorAbortError
+  );
+
+  const inFlight = new AbortController();
+  const sweep = cleanupStaleWorktreeCachesOffThread({ cacheBase }, { signal: inFlight.signal, unref: true });
+  inFlight.abort();
+  await assert.rejects(() => sweep, isCacheJanitorAbortError);
 });
 
 async function writeMeta(cacheBase: string, name: string, meta: Record<string, unknown>): Promise<void> {
