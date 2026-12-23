@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { CandidateFile, ImpactOptions, ResolvedAnchor } from "../../agent-types.js";
 import { resolveRoutingPolicy } from "../../routing-policy.js";
-import type { FrameworkFileFacts, FrameworkMethodDeclaration } from "../../java-index/framework-index-view.js";
+import type { FrameworkFileFacts, FrameworkMethodDeclaration } from "../framework-index-view.js";
 import {
   MAX_FACTS_FOR_FILES,
   type JavaMethodFact,
   type JavaSourceFacts
-} from "../../java-index/router-facts.js";
+} from "../router-facts.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
 import type { ProviderInput } from "../evidence.js";
 import { collectRelationshipEvidence, prioritizedImplementationContinuationPaths, type RelationshipProviderInput } from "./relationship-provider.js";

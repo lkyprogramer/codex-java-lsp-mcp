@@ -1,6 +1,6 @@
 import type { PathContext } from "../repo-layout.js";
 import type { RoutingPolicy } from "../routing-policy.js";
-import type { JavaSourceFacts } from "../java-index/router-facts.js";
+import type { JavaSourceFacts } from "./router-facts.js";
 import type {
   CandidateFile,
   Confidence,

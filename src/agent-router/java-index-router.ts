@@ -47,7 +47,7 @@ import {
   type FrameworkIndexView,
   type FrameworkTypeName,
   type FrameworkTypeTarget
-} from "../java-index/framework-index-view.js";
+} from "./framework-index-view.js";
 import type { MyBatisMapperResourceFacts } from "../java-index/mybatis-types.js";
 import {
   openSourceFromStatus,
@@ -65,12 +65,12 @@ import {
   type FactsForFilesResult,
   type JavaMethodFact,
   type JavaSourceFacts
-} from "../java-index/router-facts.js";
+} from "./router-facts.js";
 import {
   conventionalDeclarationCandidates,
   isExactFqn,
   MAX_COLD_DECLARATION_FQN_RETRIES
-} from "../java-index/router-java-index-cold.js";
+} from "./router-java-index-cold.js";
 
 
 /** Bounds a single marker file read (e.g. pom.xml) - repositoryMarkers is meant for small dependency-declaration files, not arbitrary large sources. */

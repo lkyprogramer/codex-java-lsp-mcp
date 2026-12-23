@@ -9,7 +9,7 @@ import path from "node:path";
 import v8 from "node:v8";
 import { fileURLToPath } from "node:url";
 import { SqlJavaIndexClient } from "../dist/java-index/sql/sql-client.js";
-import { RouterJavaIndex } from "../dist/java-index/router-java-index.js";
+import { RouterJavaIndex } from "../dist/agent-router/java-index-router.js";
 import { probeLayout } from "../dist/layout-probe.js";
 import { discoverJavaFiles } from "../dist/java-index/manifest.js";
 

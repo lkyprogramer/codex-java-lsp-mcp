@@ -2,8 +2,8 @@
 // output: Verified relationship strengths for relationship-provider evidence.
 // pos: Task 25 relationship fact extraction; deliberately contains no final
 //      candidate score mutation or routing-policy-dependent behavior.
-import type { RouterIndex } from "../java-index/router-java-index.js";
-import type { JavaMethodFact, JavaSourceFacts } from "../java-index/router-facts.js";
+import type { RouterIndex } from "./java-index-router.js";
+import type { JavaMethodFact, JavaSourceFacts } from "./router-facts.js";
 import type { CandidateFile, ImpactOptions, ResolvedAnchor } from "../agent-types.js";
 import {
   annotationCollaborationDelta,
