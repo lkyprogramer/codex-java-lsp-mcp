@@ -7,10 +7,10 @@ import {
   bundleTokenCost,
   mergeSpans,
   type EvidenceBundle,
-  type EvidenceRole,
   type CodeSpan,
   type ProvingStep
 } from "./evidence-bundle.js";
+import { classifyEvidenceRole } from "./context-helpers.js";
 import type { GraphSearchResult } from "./graph-search.js";
 
 export type XmlSlice = {
@@ -33,23 +33,6 @@ export type ClosureInput = {
   includeSource?: boolean;
   anchorLine?: number;
 };
-
-function roleOf(steps: ProvingStep[], hops: number): EvidenceRole {
-  if (hops === 0) return "ANCHOR";
-  const kinds = steps.map(step => step.kind);
-  if (kinds.some(kind => kind.startsWith("MYBATIS") || kind === "JPA_RELATION" || kind === "REPOSITORY_MANAGES_ENTITY" || kind === "SQL_TOUCHES_TABLE")) {
-    return "PERSISTENCE";
-  }
-  if (kinds.some(kind => kind.startsWith("SPRING") || kind === "PUBLISHES_EVENT" || kind === "CONSUMES_EVENT")) {
-    return "FRAMEWORK";
-  }
-  if (kinds.some(kind => kind.startsWith("TEST") || kind === "MOCKS_TYPE" || kind === "USES_FIXTURE")) return "TEST";
-  if (kinds.includes("IMPLEMENTS") || kinds.includes("DISPATCHES_TO") || kinds.includes("PERMITS")) return "IMPLEMENTATION";
-  if (kinds.includes("CALLED_BY")) return "CALLER";
-  if (kinds.some(kind => kind.startsWith("CALLS") || kind === "CONSTRUCTS" || kind === "METHOD_REFERENCE")) return "CALLEE";
-  if (kinds.some(kind => kind === "EXTENDS" || kind === "DECLARES" || kind === "IMPORTS")) return "CONTRACT";
-  return "DATAFLOW";
-}
 
 const PERSISTENCE_KIND = /MYBATIS_|JPA_|REPOSITORY_MANAGES_ENTITY|SQL_TOUCHES_TABLE/;
 
@@ -92,7 +75,7 @@ export function closeSearchResult(input: ClosureInput): EvidenceBundle[] {
   for (const candidate of input.search.bundles) {
     const facts = input.factsForPath(candidate.path);
     const proof = [...new Set(candidate.provingPath.map(step => step.kind))];
-    const role = roleOf(candidate.provingPath, candidate.hops);
+    const role = classifyEvidenceRole(candidate.provingPath, candidate.hops);
     const names = relatedNames(candidate.provingPath, [...(facts.simpleNames ?? []), ...extraNames]);
     const methods = facts.methods;
     const named = new Set(methods.filter(method => names.some(name => name === method.name)).map(method => method.name));

@@ -3,6 +3,7 @@
 // pos: JIN harvest C1. Does not rank, pack, or change graph search.
 import type { EvidenceBundleCandidate } from "./graph-search.js";
 import type { ContextCandidate, ContextNext } from "./context-contract.js";
+import { classifyEvidenceRole, layoutPrefix, pathNameTokens } from "./context-helpers.js";
 
 export const CANDIDATE_FRONTIER_N = 24;
 export const CANDIDATE_WIRE_N = 24;
@@ -72,20 +73,7 @@ export function symbolFromNodeId(id: string): string {
 }
 
 export function candidateRole(bundle: Pick<EvidenceBundleCandidate, "hops" | "provingPath">): string {
-  if (bundle.hops === 0) return "ANCHOR";
-  const kinds = (bundle.provingPath ?? []).map(step => step.kind);
-  if (kinds.some(kind => kind.startsWith("MYBATIS") || kind === "JPA_RELATION" || kind === "REPOSITORY_MANAGES_ENTITY" || kind === "SQL_TOUCHES_TABLE")) {
-    return "PERSISTENCE";
-  }
-  if (kinds.some(kind => kind.startsWith("SPRING") || kind === "PUBLISHES_EVENT" || kind === "CONSUMES_EVENT")) {
-    return "FRAMEWORK";
-  }
-  if (kinds.some(kind => kind.startsWith("TEST") || kind === "MOCKS_TYPE" || kind === "USES_FIXTURE")) return "TEST";
-  if (kinds.includes("IMPLEMENTS") || kinds.includes("DISPATCHES_TO") || kinds.includes("PERMITS")) return "IMPLEMENTATION";
-  if (kinds.includes("CALLED_BY")) return "CALLER";
-  if (kinds.some(kind => kind.startsWith("CALLS") || kind === "CONSTRUCTS" || kind === "METHOD_REFERENCE")) return "CALLEE";
-  if (kinds.some(kind => kind === "EXTENDS" || kind === "DECLARES" || kind === "IMPORTS")) return "CONTRACT";
-  return "DATAFLOW";
+  return classifyEvidenceRole(bundle.provingPath ?? [], bundle.hops);
 }
 
 export function candidateReason(bundle: EvidenceBundleCandidate): string {
@@ -133,23 +121,9 @@ export function isBoilerplateWirePath(path: string): boolean {
   return BOILERPLATE_WIRE_PATH.test(path);
 }
 
-function layoutPrefix(path: string): string {
-  const src = path.indexOf("/src/");
-  if (src >= 0) return path.slice(0, src);
-  if (path === "src" || path.startsWith("src/")) return "src";
-  return path.split("/").slice(0, 2).join("/");
-}
-
-function pathNameTokens(path: string): Set<string> {
-  const base = path.split("/").pop()?.replace(/\.java$/i, "") ?? "";
-  return new Set(
-    base.split(/(?=[A-Z0-9])/).map(part => part.toLowerCase()).filter(part => part.length > 3 && !WIRE_NAME_STOP.has(part))
-  );
-}
-
 function tokensOf(paths: readonly string[]): Set<string> {
   const tokens = new Set<string>();
-  for (const path of paths) for (const token of pathNameTokens(path)) tokens.add(token);
+  for (const path of paths) for (const token of pathNameTokens(path, WIRE_NAME_STOP)) tokens.add(token);
   return tokens;
 }
 
@@ -160,7 +134,7 @@ function tokensMatch(left: string, right: string): boolean {
 
 function tokenOverlapHits(path: string, tokens: Set<string>): string[] {
   const hits: string[] = [];
-  for (const part of pathNameTokens(path)) {
+  for (const part of pathNameTokens(path, WIRE_NAME_STOP)) {
     for (const token of tokens) {
       if (!tokensMatch(part, token)) continue;
       hits.push(part.length >= token.length ? part : token);
@@ -242,7 +216,7 @@ function companionRank(path: string, companions: Set<string>, stems: readonly st
 
 function exactTokenOverlap(path: string, tokens: Set<string>): number {
   let count = 0;
-  for (const part of pathNameTokens(path)) if (tokens.has(part)) count += 1;
+  for (const part of pathNameTokens(path, WIRE_NAME_STOP)) if (tokens.has(part)) count += 1;
   return count;
 }
 
