@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { CandidateFile, ResolvedAnchor } from "../agent-types.js";
-import type { JavaMethodFact, JavaSourceFacts } from "../java-index/router-facts.js";
-import type { RouterIndex, RouterIndexStatus } from "../java-index/router-java-index.js";
+import type { JavaMethodFact, JavaSourceFacts } from "./router-facts.js";
+import type { RouterIndex, RouterIndexStatus } from "./java-index-router.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { methodRelationDelta, structuralDeltas } from "./relationship-deltas.js";
 
