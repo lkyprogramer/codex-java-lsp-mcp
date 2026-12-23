@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { JavaSourceFacts } from "../java-index/router-facts.js";
+import type { JavaSourceFacts } from "./router-facts.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { resolveAnchor } from "./anchor.js";
 

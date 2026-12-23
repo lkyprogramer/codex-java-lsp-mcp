@@ -1,11 +1,12 @@
 import path from "node:path";
 import os from "node:os";
 import { readFileSync } from "node:fs";
-import { access, mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
+import { access, mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
+import { writeFileAtomic } from "../atomic-file.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 
 export function jdtGradleHome(env: NodeJS.ProcessEnv = process.env): string {
@@ -29,9 +30,7 @@ export async function prepareIsolatedGradleHome(home: string, ownerHome: string)
     throw new JavaIntelligenceError("JDT_CONFIG_ERROR", "isolated Gradle properties differ from the owner HOME");
   }
   if (existing === undefined) {
-    const temporary = `${properties}.${randomUUID()}.tmp`;
-    await writeFile(temporary, content, { mode: 0o600, flag: "wx" });
-    await rename(temporary, properties);
+    await writeFileAtomic(properties, content, 0o600);
   }
 }
 export type GradleDistribution = { version: string; launcher: string; launcherSha256: string; javaHome: string };

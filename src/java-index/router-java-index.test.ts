@@ -12,9 +12,9 @@ import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { JavaFileBundle, JavaIndexStatus, JavaParseState } from "./index-types.js";
 
-import { MAX_FRAMEWORK_FACT_FILES } from "./framework-index-view.js";
-import { MAX_FACTS_FOR_FILES } from "./router-facts.js";
-import { RouterJavaIndex } from "./router-java-index.js";
+import { MAX_FRAMEWORK_FACT_FILES } from "../agent-router/framework-index-view.js";
+import { MAX_FACTS_FOR_FILES } from "../agent-router/router-facts.js";
+import { RouterJavaIndex } from "../agent-router/java-index-router.js";
 import { localRouterIndex } from "./local-index.js";
 import { NotReadyJavaIndexClient } from "./snapshot/request-view.js";
 import { javaMethodId, scopedNamedTypeId } from "./stable-id.js";

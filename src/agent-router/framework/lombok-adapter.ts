@@ -9,7 +9,7 @@
 //      owns Lombok/APT detection; this only decides whether the task in
 //      front of us depends on it, and is called directly from index.ts.
 import type { GeneratedCodeStatus } from "../../generated-code.js";
-import type { FrameworkFileFacts, FrameworkIndexView, FrameworkTypeDeclaration } from "../../java-index/framework-index-view.js";
+import type { FrameworkFileFacts, FrameworkIndexView, FrameworkTypeDeclaration } from "../framework-index-view.js";
 import type { DeadlineBudget } from "../../runtime/deadline-budget.js";
 
 /**

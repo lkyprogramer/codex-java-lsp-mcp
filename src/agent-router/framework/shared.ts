@@ -9,7 +9,7 @@ import {
   type FrameworkMethodDeclaration,
   type FrameworkRepositoryFactMarkers,
   type FrameworkTypeName
-} from "../../java-index/framework-index-view.js";
+} from "../framework-index-view.js";
 import {
   hasStaticStructureEvidence,
   type FrameworkAdapterContext,

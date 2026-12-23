@@ -3,8 +3,8 @@
 // pos: Single agent-grade semantic router for Java navigation (Task 22: JavaIndex V2).
 import { availableParallelism } from "node:os";
 import { JdtlsSession } from "../jdtls-session.js";
-import type { RouterIndex } from "../java-index/router-java-index.js";
-import type { FrameworkIndexView } from "../java-index/framework-index-view.js";
+import type { RouterIndex } from "./java-index-router.js";
+import type { FrameworkIndexView } from "./framework-index-view.js";
 import { FileSemanticEdgeStoreV2, type SemanticEdgeStoreV2 } from "../semantic-edge-store.js";
 import { computeBuildFingerprint } from "../java-index/build-fingerprint.js";
 import { probeLayout, type LayoutContext } from "../layout-probe.js";

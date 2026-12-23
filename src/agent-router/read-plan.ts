@@ -13,7 +13,7 @@ import type {
   ResolvedImpactProfile
 } from "../agent-types.js";
 import type { IndexedReadRangeResult } from "../java-index/index-types.js";
-import type { RouterIndex } from "../java-index/router-java-index.js";
+import type { RouterIndex } from "./java-index-router.js";
 import type { SourceRange } from "../runtime/source-range.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { hasProtectedStructuralSignal } from "./ranking-signals.js";

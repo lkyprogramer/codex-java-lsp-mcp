@@ -18,7 +18,7 @@ import {
   type FrameworkFileFacts,
   type FrameworkMethodDeclaration,
   type FrameworkTypeDeclaration
-} from "../../java-index/framework-index-view.js";
+} from "../framework-index-view.js";
 import type { MyBatisMapperResourceFacts, MyBatisStatementFact } from "../../java-index/mybatis-types.js";
 import { frameworkEvidenceOriginIds, frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";
 import {

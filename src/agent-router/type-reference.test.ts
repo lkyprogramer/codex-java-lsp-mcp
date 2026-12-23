@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ResolvedAnchor } from "../agent-types.js";
-import type { JavaSourceFacts } from "../java-index/router-facts.js";
+import type { JavaSourceFacts } from "./router-facts.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { normalizeEvidence } from "./evidence-normalizer.js";
 import { genericFamilyRankPolicy, rankCandidates as rankByFamily } from "./family-ranker.js";

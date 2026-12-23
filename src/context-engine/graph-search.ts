@@ -2,7 +2,7 @@
 // output: Evidence-bundle candidates with proving paths, unresolved obligations, and metrics.
 // pos: N3-02. One RPC path; no provider pipeline. Planner selection stays N4.
 import type { EdgeKind } from "../java-knowledge/edge-kinds.js";
-import type { GraphEdge } from "../java-knowledge/schema.js";
+import type { GraphEdge, GraphNode } from "../java-knowledge/schema.js";
 import type { GraphReader } from "../java-knowledge/graph-reader.js";
 import type { CompiledIntent } from "./intent-compiler.js";
 import type { Obligation } from "./obligations.js";
@@ -53,35 +53,100 @@ function upgradeBundle(
   existing: EvidenceBundleCandidate,
   hop: number,
   path: GraphEdge[],
-  newlyClosed: string[],
-  nextClosed: string[]
+  newlyClosed: readonly string[],
+  nextClosed: readonly string[]
 ): void {
   existing.hops = Math.min(existing.hops, hop);
   const persist = path.some(item => isPersistenceKind(item.kind));
   const already = existing.provingPath.some(item => isPersistenceKind(item.kind));
   if (persist && !already) {
     existing.provingPath = path.map(item => ({ kind: item.kind, fromId: item.fromId, toId: item.toId }));
-    existing.closedObligations = newlyClosed.length > 0 ? [...new Set(newlyClosed)] : nextClosed;
+    existing.closedObligations = newlyClosed.length > 0 ? [...new Set(newlyClosed)] : [...nextClosed];
   }
 }
 
-function fileOf(graph: GraphReader, nodeId: string): string | undefined {
-  const node = graph.nodesById.get(nodeId);
+function fileFromNode(node: GraphNode | undefined): string | undefined {
   if (!node || NON_BUNDLE_PATH_KINDS.has(node.kind)) return undefined;
   if (node.relativePath) return node.relativePath;
   if (node.kind === "FILE") return node.id;
   return undefined;
 }
 
-function moduleOf(graph: GraphReader, nodeId: string): string | undefined {
-  const path = fileOf(graph, nodeId);
+function modulePrefixOf(path: string | undefined): string | undefined {
   if (!path) return undefined;
-  const hit = path.match(/^([^/]+)\//);
-  return hit?.[1];
+  const slash = path.indexOf("/");
+  return slash > 0 ? path.slice(0, slash) : undefined;
 }
 
-function closes(obligation: Obligation, kind: EdgeKind): boolean {
-  return obligation.edgeKinds.includes(kind);
+type Frame = { id: string; hop: number; cost: number; seq: number; path: GraphEdge[]; closed: string[] };
+
+const EMPTY_IDS: readonly string[] = [];
+
+function comesBefore(left: Frame, right: Frame): boolean {
+  return left.cost < right.cost || (left.cost === right.cost && left.seq < right.seq);
+}
+
+class FrameMinHeap {
+  private readonly items: Frame[] = [];
+
+  get size(): number {
+    return this.items.length;
+  }
+
+  push(frame: Frame): void {
+    const items = this.items;
+    let index = items.length;
+    items.push(frame);
+    while (index > 0) {
+      const parentIndex = (index - 1) >> 1;
+      const parent = items[parentIndex];
+      if (!parent || !comesBefore(frame, parent)) break;
+      items[index] = parent;
+      index = parentIndex;
+    }
+    items[index] = frame;
+  }
+
+  pop(): Frame | undefined {
+    const items = this.items;
+    if (items.length === 0) return undefined;
+    const top = items[0];
+    const last = items.pop();
+    if (items.length === 0 || !last) return top;
+    let index = 0;
+    const length = items.length;
+    while (true) {
+      const leftIndex = (index << 1) + 1;
+      if (leftIndex >= length) break;
+      const rightIndex = leftIndex + 1;
+      let smallestIndex = leftIndex;
+      let smallest = items[leftIndex];
+      if (rightIndex < length) {
+        const right = items[rightIndex];
+        if (right && smallest && comesBefore(right, smallest)) {
+          smallestIndex = rightIndex;
+          smallest = right;
+        }
+      }
+      if (!smallest || !comesBefore(smallest, last)) break;
+      items[index] = smallest;
+      index = smallestIndex;
+    }
+    items[index] = last;
+    return top;
+  }
+}
+
+function buildObligationsByKind(obligations: readonly Obligation[]): Map<EdgeKind, readonly string[]> {
+  const byKind = new Map<EdgeKind, string[]>();
+  for (const obligation of obligations) {
+    for (const kind of new Set(obligation.edgeKinds)) {
+      const ids = byKind.get(kind);
+      if (ids) ids.push(obligation.id);
+      else byKind.set(kind, [obligation.id]);
+    }
+  }
+  return byKind;
 }
 
 const DEFAULT_BUDGETS: GraphSearchBudgets = { maxHops: 3, maxExpansions: 4096, tokenBudget: 12000 };
@@ -116,31 +181,41 @@ export function searchContextGraph(
     });
     for (const id of compiled.obligations.filter(item => item.role === "anchor-method").map(item => item.id)) closed.add(id);
   }
-  type Frame = { id: string; hop: number; cost: number; path: GraphEdge[]; closed: string[] };
-  const queue: Frame[] = startNodes.map(id => ({ id, hop: 0, cost: 0, path: [], closed: [...closed] }));
+  const allowedKinds = restrictToObligationKinds
+    ? new Set(compiled.obligations.flatMap(item => item.edgeKinds))
+    : undefined;
+  const obligationsByKind = buildObligationsByKind(compiled.obligations);
+  const frontier = new FrameMinHeap();
+  let nextSeq = 0;
+  if (maxHops > 0) {
+    const initialClosed = [...closed];
+    for (const id of startNodes) {
+      frontier.push({ id, hop: 0, cost: 0, seq: nextSeq++, path: [], closed: initialClosed });
+    }
+  }
   const seen = new Set(startNodes);
-  while (queue.length > 0 && expansions < maxExpansions) {
-    queue.sort((left, right) => left.cost - right.cost);
-    const current = queue.shift()!;
-    if (current.hop >= maxHops) continue;
-    const allowed = new Set(compiled.obligations.flatMap(item => item.edgeKinds));
+  while (frontier.size > 0 && expansions < maxExpansions) {
+    const current = frontier.pop();
+    if (!current || current.hop >= maxHops) continue;
+    const currentFile = fileFromNode(graph.nodesById.get(current.id));
+    const currentModule = modulePrefixOf(currentFile);
     const neighbors = [...graph.successors(current.id), ...graph.predecessors(current.id)];
-    const edges = restrictToObligationKinds ? neighbors.filter(edge => allowed.has(edge.kind)) : neighbors;
-    for (const edge of edges) {
+    for (const edge of neighbors) {
       if (expansions >= maxExpansions) break;
+      if (allowedKinds && !allowedKinds.has(edge.kind)) continue;
       const nextId = edge.fromId === current.id ? edge.toId : edge.fromId;
-      const currentFile = fileOf(graph, current.id);
-      const nextFile = fileOf(graph, nextId);
+      const nextNode = graph.nodesById.get(nextId);
+      const nextFile = fileFromNode(nextNode);
       const hop = currentFile && nextFile && currentFile === nextFile ? current.hop : current.hop + 1;
-      const newlyClosed = compiled.obligations.filter(item => closes(item, edge.kind)).map(item => item.id);
-      const nextClosed = [...new Set([...current.closed, ...newlyClosed])];
-      const nextPath = [...current.path, edge];
-      const file = fileOf(graph, nextId);
+      const existingBundle = nextFile ? bundles.get(nextFile) : undefined;
       if (seen.has(nextId)) {
-        if (file && bundles.has(file)) upgradeBundle(bundles.get(file)!, hop, nextPath, newlyClosed, nextClosed);
+        if (existingBundle) {
+          const newlyClosed = obligationsByKind.get(edge.kind) ?? EMPTY_IDS;
+          const nextClosed = newlyClosed.length === 0 ? current.closed : [...new Set([...current.closed, ...newlyClosed])];
+          upgradeBundle(existingBundle, hop, [...current.path, edge], newlyClosed, nextClosed);
+        }
         continue;
       }
-      const nextNode = graph.nodesById.get(nextId);
       if (nextNode && NON_BUNDLE_PATH_KINDS.has(nextNode.kind)) {
         seen.add(nextId);
         continue;
@@ -148,27 +223,31 @@ export function searchContextGraph(
       seen.add(nextId);
       expansions += 1;
       deepest = Math.max(deepest, hop);
+      const newlyClosed = obligationsByKind.get(edge.kind) ?? EMPTY_IDS;
+      const nextClosed = newlyClosed.length === 0 ? current.closed : [...new Set([...current.closed, ...newlyClosed])];
+      const nextPath = [...current.path, edge];
       for (const id of newlyClosed) closed.add(id);
       const cost = current.cost + pathCost({
         kind: edge.kind,
         hop,
-        crossModule: moduleOf(graph, current.id) !== moduleOf(graph, nextId),
+        crossModule: currentModule !== modulePrefixOf(nextFile),
         closesObligation: newlyClosed.length > 0,
         lexicalMatch: false
       });
-      if (file && bundles.has(file)) {
-        upgradeBundle(bundles.get(file)!, hop, nextPath, newlyClosed, nextClosed);
-      } else if (file) {
-        const estimatedTokens = Math.min(400, 48 + nextPath.length * 24);
-        bundles.set(file, {
-          path: file,
+      if (existingBundle) {
+        upgradeBundle(existingBundle, hop, nextPath, newlyClosed, nextClosed);
+      } else if (nextFile) {
+        bundles.set(nextFile, {
+          path: nextFile,
           hops: hop,
-          estimatedTokens,
+          estimatedTokens: Math.min(400, 48 + nextPath.length * 24),
           provingPath: nextPath.map(item => ({ kind: item.kind, fromId: item.fromId, toId: item.toId })),
-          closedObligations: newlyClosed.length > 0 ? [...new Set(newlyClosed)] : nextClosed
+          closedObligations: newlyClosed.length > 0 ? [...new Set(newlyClosed)] : [...nextClosed]
         });
       }
-      queue.push({ id: nextId, hop, cost, path: nextPath, closed: nextClosed });
+      if (hop < maxHops) {
+        frontier.push({ id: nextId, hop, cost, seq: nextSeq++, path: nextPath, closed: nextClosed });
+      }
     }
   }
   annotatePersistenceProof(graph, bundles);
