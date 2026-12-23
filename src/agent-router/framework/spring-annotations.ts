@@ -3,7 +3,7 @@
 // pos: Task 27 Slice D. No FQN resolution happens here - Slice A/B already resolved
 //      ANNOTATED_WITH edges to a plain resolvedFqn string (undefined for ambiguous/unimported,
 //      per the resolver's existing "no guessing" contract); this module only recognizes names.
-import type { FrameworkAnnotation, FrameworkImport } from "../../java-index/framework-index-view.js";
+import type { FrameworkAnnotation, FrameworkImport } from "../framework-index-view.js";
 
 export const SPRING_STEREOTYPE_ANNOTATIONS: ReadonlySet<string> = new Set([
   "org.springframework.stereotype.Component",

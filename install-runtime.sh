@@ -642,6 +642,10 @@ backup_managed_configuration() {
     "$ROLLBACK_DIR/install-hook.sh" \
     "$ROLLBACK_DIR/install-hook.sh.marker"
   backup_file_for_rollback \
+    "$RUNTIME_DIR/register-alias.sh" \
+    "$ROLLBACK_DIR/register-alias.sh" \
+    "$ROLLBACK_DIR/register-alias.sh.marker"
+  backup_file_for_rollback \
     "$RUNTIME_DIR/daemonctl.sh" \
     "$ROLLBACK_DIR/daemonctl.sh" \
     "$ROLLBACK_DIR/daemonctl.sh.marker"
@@ -743,6 +747,10 @@ restore_previous_managed_configuration() {
     "$ROLLBACK_DIR/install-hook.sh" \
     "$ROLLBACK_DIR/install-hook.sh.marker" || return 1
   restore_file_from_rollback \
+    "$RUNTIME_DIR/register-alias.sh" \
+    "$ROLLBACK_DIR/register-alias.sh" \
+    "$ROLLBACK_DIR/register-alias.sh.marker" || return 1
+  restore_file_from_rollback \
     "$RUNTIME_DIR/daemonctl.sh" \
     "$ROLLBACK_DIR/daemonctl.sh" \
     "$ROLLBACK_DIR/daemonctl.sh.marker" || return 1
@@ -833,6 +841,7 @@ stage_sealed_upgrade_configuration() {
       "$launcher" owner "$JAVA_LSP_CACHE_BASE" "$RELEASE_DIR/dist/http-server.js")"
     /usr/bin/plutil -replace ProgramArguments -json "$arguments" "$CANDIDATE_PLIST"
     /usr/bin/plutil -replace EnvironmentVariables.JAVA_LSP_HTTP_INSTANCE_ID -string "$MANAGED_INSTANCE_ID" "$CANDIDATE_PLIST"
+    /usr/bin/plutil -replace EnvironmentVariables.CODEX_JAVA_LSP_RUNTIME_DIR -string "$RUNTIME_DIR" "$CANDIDATE_PLIST"
   )
 }
 
@@ -890,6 +899,7 @@ write_launch_agent() {
     "PATH=$daemon_path"
     "NODE_BIN=$NODE_BIN"
     "JDTLS_BIN=$JDTLS_BIN"
+    "CODEX_JAVA_LSP_RUNTIME_DIR=$RUNTIME_DIR"
     "JAVA_LSP_HTTP_PORT=$HTTP_PORT"
     "JAVA_LSP_HTTP_INSTANCE_ID=$MANAGED_INSTANCE_ID"
     "JAVA_LSP_CACHE_BASE=$JAVA_LSP_CACHE_BASE"
@@ -971,17 +981,20 @@ install_stable_entrypoints() {
   local staged_stdio="$RUNTIME_DIR/.run-stdio.next.$$"
   local staged_hook="$RUNTIME_DIR/.run-hook-gate.next.$$"
   local staged_hook_installer="$RUNTIME_DIR/.install-hook.next.$$"
+  local staged_alias="$RUNTIME_DIR/.register-alias.next.$$"
   local staged_ctl="$RUNTIME_DIR/.daemonctl.next.$$"
   cp "$RELEASE_DIR/run-daemon.sh" "$staged_daemon" || return 1
   cp "$RELEASE_DIR/run-stdio.sh" "$staged_stdio" || return 1
   cp "$RELEASE_DIR/run-hook-gate.sh" "$staged_hook" || return 1
   cp "$RELEASE_DIR/install-hook.sh" "$staged_hook_installer" || return 1
+  cp "$RELEASE_DIR/register-alias.sh" "$staged_alias" || return 1
   cp "$RELEASE_DIR/daemonctl.sh" "$staged_ctl" || return 1
-  chmod 755 "$staged_daemon" "$staged_stdio" "$staged_hook" "$staged_hook_installer" "$staged_ctl" || return 1
+  chmod 755 "$staged_daemon" "$staged_stdio" "$staged_hook" "$staged_hook_installer" "$staged_alias" "$staged_ctl" || return 1
   mv -f "$staged_daemon" "$RUNTIME_DIR/run-daemon.sh" || return 1
   mv -f "$staged_stdio" "$RUNTIME_DIR/run.sh" || return 1
   mv -f "$staged_hook" "$RUNTIME_DIR/run-hook-gate.sh" || return 1
   mv -f "$staged_hook_installer" "$RUNTIME_DIR/install-hook.sh" || return 1
+  mv -f "$staged_alias" "$RUNTIME_DIR/register-alias.sh" || return 1
   mv -f "$staged_ctl" "$RUNTIME_DIR/daemonctl.sh" || return 1
 }
 

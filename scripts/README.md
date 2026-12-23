@@ -17,6 +17,7 @@
 | `generate-commit-tasks.mjs` | MAC-10 从 Java Git 提交历史生成冻结任务与 gold 范围 | [MAC-10 验收卡](../docs/deep/ilv2-mac-manual/cards/MAC-10.md) |
 | `ilv2-mac-dev.mjs` | Tier-0 增量开发循环（持久化补丁树与隔离状态根） | [Mac 验证规范](../docs/deep/ilv2-mac-manual/verification.md) |
 | `task36-fault-suite.mjs` | Task 36 故障注入验收套件（SHA256 绑定用例清单与门禁结果） | `package.json` (`test:task36-fault`)、[README](../README.md) |
+| `check-facts-revision.mjs` | 检查 fact 写入代码变更是否同步递增修订号（F2 守卫） | [post-ilv2 acceptance](../docs/post-ilv2/acceptance.md) |
 
 存量中未被引用的脚本记录在 `repo-hygiene-baseline.json` 的 `unreferencedScripts`，删除或登记后用 `--write-baseline` 收紧。
 

@@ -11,8 +11,8 @@ import { readIndexCounts, readMeta, readSourceRootCounts } from "../../index-bui
 import { DELTA_DEPTH_META, EXTRACTOR_VERSION_META, LAYOUT_FINGERPRINT_META } from "../build-fingerprint.js";
 import { schemaVersionsMatch } from "../sql/schema.js";
 import type { DetailedEntitySearchResult, EntityHit, EntitySearchMode, EntitySearchScope } from "../entity-search.js";
-import { bundleToFrameworkFileFacts } from "../framework-index-view.js";
-import { bundleToSourceFacts } from "../router-facts.js";
+import { bundleToFrameworkFileFacts } from "../../agent-router/framework-index-view.js";
+import { bundleToSourceFacts } from "../../agent-router/router-facts.js";
 import type { EvidenceSourcesResult, RouterFileProjection } from "../java-index-client-api.js";
 import { resolvedPathWithinRepo } from "../java-index-file-parse.js";
 import type {

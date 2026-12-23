@@ -3,9 +3,10 @@
 // pos: D05 stdio entry (contract §1): stdio only forwards. It never builds a runtime, an index,
 //      a scheduler or a JDT session; with no reachable owner every request fails explicitly.
 import { readFileSync } from "node:fs";
-import { rename, rm, writeFile } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import { writeFileAtomic } from "./atomic-file.js";
 import { rethrowIfTerminal } from "./runtime/intelligence-error.js";
 import { repoCacheBase } from "./repo-layout.js";
 
@@ -20,9 +21,7 @@ export type OwnerEndpointRecord = { url: string; pid: number; startedAt: string 
 export async function advertiseOwnerEndpoint(url: string, env: NodeJS.ProcessEnv = process.env): Promise<() => Promise<void>> {
   const file = ownerEndpointFile(env);
   const record: OwnerEndpointRecord = { url, pid: process.pid, startedAt: new Date().toISOString() };
-  const tmp = `${file}.${process.pid}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
-  await rename(tmp, file);
+  await writeFileAtomic(file, `${JSON.stringify(record)}\n`, 0o600);
   return async () => {
     // Only our own record is removed: a successor may already have advertised itself.
     if (readEndpointRecord(file)?.pid === process.pid) await rm(file, { force: true });

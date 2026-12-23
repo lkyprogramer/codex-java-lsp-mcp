@@ -19,7 +19,7 @@ import {
 } from "./cross-process-lease.js";
 import { JdtlsSession, type JdtlsLifecycleState } from "./jdtls-session.js";
 import type { JavaIndexStatus } from "./java-index/index-types.js";
-import { RouterJavaIndex } from "./java-index/router-java-index.js";
+import { RouterJavaIndex } from "./agent-router/java-index-router.js";
 import { IndexOwner, type IndexOwnerOptions, type PublishEvent } from "./java-index/snapshot/index-owner.js";
 import { ownerTelemetrySink } from "./java-index/snapshot/owner-telemetry.js";
 import {
