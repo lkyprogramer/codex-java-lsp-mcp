@@ -36,7 +36,7 @@ export function findRepoRoot(explicitRoot?: string): string {
   throw new JavaIntelligenceError("INVALID_INPUT", "Unable to locate Java repo root. Pass repoRoot/projectId/file.");
 }
 
-function findBuildRoot(startDir: string): string | undefined {
+export function findBuildRoot(startDir: string): string | undefined {
   let current = existsSync(startDir) ? startDir : path.dirname(startDir);
   let mavenRoot: string | undefined;
   let gradleBuildRoot: string | undefined;
