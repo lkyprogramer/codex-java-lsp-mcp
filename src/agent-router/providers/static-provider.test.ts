@@ -437,3 +437,151 @@ test("deferred test implementations do not fan out their collaborators into a ma
   assert.ok(result.evidence.some(signal => signal.candidateFile === mainMapper.absolutePath && signal.kind === "FIELD_TYPE"));
   assert.equal(result.evidence.some(signal => signal.candidateFile === testMapper.absolutePath), false);
 });
+
+test("collectStaticStructureEvidence rethrows terminal errors from per-anchor lookups without querying later anchors", async () => {
+  const first = anchor("A1", "FirstPort");
+  const second = anchor("A2", "SecondPort");
+  for (const code of ["DEADLINE_EXCEEDED", "CANCELLED"] as const) {
+    const terminalError = new JavaIntelligenceError(code, `synthetic ${code}`);
+    const queriedTypes: string[] = [];
+    await assert.rejects(
+      () => collectStaticStructureEvidence(providerInput([first, second], {
+        factsFor: async (file: string) => facts(file, { kind: "interface" }),
+        findImplementers: async (typeName: string) => {
+          queriedTypes.push(typeName);
+          if (typeName === "FirstPort") throw terminalError;
+          return [];
+        },
+        findTypeDefinitions: async () => [],
+        findImporters: async () => []
+      })),
+      (caught: unknown) => caught === terminalError
+    );
+    assert.deepEqual(queriedTypes, ["FirstPort"], `${code} must stop before querying A2`);
+  }
+});
+
+test("collectStaticStructureEvidence rethrows terminal errors from implementation factsFor and degrades on non-terminal errors", async () => {
+  const first = { ...anchor("A1", "FirstPort", "port"), methodName: "load", symbolName: "load" };
+  const second = { ...anchor("A2", "SecondPort", "port"), methodName: "load", symbolName: "load" };
+  const firstImpl = facts("/repo/src/main/java/demo/FirstPortImpl.java");
+  const secondImpl = {
+    ...facts("/repo/src/main/java/demo/SecondPortImpl.java"),
+    fieldTypes: [{ typeName: "SecondMapper", qualifiedName: "demo.SecondMapper", typeId: "type:demo.SecondMapper" }]
+  } as JavaSourceFacts;
+  const secondMapper = facts("/repo/src/main/java/demo/SecondMapper.java");
+
+  for (const code of ["DEADLINE_EXCEEDED", "CANCELLED"] as const) {
+    const terminalError = new JavaIntelligenceError(code, `synthetic ${code}`);
+    const factsForCalls: string[] = [];
+    let findTypeDefinitionsCalls = 0;
+    await assert.rejects(
+      () => collectStaticStructureEvidence(providerInput([first, second], {
+        factsFor: async (file: string) => {
+          factsForCalls.push(file);
+          if (file === firstImpl.absolutePath) throw terminalError;
+          return facts(file, { kind: "interface" });
+        },
+        findImplementers: async (typeName: string) => typeName === "FirstPort" ? [firstImpl] : [secondImpl],
+        findTypeDefinitions: async () => {
+          findTypeDefinitionsCalls += 1;
+          return [];
+        },
+        findImporters: async () => []
+      })),
+      (caught: unknown) => caught === terminalError
+    );
+    assert.equal(factsForCalls.includes(secondImpl.absolutePath), false, `${code} must skip remaining implementation factsFor calls`);
+    assert.equal(findTypeDefinitionsCalls, 0, `${code} must skip dependency definition lookup`);
+  }
+
+  const degraded = await collectStaticStructureEvidence(providerInput([first, second], {
+    factsFor: async (file: string) => {
+      if (file === firstImpl.absolutePath) throw new Error("non-terminal impl facts failure");
+      if (file === secondImpl.absolutePath) return secondImpl;
+      return facts(file, { kind: "interface" });
+    },
+    findImplementers: async (typeName: string) => typeName === "FirstPort" ? [firstImpl] : [secondImpl],
+    findTypeDefinitions: async (names: readonly string[]) => names.includes("demo.SecondMapper") ? [secondMapper] : [],
+    findImporters: async () => []
+  }));
+  assert.equal(degraded.completion, "FAILED");
+  assert.equal(degraded.degradation, "static provider failed for anchors: A1");
+  assert.ok(degraded.evidence.some(signal => signal.anchorId === "A2" && signal.candidateFile === secondMapper.absolutePath && signal.kind === "FIELD_TYPE"));
+});
+
+test("collectStaticStructureEvidence rethrows terminal errors from implementation findTypeDefinitions and degrades on non-terminal errors", async () => {
+  const repository = { ...anchor("A1", "OrderPort", "port"), methodName: "findById", symbolName: "findById" };
+  const implementation = {
+    ...facts("/repo/src/main/java/demo/OrderPortImpl.java"),
+    fieldTypes: [{ typeName: "OrderMapper", qualifiedName: "demo.OrderMapper", typeId: "type:demo.OrderMapper" }]
+  } as JavaSourceFacts;
+
+  for (const code of ["DEADLINE_EXCEEDED", "CANCELLED"] as const) {
+    const terminalError = new JavaIntelligenceError(code, `synthetic ${code}`);
+    const input = providerInput([repository], {
+      factsFor: async (file: string) => file === repository.absolutePath ? facts(file, { kind: "interface" }) : implementation,
+      findImplementers: async () => [implementation],
+      findTypeDefinitions: async () => {
+        throw terminalError;
+      },
+      findImporters: async () => []
+    });
+    await assert.rejects(
+      () => collectStaticStructureEvidence(input),
+      (caught: unknown) => caught === terminalError
+    );
+    assert.equal(input.phaseMs.importGraph, undefined, `${code} must abort before importGraph`);
+  }
+
+  const degradedInput = providerInput([repository], {
+    factsFor: async (file: string) => file === repository.absolutePath ? facts(file, { kind: "interface" }) : implementation,
+    findImplementers: async () => [implementation],
+    findTypeDefinitions: async () => {
+      throw new Error("non-terminal definition lookup error");
+    },
+    findImporters: async () => []
+  });
+  const degraded = await collectStaticStructureEvidence(degradedInput);
+  assert.equal(degraded.completion, "FAILED");
+  assert.equal(degraded.degradation, "static provider failed for anchors: A1");
+  assert.notEqual(degradedInput.phaseMs.importGraph, undefined, "non-terminal definition lookup error still allows importGraph to run");
+});
+
+test("collectTypeReferenceEvidence rethrows terminal errors from routerStatus and degrades on non-terminal status errors", async () => {
+  const request = anchor("A1", "OrderService", "service");
+  const consumer = facts("/repo/src/main/java/demo/OrderConsumer.java");
+
+  for (const code of ["DEADLINE_EXCEEDED", "CANCELLED"] as const) {
+    const terminalError = new JavaIntelligenceError(code, `synthetic ${code}`);
+    let referenceCalls = 0;
+    await assert.rejects(
+      () => collectTypeReferenceEvidence(providerInput([request], {
+        factsFor: async (file: string) => facts(file),
+        findTypeReferences: async () => {
+          referenceCalls += 1;
+          return [consumer];
+        },
+        findTypeDefinitions: async () => [],
+        findImplementers: async () => [],
+        routerStatus: async () => {
+          throw terminalError;
+        }
+      })),
+      (caught: unknown) => caught === terminalError
+    );
+    assert.equal(referenceCalls, 0, `${code} from routerStatus must abort before type-reference queries`);
+  }
+
+  const degraded = await collectTypeReferenceEvidence(providerInput([request], {
+    factsFor: async (file: string) => facts(file),
+    findTypeReferences: async () => [consumer],
+    findTypeDefinitions: async () => [],
+    findImplementers: async () => [],
+    routerStatus: async () => {
+      throw new Error("non-terminal status failure");
+    }
+  }));
+  assert.equal(degraded.completion, "COMPLETE");
+  assert.ok(degraded.evidence.some(signal => signal.candidateFile === consumer.absolutePath && signal.kind === "REFERENCE"));
+});
