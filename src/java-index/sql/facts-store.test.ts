@@ -18,6 +18,8 @@ import { buildTypeRegistryView, JavaNameResolver } from "../name-resolver.js";
 import { javaFileId } from "../stable-id.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
 import { close, openIndexDb, type IndexDatabase } from "./driver.js";
+import { loadOwnerMemberRows } from "./anchor-loader.js";
+import { BoundedCache } from "./bounded-cache.js";
 import { SqlFactsStore } from "./facts-store.js";
 import { ensureSchema } from "./schema.js";
 import { updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
@@ -777,6 +779,25 @@ test("runSqlColdBuild uses per-file forgetFile instead of clearRequestCache in p
     assert.ok(logicalDigest(db).digest.length > 0);
   } finally {
     t.mock.restoreAll();
+    close(db);
+  }
+});
+
+test("loadOwnerMemberRows returns batched field and method rows for requested owners", async () => {
+  const bundles = await loadResolvedBundles();
+  const db = openIndexDb(":memory:");
+  try {
+    fill(db, bundles);
+    const types = bundles.flatMap(bundle => bundle.types).filter(type => type.methodIds.length > 0);
+    const first = types[0];
+    assert.ok(first && types.length >= 2);
+    const single = loadOwnerMemberRows(db, "method", new BoundedCache<string, unknown>(16), [first], new Map());
+    const multi = loadOwnerMemberRows(db, "method", new BoundedCache<string, unknown>(16), types.slice(0, 2), new Map());
+    for (const id of first.methodIds) assert.ok(single.has(id), `single owner query missing ${id}`);
+    for (const type of types.slice(0, 2)) {
+      for (const id of type.methodIds) assert.ok(multi.has(id), `multi owner query missing ${id}`);
+    }
+  } finally {
     close(db);
   }
 });
