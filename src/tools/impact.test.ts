@@ -76,14 +76,39 @@ test("impact schema describes when auto skips JDT and how to retry", () => {
   assert.equal(parsed.semanticPolicy, "auto");
 });
 
-test("impact schema no longer exposes continue", () => {
-  const parsed = z.object(impactSchema).safeParse({
+test("impact schema omits dead action, duplicate anchorRole, and legacy memory warnings", () => {
+  assert.equal(Object.hasOwn(impactSchema, "action"), false);
+  assert.equal(Object.hasOwn(impactSchema, "anchorRole"), false);
+  const anchorShape = impactSchema.anchors.unwrap().element.shape;
+  assert.equal(Object.hasOwn(anchorShape, "role"), true);
+  assert.equal(Object.hasOwn(anchorShape, "anchorRole"), false);
+  const strictRejected = z.strictObject(impactSchema).safeParse({
     file: "src/main/java/demo/Demo.java",
     line: 1,
     column: 1,
     action: "continue"
   });
-  assert.equal(parsed.success, false);
+  assert.equal(strictRejected.success, false);
+  const descriptions = [
+    JAVA_IMPACT_TOOL_DESCRIPTION,
+    IMPACT_DEADLINE_MS_ERROR,
+    IMPACT_READ_PLAN_MAX_ITEMS_ERROR,
+    impactSchema.deadlineMs.description ?? "",
+    impactSchema.readPlanMaxItems.description ?? "",
+    impactSchema.verbosity.description ?? ""
+  ].join("\n");
+  assert.doesNotMatch(descriptions, /\b(40|50|80|60000|120000)\b/);
+  assert.match(impactSchema.verbosity.description ?? "", /detail/i);
+});
+
+test("impact keeps internal legacy anchorRole fallback normalization", async () => {
+  const seen: ImpactOptions[] = [];
+  const context = capturingContext(seen);
+  const legacyAnchor = Object.assign({ file: "src/main/java/demo/Demo.java", line: 1, column: 1 }, { anchorRole: "controller" });
+  const legacyArgs = Object.assign(args("compact"), { anchorRole: "service", anchors: [legacyAnchor] });
+  await javaImpact(context, legacyArgs);
+  assert.equal(seen[0]?.profile, "service");
+  assert.equal(seen[0]?.anchors[0]?.role, "controller");
 });
 
 test("impact projects the absolute deadline onto the internal semantic stage timeout", async () => {

@@ -21,13 +21,13 @@ const SEMANTIC_STAGE_CAP_MS = 1500;
 export const IMPACT_DEADLINE_MS_MAX = 15000;
 export const IMPACT_READ_PLAN_MAX_ITEMS = 30;
 export const IMPACT_DEADLINE_MS_ERROR =
-  "java_impact deadlineMs maximum is 15000ms. Omit deadlineMs (default is 2–5s by mode/semanticPolicy) or pass an integer 1–15000. Do not pass 60000/120000 from older memory.";
+  "java_impact deadlineMs maximum is 15000ms. Omit deadlineMs (default is 2–5s by mode/semanticPolicy) or pass an integer 1–15000.";
 export const IMPACT_READ_PLAN_MAX_ITEMS_ERROR =
-  "java_impact readPlanMaxItems maximum is 30. Omit readPlanMaxItems (default depends on mode, typically 6) or pass an integer 1–30. Do not pass 40/50/80 from older memory.";
+  "java_impact readPlanMaxItems maximum is 30. Omit readPlanMaxItems (default depends on mode, typically 6) or pass an integer 1–30.";
 
 /** Agent-facing tools/list text. Does not change java_impact result bytes. */
 export const JAVA_IMPACT_TOOL_DESCRIPTION =
-  "Build a compact Java impact plan with JavaIndex routing, internal rg summary, optional bounded LSP enrichment, and read plan. Target: symbol (a java_symbol declaration.symbolId, or a name such as Type#method; an ambiguous name returns status=AMBIGUOUS candidates and runs nothing), file/line/column, or anchors[]. indexView.state is the index freshness (FRESH|STALE|NOT_READY). Omit readPlanMaxItems (max 30) and deadlineMs (max 15000); do not reuse older values such as 80 or 120000. semanticPolicy=auto (default) uses live JDT only for service-profile anchors; pass required for exact implementations/references, or call java_symbol for a single position.";
+  "Build a compact Java impact plan with JavaIndex routing, internal rg summary, optional bounded LSP enrichment, and read plan. Target: symbol (a java_symbol declaration.symbolId, or a name such as Type#method; an ambiguous name returns status=AMBIGUOUS candidates and runs nothing), file/line/column, or anchors[]. indexView.state is the index freshness (FRESH|STALE|NOT_READY). semanticPolicy=auto (default) uses live JDT only for service-profile anchors; pass required for exact implementations/references, or call java_symbol for a single position.";
 
 /** Field hint for tools/list. Compact output only has semantic.used; this names the retry lever. */
 export const IMPACT_SEMANTIC_POLICY_DESCRIPTION =
@@ -38,51 +38,49 @@ export const IMPACT_SYMBOL_DESCRIPTION =
 export const IMPACT_TARGET_EXAMPLE =
   'Pass exactly one target, e.g. {"symbol":"com.example.OrderService#create"}, {"file":"src/main/java/com/example/OrderService.java","line":12,"column":15} or {"anchors":[{"file":"...","line":12,"column":15}]}.';
 
+const IMPACT_PROFILES = ["auto", "controller", "service", "port", "repository", "parser", "dto", "entity", "mapper", "vo", "job", "listener"] as const;
+const impactProfileSchema = z.enum(IMPACT_PROFILES);
+
 export const impactSchema = {
   projectId: z.string().min(1).optional(),
   repoRoot: z.string().min(1).optional(),
-  action: z.enum(["analyze"]).optional().default("analyze"),
   anchors: z.array(z.object({
     file: z.string(),
     line: z.number().int().positive(),
     column: z.number().int().positive(),
-    role: z.string().optional(),
-    anchorRole: z.string().optional()
+    role: z.string().optional()
   })).min(1).max(5).optional(),
   symbol: z.string().min(1).max(4096).optional().describe(IMPACT_SYMBOL_DESCRIPTION),
   file: z.string().optional(),
   line: z.number().int().positive().optional(),
   column: z.number().int().positive().optional(),
   mode: z.enum(["minimal", "balanced", "precision", "recall"]).default("balanced"),
-  profile: z.enum(["auto", "controller", "service", "port", "repository", "parser", "dto", "entity", "mapper", "vo", "job", "listener"]).default("auto"),
-  anchorRole: z.enum(["auto", "controller", "service", "port", "repository", "parser", "dto", "entity", "mapper", "vo", "job", "listener"]).optional(),
+  profile: impactProfileSchema.default("auto"),
   semanticPolicy: z.enum(["auto", "fast", "required"]).default("auto")
     .describe(IMPACT_SEMANTIC_POLICY_DESCRIPTION),
   deadlineMs: z.number().int().positive().max(IMPACT_DEADLINE_MS_MAX, IMPACT_DEADLINE_MS_ERROR).optional()
-    .describe("Optional request deadline in ms, maximum 15000. Omit this field; do not pass 60000 or 120000."),
+    .describe("Request deadline ms (1..15000; omit for default)."),
   readPlanMaxItems: z.number().int().positive().max(IMPACT_READ_PLAN_MAX_ITEMS, IMPACT_READ_PLAN_MAX_ITEMS_ERROR).optional()
-    .describe("Optional read-plan file cap, maximum 30. Omit this field to use the mode default (typically 6); do not pass 40, 50, or 80."),
+    .describe("Read-plan file cap (1..30; omit for default)."),
   testReadMode: z.enum(["defer", "include", "priority"]).default("defer"),
   focusModules: z.array(z.string().min(1)).max(10).default([]),
   excludeModules: z.array(z.string().min(1)).max(20).default([]),
   taskKeywords: z.array(z.string().min(1)).max(20).default([]),
   crossModulePolicy: z.enum(["auto", "focused", "all"]).default("auto"),
   verbosity: z.enum(["compact", "standard", "diagnostic"]).default("compact")
-    .describe("compact keeps read ranges and a few supplemental candidates; omittedContexts counts candidates left out. Empty spans means no suggested read range. role/proof describe evidence, not a verified call chain. semantic.used=false means no live semantic evidence for this request.")
+    .describe("Output detail (like detail): compact (default; omittedContexts counts omitted), standard (summary), diagnostic (full). Empty spans=no read range; role/proof=evidence; semantic.used=false=no live JDT.")
 };
 
 type ImpactArgs = z.input<z.ZodObject<typeof impactSchema>>;
+type ParsedImpactArgs = z.infer<z.ZodObject<typeof impactSchema>>;
 
 export async function javaImpact(
   context: ToolContext,
   args: ImpactArgs,
   request?: RequestContext
 ): Promise<unknown> {
+  const legacyProfile = readLegacyProfile(args);
   const parsed = z.object(impactSchema).parse(args);
-  const action = parsed.action ?? "analyze";
-  if (action !== "analyze") {
-    throw new Error("java_impact action=continue is not available");
-  }
   if (parsed.semanticPolicy === "required" && context.lsp && !context.lsp.enabled) {
     throw new Error(context.lsp.enableHint || "This repo is not LSP-enabled.");
   }
@@ -97,9 +95,9 @@ export async function javaImpact(
     const located = await locateSymbol(context, parsed.symbol, request);
     // No single declaration: report it with the candidates; impact never runs on a guess.
     if (!located.ok) return { ...located.miss, ...(context.indexView ? { indexView: context.indexView } : {}) };
-    anchors = [{ file: located.target.relativePath, line: located.target.line, column: located.target.column, role: parsed.anchorRole }];
+    anchors = [{ file: located.target.relativePath, line: located.target.line, column: located.target.column, role: legacyProfile }];
   } else {
-    anchors = normalizeAnchors(parsed);
+    anchors = normalizeAnchors(parsed, readLegacyAnchorRoles(args), legacyProfile);
   }
   // The runtime manager's freshness barrier owns the request budget and
   // generation. Fall back to a local budget only when called without one.
@@ -110,7 +108,7 @@ export async function javaImpact(
   const options: ImpactOptions = {
     anchors,
     mode: parsed.mode,
-    profile: parsed.anchorRole || parsed.profile,
+    profile: legacyProfile || parsed.profile,
     semanticPolicy,
     semanticTimeoutMs: budget.remainingMs(SEMANTIC_STAGE_CAP_MS),
     readPlanMaxItems: parsed.readPlanMaxItems,
@@ -125,15 +123,36 @@ export async function javaImpact(
   return withIndexView(result, parsed.verbosity, context.indexView);
 }
 
-function normalizeAnchors(args: Pick<ImpactArgs, "anchors" | "file" | "line" | "column" | "anchorRole">): ImpactAnchorInput[] {
+function readLegacyProfile(args: unknown): z.infer<typeof impactProfileSchema> | undefined {
+  if (!args || typeof args !== "object" || !("anchorRole" in args)) return undefined;
+  const parsed = impactProfileSchema.safeParse((args as { anchorRole?: unknown }).anchorRole);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function readLegacyAnchorRoles(args: unknown): Array<string | undefined> {
+  if (!args || typeof args !== "object" || !("anchors" in args)) return [];
+  const raw = (args as { anchors?: unknown }).anchors;
+  if (!Array.isArray(raw)) return [];
+  return raw.map(entry => {
+    if (!entry || typeof entry !== "object" || !("anchorRole" in entry)) return undefined;
+    const value = (entry as { anchorRole?: unknown }).anchorRole;
+    return typeof value === "string" && value.length > 0 ? value : undefined;
+  });
+}
+
+function normalizeAnchors(
+  args: Pick<ParsedImpactArgs, "anchors" | "file" | "line" | "column">,
+  legacyAnchorRoles: ReadonlyArray<string | undefined>,
+  legacyProfile?: string
+): ImpactAnchorInput[] {
   if (args.anchors && args.anchors.length > 0) {
-    return args.anchors.map(anchor => ({
+    return args.anchors.map((anchor, index) => ({
       ...anchor,
-      role: anchor.anchorRole || anchor.role
+      role: legacyAnchorRoles[index] || anchor.role
     }));
   }
   if (args.file && args.line && args.column) {
-    return [{ file: args.file, line: args.line, column: args.column, role: args.anchorRole }];
+    return [{ file: args.file, line: args.line, column: args.column, role: legacyProfile }];
   }
   throw new JavaIntelligenceError("INVALID_INPUT", `java_impact requires symbol, anchors[] or file/line/column. ${IMPACT_TARGET_EXAMPLE}`);
 }

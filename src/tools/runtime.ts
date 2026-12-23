@@ -15,10 +15,19 @@ export const runtimeSchema = {
   action: z.enum(["restart", "shutdown"]),
   clearCache: z.boolean().default(false),
   all: z.boolean().default(false),
-  detail: detailSchema
+  detail: detailSchema.describe("summary (default) or diagnostic (full session status).")
 };
 
-export async function javaRuntime(context: ToolContext, args: z.infer<z.ZodObject<typeof runtimeSchema>>): Promise<unknown> {
+export type RuntimeArgs = Omit<z.infer<z.ZodObject<typeof runtimeSchema>>, "all"> & { all?: boolean };
+
+/** Transport-aware java_runtime schema: omits `all` on streamable_http where global shutdown is disallowed. */
+export function runtimeSchemaFor(allowAll: boolean): typeof runtimeSchema | Omit<typeof runtimeSchema, "all"> {
+  if (allowAll) return runtimeSchema;
+  const { all: _all, ...singleRepoShape } = runtimeSchema;
+  return singleRepoShape;
+}
+
+export async function javaRuntime(context: ToolContext, args: RuntimeArgs): Promise<unknown> {
   if (args.action === "restart") {
     const status = await context.session.restart(args.clearCache);
     if (isDiagnosticDetail(args.detail)) {

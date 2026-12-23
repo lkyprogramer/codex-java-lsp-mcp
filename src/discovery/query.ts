@@ -15,6 +15,7 @@ import { qualifiedSqlTable, redactPreviewLine } from "./search-document.js";
 import { resolveSearchScope, sourceRootRecordFromPath, type ModuleDirectories, type ResolvedSearchScope, type SourceRootRecord, type DiscoverySourceSetFilter } from "./scope.js";
 import { JAVA_LAYOUT_SOURCE_SETS, type LayoutContext } from "../layout-probe.js";
 import { publicModule } from "../repo-layout.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
 import {
   DISCOVERY_DEFAULT_LIMIT,
@@ -234,7 +235,7 @@ function validateArgs(args: StaticDiscoveryArgs): { task: string; limit: number;
     }
   }
   if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > ENTITY_SEARCH_MAX_LIMIT)) {
-    throw new Error(`discovery limit must be an integer 1..${ENTITY_SEARCH_MAX_LIMIT}`);
+    throw new JavaIntelligenceError("INVALID_INPUT", `discovery limit must be an integer 1..${ENTITY_SEARCH_MAX_LIMIT}`);
   }
   if (args.preview !== undefined && !["none", "head", "window"].includes(args.preview)) {
     throw new Error("discovery preview must be none, head or window");

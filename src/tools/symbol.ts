@@ -40,7 +40,8 @@ export const symbolSchema = {
   nearLine: z.number().int().positive().optional()
     .describe(`operation=outline: prefer declarations containing or nearest this 1-based line (limit 1..${OUTLINE_MAX_LIMIT}, default ${OUTLINE_DEFAULT_LIMIT}).`),
   column: z.number().int().positive().optional(),
-  limit: z.number().int().positive().max(SYMBOL_LIMIT_MAX).optional(),
+  limit: z.number().int().positive().max(SYMBOL_LIMIT_MAX).optional()
+    .describe(`1..${DISCOVERY_MAX_LIMIT} for static query/outline (default ${DISCOVERY_DEFAULT_LIMIT}); 1..${SYMBOL_LIMIT_MAX} for JDT query/references.`),
   semanticTimeoutMs: z.number().int().positive().max(10000).default(3000),
   includeDeclaration: z.boolean().default(false),
   positionsPerFile: z.number().int().positive().max(20).default(3),
@@ -56,6 +57,7 @@ export const symbolSchema = {
   // small per-request cap), window (12-line windows) or none (locators only).
   preview: z.enum(["none", "head", "window"]).optional(),
   detail: z.enum([...detailSchema.unwrap().options, "compact", "locate"]).optional()
+    .describe("summary (default), diagnostic, or static-query compact (v2+symbolId) / locate (v2).")
 };
 
 /** Owner env switch for operation=outline and operation=evidence (java-evidence-unit/v2); off by default. */
@@ -76,6 +78,8 @@ export function symbolSchemaFor(experimentalOps: boolean): typeof symbolSchema {
   return {
     ...shape,
     operation: z.enum(["query", "position", "references"]).optional(),
+    limit: z.number().int().positive().max(SYMBOL_LIMIT_MAX).optional()
+      .describe(`1..${DISCOVERY_MAX_LIMIT} for static query (default ${DISCOVERY_DEFAULT_LIMIT}); 1..${SYMBOL_LIMIT_MAX} for JDT query/references.`),
     symbolId: z.string().min(1).max(4096).optional()
       .describe("Instead of file/line/column for references/position: a declaration.symbolId from an earlier java_symbol query.")
   } as unknown as typeof symbolSchema;
@@ -88,11 +92,14 @@ type SymbolRequest = Pick<RequestContext, "budget"> & Partial<Pick<RequestContex
  *  (mayStartLsp/requireLspEnabled) and the handler, so a static query can
  *  never be admitted by one layer and rejected by the other. */
 export function symbolNeedsJdt(args: Pick<SymbolArgs, "operation" | "query" | "backend" | "detail">): boolean {
-  if (args.detail === "compact" || args.detail === "locate") return false;
   const operation = args.operation ?? (args.query ? "query" : "position");
-  if (operation === "evidence" || operation === "outline") return false;
+  const isStaticOnlyOp = operation === "evidence" || operation === "outline";
   const backend = args.backend ?? (operation === "query" ? "static" : "jdt");
-  return operation !== "query" || backend === "jdt";
+  const needsJdt = !isStaticOnlyOp && (operation !== "query" || backend === "jdt");
+  if ((args.detail === "compact" || args.detail === "locate") && (needsJdt || operation !== "query")) {
+    throw new JavaIntelligenceError("INVALID_INPUT", "detail=compact|locate requires a static query.");
+  }
+  return needsJdt;
 }
 
 export async function javaSymbol(
