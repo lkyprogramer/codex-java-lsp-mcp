@@ -2,8 +2,8 @@
 // output: ProviderOutcome carrying static-structure EvidenceSignal[] and typed candidate metadata.
 // pos: Task 24 Step 5 - wraps candidate-collectors.ts/type-reference.ts unchanged behind the evidence contract.
 import type { CandidateFile, ResolvedAnchor } from "../../agent-types.js";
-import type { RouterIndexStatus } from "../../java-index/router-java-index.js";
-import type { JavaSourceFacts } from "../../java-index/router-facts.js";
+import type { RouterIndexStatus } from "../java-index-router.js";
+import type { JavaSourceFacts } from "../router-facts.js";
 import type { EvidenceFamily, EvidenceProvenance, EvidenceSignal, ProviderInput, ProviderOutcome } from "../evidence.js";
 import {
   collectImportGraphCandidates,

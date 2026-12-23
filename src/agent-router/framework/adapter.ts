@@ -9,7 +9,7 @@ import type {
   FrameworkIndexStatus,
   FrameworkIndexView,
   FrameworkRepositoryFactMarkers
-} from "../../java-index/framework-index-view.js";
+} from "../framework-index-view.js";
 import type { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import type { CandidateEvidence, ProviderOutcome } from "../evidence.js";
 

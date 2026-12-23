@@ -12,7 +12,7 @@ import {
   symmetricTypeRelationDelta,
   truncateCandidateTail
 } from "./agent-router/ranking-signals.js";
-import type { JavaSourceFacts } from "./java-index/router-facts.js";
+import type { JavaSourceFacts } from "./agent-router/router-facts.js";
 
 function facts(partial: Partial<JavaSourceFacts>): JavaSourceFacts {
   return {

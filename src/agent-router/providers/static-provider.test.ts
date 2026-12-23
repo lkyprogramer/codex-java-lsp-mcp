@@ -3,7 +3,7 @@ import test from "node:test";
 import type { ImpactOptions, ResolvedAnchor } from "../../agent-types.js";
 import { resolveRoutingPolicy } from "../../routing-policy.js";
 import type { ProviderInput } from "../evidence.js";
-import type { JavaSourceFacts } from "../../java-index/router-facts.js";
+import type { JavaSourceFacts } from "../router-facts.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
 import {
   collectStaticEvidence,

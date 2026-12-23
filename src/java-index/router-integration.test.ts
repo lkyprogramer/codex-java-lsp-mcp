@@ -19,7 +19,7 @@ import { computeBuildFingerprint, computeExtractorVersion } from "./build-finger
 import { SqlJavaIndexClient } from "./sql/sql-client.js";
 import { LocalBuilder } from "./local-builder.js";
 import { localRouterIndex } from "./local-index.js";
-import { RouterJavaIndex } from "./router-java-index.js";
+import { RouterJavaIndex } from "../agent-router/java-index-router.js";
 import { STABLE_ID_VERSION } from "./stable-id.js";
 
 function options<const T extends Partial<ImpactOptions>>(overrides: T): ImpactOptions & T {
