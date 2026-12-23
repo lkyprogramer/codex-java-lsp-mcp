@@ -13,7 +13,7 @@ import { IndexNotReadyError, withIndexReadiness } from "./runtime/index-readines
 import type { RequestContext } from "./runtime/request-context.js";
 import { diagnosticsSchema, javaDiagnostics } from "./tools/diagnostics.js";
 import { JAVA_IMPACT_TOOL_DESCRIPTION, impactSchema, javaImpact } from "./tools/impact.js";
-import { javaRuntime, runtimeSchema } from "./tools/runtime.js";
+import { javaRuntime, runtimeSchemaFor, type RuntimeArgs } from "./tools/runtime.js";
 import { isDiagnosticDetail } from "./tools/shared.js";
 import { javaStatus, javaStatusFromMemory, statusSchema, summarizeResourceStatus } from "./tools/status.js";
 import { experimentalSymbolOpsFromEnvironment, javaSymbol, STATIC_QUERY_LIMIT_DESCRIPTION, symbolNeedsJdt, symbolSchemaFor } from "./tools/symbol.js";
@@ -46,6 +46,13 @@ const SYMBOL_DESCRIPTION_TAIL = "Live JDT: backend=jdt workspace query, operatio
 /** java_symbol tools/list text: outline/evidence are described only when they are registered. */
 export function javaSymbolDescription(experimentalOps: boolean): string {
   return SYMBOL_DESCRIPTION_HEAD + (experimentalOps ? SYMBOL_DESCRIPTION_EXPERIMENTAL : "") + SYMBOL_DESCRIPTION_TAIL;
+}
+
+/** java_runtime tools/list text: omits all=true on streamable_http where global shutdown is disallowed. */
+export function javaRuntimeDescription(transportMode: McpTransportMode): string {
+  return transportMode === "streamable_http"
+    ? "action=restart: restart JDT LS (clearCache=true also clears cache). action=shutdown: stop JDT LS for the selected repo."
+    : "action=restart: restart JDT LS (clearCache=true also clears cache). action=shutdown: stop JDT LS (all=true stops every active repo).";
 }
 
 type ToolResult = {
@@ -82,14 +89,16 @@ export function createMcpServer(
 
   register(track("java_status"), {
     title: "Java Status",
-    description: "Repo readiness. start=false reads memory only. On NOT_STARTED run the static query. Follow retryAfterMs and nextAction during builds. detail=summary adds layout/resources, diagnostic adds internals. start=true starts JDT LS.",
+    description: "Repo readiness. start=false reads memory only. On NOT_STARTED run the static query; follow retryAfterMs and nextAction during builds. start=true starts JDT LS.",
     inputSchema: statusSchema
   }, (args, signal) => javaStatusFor(args, signal));
 
   register(track("java_impact"), {
     title: "Java Impact",
     description: JAVA_IMPACT_TOOL_DESCRIPTION,
-    inputSchema: impactSchema
+    // Omit legacy `anchorRole` from tools/list properties while allowing it through to
+    // readLegacyProfile / readLegacyAnchorRoles in javaImpact.
+    inputSchema: z.looseObject(impactSchema)
   }, (args, signal) => withContext(args, (context, request) => javaImpact(context, args, request), {
     observeStaticRead: true,
     mayStartLsp: args.semanticPolicy !== "fast",
@@ -107,24 +116,27 @@ export function createMcpServer(
     title: "Java Symbol",
     description: javaSymbolDescription(experimentalSymbolOps),
     inputSchema: symbolSchemaFor(experimentalSymbolOps)
-  }, (args, signal) => withContext(args, (context, request) => javaSymbol(context, args, request), {
-    observeStaticRead: true,
+  }, (args, signal) => {
     // T06: the JDT admission predicate is computed per request and must match
     // the handler's own route, or a static query would be rejected by the
     // outer policy (or worse, start JDT the handler never uses).
-    mayStartLsp: symbolNeedsJdt(args),
-    requireLspEnabled: symbolNeedsJdt(args),
-    requestOptions: {
-      mode: "balanced",
-      semanticPolicy: symbolNeedsJdt(args) ? "required" : "auto",
-      deadlineMs: symbolNeedsJdt(args) ? args.semanticTimeoutMs : 15000
-    },
-    signal
-  }));
+    const needsJdt = symbolNeedsJdt(args);
+    return withContext(args, (context, request) => javaSymbol(context, args, request), {
+      observeStaticRead: true,
+      mayStartLsp: needsJdt,
+      requireLspEnabled: needsJdt,
+      requestOptions: {
+        mode: "balanced",
+        semanticPolicy: needsJdt ? "required" : "auto",
+        deadlineMs: needsJdt ? args.semanticTimeoutMs : 15000
+      },
+      signal
+    });
+  });
 
   register(track("java_diagnostics"), {
     title: "Java Diagnostics",
-    description: "JDT diagnostics by file. detail=compact returns paths and findings only.",
+    description: "JDT diagnostics by file.",
     inputSchema: diagnosticsSchema
   }, (args, signal) => withContext(args, (context, request) => javaDiagnostics(context, args, request), {
     mayStartLsp: true,
@@ -139,8 +151,10 @@ export function createMcpServer(
 
   register(track("java_runtime"), {
     title: "Java Runtime",
-    description: "action=restart: restart JDT LS (clearCache=true also clears cache). action=shutdown: stop JDT LS (all=true stops every active repo).",
-    inputSchema: runtimeSchema
+    description: javaRuntimeDescription(transportMode),
+    // On streamable_http, omit `all` from tools/list properties while allowing legacy `all: true`
+    // through to the defensive guard in runtimeFor.
+    inputSchema: transportMode === "streamable_http" ? z.looseObject(runtimeSchemaFor(false)) : runtimeSchemaFor(true)
   }, (args, signal) => runtimeFor(args, signal));
 
   if (registered.join("\0") !== PUBLIC_JAVA_TOOLS.join("\0")) {
@@ -194,7 +208,7 @@ export function createMcpServer(
     });
   }
 
-  async function runtimeFor(args: z.infer<z.ZodObject<typeof runtimeSchema>>, signal?: AbortSignal): Promise<unknown> {
+  async function runtimeFor(args: RuntimeArgs, signal?: AbortSignal): Promise<unknown> {
     if (args.action === "shutdown" && args.all) {
       noteTelemetryRequest({ scope: "daemon" });
       if (transportMode === "streamable_http") {
@@ -236,7 +250,7 @@ export function createMcpServer(
 
   function register<T extends z.ZodRawShape>(
     name: string,
-    config: { title: string; description: string; inputSchema: T },
+    config: { title: string; description: string; inputSchema: T | z.ZodObject<T> },
     handler: (args: z.infer<z.ZodObject<T>>, signal?: AbortSignal) => Promise<unknown>
   ): void {
     const callback = async (args: unknown, extra: { signal?: AbortSignal }): Promise<ToolResult> => {

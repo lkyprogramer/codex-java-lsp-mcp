@@ -14,6 +14,7 @@ export const diagnosticsSchema = {
   files: z.array(z.string()).min(1).max(50),
   waitMs: z.number().int().min(0).max(10000).default(1000),
   detail: z.enum([...detailSchema.unwrap().options, "compact"]).optional()
+    .describe("Omit/compact for v2 paths+findings, summary for v1, diagnostic for raw JDT.")
 };
 
 export async function javaDiagnostics(
@@ -29,7 +30,7 @@ export async function javaDiagnostics(
       diagnostics
     };
   }
-  const brief = args.detail === "compact";
+  const brief = args.detail === undefined || args.detail === "compact";
   return {
     ...(brief ? { version: 2 } : {}),
     totalDiagnostics: files.reduce((sum, file) => sum + (diagnostics[file]?.length || 0), 0),

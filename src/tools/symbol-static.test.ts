@@ -461,11 +461,23 @@ test("static symbol query and impact target selection agree on method signatures
 
 test("K26: position/references keep the explicit JDT requirement", async () => {
   assert.equal(symbolNeedsJdt({ operation: "query" }), false, "default query backend is static");
+  assert.equal(symbolNeedsJdt({ operation: "query", detail: "compact" }), false, "static query accepts compact");
+  assert.equal(symbolNeedsJdt({ operation: "query", detail: "locate" }), false, "static query accepts locate");
   assert.equal(symbolNeedsJdt({ operation: "query", backend: "jdt" }), true);
   assert.equal(symbolNeedsJdt({ operation: "position" }), true);
   assert.equal(symbolNeedsJdt({ operation: "references" }), true);
-  const invalid = { operation: "references", detail: "locate" } as const;
-  assert.equal(symbolNeedsJdt(invalid), false, "a rejected locate request must never start JDT");
+  for (const invalid of [
+    { operation: "references", detail: "locate" },
+    { operation: "position", detail: "compact" },
+    { operation: "query", backend: "jdt", detail: "compact" },
+    { operation: "query", backend: "jdt", detail: "locate" }
+  ] as const) {
+    assert.throws(
+      () => symbolNeedsJdt(invalid),
+      error => error instanceof JavaIntelligenceError && error.code === "INVALID_INPUT",
+      `invalid combination must fail fast with INVALID_INPUT: ${JSON.stringify(invalid)}`
+    );
+  }
   assert.equal(symbolNeedsJdt({ operation: "evidence" }), false, "explicit evidence never starts JDT");
   assert.equal(symbolNeedsJdt({ operation: "evidence", backend: "jdt" }), false, "invalid evidence backend is rejected without starting JDT");
   assert.equal(symbolNeedsJdt({ query: "OrderService" }), false, "omitted operation infers query");

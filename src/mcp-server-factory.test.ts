@@ -10,8 +10,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { JavaLspApplication } from "./application.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import type { ImpactOptions, ImpactResult } from "./agent-types.js";
 import { JAVA_IMPACT_TOOL_DESCRIPTION } from "./tools/impact.js";
-import { createMcpServer, javaSymbolDescription, PUBLIC_JAVA_TOOLS } from "./mcp-server-factory.js";
+import { createMcpServer, javaRuntimeDescription, javaSymbolDescription, PUBLIC_JAVA_TOOLS, type McpTransportMode } from "./mcp-server-factory.js";
 import { experimentalSymbolOpsFromEnvironment } from "./tools/symbol.js";
 import { AliasRegistry } from "./alias-registry.js";
 import { RepoResolver } from "./repo-resolver.js";
@@ -99,6 +100,69 @@ test("java_impact tools/list teaches auto-skip and the required/java_symbol retr
   } finally {
     await session.client.close();
     await application.close();
+  }
+});
+
+test("java_impact preserves legacy anchorRole over the MCP wire without advertising it in tools/list", async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "java-lsp-factory-anchor-role-")));
+  const repoRoot = path.join(root, "repo");
+  await mkdir(path.join(repoRoot, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(repoRoot, "pom.xml"), "<project></project>");
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "sample", root: repoRoot, lspEnabled: true }] }));
+  const registry = new AliasRegistry(config);
+  const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
+  const runtimes = new RepoRuntimeManager(resolver, { index: false, gradleDomain: false, transportMode: "streamable_http" },
+    undefined, undefined, new NoopCrossProcessLeaseStore());
+  const application = new JavaLspApplication({ transportMode: "streamable_http", registry, resolver, runtimes,
+    cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] }) });
+  const seen: Array<{ anchors: Array<{ role?: string }>; profile?: string }> = [];
+  await application.initialize();
+  await runtimes.withContext({ repoRoot }, async ({ router }) => {
+    t.mock.method(router, "impact", async (options: ImpactOptions): Promise<ImpactResult> => {
+      seen.push({ anchors: options.anchors, profile: options.profile });
+      return {
+        version: 6,
+        target: {
+          file: "src/main/java/Demo.java",
+          symbol: "Demo",
+          profile: options.profile ?? "auto",
+          range: { start: { line: 1, column: 1 }, end: { line: 1, column: 1 } }
+        },
+        freshness: { requestGeneration: 0, indexedGeneration: 0, coverage: "COMPLETE", changedDuringRequest: false },
+        semantic: { policy: "fast", used: false, completion: "COMPLETE" },
+        files: [],
+        readPlan: [],
+        evidenceGaps: [],
+        cost: { resultBytes: 0, readBytes: 0, estimatedTokens: 0, suppressedRawBytes: 0 }
+      };
+    });
+  });
+  const { client } = await connect(application, "legacy-anchor-role");
+  try {
+    const listed = await client.listTools();
+    const impact = listed.tools.find(tool => tool.name === "java_impact");
+    const props = (impact?.inputSchema?.properties ?? {}) as Record<string, { items?: { properties?: Record<string, unknown> } }>;
+    assert.equal(Object.hasOwn(props, "anchorRole"), false);
+    assert.equal(Object.hasOwn(props.anchors?.items?.properties ?? {}, "anchorRole"), false);
+
+    const result = await client.callTool({
+      name: "java_impact",
+      arguments: {
+        repoRoot,
+        semanticPolicy: "fast",
+        anchorRole: "service",
+        anchors: [{ file: "src/main/java/Demo.java", line: 1, column: 1, anchorRole: "repository" }]
+      }
+    });
+    assert.equal(result.isError, undefined, toolText(result));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]?.profile, "service");
+    assert.equal(seen[0]?.anchors[0]?.role, "repository");
+  } finally {
+    await client.close();
+    await application.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -881,8 +945,124 @@ test("aborting an in-flight MCP request returns CANCELLED in _meta.errorCode", {
   }
 });
 
-async function connect(application: JavaLspApplication, name: string, options: { experimentalSymbolOps?: boolean } = {}): Promise<{ client: Client }> {
-  const server = createMcpServer(application, { transportMode: "streamable_http", experimentalSymbolOps: options.experimentalSymbolOps ?? false });
+test("MCP schema contracts align with runtime behavior across stdio and streamable_http without budget regression", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-schema-contract-"));
+  try {
+    await mkdir(path.join(root, "src", "main", "java"), { recursive: true });
+    await writeFile(path.join(root, "pom.xml"), "<project></project>");
+    const configPath = path.join(root, "projects.json");
+    await writeFile(configPath, JSON.stringify({ aliases: [] }));
+
+    const BASELINE_DEFAULT_BYTES = 7902;
+    const BASELINE_EXPERIMENTAL_BYTES = 8760;
+
+    for (const transportMode of ["stdio", "streamable_http"] as const) {
+      const runtimes = new RepoRuntimeManager(
+        new RepoResolver(new AliasRegistry(configPath), { cwdFallback: transportMode === "streamable_http" ? "reject" : "allow" }),
+        { index: false, gradleDomain: false, transportMode },
+        undefined,
+        undefined,
+        new NoopCrossProcessLeaseStore()
+      );
+      const application = new JavaLspApplication({
+        transportMode,
+        projectsConfigPath: configPath,
+        resolverOptions: { cwdFallback: transportMode === "streamable_http" ? "reject" : "allow" },
+        runtimes,
+        cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] })
+      });
+      await application.initialize();
+      const { client } = await connect(application, `contract-${transportMode}`, { transportMode });
+      const { client: experimentalClient } = await connect(application, `contract-exp-${transportMode}`, { transportMode, experimentalSymbolOps: true });
+      try {
+        const listed = await client.listTools();
+        const expListed = await experimentalClient.listTools();
+        assert.equal(listed.tools.length, PUBLIC_JAVA_TOOLS.length);
+        assert.ok(
+          Buffer.byteLength(JSON.stringify(listed.tools), "utf8") <= BASELINE_DEFAULT_BYTES,
+          `${transportMode} default tools/list must stay at or below baseline (${BASELINE_DEFAULT_BYTES} B)`
+        );
+        assert.ok(
+          Buffer.byteLength(JSON.stringify(expListed.tools), "utf8") <= BASELINE_EXPERIMENTAL_BYTES,
+          `${transportMode} experimental tools/list must stay at or below baseline (${BASELINE_EXPERIMENTAL_BYTES} B)`
+        );
+
+        for (const tool of listed.tools) {
+          assert.equal(Object.hasOwn(tool.inputSchema, "oneOf"), false, `${tool.name} must stay flat (no top-level oneOf)`);
+          assert.equal(Object.hasOwn(tool.inputSchema, "anyOf"), false, `${tool.name} must stay flat (no top-level anyOf)`);
+        }
+
+        const byName = new Map(listed.tools.map(tool => [tool.name, tool]));
+        const runtime = byName.get("java_runtime");
+        assert.ok(runtime, "java_runtime must be registered");
+        assert.equal(runtime.description, javaRuntimeDescription(transportMode));
+        const runtimeProps = runtime.inputSchema.properties as Record<string, { description?: string }>;
+        if (transportMode === "streamable_http") {
+          assert.equal(Object.hasOwn(runtimeProps, "all"), false);
+          assert.doesNotMatch(runtime.description ?? "", /all=true/);
+        } else {
+          assert.equal(Object.hasOwn(runtimeProps, "all"), true);
+          assert.match(runtime.description ?? "", /all=true/);
+          const shutdownAll = await client.callTool({ name: "java_runtime", arguments: { action: "shutdown", all: true } });
+          assert.equal(shutdownAll.isError, undefined, toolText(shutdownAll));
+          assert.deepEqual(toolJson(shutdownAll), { stoppedRepos: [] });
+        }
+
+        for (const name of ["java_status", "java_diagnostics", "java_runtime", "java_symbol"] as const) {
+          const tool = byName.get(name);
+          assert.ok(tool, `${name} must be registered`);
+          const props = tool.inputSchema.properties as Record<string, { description?: string }>;
+          assert.ok(props.detail?.description && props.detail.description.length > 0, `${name}.detail must be described`);
+        }
+
+        const symbol = byName.get("java_symbol");
+        assert.ok(symbol, "java_symbol must be registered");
+        const symbolProps = symbol.inputSchema.properties as Record<string, { description?: string }>;
+        assert.match(symbolProps.limit?.description ?? "", /1\.\.20[\s\S]*1\.\.300/);
+
+        const impact = byName.get("java_impact");
+        assert.ok(impact, "java_impact must be registered");
+        const impactProps = impact.inputSchema.properties as Record<string, Record<string, unknown>>;
+        assert.equal(Object.hasOwn(impactProps, "action"), false);
+        assert.equal(Object.hasOwn(impactProps, "anchorRole"), false);
+        const anchorProps = (impactProps.anchors?.items as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
+        assert.equal(Object.hasOwn(anchorProps, "role"), true);
+        assert.equal(Object.hasOwn(anchorProps, "anchorRole"), false);
+        assert.match(String(impactProps.verbosity?.description ?? ""), /detail/i);
+        assert.doesNotMatch(JSON.stringify(impact), /\b(40|50|80|60000|120000)\b/);
+
+        // Invalid detail=compact|locate on JDT operations must fail fast with INVALID_INPUT without routing through static admission.
+        for (const args of [
+          { repoRoot: root, operation: "position", file: "A.java", line: 1, column: 1, detail: "compact" },
+          { repoRoot: root, operation: "position", file: "A.java", line: 1, column: 1, detail: "locate" },
+          { repoRoot: root, operation: "query", backend: "jdt", query: "Demo", detail: "compact" },
+          { repoRoot: root, operation: "query", backend: "jdt", query: "Demo", detail: "locate" }
+        ]) {
+          const failed = await client.callTool({ name: "java_symbol", arguments: args });
+          assert.equal(failed.isError, true, JSON.stringify(args));
+          assert.deepEqual(failed._meta, { errorCode: "INVALID_INPUT" }, JSON.stringify(args));
+          assert.match(toolText(failed), /detail=compact\|locate requires a static query/);
+        }
+      } finally {
+        await client.close();
+        await experimentalClient.close();
+        await application.close();
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+async function connect(
+  application: JavaLspApplication,
+  name: string,
+  options: { experimentalSymbolOps?: boolean; transportMode?: McpTransportMode } = {}
+): Promise<{ client: Client }> {
+  const server = createMcpServer(application, {
+    transportMode: options.transportMode ?? "streamable_http",
+    experimentalSymbolOps: options.experimentalSymbolOps ?? false
+  });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name, version: "0.1.0" });
   await server.connect(serverTransport);

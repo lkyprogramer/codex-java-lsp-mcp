@@ -6,7 +6,8 @@ import { classifyPath, publicModule, sourcePreview } from "../repo-layout.js";
 import { normalizeRepoLocation } from "../semantic-location.js";
 import type { LspLocation, LspLocationLink, LspRange } from "../jdtls-session.js";
 
-export const detailSchema = z.enum(["summary", "diagnostic"]).optional();
+export const detailSchema = z.enum(["summary", "diagnostic"]).optional()
+  .describe("summary (default) or diagnostic (full internals).");
 export type ResponseDetail = "summary" | "diagnostic" | "compact" | "locate";
 
 type LocationFormatOptions = {
