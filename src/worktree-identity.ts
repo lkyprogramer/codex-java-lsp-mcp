@@ -4,7 +4,7 @@
 // pos: The single owner of Git common-dir discovery. repoHash is the correctness
 //      identity for caches/JDT; familyHash is ONLY for lease/seed/sweep scoping.
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { canonicalPath, isWithin, repoHash as hashRepoPath } from "./path-utils.js";
@@ -111,83 +111,49 @@ export async function resolveWorktreeIdentity(inputRoot: string): Promise<Worktr
   return { repoRoot, repoHash, familyHash, isLinkedWorktree: familyHash !== hashRepoPath(path.join(repoRoot, ".git")) };
 }
 
-function parsePorcelainWorktreeRoots(stdout: string): string[] {
-  const roots: string[] = [];
-  for (const block of stdout.split("\0\0")) {
-    if (!block) continue;
-    const fields = block.split("\0").filter(Boolean);
-    let worktreePath: string | undefined;
-    let skip = false;
-    for (const field of fields) {
-      if (field.startsWith("worktree ")) {
-        worktreePath = field.slice("worktree ".length);
-      } else if (field === "bare" || field === "prunable" || field.startsWith("prunable ")) {
-        skip = true;
-        break;
-      }
-    }
-    if (!skip && worktreePath && existsSync(worktreePath)) {
-      roots.push(canonicalPath(worktreePath));
-    }
-  }
-  return roots;
-}
-
-function hasMatchingReverseGitDir(candidate: WorktreeIdentity): boolean {
-  if (!candidate.gitCommonDir || !candidate.gitDir || !candidate.gitTopLevel) {
-    return false;
-  }
-  const worktreesDir = canonicalPath(path.join(candidate.gitCommonDir, "worktrees"));
-  if (candidate.gitDir === worktreesDir || !isWithin(worktreesDir, candidate.gitDir)) {
-    return false;
-  }
-  const expectedGitFile = path.join(candidate.gitTopLevel, ".git");
-  if (!existsSync(expectedGitFile)) {
-    return false;
-  }
-  try {
-    const rawTarget = readFileSync(path.join(candidate.gitDir, "gitdir"), "utf8").trim();
-    if (!rawTarget) return false;
-    const resolvedTarget = path.isAbsolute(rawTarget)
-      ? rawTarget
-      : path.resolve(candidate.gitDir, rawTarget);
-    if (!existsSync(resolvedTarget)) return false;
-    return canonicalPath(resolvedTarget) === canonicalPath(expectedGitFile);
-  } catch {
-    // Fail closed when reverse worktree gitdir metadata is missing or unreadable.
-    return false;
-  }
-}
-
 /**
- * Verifies bidirectional Git worktree ownership: the candidate must be a linked
- * worktree whose `<gitDir>/gitdir` points back to `<gitTopLevel>/.git`, and the
- * trusted alias repository must explicitly list that canonical root as a live
- * (non-bare, non-prunable) worktree.
+ * Synchronously and bidirectionally verifies that a candidate identity is a
+ * linked Git worktree registered by the trusted repository's `gitCommonDir`.
+ *
+ * Uses pure filesystem metadata (avoiding a per-request `git worktree list`
+ * subprocess) and fails closed on symlinks, missing/corrupted metadata, or
+ * non-direct children of `<trustedCommonDir>/worktrees`.
  */
-export async function isRegisteredWorktreeOf(aliasRoot: string, candidate: WorktreeIdentity): Promise<boolean> {
-  if (!candidate.isLinkedWorktree || !candidate.gitCommonDir || !candidate.gitDir || !candidate.gitTopLevel) {
+export function isVerifiedLinkedWorktree(identity: WorktreeIdentity, trustedCommonDir: string | undefined): boolean {
+  if (!identity.isLinkedWorktree || !identity.gitCommonDir || !identity.gitDir || !identity.gitTopLevel || !trustedCommonDir) {
     return false;
   }
-  if (!isWithin(candidate.gitTopLevel, candidate.repoRoot)) {
-    return false;
-  }
-  if (!hasMatchingReverseGitDir(candidate)) {
+  const canonicalTrustedCommon = canonicalPath(trustedCommonDir);
+  const canonicalCandidateCommon = canonicalPath(identity.gitCommonDir);
+  const canonicalGitDir = canonicalPath(identity.gitDir);
+  const canonicalTopLevel = canonicalPath(identity.gitTopLevel);
+  if (canonicalCandidateCommon !== canonicalTrustedCommon || !isWithin(canonicalTopLevel, identity.repoRoot)) {
     return false;
   }
   try {
-    const canonicalAliasRoot = canonicalPath(aliasRoot);
-    const { stdout } = await run(
-      "git",
-      ["-C", canonicalAliasRoot, "worktree", "list", "--porcelain", "-z"],
-      { env: scrubbedGitEnv(), timeout: GIT_COMMAND_TIMEOUT_MS }
-    );
-    const registeredRoots = parsePorcelainWorktreeRoots(stdout);
-    return registeredRoots.some(
-      worktreeRoot => worktreeRoot === candidate.gitTopLevel && isWithin(worktreeRoot, candidate.repoRoot)
-    );
+    const worktreesDir = path.join(canonicalTrustedCommon, "worktrees");
+    if (!existsSync(worktreesDir) || path.dirname(canonicalGitDir) !== canonicalPath(worktreesDir)) {
+      return false;
+    }
+    const expectedGitFile = path.join(canonicalTopLevel, ".git");
+    if (!lstatSync(expectedGitFile).isFile()) {
+      return false;
+    }
+    const gitdirFile = path.join(canonicalGitDir, "gitdir");
+    if (!statSync(gitdirFile).isFile()) {
+      return false;
+    }
+    const rawTarget = readFileSync(gitdirFile, "utf8").replace(/\r?\n$/, "");
+    if (!rawTarget || rawTarget.includes("\n") || rawTarget.includes("\r")) {
+      return false;
+    }
+    const resolvedTarget = path.isAbsolute(rawTarget) ? rawTarget : path.resolve(canonicalGitDir, rawTarget);
+    if (!lstatSync(resolvedTarget).isFile()) {
+      return false;
+    }
+    return canonicalPath(resolvedTarget) === expectedGitFile;
   } catch {
-    // Fail closed if git worktree listing fails or times out.
+    // Fail closed when reverse worktree gitdir metadata is missing, pruned, or unreadable.
     return false;
   }
 }

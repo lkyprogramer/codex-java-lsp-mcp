@@ -307,6 +307,15 @@ test("resolver rejects spoofed .git files pointing to an enabled repo or its wor
   assert.equal(spoofWorktreeResult.lsp.enabled, false);
   assert.equal(spoofWorktreeResult.lsp.matchedBy, "unregistered");
 
+  // Spoof 3: symlinked .git file pointing to a legitimate worktree's .git file
+  const spoofSymlink = path.join(base, "untrusted-symlink-git");
+  await mkdir(path.join(spoofSymlink, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(spoofSymlink, "pom.xml"), "<project></project>");
+  await symlink(path.join(realWorktree, ".git"), path.join(spoofSymlink, ".git"));
+  const spoofSymlinkResult = await resolver.resolve({ repoRoot: spoofSymlink });
+  assert.equal(spoofSymlinkResult.lsp.enabled, false);
+  assert.equal(spoofSymlinkResult.lsp.matchedBy, "unregistered");
+
   // Genuine worktree continues to inherit enablement.
   const realWorktreeResult = await resolver.resolve({ repoRoot: realWorktree });
   assert.equal(realWorktreeResult.lsp.enabled, true);

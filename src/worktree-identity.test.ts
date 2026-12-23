@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   familyHashFromGitFiles,
-  isRegisteredWorktreeOf,
+  isVerifiedLinkedWorktree,
   leaseFamilyKey,
   resolveWorktreeIdentity,
   WorktreeIdentityCache
@@ -107,41 +107,78 @@ test("resolveWorktreeIdentity scrubs inherited Git directory override variables"
   }
 });
 
-test("isRegisteredWorktreeOf accepts genuine linked worktrees, subdirectories, and symlinks, and rejects spoofed .git files", async () => {
+test("isVerifiedLinkedWorktree accepts genuine linked worktrees, subdirectories, symlinks, and relative gitdir backlinks", async () => {
   const fixture = await createGitWorktreeFamily();
+  const primary = await resolveWorktreeIdentity(fixture.primary);
   const linked = await resolveWorktreeIdentity(fixture.linked);
-  assert.equal(await isRegisteredWorktreeOf(fixture.primary, linked), true);
+  assert.ok(primary.gitCommonDir);
+  assert.ok(linked.gitDir);
+  assert.equal(isVerifiedLinkedWorktree(primary, primary.gitCommonDir), false);
+  assert.equal(isVerifiedLinkedWorktree(linked, primary.gitCommonDir), true);
 
   const nestedDir = path.join(fixture.linked, "src", "main", "java");
   const nestedIdentity = await resolveWorktreeIdentity(nestedDir);
-  assert.equal(await isRegisteredWorktreeOf(fixture.primary, nestedIdentity), true);
+  assert.equal(isVerifiedLinkedWorktree(nestedIdentity, primary.gitCommonDir), true);
 
   const linkBase = mkdtempSync(path.join(tmpdir(), "wt-symlink-"));
   const symlinkPath = path.join(linkBase, "linked-alias");
   symlinkSync(fixture.linked, symlinkPath);
   const symlinkIdentity = await resolveWorktreeIdentity(symlinkPath);
-  assert.equal(await isRegisteredWorktreeOf(fixture.primary, symlinkIdentity), true);
+  assert.equal(isVerifiedLinkedWorktree(symlinkIdentity, primary.gitCommonDir), true);
+
+  // Relative gitdir backlink inside <commonDir>/worktrees/<name>/gitdir resolves against gitDir.
+  const gitdirFile = path.join(linked.gitDir, "gitdir");
+  const relativeBacklink = path.relative(linked.gitDir, path.join(fixture.linked, ".git"));
+  writeFileSync(gitdirFile, `${relativeBacklink}\n`);
+  assert.equal(isVerifiedLinkedWorktree(linked, primary.gitCommonDir), true);
 
   // Spoofed .git pointing to primary .git directory
   const spoofPrimary = mkdtempSync(path.join(tmpdir(), "wt-spoof-primary-"));
   writeFileSync(path.join(spoofPrimary, ".git"), `gitdir: ${path.join(fixture.primary, ".git")}\n`);
   const spoofPrimaryIdentity = await resolveWorktreeIdentity(spoofPrimary);
   assert.equal(spoofPrimaryIdentity.isLinkedWorktree, false);
-  assert.equal(await isRegisteredWorktreeOf(fixture.primary, spoofPrimaryIdentity), false);
+  assert.equal(isVerifiedLinkedWorktree(spoofPrimaryIdentity, primary.gitCommonDir), false);
 
   // Spoofed .git pointing to another linked worktree's gitdir under .git/worktrees/<name>
   const spoofLinked = mkdtempSync(path.join(tmpdir(), "wt-spoof-linked-"));
-  assert.ok(linked.gitDir, "linked worktree must have gitDir");
   writeFileSync(path.join(spoofLinked, ".git"), `gitdir: ${linked.gitDir}\n`);
   const spoofLinkedIdentity = await resolveWorktreeIdentity(spoofLinked);
   assert.equal(spoofLinkedIdentity.isLinkedWorktree, true);
-  assert.equal(await isRegisteredWorktreeOf(fixture.primary, spoofLinkedIdentity), false);
+  assert.equal(isVerifiedLinkedWorktree(spoofLinkedIdentity, primary.gitCommonDir), false);
 
   // Spoofed subdirectory inside a directory with a spoofed .git file
   const spoofNested = path.join(spoofLinked, "sub");
   mkdirSync(spoofNested, { recursive: true });
   const spoofNestedIdentity = await resolveWorktreeIdentity(spoofNested);
-  assert.equal(await isRegisteredWorktreeOf(fixture.primary, spoofNestedIdentity), false);
+  assert.equal(isVerifiedLinkedWorktree(spoofNestedIdentity, primary.gitCommonDir), false);
+
+  // Symlinked .git file pointing to a legitimate worktree's .git file
+  const spoofSymlink = mkdtempSync(path.join(tmpdir(), "wt-spoof-symlink-git-"));
+  symlinkSync(path.join(fixture.linked, ".git"), path.join(spoofSymlink, ".git"));
+  const spoofSymlinkIdentity = await resolveWorktreeIdentity(spoofSymlink);
+  assert.equal(isVerifiedLinkedWorktree(spoofSymlinkIdentity, primary.gitCommonDir), false);
+});
+
+test("isVerifiedLinkedWorktree fails closed on empty, multiline, corrupted, or missing gitdir metadata", async () => {
+  const fixture = await createGitWorktreeFamily();
+  const primary = await resolveWorktreeIdentity(fixture.primary);
+  const linked = await resolveWorktreeIdentity(fixture.linked);
+  assert.ok(primary.gitCommonDir);
+  assert.ok(linked.gitDir);
+
+  const gitdirFile = path.join(linked.gitDir, "gitdir");
+
+  writeFileSync(gitdirFile, "\n");
+  assert.equal(isVerifiedLinkedWorktree(linked, primary.gitCommonDir), false);
+
+  writeFileSync(gitdirFile, `${path.join(fixture.linked, ".git")}\nextra-line\n`);
+  assert.equal(isVerifiedLinkedWorktree(linked, primary.gitCommonDir), false);
+
+  writeFileSync(gitdirFile, path.join(fixture.primary, "nonexistent", ".git"));
+  assert.equal(isVerifiedLinkedWorktree(linked, primary.gitCommonDir), false);
+
+  rmSync(gitdirFile);
+  assert.equal(isVerifiedLinkedWorktree(linked, primary.gitCommonDir), false);
 });
 
 function restoreEnv(key: string, value: string | undefined): void {
