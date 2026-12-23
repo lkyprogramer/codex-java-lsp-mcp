@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
-import type { FrameworkIndexView } from "../../java-index/framework-index-view.js";
+import type { FrameworkIndexView } from "../framework-index-view.js";
 import { frameworkEvidenceOriginIds, type FrameworkAdapterContext } from "./adapter.js";
 import { createFrameworkPreflight } from "./shared.js";
 

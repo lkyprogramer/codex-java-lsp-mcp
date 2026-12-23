@@ -14,7 +14,7 @@ import type { ToolContext } from "./context.js";
 import { AgentRouter } from "../agent-router/index.js";
 
 import { localRouterIndex } from "../java-index/local-index.js";
-import { RouterJavaIndex } from "../java-index/router-java-index.js";
+import { RouterJavaIndex } from "../agent-router/java-index-router.js";
 import { RgRunner } from "../search/rg-runner.js";
 import type { RgQuery, SearchResult } from "../search/search-types.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";

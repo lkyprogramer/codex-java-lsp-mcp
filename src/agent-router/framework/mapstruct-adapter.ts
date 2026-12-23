@@ -16,7 +16,7 @@ import {
   type FrameworkFileFacts,
   type FrameworkImport,
   type FrameworkTypeRef
-} from "../../java-index/framework-index-view.js";
+} from "../framework-index-view.js";
 import { frameworkEvidenceOriginIds, frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";
 import {
   frameworkBuildMarkerPaths,

@@ -6,7 +6,8 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVER_NAME="${SERVER_NAME:-codex-java-lsp}"
-RUNTIME_DIR="${CODEX_JAVA_LSP_RUNTIME_DIR:-$HOME/Library/Application Support/codex-java-lsp-mcp}"
+RUNTIME_DIR_ARG=""
+RUNTIME_DIR=""
 MODE="fast"
 REPO_ROOT=""
 PROJECT_ID=""
@@ -17,13 +18,18 @@ warnings=0
 usage() {
   cat <<'EOF'
 Usage:
-  ./check-codex-mcp.sh [--fast|--smoke|--stdio-smoke] [--repo-root <absolute-root> | --alias <id>] [--require-lsp]
+  ./check-codex-mcp.sh [--fast|--smoke|--stdio-smoke] [--runtime-dir <path>] [--repo-root <absolute-root> | --alias <id>] [--require-lsp]
 
 Modes:
   --fast          Verify the active registration without starting a process. Default.
   --smoke         For HTTP, connect to the already managed daemon. For stdio, run compatibility smoke.
   --stdio-smoke   Explicitly spawn the stdio compatibility smoke, even if HTTP is registered.
+  --runtime-dir   Explicit runtime directory (overrides CODEX_JAVA_LSP_RUNTIME_DIR and auto-detection).
   --require-lsp   In smoke mode, request java_status(start=true) for an explicit repo/alias.
+
+Runtime resolution (when --runtime-dir and CODEX_JAVA_LSP_RUNTIME_DIR are unset):
+  1. $HOME/Library/Application Support/codex-java-lsp-ilv2 (preferred when state/daemon.env exists)
+  2. $HOME/Library/Application Support/codex-java-lsp-mcp (legacy fallback when only legacy state exists)
 
 Exit codes:
   0  The requested check passed.
@@ -36,6 +42,14 @@ while [[ $# -gt 0 ]]; do
     --fast) MODE="fast"; shift ;;
     --smoke) MODE="smoke"; shift ;;
     --stdio-smoke) MODE="stdio-smoke"; shift ;;
+    --runtime-dir)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        usage >&2
+        exit 2
+      fi
+      RUNTIME_DIR_ARG="$2"
+      shift 2
+      ;;
     --repo-root) REPO_ROOT="${2:-}"; shift 2 ;;
     --alias) PROJECT_ID="${2:-}"; shift 2 ;;
     --require-lsp) REQUIRE_LSP="true"; shift ;;
@@ -43,6 +57,29 @@ while [[ $# -gt 0 ]]; do
     *) usage >&2; exit 2 ;;
   esac
 done
+
+resolve_runtime_dir() {
+  local ilv2_dir="$HOME/Library/Application Support/codex-java-lsp-ilv2"
+  local legacy_dir="$HOME/Library/Application Support/codex-java-lsp-mcp"
+  if [[ -n "$RUNTIME_DIR_ARG" ]]; then
+    RUNTIME_DIR="$RUNTIME_DIR_ARG"
+  elif [[ -n "${CODEX_JAVA_LSP_RUNTIME_DIR:-}" ]]; then
+    RUNTIME_DIR="$CODEX_JAVA_LSP_RUNTIME_DIR"
+  elif [[ -f "$ilv2_dir/state/daemon.env" ]]; then
+    RUNTIME_DIR="$ilv2_dir"
+  elif [[ -f "$legacy_dir/state/daemon.env" ]]; then
+    RUNTIME_DIR="$legacy_dir"
+  else
+    RUNTIME_DIR="$ilv2_dir"
+  fi
+  RUNTIME_DIR="${RUNTIME_DIR/#\~/$HOME}"
+}
+
+shell_quote() {
+  printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
+resolve_runtime_dir
 
 ok() { printf 'OK   %s\n' "$1"; }
 warn() { warnings=$((warnings + 1)); printf 'WARN %s\n' "$1"; }
@@ -142,6 +179,7 @@ if [[ "$transport_type" == "streamable_http" ]]; then
     ok "Codex MCP uses managed HTTP: $http_url"
   fi
 
+  ok "runtime directory: $RUNTIME_DIR"
   state_file="$RUNTIME_DIR/state/daemon.env"
   if [[ ! -f "$state_file" ]]; then
     fail "managed HTTP state is missing: $state_file"
@@ -237,5 +275,9 @@ printf '\nREADY: codex-java-lsp checks passed with %s warning(s).\n' "$warnings"
 if [[ "$transport_type" == "streamable_http" ]]; then
   printf 'Managed daemon control: %s/daemonctl.sh status\n' "$RUNTIME_DIR"
 else
-  printf 'Enable a project with: ./register-alias.sh --enable-lsp <id> <absolute-root>\n'
+  if [[ -n "$RUNTIME_DIR" ]]; then
+    printf 'Enable a project with: %s --enable-lsp <id> <absolute-root>\n' "$(shell_quote "$RUNTIME_DIR/register-alias.sh")"
+  else
+    printf 'Enable a project with: ./register-alias.sh --enable-lsp <id> <absolute-root>\n'
+  fi
 fi

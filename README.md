@@ -132,7 +132,7 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile co
 首次 ILV2 安装必须显式设置 `CODEX_JAVA_LSP_RUNTIME_DIR` 为新的 runtime 目录。脚本默认仍为历史 runtime 路径；已有 daemon.env/current 却没有 verified launcher bundle 时，在停服前拒绝。旧生产 runtime、cache 和 state 保留。未来生产切换须另行批准具体 SHA/digest、固定 launcher 路径、label、端口和停用步骤。
 
 ```text
-<new-ilv2-runtime>/
+~/Library/Application Support/codex-java-lsp-ilv2/
   launcher/
     package.json
     bundle-artifacts.json
@@ -143,6 +143,9 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile co
   state/{daemon.env,previous-current,rollback-<build-id>/,jdt-gradle-home/}
   run-daemon.sh
   run.sh
+  run-hook-gate.sh
+  install-hook.sh
+  register-alias.sh
   daemonctl.sh
 ```
 
@@ -161,7 +164,7 @@ launchd Program 直接指向固定 `launcher/dist/native/ilv2-mac`；HTTP entry 
 启用一个 Java repo：
 
 ```bash
-"$HOME/Library/Application Support/codex-java-lsp-mcp/register-alias.sh" \
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/register-alias.sh" \
   --enable-lsp my-java-app /absolute/path/to/my-java-app \
   --layout-profile maven-reactor
 ```
@@ -169,7 +172,7 @@ launchd Program 直接指向固定 `launcher/dist/native/ilv2-mac`；HTTP entry 
 禁用 LSP 但保留 alias：
 
 ```bash
-"$HOME/Library/Application Support/codex-java-lsp-mcp/register-alias.sh" \
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/register-alias.sh" \
   --disable-lsp my-java-app /absolute/path/to/my-java-app
 ```
 
@@ -194,18 +197,16 @@ launchd Program 直接指向固定 `launcher/dist/native/ilv2-mac`；HTTP entry 
 生成 Codex `UserPromptSubmit` advisory hook 配置：
 
 ```bash
-"$HOME/Library/Application Support/codex-java-lsp-mcp/install-hook.sh"
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/install-hook.sh"
 ```
 
 hook 行为：
 
-- 每次执行重新读取 `projects.json`。
-- 只校验当前 cwd 是否命中 `lspEnabled=true` 或 Git worktree family 继承。
-- 未启用、冲突、非 Java 语义提示时静默放行。
-- 只追加短提示，不直接启动 JDT LS，不阻断 shell/`rg`。
-- 提示 agent 每次调用显式传 `repoRoot`、直接调用目标工具（不必先调 `java_status`；worktree 嵌在另一个 Maven/Gradle 工程目录下时，先用 `java_status` 核对解析出的 `repoRoot`；静态结果的 `indexView` 标明所用视图与新鲜度）；普通仓库与 Git worktree 都按需启动 JDT。`started=false` 不代表静态查询不可用；Java 符号的未知位置先用 `java_symbol(operation=query)` 定位，或直接 `java_impact({symbol:"Type#method"})`；返回的 `symbolId` 可直接传回，`AMBIGUOUS` 时从候选选 `symbolId`。
-- 全局 `AGENTS.md` 维护 Java 工具选择与证据核实策略；hook 补充当前仓库提示，具体参数以 MCP schema 为准。
-- 只有 cwd 已启用 **且** prompt 命中 Java 语义词（如 `java` / `Service` / `修复` / `影响面` / `排查`）才注入 `JAVA_LSP_ADVISOR`。纯「接口 / 接手计划」类 prompt 会静默放行，模型仍应自己调用工具。
+- 每次执行重新读取 `projects.json`，并结合 Maven/Gradle 构建根检测（`pom.xml`、`settings.gradle*`、`build.gradle*`）将当前目录分为 `lsp`（命中 `lspEnabled=true` 或唯一 Git worktree family 继承）、`static-only`（未启用 LSP 但位于 Java 构建根内）和静默跳过三类。
+- Git worktree family 冲突、非 Java 仓库或非 Java 提示时静默放行（`{"continue":true}`）。
+- 双层中英双语匹配：强 Java 信号（`.java`、`Type#method`、`@Annotation`、`java`/`spring`/`mybatis`/`gradle`/`maven`/`controller`/`repository`/`mapper`/`entity`/`dto`/`interface`/`enum`/`接口`/`调用链`/`影响面`/`调用方`）直接触发；通用编码词（`refactor`/`debug`/`callers`/`class`/`method`/`service`/`修复`/`排查`/`实现`/`方法`/`类`）仅在不指向非 Java 文件（如 `.yml`/`.yaml`/`.json`/`.md`/`.sh`/`.css`/`Dockerfile`）时触发。
+- 只追加 180 字符以内的紧凑动态提示（包含 `repoRoot`、能力模式 `lsp` / `static-only`、linked Git worktree 标记以及 `java_symbol`/`java_impact` 入口），不重复 MCP server instructions 与工具描述中的静态规则，不直接启动 JDT LS，也不阻断 shell/`rg`。
+- 入口脚本 `run-hook-gate.sh` 优先从 `$RUNTIME_DIR/state/daemon.env` 解析 `NODE_BIN` / `ILV2_NODE_BIN`，再回退 `command -v node`；当 Node 或 `current/dist/hooks/hook-gate.js` 不可用时静默输出 `{"continue":true}` 并以 0 退出（fail-open），绝不阻塞提示词提交。
 
 ## Public MCP Tools
 
@@ -381,7 +382,7 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile ta
 依赖缺失或需要执行 `npm ci` 时，先创建不被在线 runtime 使用的独立 clone；只有在确认
 当前 checkout 未被在线 runtime 使用时，才执行 `npm ci`、生产构建 `npm run build` 或清理命令。
 
-MCP readiness：
+MCP readiness（未设置 `CODEX_JAVA_LSP_RUNTIME_DIR` 时自动选择 runtime：优先 `$HOME/Library/Application Support/codex-java-lsp-ilv2`，仅存在旧版 `state/daemon.env` 时回退到 `codex-java-lsp-mcp`；也可用 `--runtime-dir <path>` 显式指定）：
 
 ```bash
 ./check-codex-mcp.sh --fast
@@ -457,7 +458,7 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile ta
 - `No idle Java LSP runtime available`：降低并发、关闭空闲 repo，或调整 `JAVA_LSP_MAX_ACTIVE_REPOS`。
 - `Deadline exceeded before runtime.create`：repo 级 `java_status` 现在是 15s 预算。若仍超时，等几秒再调一次（create 在后台继续）；不要为了「不超时」乱传 `deadlineMs=120000`。
 - `Too big … readPlanMaxItems` / `deadlineMs`：省略这两个字段，或分别 ≤30 / ≤15000。不要用旧记忆里的 80 / 120000。
-- hook 没有 `JAVA_LSP_ADVISOR`：cwd 未启用，或 prompt 没命中 `Service`/`修复`/`影响面` 等词。工具仍可用，模型应直接调 `java_status` / `java_impact`。
+- hook 没有 `JAVA_LSP_ADVISOR`：cwd 既未启用 LSP 也不在 Maven/Gradle Java 构建根内（或存在 Git worktree family 冲突），或 prompt 指向非 Java 文件且未命中强 Java 信号。工具仍可用，模型可直接调 `java_symbol` / `java_impact`。
 
 ## 安全说明
 

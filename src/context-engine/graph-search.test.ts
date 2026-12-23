@@ -154,3 +154,121 @@ test("optional startNodeIds do not walk source-root siblings; calls from the sta
   assert.ok(result.bundles.some(bundle => bundle.path === "src/B.java"));
   assert.equal(result.bundles.some(bundle => bundle.path === "src/C.java"), false);
 });
+
+test("equal-cost branches expand in strict FIFO order and produce deterministic bundles, provingPath, unresolved, and metrics", () => {
+  const graph = sqlGraph();
+  const addMethod = (file: string, cls: string, method: string) => {
+    graph.upsertNode({ id: file, kind: "FILE", generation: 1, relativePath: file }, file);
+    const id = `${file}#${cls}#${method}#1`;
+    graph.upsertNode({ id, kind: "METHOD", generation: 1, relativePath: file }, file);
+    return id;
+  };
+  const addCall = (fromId: string, toId: string, sourceFile: string, kind: "CALLS_EXACT" | "IMPORTS" = "CALLS_EXACT") => {
+    graph.addEdge({
+      edgeId: knowledgeEdgeId({ kind, fromId, toId }),
+      kind,
+      fromId,
+      toId,
+      generation: 1,
+      sourceFile
+    }, sourceFile);
+  };
+
+  // Start in mod-a; two equal-cost same-module branches (First inserted before Second),
+  // plus a cross-module branch (mod-b) that carries the +0.4 cross-module penalty.
+  const start = addMethod("mod-a/src/Start.java", "Start", "entry");
+  const branch1 = addMethod("mod-a/src/ZFirst.java", "ZFirst", "run");
+  const branch2 = addMethod("mod-a/src/ASecond.java", "ASecond", "run");
+  const crossMod = addMethod("mod-b/src/Cross.java", "Cross", "run");
+  const leaf1 = addMethod("mod-a/src/LeafFromFirst.java", "LeafFromFirst", "finish");
+  const leaf2 = addMethod("mod-a/src/LeafFromSecond.java", "LeafFromSecond", "finish");
+  const leafCross = addMethod("mod-b/src/LeafFromCross.java", "LeafFromCross", "finish");
+
+  addCall(start, branch1, "mod-a/src/Start.java");
+  addCall(start, branch2, "mod-a/src/Start.java");
+  addCall(start, crossMod, "mod-a/src/Start.java");
+  addCall(branch1, leaf1, "mod-a/src/ZFirst.java");
+  addCall(branch2, leaf2, "mod-a/src/ASecond.java");
+  addCall(crossMod, leafCross, "mod-b/src/Cross.java");
+
+  const compiled = compileIntent("IMPLEMENTATION_CHANGE");
+  // Budget of 4 expansions discovers branch1, branch2, crossMod (3), then expands the lowest-cost
+  // earliest-inserted frame (branch1 -> leaf1 = 4) before branch2 or crossMod.
+  const first = searchContextGraph(graph, "mod-a/src/Start.java", compiled, { maxHops: 3, maxExpansions: 4 }, false, [start]);
+  const second = searchContextGraph(graph, "mod-a/src/Start.java", compiled, { maxHops: 3, maxExpansions: 4 }, false, [start]);
+
+  assert.deepEqual(first, second);
+  assert.deepEqual(
+    first.bundles.map(bundle => ({ path: bundle.path, hops: bundle.hops })),
+    [
+      { path: "mod-a/src/Start.java", hops: 0 },
+      { path: "mod-a/src/ASecond.java", hops: 1 },
+      { path: "mod-a/src/ZFirst.java", hops: 1 },
+      { path: "mod-b/src/Cross.java", hops: 1 },
+      { path: "mod-a/src/LeafFromFirst.java", hops: 2 }
+    ]
+  );
+  const leafBundle = first.bundles.find(bundle => bundle.path === "mod-a/src/LeafFromFirst.java");
+  assert.deepEqual(leafBundle?.provingPath, [
+    { kind: "CALLS_EXACT", fromId: start, toId: branch1 },
+    { kind: "CALLS_EXACT", fromId: branch1, toId: leaf1 }
+  ]);
+  assert.equal(first.bundles.some(bundle => bundle.path === "mod-a/src/LeafFromSecond.java"), false);
+  assert.equal(first.bundles.some(bundle => bundle.path === "mod-b/src/LeafFromCross.java"), false);
+  assert.deepEqual(first.unresolved, [
+    { id: "O3", role: "type-closure" },
+    { id: "O4", role: "persistence-touch" },
+    { id: "O5", role: "contract-types" },
+    { id: "O6", role: "framework-dispatch" },
+    { id: "O7", role: "verification-test" }
+  ]);
+  assert.deepEqual(first.metrics, { expansions: 4, hops: 2, estimatedTokens: 376 });
+});
+
+test("paths without a slash or with a leading slash yield undefined module prefix", () => {
+  const graph = sqlGraph();
+  const addMethod = (file: string, cls: string) => {
+    graph.upsertNode({ id: file, kind: "FILE", generation: 1, relativePath: file }, file);
+    const id = `${file}#${cls}#run#1`;
+    graph.upsertNode({ id, kind: "METHOD", generation: 1, relativePath: file }, file);
+    return id;
+  };
+  const addCall = (fromId: string, toId: string, sourceFile: string) => {
+    graph.addEdge({
+      edgeId: knowledgeEdgeId({ kind: "CALLS_EXACT", fromId, toId }),
+      kind: "CALLS_EXACT",
+      fromId,
+      toId,
+      generation: 1,
+      sourceFile
+    }, sourceFile);
+  };
+
+  // Root.java has no slash (module=undefined).
+  // mod-a/Named.java has module="mod-a" -> crossModule=true (+0.4 cost).
+  // /leading/Abs.java has leading slash (module=undefined) -> crossModule=false (+0 cost).
+  // Even though mod-a/Named.java is inserted first, /leading/Abs.java has lower cost and expands first.
+  const start = addMethod("Root.java", "Root");
+  const namedMod = addMethod("mod-a/Named.java", "Named");
+  const leadingSlash = addMethod("/leading/Abs.java", "Abs");
+  const namedLeaf = addMethod("mod-a/NamedLeaf.java", "NamedLeaf");
+  const absLeaf = addMethod("/leading/AbsLeaf.java", "AbsLeaf");
+
+  addCall(start, namedMod, "Root.java");
+  addCall(start, leadingSlash, "Root.java");
+  addCall(namedMod, namedLeaf, "mod-a/Named.java");
+  addCall(leadingSlash, absLeaf, "/leading/Abs.java");
+
+  const result = searchContextGraph(
+    graph,
+    "Root.java",
+    compileIntent("DOWNSTREAM_BEHAVIOR"),
+    { maxHops: 2, maxExpansions: 3 },
+    true,
+    [start]
+  );
+
+  assert.equal(result.bundles.some(bundle => bundle.path === "/leading/AbsLeaf.java"), true);
+  assert.equal(result.bundles.some(bundle => bundle.path === "mod-a/NamedLeaf.java"), false);
+  assert.deepEqual(result.metrics, { expansions: 3, hops: 2, estimatedTokens: 304 });
+});

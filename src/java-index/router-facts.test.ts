@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AnchorFacts, JavaMethodFacts, JavaTypeFacts, JavaTypeRef } from "./index-types.js";
-import { anchorToSourceFacts, methodToFact, typeFactsToSourceFacts } from "./router-facts.js";
+import { anchorToSourceFacts, methodToFact, typeFactsToSourceFacts } from "../agent-router/router-facts.js";
 
 const range = {
   start: { line: 10, column: 1 },
