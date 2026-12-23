@@ -38,3 +38,30 @@ test("a failed sync write keeps the old target and removes its tmp", withDir(dir
   assert.deepEqual(readdirSync(dir), ["taken"]);
   assert.deepEqual(readdirSync(target), ["occupied"]);
 }));
+
+test("async writes accept Uint8Array binary payloads with the given mode and leave no tmp", withDir(async dir => {
+  const file = path.join(dir, "snapshot.bin");
+  const payload = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x00, 0xff, 0xfe, 0x42]);
+  await writeFileAtomic(file, payload, 0o600);
+  assert.deepEqual(new Uint8Array(readFileSync(file)), payload);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(readdirSync(dir), ["snapshot.bin"]);
+}));
+
+test("a failing afterTmp hook preserves the prior target and leaves the tmp for crash recovery", withDir(async dir => {
+  const file = path.join(dir, "state.bin");
+  const prior = new Uint8Array([1, 2, 3, 4]);
+  const next = new Uint8Array([9, 8, 7, 6]);
+  await writeFileAtomic(file, prior, 0o600);
+  await assert.rejects(
+    () => writeFileAtomic(file, next, 0o600, {
+      afterTmp: () => { throw new Error("injected crash afterTmp"); }
+    }),
+    /injected crash afterTmp/
+  );
+  assert.deepEqual(new Uint8Array(readFileSync(file)), prior);
+  const entries = readdirSync(dir);
+  assert.equal(entries.length, 2);
+  assert.ok(entries.includes("state.bin"));
+  assert.ok(entries.some(name => /^state\.bin\.tmp-\d+-[0-9a-f-]{36}$/.test(name)));
+}));
