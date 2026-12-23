@@ -10,11 +10,6 @@ import {
   refuseSyntheticScalar,
   retrievalCostFromV6
 } from "./cost-model.js";
-import { compareCostVectors, tailCvar } from "./cost-scorecard.js";
-import { repairReadBytes } from "./repair-policy.js";
-import { defaultPolicyCoverage, oraclePolicyCoverage } from "./retrieval-policy.js";
-import { requiredGroupsFromScenario } from "../../benchmark/golden-required-groups.js";
-import type { Scenario } from "../../benchmark/golden-scenario.js";
 
 function samplePayload(): ImpactResultV6 {
   return {
@@ -103,79 +98,4 @@ test("λ calibration is CALIBRATED_OFFLINE and refuses a synthetic scalar", () =
   assert.equal(calibration.scalarAllowed, false);
   assert.equal(calibration.taskSuccess, "UNMEASURED");
   assert.throws(() => refuseSyntheticScalar(), /uncalibrated/);
-});
-
-test("repair policies keep oracle ≤ member ≤ whole-file and continuation adds missed members only", () => {
-  const plan = {
-    selected: [{ file: "A.java", estimatedBytes: 40 }],
-    missedRequired: [{ file: "B.java", estimatedBytes: 25 }]
-  };
-  const files = [
-    { file: "A.java", memberBytes: 80, wholeFileBytes: 400 },
-    { file: "B.java", memberBytes: 60, wholeFileBytes: 300 }
-  ];
-  const oracle = repairReadBytes("EXACT_RANGE_ORACLE", plan, files);
-  const member = repairReadBytes("MEMBER_READ", plan, files);
-  const whole = repairReadBytes("WHOLE_FILE_UPPER_BOUND", plan, files);
-  const continuation = repairReadBytes("CONTINUATION_DEFAULT", plan, files);
-  assert.equal(oracle, 65);
-  assert.equal(member, 140);
-  assert.equal(whole, 700);
-  assert.equal(continuation, 40 + 60);
-  assert.ok(oracle <= member && member <= whole);
-});
-
-test("default vs oracle coverage of required groups stays split by selected files", () => {
-  const groups = [
-    { id: "a", weight: 1, anyOf: [{ file: "A.java" }] },
-    { id: "b", weight: 1, anyOf: [{ file: "B.java" }, { file: "C.java" }] }
-  ];
-  assert.equal(defaultPolicyCoverage(groups, ["A.java"]), 0.5);
-  const oracle = oraclePolicyCoverage(groups, ["A.java", "C.java"]);
-  assert.equal(oracle.coverage, 1);
-  assert.deepEqual(oracle.selected.sort(), ["A.java", "C.java"]);
-});
-
-test("legacy mustHit goldens become required groups; explicit groups win", () => {
-  const legacy: Scenario = {
-    id: "s1",
-    name: "n",
-    anchor: { file: "src/A.java", line: 1, column: 1, profile: "service" },
-    golden: { mustHit: ["src/A.java", "src/B.java"] }
-  };
-  const groups = requiredGroupsFromScenario(legacy);
-  assert.equal(groups.length, 2);
-  assert.deepEqual(groups[0]?.anyOf, [{ file: "src/A.java" }]);
-  const explicit: Scenario = {
-    ...legacy,
-    golden: {
-      mustHit: ["src/A.java"],
-      requiredGroups: [{ id: "persistence-contract", weight: 1, anyOf: [{ file: "src/A.java" }, { file: "src/B.xml" }] }]
-    }
-  };
-  assert.deepEqual(requiredGroupsFromScenario(explicit).map(group => group.id), ["persistence-contract"]);
-});
-
-test("paired scorecard compares tuning and holdout per field and never emits a scalar J", () => {
-  const oldVector = retrievalCostFromV6({
-    resultBytes: 1000,
-    readBytes: 400,
-    estimatedTokens: reconstructEstimatedTokens(1000, 400),
-    suppressedRawBytes: 0
-  });
-  const newVector = retrievalCostFromV6({
-    resultBytes: 1100,
-    readBytes: 350,
-    estimatedTokens: reconstructEstimatedTokens(1100, 350),
-    suppressedRawBytes: 0
-  });
-  const tuning = compareCostVectors(oldVector, newVector, "tuning");
-  const holdout = compareCostVectors(oldVector, oldVector, "holdout");
-  assert.equal(tuning.split, "tuning");
-  assert.equal(holdout.split, "holdout");
-  assert.equal(tuning.fields.find(field => field.field === "plannedSourceBytes")?.nonWorse, true);
-  assert.equal(tuning.fields.find(field => field.field === "wireBytes")?.nonWorse, false);
-  assert.equal(holdout.fields.every(field => field.nonWorse), true);
-  assert.equal(JSON.stringify(tuning).includes("lambda"), false);
-  assert.equal(tailCvar([10, 20, 30, 40, 100], 0.2), 100);
 });

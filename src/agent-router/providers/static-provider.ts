@@ -2,8 +2,8 @@
 // output: ProviderOutcome carrying static-structure EvidenceSignal[] and typed candidate metadata.
 // pos: Task 24 Step 5 - wraps candidate-collectors.ts/type-reference.ts unchanged behind the evidence contract.
 import type { CandidateFile, ResolvedAnchor } from "../../agent-types.js";
-import type { RouterIndexStatus } from "../../java-index/router-java-index.js";
-import type { JavaSourceFacts } from "../../java-index/router-facts.js";
+import type { RouterIndexStatus } from "../java-index-router.js";
+import type { JavaSourceFacts } from "../router-facts.js";
 import type { EvidenceFamily, EvidenceProvenance, EvidenceSignal, ProviderInput, ProviderOutcome } from "../evidence.js";
 import {
   collectImportGraphCandidates,
@@ -15,6 +15,7 @@ import {
   type TypeReferenceSignalResult
 } from "../type-reference.js";
 import { timed } from "../runtime.js";
+import { rethrowIfTerminal } from "../../runtime/intelligence-error.js";
 import { updateTypeReferenceCacheMetrics } from "../impact-metrics.js";
 import { candidateMetadata, nextSignalId, seedZeroStubs } from "./shared.js";
 
@@ -196,7 +197,9 @@ async function collectPerAnchor(
     const before = snapshotCandidates(candidates);
     try {
       await collect(anchor);
-    } catch {
+    } catch (error) {
+      rethrowIfTerminal(error);
+      // Non-terminal per-anchor lookup failures degrade to a failed anchor so remaining anchors still run.
       failedAnchors.add(anchor.id);
     }
     for (const candidate of candidates.values()) {
@@ -233,7 +236,9 @@ async function collectImplementationDependencies(
       let implementation;
       try {
         implementation = await input.javaIndex.factsFor(implementationPath, input.generation);
-      } catch {
+      } catch (error) {
+        rethrowIfTerminal(error);
+        // Non-terminal implementation fact lookup failures degrade to a failed anchor and skip this implementation.
         failedAnchors.add(anchor.id);
         continue;
       }
@@ -275,7 +280,9 @@ async function collectImplementationDependencies(
   let definitions: JavaSourceFacts[];
   try {
     definitions = await input.javaIndex.findTypeDefinitions([...dependenciesByType.keys()], MAX_IMPLEMENTATION_DEPENDENCY_TYPES, false);
-  } catch {
+  } catch (error) {
+    rethrowIfTerminal(error);
+    // Non-terminal dependency definition lookup failures mark affected anchors as failed and return partial evidence.
     for (const dependency of bounded) failedAnchors.add(dependency.anchorId);
     return failedAnchors;
   }
@@ -414,7 +421,9 @@ function typeReferenceOutcome(
 async function safeRouterStatus(input: ProviderInput): Promise<RouterIndexStatus | undefined> {
   try {
     return input.javaIndex.localRouterStatus?.() ?? await input.javaIndex.routerStatus();
-  } catch {
+  } catch (error) {
+    rethrowIfTerminal(error);
+    // Router status only feeds cache telemetry; non-terminal status errors degrade to omitted metrics.
     return undefined;
   }
 }

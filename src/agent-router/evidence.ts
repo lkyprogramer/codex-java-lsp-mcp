@@ -3,8 +3,8 @@
 // pos: Task 24 - single typed contract providers emit instead of mutating a shared candidate map.
 import type { Completion } from "../runtime/completion.js";
 import type { SourceRange } from "../java-index/index-types.js";
-import type { FrameworkIndexView } from "../java-index/framework-index-view.js";
-import type { RouterIndex } from "../java-index/router-java-index.js";
+import type { FrameworkIndexView } from "./framework-index-view.js";
+import type { RouterIndex } from "./java-index-router.js";
 import type { LayoutContext } from "../layout-probe.js";
 import type { RoutingPolicy } from "../routing-policy.js";
 import type { DeadlineBudget } from "../runtime/deadline-budget.js";

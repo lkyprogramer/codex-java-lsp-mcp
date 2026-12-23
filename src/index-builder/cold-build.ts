@@ -279,13 +279,13 @@ export async function runSqlColdBuild(options: SqlColdBuildOptions): Promise<Sql
         if (!raw) continue;
         const resolved = resolveFileRefs(raw, resolver, view);
         updateBundleFacts(db, { ...resolved, edges: [] });
-        store.clearRequestCache();
+        store.forgetFile(raw);
       }
       commitProgress(db, { phase: "resolve", done: progress.done, total });
     });
   }
 
-  const edgeStore = new SqlFactsStore(db);
+  const edgeStore = new SqlFactsStore(db, { factsAreImmutable: true });
   const edgeView = buildSqlRegistryView(edgeStore);
   const edgeResolver = new JavaNameResolver(edgeView);
   for (let offset = progress.done; offset < discovered.length; offset += batchSize) {

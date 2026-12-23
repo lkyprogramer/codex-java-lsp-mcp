@@ -22,7 +22,7 @@ import { runSqlColdBuild } from "../index-builder/cold-build.js";
 import { SqlJavaIndexClient } from "../java-index/sql/sql-client.js";
 import { NotReadyJavaIndexClient } from "../java-index/snapshot/request-view.js";
 import { LocalBuilder } from "../java-index/local-builder.js";
-import { RouterJavaIndex } from "../java-index/router-java-index.js";
+import { RouterJavaIndex } from "../agent-router/java-index-router.js";
 import { AgentRouter } from "../agent-router/index.js";
 import { RgRunner } from "../search/rg-runner.js";
 import type { RgQuery, SearchResult } from "../search/search-types.js";

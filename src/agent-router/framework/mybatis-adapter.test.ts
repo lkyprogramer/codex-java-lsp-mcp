@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ResolvedAnchor } from "../../agent-types.js";
-import { RouterJavaIndex } from "../../java-index/router-java-index.js";
+import { RouterJavaIndex } from "../java-index-router.js";
 import { localRouterIndex } from "../../java-index/local-index.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import type { FrameworkAdapterContext } from "./adapter.js";

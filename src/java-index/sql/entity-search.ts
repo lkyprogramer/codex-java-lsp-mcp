@@ -470,6 +470,9 @@ function rankBm25(
     const columns = `SELECT t.entity_sym AS entitySym, t.tf AS tf, e.${lengthColumn} AS len
            FROM entity_token t JOIN entity e ON e.sym=t.entity_sym`;
     const tokens = [...tokenBySym].map(([sym, token]) => ({ sym, df: dfByToken.get(token) ?? 0 }));
+    const pageStmt = postingStatement(
+      db, `${columns} WHERE t.field=? AND t.token_sym=? AND t.entity_sym>? AND t.entity_sym<=?${scope?.sql ?? ""}`, !scope?.sql
+    );
     const source: PostingSource = {
       key: row => toSafeInt(postingValue(row, 0, "entitySym")),
       batch: (tokenSym, after, limit) => postingStatement(db,
@@ -482,9 +485,7 @@ function rankBm25(
         ).get(field, tokenSym, after, SCOPED_SCAN_PAGE_ROWS - 1) as { k: SQLOutputValue } | undefined;
         return row ? toSafeInt(row.k) : undefined;
       },
-      page: (tokenSym, after, upTo) => postingStatement(
-        db, `${columns} WHERE t.field=? AND t.token_sym=? AND t.entity_sym>? AND t.entity_sym<=?${scope?.sql ?? ""}`, !scope?.sql
-      ).iterate(field, tokenSym, after, upTo, ...(scope?.params ?? [])) as Iterable<PostingRow>
+      page: (tokenSym, after, upTo) => pageStmt.iterate(field, tokenSym, after, upTo, ...(scope?.params ?? [])) as Iterable<PostingRow>
     };
     // T07: every posting row is billed against the query work budget at the
     // interruptible boundary between rows; synchronous SQL cannot stop
@@ -550,6 +551,10 @@ function docHits(
     const scope = context.scope;
     const columns = `SELECT t.doc_id AS docId, t.tf AS tf, d.token_len AS docLen, d.declaration_sym AS declarationSym, d.source_path_sym AS sourcePathSym
            FROM search_doc_token t JOIN search_doc d ON d.id=t.doc_id`;
+    const pageStmt = postingStatement(
+      db, `${columns} JOIN entity e ON e.sym=d.declaration_sym
+          WHERE t.token_sym=? AND t.doc_id>? AND t.doc_id<=?${scope?.sql ?? ""}`, !scope?.sql
+    );
     const source: PostingSource = {
       key: row => toSafeInt(postingValue(row, 0, "docId")),
       batch: (tokenSym, after, limit) => postingStatement(db,
@@ -564,10 +569,7 @@ function docHits(
       },
       // Scope applies to the declaration a document points at (the hit is
       // that declaration), joined before any posting is billed.
-      page: (tokenSym, after, upTo) => postingStatement(
-        db, `${columns} JOIN entity e ON e.sym=d.declaration_sym
-          WHERE t.token_sym=? AND t.doc_id>? AND t.doc_id<=?${scope?.sql ?? ""}`, !scope?.sql
-      ).iterate(tokenSym, after, upTo, ...(scope?.params ?? [])) as Iterable<PostingRow>
+      page: (tokenSym, after, upTo) => pageStmt.iterate(tokenSym, after, upTo, ...(scope?.params ?? [])) as Iterable<PostingRow>
     };
     scanPostings(context, postingTokens, source, (row, tokenSym) => {
       if (!billPosting(context)) return false;
