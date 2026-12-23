@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ResolvedAnchor } from "../../agent-types.js";
-import type { FrameworkIndexView } from "../../java-index/framework-index-view.js";
+import type { FrameworkIndexView } from "../framework-index-view.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
 import { frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";

@@ -6,12 +6,12 @@ import path from "node:path";
 import { normalizeRepoFile } from "../repo-layout.js";
 import { rethrowIfTerminal } from "../runtime/intelligence-error.js";
 import type { AnchorFacts, SourcePosition } from "../java-index/index-types.js";
-import type { RouterIndex } from "../java-index/router-java-index.js";
+import type { RouterIndex } from "./java-index-router.js";
 import {
   anchorToSourceFacts,
   fallbackSourceFacts,
   type JavaSourceFacts
-} from "../java-index/router-facts.js";
+} from "./router-facts.js";
 import type {
   ImpactAnchorInput,
   ImpactProfile,

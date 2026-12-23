@@ -32,7 +32,7 @@ function syncPathSync(target: string): void {
  * Write `file` atomically: tmp in the same directory, sync, rename, sync the directory.
  * The hooks are crash-injection points; a failure leaves the tmp behind as a crash would.
  */
-export async function writeFileAtomic(file: string, data: string, mode = 0o644,
+export async function writeFileAtomic(file: string, data: string | Uint8Array, mode = 0o644,
   hooks?: { afterTmp?: () => void | Promise<void>; afterRename?: () => void | Promise<void> }): Promise<void> {
   const tmp = atomicTmpPath(file);
   await writeFile(tmp, data, { mode, flag: "wx" });

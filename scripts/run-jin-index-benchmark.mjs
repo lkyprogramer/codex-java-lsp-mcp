@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SqlJavaIndexClient } from "../dist/java-index/sql/sql-client.js";
-import { RouterJavaIndex } from "../dist/java-index/router-java-index.js";
+import { RouterJavaIndex } from "../dist/agent-router/java-index-router.js";
 
 const PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
 const COLD_MS_GATE = 60_000;

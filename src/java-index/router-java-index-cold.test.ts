@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { conventionalDeclarationCandidates, isExactFqn } from "./router-java-index-cold.js";
+import { conventionalDeclarationCandidates, isExactFqn } from "../agent-router/router-java-index-cold.js";
 
 test("conventionalDeclarationCandidates only returns files that exist under source roots", () => {
   const root = mkdtempSync(path.join(tmpdir(), "cold-decl-"));

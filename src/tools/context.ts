@@ -4,7 +4,7 @@
 import { AgentRouter } from "../agent-router/index.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
 import type { ViewLabels } from "../java-index/snapshot/request-view.js";
-import type { RouterIndex } from "../java-index/router-java-index.js";
+import type { RouterIndex } from "../agent-router/java-index-router.js";
 import { JdtlsSession } from "../jdtls-session.js";
 import type { WorktreeIdentity } from "../worktree-identity.js";
 import type { IndexPreparation } from "../runtime/index-readiness.js";
