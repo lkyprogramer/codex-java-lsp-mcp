@@ -11,11 +11,14 @@ import {
   DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
   DEFAULT_PAGE_SIZE_BYTES,
   DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
+  forgetPrepared,
   inClause,
   openIndexDb,
   prepareCached,
   runInWriteTx,
   SQLITE_MAX_VARIABLE_NUMBER,
+  STATEMENT_CACHE_LIMIT,
+  statementCacheSizeForTesting,
   toSafeInt,
   withTransaction
 } from "./driver.js";
@@ -317,4 +320,55 @@ test("schemaVersion mismatch drops all tables and rebuilds", () => {
   } finally {
     close(db);
   }
+});
+
+test("prepareCached bounds cached statements across empty, limit, limit + 1, and repeated dynamic shapes", () => {
+  const db = openIndexDb(":memory:");
+  try {
+    // Empty connection starts with zero cached statements.
+    assert.equal(statementCacheSizeForTesting(db), 0);
+
+    // Hot static statement is reused and handles non-ASCII inputs identically.
+    const staticSql = "SELECT ? AS label";
+    const first = prepareCached(db, staticSql);
+    const second = prepareCached(db, staticSql);
+    assert.equal(first, second);
+    assert.equal((first.get("日本語_αβγ") as { label: string }).label, "日本語_αβγ");
+    assert.equal(statementCacheSizeForTesting(db), 1);
+
+    // Fill to limit and limit + 1 distinct shapes: size must never exceed STATEMENT_CACHE_LIMIT.
+    for (let i = 1; i <= STATEMENT_CACHE_LIMIT + 1; i += 1) {
+      const stmt = prepareCached(db, `SELECT ${i} AS n`);
+      assert.equal((stmt.get() as { n: number }).n, i);
+      const size = statementCacheSizeForTesting(db);
+      assert.ok(size <= STATEMENT_CACHE_LIMIT, `cache size ${size} exceeded limit ${STATEMENT_CACHE_LIMIT} at step ${i}`);
+    }
+
+    // Repeated dynamic SQL shapes (1,792 distinct queries) stay bounded while hot static queries stay cached.
+    const hotSql = "SELECT ? AS hot";
+    const hotStmt = prepareCached(db, hotSql);
+    for (let i = 0; i < 1792; i += 1) {
+      const arity = (i % 64) + 1;
+      const sql = `SELECT 1 AS ok WHERE 1 IN ${inClause(arity)} /* shape_${i} */`;
+      prepareCached(db, sql);
+      assert.ok(
+        statementCacheSizeForTesting(db) <= STATEMENT_CACHE_LIMIT,
+        `cache size ${statementCacheSizeForTesting(db)} exceeded limit ${STATEMENT_CACHE_LIMIT} at dynamic shape ${i}`
+      );
+      if (i % 32 === 0) {
+        assert.equal(prepareCached(db, hotSql), hotStmt, "hot static query should remain cached across rotations");
+      }
+    }
+
+    // forgetPrepared clears the per-connection cache.
+    forgetPrepared(db);
+    assert.equal(statementCacheSizeForTesting(db), 0);
+
+    // Re-populating and closing also clears the cache.
+    prepareCached(db, staticSql);
+    assert.equal(statementCacheSizeForTesting(db), 1);
+  } finally {
+    close(db);
+  }
+  assert.equal(statementCacheSizeForTesting(db), 0);
 });

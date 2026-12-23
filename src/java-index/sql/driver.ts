@@ -2,6 +2,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from "node:sqlite";
+import { BoundedCache } from "./bounded-cache.js";
 
 export const DEFAULT_SQLITE_CACHE_KB = 32768;
 /** SQLite default; kept explicit so write connections always autocheckpoint. */
@@ -17,6 +18,8 @@ export const DEFAULT_PAGE_SIZE_BYTES = 16384;
 
 /** node:sqlite compile-time SQLITE_MAX_VARIABLE_NUMBER. */
 export const SQLITE_MAX_VARIABLE_NUMBER = 32766;
+/** Per-connection prepared statement cap, sized above the fixed static SQL count. */
+export const STATEMENT_CACHE_LIMIT = 256;
 
 export function inClause(count: number): string {
   if (!Number.isInteger(count) || count < 1) {
@@ -56,7 +59,7 @@ export type OpenIndexDbOptions = {
 
 export type IndexDatabase = DatabaseSync;
 
-const statementCache = new WeakMap<IndexDatabase, Map<string, StatementSync>>();
+const statementCache = new WeakMap<IndexDatabase, BoundedCache<string, StatementSync>>();
 // Read-only connections never checkpoint: a checkpoint takes the WAL writer
 // lock (and waits busy_timeout for it), which a reader in the MCP process must
 // never contend for while the builder child is writing.
@@ -213,6 +216,10 @@ export function rollbackHookCountForTesting(db: IndexDatabase): number {
   return rollbackHooks.get(db)?.size ?? 0;
 }
 
+export function statementCacheSizeForTesting(db: IndexDatabase): number {
+  return statementCache.get(db)?.size ?? 0;
+}
+
 /**
  * Runs read-only work on one WAL snapshot (BEGIN DEFERRED takes the read
  * snapshot at the first SELECT). Nested inside an open transaction it simply
@@ -236,7 +243,7 @@ export function withReadSnapshot<T>(db: IndexDatabase, fn: () => T): T {
 export function prepareCached(db: IndexDatabase, sql: string): StatementSync {
   let cached = statementCache.get(db);
   if (!cached) {
-    cached = new Map();
+    cached = new BoundedCache(STATEMENT_CACHE_LIMIT);
     statementCache.set(db, cached);
   }
   const hit = cached.get(sql);

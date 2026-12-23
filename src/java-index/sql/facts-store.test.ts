@@ -17,7 +17,8 @@ import { extractMyBatisMapperFacts } from "../mybatis-xml-extractor.js";
 import { buildTypeRegistryView, JavaNameResolver } from "../name-resolver.js";
 import { javaFileId } from "../stable-id.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
-import { close, openIndexDb, type IndexDatabase } from "./driver.js";
+import { close, openIndexDb, statementCacheSizeForTesting, type IndexDatabase } from "./driver.js";
+import { dependentPaths, dispatchDependents, resolveHierarchyDependencies } from "../../index-builder/incremental-dependencies.js";
 import { loadOwnerMemberRows } from "./anchor-loader.js";
 import { BoundedCache } from "./bounded-cache.js";
 import { SqlFactsStore } from "./facts-store.js";
@@ -681,6 +682,61 @@ test("anchor falls back to point lookups when a referenced member is absent from
   }
 });
 
+test("dynamic inClause queries in SqlFactsStore and incremental dependencies do not grow statementCache", async () => {
+  const bundles = await loadResolvedBundles();
+  const db = openIndexDb(":memory:");
+  try {
+    const store = fill(db, bundles);
+    const typeIds = bundles.flatMap(bundle => bundle.types.map(type => type.typeId));
+    const methodIds = bundles.flatMap(bundle => bundle.methods.map(method => method.methodId));
+    const firstType = typeIds[0];
+    const firstMethod = methodIds[0];
+    assert.ok(typeIds.length >= 4 && firstType !== undefined, "fixture should provide multiple types");
+    assert.ok(firstMethod !== undefined, "fixture should provide methods");
+
+    // Warm static queries once (including n=1) before measuring cache size across dynamic IN-list arities.
+    store.implementers(firstType);
+    store.methodsWithParameterTypes(typeIds);
+    store.implementersOfAny(typeIds);
+    store.callers(firstMethod);
+    store.callees(firstMethod);
+    dependentPaths(db, [firstType], new Set());
+    const baseline = statementCacheSizeForTesting(db);
+
+    for (let n = 1; n <= typeIds.length; n += 1) {
+      const slice = typeIds.slice(0, n);
+      store.methodsWithParameterTypes(slice);
+      store.implementersOfAny(slice);
+      dependentPaths(db, slice, new Set());
+      const changes = new Map(slice.map(typeId => [typeId, {
+        star: false,
+        names: new Set(Array.from({ length: n }, (_, idx) => `m${idx}`)),
+        dispatchStar: false,
+        dispatchNames: new Set(Array.from({ length: n }, (_, idx) => `m${idx}`)),
+        lookupKeys: new Set<string>(),
+        parentsBefore: new Set<string>(),
+        parentsAfter: new Set<string>()
+      }]));
+      resolveHierarchyDependencies(db, [{ path: "a.java", changes }], new Set(), new Set());
+      dispatchDependents(db, [changes], new Set());
+    }
+    assert.equal(
+      statementCacheSizeForTesting(db),
+      baseline,
+      "dynamic inClause queries in SqlFactsStore and incremental-dependencies must not grow statementCache"
+    );
+
+    // Bounded edge-kind queries keep prepareCached so the 6-table JOIN plan is reused.
+    const edgeKinds: StaticEdgeKind[] = ["CALLS", "CONSTRUCTS", "EXTENDS", "IMPLEMENTS", "PARAM_TYPE"];
+    store.typeReferencers(firstType, new Set<StaticEdgeKind>(edgeKinds.slice(0, 2)));
+    const withBoundedKind = statementCacheSizeForTesting(db);
+    store.typeReferencers(firstType, new Set<StaticEdgeKind>(edgeKinds.slice(0, 2)));
+    assert.equal(statementCacheSizeForTesting(db), withBoundedKind, "bounded references() query should reuse cached statement");
+  } finally {
+    close(db);
+  }
+});
+
 test("SqlFactsStore guards all nine query methods on factsAreImmutable while keeping default mutable clearing", async t => {
   const bundles = await loadResolvedBundles();
   const db = openIndexDb(":memory:");
@@ -782,7 +838,6 @@ test("runSqlColdBuild uses per-file forgetFile instead of clearRequestCache in p
     close(db);
   }
 });
-
 test("loadOwnerMemberRows returns batched field and method rows for requested owners", async () => {
   const bundles = await loadResolvedBundles();
   const db = openIndexDb(":memory:");
@@ -792,7 +847,9 @@ test("loadOwnerMemberRows returns batched field and method rows for requested ow
     const first = types[0];
     assert.ok(first && types.length >= 2);
     const single = loadOwnerMemberRows(db, "method", new BoundedCache<string, unknown>(16), [first], new Map());
+    const afterSingle = statementCacheSizeForTesting(db);
     const multi = loadOwnerMemberRows(db, "method", new BoundedCache<string, unknown>(16), types.slice(0, 2), new Map());
+    assert.equal(statementCacheSizeForTesting(db), afterSingle, "multi-owner IN query must bypass statementCache");
     for (const id of first.methodIds) assert.ok(single.has(id), `single owner query missing ${id}`);
     for (const type of types.slice(0, 2)) {
       for (const id of type.methodIds) assert.ok(multi.has(id), `multi owner query missing ${id}`);
