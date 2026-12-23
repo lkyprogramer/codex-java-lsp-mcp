@@ -17,7 +17,8 @@ import { extractMyBatisMapperFacts } from "../mybatis-xml-extractor.js";
 import { buildTypeRegistryView, JavaNameResolver } from "../name-resolver.js";
 import { javaFileId } from "../stable-id.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
-import { close, openIndexDb, type IndexDatabase } from "./driver.js";
+import { close, openIndexDb, statementCacheSizeForTesting, type IndexDatabase } from "./driver.js";
+import { dependentPaths, dispatchDependents, resolveHierarchyDependencies } from "../../index-builder/incremental-dependencies.js";
 import { SqlFactsStore } from "./facts-store.js";
 import { ensureSchema } from "./schema.js";
 import { updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
@@ -406,4 +407,57 @@ test("methodsNamed equals owner filtering for overloads, constructors, local own
  writeBundle(db,rewritten);store.forgetFile(original);check(rewritten);
  assert.equal(store.methodsNamed(owner.typeId,"find").length,1);assert.deepEqual(store.methodsNamed(owner.typeId,"finder"),[]);
  }finally{close(db);await rm(repo,{recursive:true,force:true});}
+});
+
+test("dynamic inClause queries in SqlFactsStore and incremental dependencies do not grow statementCache", async () => {
+  const bundles = await loadResolvedBundles();
+  const db = openIndexDb(":memory:");
+  try {
+    const store = fill(db, bundles);
+    const typeIds = bundles.flatMap(bundle => bundle.types.map(type => type.typeId));
+    const methodIds = bundles.flatMap(bundle => bundle.methods.map(method => method.methodId));
+    const firstType = typeIds[0];
+    const firstMethod = methodIds[0];
+    assert.ok(typeIds.length >= 4 && firstType !== undefined, "fixture should provide multiple types");
+    assert.ok(firstMethod !== undefined, "fixture should provide methods");
+
+    // Warm static queries once (including n=1) before measuring cache size across dynamic IN-list arities.
+    store.implementers(firstType);
+    store.methodsWithParameterTypes(typeIds);
+    store.implementersOfAny(typeIds);
+    store.callers(firstMethod);
+    store.callees(firstMethod);
+    store.typeReferencers(firstType, new Set<StaticEdgeKind>(["CALLS"]));
+    dependentPaths(db, [firstType], new Set());
+    const baseline = statementCacheSizeForTesting(db);
+
+    const edgeKinds: StaticEdgeKind[] = ["CALLS", "CONSTRUCTS", "EXTENDS", "IMPLEMENTS", "PARAM_TYPE"];
+    for (let n = 1; n <= typeIds.length; n += 1) {
+      const slice = typeIds.slice(0, n);
+      store.methodsWithParameterTypes(slice);
+      store.implementersOfAny(slice);
+      dependentPaths(db, slice, new Set());
+      const changes = new Map(slice.map(typeId => [typeId, {
+        star: false,
+        names: new Set(Array.from({ length: n }, (_, idx) => `m${idx}`)),
+        dispatchStar: false,
+        dispatchNames: new Set(Array.from({ length: n }, (_, idx) => `m${idx}`)),
+        lookupKeys: new Set<string>(),
+        parentsBefore: new Set<string>(),
+        parentsAfter: new Set<string>()
+      }]));
+      resolveHierarchyDependencies(db, [{ path: "a.java", changes }], new Set(), new Set());
+      dispatchDependents(db, [changes], new Set());
+    }
+    for (let k = 1; k <= edgeKinds.length; k += 1) {
+      store.typeReferencers(firstType, new Set<StaticEdgeKind>(edgeKinds.slice(0, k)));
+    }
+    assert.equal(
+      statementCacheSizeForTesting(db),
+      baseline,
+      "dynamic inClause queries in SqlFactsStore and incremental-dependencies must not grow statementCache"
+    );
+  } finally {
+    close(db);
+  }
 });

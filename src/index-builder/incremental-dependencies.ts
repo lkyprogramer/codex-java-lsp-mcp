@@ -156,8 +156,7 @@ export function dependentPaths(db: IndexDatabase, ids: readonly string[], exclud
 function dependentPathsForSymbols(db: IndexDatabase, syms: readonly number[], exclude: ReadonlySet<string>): string[] {
   const paths = new Set<string>();
   for (const chunk of bindChunks(syms, 0)) {
-    const rows = prepareCached(
-      db,
+    const rows = db.prepare(
       `SELECT DISTINCT f.path AS path FROM edge e JOIN file f ON f.id=e.file_id WHERE e.to_sym IN ${inClause(chunk.length)}`
     ).all(...chunk) as Array<{ path: string }>;
     for (const row of rows) {
@@ -177,7 +176,7 @@ function descendants(db: IndexDatabase, roots: readonly number[], parents?: Map<
   while (frontier.length > 0) {
     const next: number[] = [];
     for (const chunk of bindChunks(frontier, kinds.length)) {
-      const rows = prepareCached(db,
+      const rows = db.prepare(
         `SELECT e.from_sym AS sym, e.to_sym AS parent, f.path AS path FROM edge e JOIN file f ON f.id=e.file_id
          WHERE e.to_sym IN ${inClause(chunk.length)} AND e.kind_sym IN ${inClause(kinds.length)}`
       ).all(...chunk, ...kinds) as Array<{ sym: number | bigint; parent: number | bigint; path: string }>;
@@ -205,7 +204,7 @@ function callerPaths(db: IndexDatabase, typeId: string, names: ReadonlySet<strin
   const collect = (rows: Array<{ path: string }>) => { for (const row of rows) if (!exclude.has(row.path)) paths.add(row.path); };
   const sql = "SELECT DISTINCT f.path AS path FROM method m JOIN edge e ON e.to_sym=m.sym JOIN file f ON f.id=e.file_id WHERE m.owner_sym=?";
   if (names === "*") collect(prepareCached(db, sql).all(owner) as Array<{ path: string }>);
-  else for (const chunk of bindChunks([...names], 1)) collect(prepareCached(db, `${sql} AND m.name IN ${inClause(chunk.length)}`).all(owner, ...chunk) as Array<{ path: string }>);
+  else for (const chunk of bindChunks([...names], 1)) collect(db.prepare(`${sql} AND m.name IN ${inClause(chunk.length)}`).all(owner, ...chunk) as Array<{ path: string }>);
   return [...paths];
 }
 

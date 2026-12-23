@@ -267,8 +267,7 @@ export class SqlFactsStore {
       if (!this.options.factsAreImmutable) this.clearRequestCache();
       return [];
     }
-    for (const row of prepareCached(
-      this.db,
+    for (const row of this.db.prepare(
       `SELECT DISTINCT fs.text AS id FROM edge e JOIN sym fs ON fs.id=e.from_sym
        WHERE e.to_sym=? AND e.kind_sym IN ${inClause(kindIds.length)}`
     ).all(toSym, ...kindIds)) {
@@ -339,8 +338,7 @@ export class SqlFactsStore {
     const rows: Array<Record<string, unknown>> = [];
     for (const chunk of bindChunks(toIds, 1)) {
       rows.push(
-        ...prepareCached(
-          this.db,
+        ...this.db.prepare(
           `SELECT DISTINCT fs.text AS id FROM edge e
            JOIN sym fs ON fs.id=e.from_sym
            WHERE e.kind_sym=? AND e.to_sym IN ${inClause(chunk.length)}
@@ -553,8 +551,7 @@ export class SqlFactsStore {
     const rows: Array<Record<string, unknown>> = [];
     for (const chunk of bindChunks(toIds, kindIds.length)) {
       rows.push(
-        ...prepareCached(
-          this.db,
+        ...this.db.prepare(
           `SELECT DISTINCT fs.text AS id FROM edge e JOIN sym fs ON fs.id=e.from_sym
            WHERE e.kind_sym IN ${inClause(kindIds.length)} AND e.to_sym IN ${inClause(chunk.length)}`
         ).all(...kindIds, ...chunk)
@@ -641,7 +638,7 @@ export class SqlFactsStore {
     const collected: Array<{ edge: StaticEdge; path: string; module: string }> = [];
     let boundPath: string | undefined;
     let extraPath: string | undefined;
-    for (const row of prepareCached(this.db, sql).iterate(node, ...kindIds)) {
+    for (const row of this.db.prepare(sql).iterate(node, ...kindIds)) {
       const path = typeof row.path === "string" ? row.path : "";
       if (limit > 0 && boundPath !== undefined && path !== boundPath) {
         if (extraPath === undefined) extraPath = path;

@@ -111,8 +111,10 @@ const SCOPED_SCAN_PAGE_ROWS = 2048;
 
 type PostingRow = Record<string, SQLOutputValue> | SQLOutputValue[];
 
-function postingStatement(db: IndexDatabase, sql: string): StatementSync {
-  const statement = prepareCached(db, sql);
+const prepareForScope = (db: IndexDatabase, sql: string, scope?: ScopeSql): StatementSync =>
+  scope?.sql ? db.prepare(sql) : prepareCached(db, sql);
+function postingStatement(db: IndexDatabase, sql: string, cached = true): StatementSync {
+  const statement = cached ? prepareCached(db, sql) : db.prepare(sql);
   // Node 22.16 added array rows. Older supported runtimes keep object rows.
   // These SQL strings belong only to the two posting routes below.
   if (typeof statement.setReturnArrays === "function") statement.setReturnArrays(true);
@@ -291,8 +293,7 @@ function entityIds(db: IndexDatabase, syms: number[], context: RouteContext): Ma
   // statement shape bounded while resolving every tied candidate.
   for (let offset = 0; offset < missing.length; offset += 512) {
     const chunk = missing.slice(offset, offset + 512);
-    for (const row of prepareCached(
-      db,
+    for (const row of db.prepare(
       `SELECT e.sym AS sym, s.text AS entityId FROM entity e JOIN sym s ON s.id=e.sym WHERE e.sym IN ${inClause(chunk.length)}`
     ).all(...chunk) as Array<Record<string, SQLOutputValue>>) {
       cache.set(toSafeInt(row.sym), String(row.entityId));
@@ -304,7 +305,7 @@ function entityIds(db: IndexDatabase, syms: number[], context: RouteContext): Ma
 function entityRows(db: IndexDatabase, syms: number[]): Map<number, EntityRow> {
   const rows = new Map<number, EntityRow>();
   for (const chunk of bindChunks(syms, 0)) {
-    for (const row of prepareCached(db, `${ENTITY_SELECT} WHERE e.sym IN ${inClause(chunk.length)}`)
+    for (const row of db.prepare(`${ENTITY_SELECT} WHERE e.sym IN ${inClause(chunk.length)}`)
       .iterate(...chunk) as Iterable<Record<string, SQLOutputValue>>) {
       rows.set(toSafeInt(row.sym), loadEntityRow(db, row));
     }
@@ -320,9 +321,8 @@ function fqnHits(db: IndexDatabase, task: string, cap: number, scope?: ScopeSql)
     // suffix match implies a simple-name match: the entity_simple index
     // bounds the lookup instead of a leading-wildcard LIKE over every fqn.
     const simpleName = candidate.split(/[.#]/).pop()!.toLowerCase();
-    for (const row of prepareCached(
-      db,
-      `${ENTITY_SELECT} WHERE e.simple_name_lc=? AND (e.fqn=? OR e.fqn LIKE '%.' || ?)${scope?.sql ?? ""}`
+    for (const row of prepareForScope(
+      db, `${ENTITY_SELECT} WHERE e.simple_name_lc=? AND (e.fqn=? OR e.fqn LIKE '%.' || ?)${scope?.sql ?? ""}`, scope
     ).iterate(simpleName, candidate, candidate, ...(scope?.params ?? [])) as Iterable<Record<string, SQLOutputValue>>) {
       const entity = loadEntityRow(db, row);
       if (entity.fqn !== candidate && !entity.fqn.endsWith(`.${candidate}`)) continue;
@@ -340,8 +340,7 @@ function simpleNameHits(db: IndexDatabase, task: string, cap: number, scope?: Sc
   if (lexemes.length === 0) return [];
   const hits: EntityRow[] = [];
   for (const chunk of bindChunks(lexemes, 1 + (scope?.params.length ?? 0))) {
-    for (const row of prepareCached(
-      db,
+    for (const row of db.prepare(
       `${ENTITY_SELECT} WHERE e.kind=? AND e.simple_name_lc IN ${inClause(chunk.length)}${scope?.sql ?? ""}`
     ).iterate(kind, ...chunk, ...(scope?.params ?? [])) as Iterable<Record<string, SQLOutputValue>>) {
       hits.push(loadEntityRow(db, row));
@@ -381,9 +380,8 @@ function exactHits(
     const found: EntityRow[] = [];
     const parameters = alternative.kind === "method" ? alternative.parameters : undefined;
     let uncertain = false;
-    for (const row of prepareCached(
-      db,
-      `${ENTITY_SELECT} WHERE e.kind=? AND e.simple_name_lc=?${scope?.sql ?? ""}`
+    for (const row of prepareForScope(
+      db, `${ENTITY_SELECT} WHERE e.kind=? AND e.simple_name_lc=?${scope?.sql ?? ""}`, scope
     ).iterate(alternative.kind, alternative.name.toLowerCase(), ...(scope?.params ?? [])) as Iterable<Record<string, SQLOutputValue>>) {
       if (expiredBefore(context)) return { hits: [], visited };
       visited += 1;
@@ -485,8 +483,7 @@ function rankBm25(
         return row ? toSafeInt(row.k) : undefined;
       },
       page: (tokenSym, after, upTo) => postingStatement(
-        db,
-        `${columns} WHERE t.field=? AND t.token_sym=? AND t.entity_sym>? AND t.entity_sym<=?${scope?.sql ?? ""}`
+        db, `${columns} WHERE t.field=? AND t.token_sym=? AND t.entity_sym>? AND t.entity_sym<=?${scope?.sql ?? ""}`, !scope?.sql
       ).iterate(field, tokenSym, after, upTo, ...(scope?.params ?? [])) as Iterable<PostingRow>
     };
     // T07: every posting row is billed against the query work budget at the
@@ -568,9 +565,8 @@ function docHits(
       // Scope applies to the declaration a document points at (the hit is
       // that declaration), joined before any posting is billed.
       page: (tokenSym, after, upTo) => postingStatement(
-        db,
-        `${columns} JOIN entity e ON e.sym=d.declaration_sym
-          WHERE t.token_sym=? AND t.doc_id>? AND t.doc_id<=?${scope?.sql ?? ""}`
+        db, `${columns} JOIN entity e ON e.sym=d.declaration_sym
+          WHERE t.token_sym=? AND t.doc_id>? AND t.doc_id<=?${scope?.sql ?? ""}`, !scope?.sql
       ).iterate(tokenSym, after, upTo, ...(scope?.params ?? [])) as Iterable<PostingRow>
     };
     scanPostings(context, postingTokens, source, (row, tokenSym) => {
