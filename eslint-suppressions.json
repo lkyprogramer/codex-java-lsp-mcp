@@ -435,9 +435,6 @@
     }
   },
   "src/context-engine/graph-search.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 3
-    },
     "complexity": {
       "count": 1
     }
