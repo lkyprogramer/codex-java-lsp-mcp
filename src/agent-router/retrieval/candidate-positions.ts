@@ -1,7 +1,7 @@
 // input: Ranked candidates, bounded shortlist, and exact anchor method IDs.
 // output: One range request per shortlisted file, with indexed caller positions when available.
 import type { CandidateFile, ImpactOptions, RouterPosition } from "../../agent-types.js";
-import type { RouterIndex } from "../../java-index/router-java-index.js";
+import type { RouterIndex } from "../java-index-router.js";
 import { noteTelemetryRequest } from "../../telemetry/impact-telemetry.js";
 import { rethrowIfTerminal } from "../../runtime/intelligence-error.js";
 import type { IndexedCallerReadRange, IndexedReadRangeRequest, IndexedReadRangeResult } from "../../java-index/index-types.js";

@@ -4,19 +4,14 @@
 //      WorktreeIdentityCache is the only owner of Git common-dir discovery.
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { AliasRegistry, type ProjectAliasConfig } from "./alias-registry.js";
 import { canonicalPath, isWithin } from "./path-utils.js";
 import { findRepoRoot } from "./repo-layout.js";
 import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
 import { WorktreeIdentityCache, type WorktreeIdentity } from "./worktree-identity.js";
 
-const REGISTER_ALIAS_SCRIPT = fileURLToPath(new URL("../register-alias.sh", import.meta.url));
-
 function formatEnableLspCommand(repoRoot: string, aliasId = "<id>"): string {
-  const script = /\s/.test(REGISTER_ALIAS_SCRIPT) ? JSON.stringify(REGISTER_ALIAS_SCRIPT) : REGISTER_ALIAS_SCRIPT;
-  const rootArg = /\s/.test(repoRoot) ? JSON.stringify(repoRoot) : repoRoot;
-  return `${script} --enable-lsp ${aliasId} ${rootArg}`;
+  return `${resolveRegisterAliasCommand()} --enable-lsp ${aliasId} ${shellQuote(repoRoot)}`;
 }
 
 export function lspDisabledError(
@@ -223,4 +218,20 @@ function inferLayoutProfile(repoRoot: string): "ddd-gradle" | "maven-reactor" | 
     return "maven-reactor";
   }
   return "generic-java";
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+export function resolveRegisterAliasCommand(env: NodeJS.ProcessEnv = process.env): string {
+  const explicitRuntime = env.CODEX_JAVA_LSP_RUNTIME_DIR?.trim();
+  if (explicitRuntime && path.isAbsolute(explicitRuntime)) {
+    return shellQuote(path.join(explicitRuntime, "register-alias.sh"));
+  }
+  const stateRoot = env.JAVA_LSP_SERVICE_STATE_ROOT?.trim();
+  if (stateRoot && path.isAbsolute(stateRoot)) {
+    return shellQuote(path.join(path.dirname(path.resolve(stateRoot)), "register-alias.sh"));
+  }
+  return "./register-alias.sh";
 }

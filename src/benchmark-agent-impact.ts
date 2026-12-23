@@ -47,7 +47,7 @@ import {
   type WarmState
 } from "./benchmark/golden-scenario.js";
 import type { JavaIndexStatus } from "./java-index/index-types.js";
-import { RouterJavaIndex } from "./java-index/router-java-index.js";
+import { RouterJavaIndex } from "./agent-router/java-index-router.js";
 import { IndexOwner } from "./java-index/snapshot/index-owner.js";
 import { snapshotIndexStatus, SnapshotJavaIndexClient, withRequestDefaults, withRequestView } from "./java-index/snapshot/request-view.js";
 import type { TrackerSourceFactory } from "./java-index/snapshot/workspace-tracker.js";

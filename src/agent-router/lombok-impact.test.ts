@@ -10,7 +10,7 @@ import test from "node:test";
 import { AgentRouter } from "./index.js";
 import type { ImpactOptions } from "../agent-types.js";
 
-import { RouterJavaIndex } from "../java-index/router-java-index.js";
+import { RouterJavaIndex } from "./java-index-router.js";
 import { localRouterIndex } from "../java-index/local-index.js";
 import { RgRunner } from "../search/rg-runner.js";
 import type { RgQuery, SearchResult } from "../search/search-types.js";

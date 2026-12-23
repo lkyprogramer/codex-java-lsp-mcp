@@ -260,8 +260,7 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
     assert.equal(lspDisabledDiag.isError, true);
     assert.deepEqual(lspDisabledDiag._meta, { errorCode: "JDT_CONFIG_ERROR" });
     assert.match(toolText(lspDisabledDiag), /lspEnabled=false|not LSP-enabled/);
-    assert.match(toolText(lspDisabledDiag), /register-alias\.sh --enable-lsp/);
-    assert.equal(toolText(lspDisabledDiag).includes("./register-alias.sh"), false);
+    assert.match(toolText(lspDisabledDiag), /register-alias\.sh'? --enable-lsp sample /);
 
     const lspDisabledImpact = await client.callTool({
       name: "java_impact",

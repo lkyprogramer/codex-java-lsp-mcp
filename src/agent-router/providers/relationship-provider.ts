@@ -3,13 +3,13 @@
 // pos: Task 25 production relationship-evidence provider. Relationship strength
 //      extraction is isolated from final ranking in relationship-deltas.ts.
 import type { CandidateFile, ResolvedAnchor } from "../../agent-types.js";
-import type { FrameworkCallSite, FrameworkFileFacts, FrameworkMethodDeclaration, FrameworkTypeRef } from "../../java-index/framework-index-view.js";
+import type { FrameworkCallSite, FrameworkFileFacts, FrameworkMethodDeclaration, FrameworkTypeRef } from "../framework-index-view.js";
 import {
   MAX_FACTS_FOR_FILES,
   type FactsForFileItem,
   type JavaMethodFact,
   type JavaSourceFacts
-} from "../../java-index/router-facts.js";
+} from "../router-facts.js";
 import type { EvidenceFamily, EvidenceProvenance, EvidenceSignal, ProviderInput, ProviderOutcome } from "../evidence.js";
 import { JavaIntelligenceError, rethrowIfTerminal, terminalErrorCode } from "../../runtime/intelligence-error.js";
 import { normalizeRepoFile } from "../../repo-layout.js";

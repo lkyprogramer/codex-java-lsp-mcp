@@ -896,8 +896,8 @@ test("a start that lands after stop() stops its own source and is never adopted"
 test("sealed lookup projections equal both raw projections and honor budget, cancellation and missing files", async t => {
   const ctx = await setup(t);
   await bound(ctx);
-  const { bundleToFrameworkFileFacts } = await import("../framework-index-view.js");
-  const { bundleToSourceFacts } = await import("../router-facts.js");
+  const { bundleToFrameworkFileFacts } = await import("../../agent-router/framework-index-view.js");
+  const { bundleToSourceFacts } = await import("../../agent-router/router-facts.js");
   await request(ctx, ctx.repo, 20_000, async view => {
     const client = clientFor(view, await view.snapshotStatus());
     const paths = [serviceRel, "src/main/java/缺少.java", orderRel].map(file => path.join(ctx.repo, file));
