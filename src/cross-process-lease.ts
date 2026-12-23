@@ -1,12 +1,13 @@
 // input: A shared on-disk lease root plus injected PID-liveness/clock deps.
-// output: Atomic-mkdir leases coordinating JDT/sweep capacity across every
-//         codex-java-lsp MCP process on this machine.
-// pos: Directory-based mutex/semaphore primitive. `mkdir` is the only atomic
-//      step; metadata is written afterward via temp-write + rename, so every
-//      reader must tolerate a directory that exists with no metadata yet.
+// output: Mutex-guarded, atomically staged directory leases coordinating JDT/sweep
+//         capacity across every codex-java-lsp MCP process on this machine.
+// pos: Directory-based mutex/semaphore primitive. Destructive transitions are
+//      serialized via a node:sqlite BEGIN IMMEDIATE mutex inside the lease root,
+//      and new lease directories are staged with metadata.json before rename.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { writeFileAtomicSync } from "./atomic-file.js";
 import { DeadlineBudget } from "./runtime/deadline-budget.js";
 import type { WorktreeIdentity } from "./worktree-identity.js";
@@ -214,7 +215,7 @@ export function observeRuntimeLeaseLiveness(
   let entries: string[];
   try {
     entries = readdirSync(repoDir, { withFileTypes: true })
-      .filter(entry => entry.isDirectory())
+      .filter(entry => entry.isDirectory() && !entry.name.startsWith("."))
       .map(entry => entry.name);
   } catch {
     return { anyLive: false, matchingOwnerToken: false };
@@ -264,12 +265,21 @@ type CapacityFile = {
 };
 
 const CAPACITY_SCHEMA_VERSION = 1;
+const LEASE_MUTEX_FILE = ".lease-mutex.sqlite";
+const LEASE_MUTEX_BUSY_TIMEOUT_MS = 5000;
 
 type LeaseInspection =
   | { state: "ABSENT" }
   | { state: "LIVE"; owner: LeaseOwner }
   | { state: "DEAD_OWNER"; owner: LeaseOwner }
   | { state: "METADATA_LESS"; createdAtMs: number };
+
+type ReclaimOutcome =
+  | { state: "ABSENT" }
+  | { state: "RECLAIMED" }
+  | { state: "LIVE"; owner: LeaseOwner }
+  | { state: "ORPHAN_CHILD_ALIVE"; owner: LeaseOwner }
+  | { state: "METADATA_LESS_GRACE" };
 
 type ClaimAttempt =
   | { ok: true; handle: LeaseHandle }
@@ -278,6 +288,7 @@ type ClaimAttempt =
 
 export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
   private opened = false;
+  private inLeaseMutex = false;
   private jdtSlots = 0;
   private sweepSlots = 0;
   private requestedJdtSlots = 0;
@@ -293,7 +304,7 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
     this.requestedJdtSlots = requested.jdtSlots;
     this.requestedSweepSlots = requested.sweepSlots;
     const lockDir = path.join(this.root, "capacity.lock");
-    await this.acquireCapacityLock(lockDir);
+    const capacityLockToken = await this.acquireCapacityLock(lockDir);
     try {
       const read = this.readCapacityFile();
       const anyLive = this.anyLiveLeaseExists();
@@ -322,7 +333,7 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
       this.lastError = error instanceof Error ? error.message : String(error);
       throw error;
     } finally {
-      this.releaseCapacityLock(lockDir);
+      this.releaseCapacityLock(lockDir, capacityLockToken);
     }
   }
 
@@ -330,12 +341,12 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
     this.assertOpen();
     const familyKey = leaseFamilyKey(identity);
     const dir = path.join(this.root, "runtime", familyKey, identity.repoHash, `${this.deps.pid}-${randomUUID()}`);
-    mkdirSync(path.dirname(dir), { recursive: true });
-    // The directory name is unique per process instance; EEXIST here would be
-    // a UUID collision, not contention, so it is allowed to throw.
-    mkdirSync(dir);
     const owner = this.makeOwner(identity);
-    this.writeMetadataAtomic(dir, owner);
+    // The directory name is unique per process instance; a collision here is
+    // unexpected and allowed to throw.
+    if (!this.publishLeaseDir(dir, owner)) {
+      throw new Error(`Runtime lease directory already exists: ${dir}`);
+    }
     return this.makeHandle(dir, "RUNTIME", owner);
   }
 
@@ -484,10 +495,42 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
   }
 
   /**
-   * The single atomic-mkdir claim primitive shared by every lease kind.
-   * `checkOrphanChild` gates the JDT-worktree-only fail-closed rule: a dead
-   * owner whose recorded `jdtlsPid` is still alive must never be reclaimed
-   * automatically, or two Eclipse processes could attach to one workspace.
+   * Serializes destructive lease transitions across processes using a short,
+   * synchronous SQLite BEGIN IMMEDIATE transaction inside the lease root.
+   */
+  private withLeaseMutex<T>(fn: () => T): T {
+    if (this.inLeaseMutex) return fn();
+    mkdirSync(this.root, { recursive: true });
+    const db = new DatabaseSync(path.join(this.root, LEASE_MUTEX_FILE));
+    try {
+      db.exec(`PRAGMA busy_timeout=${LEASE_MUTEX_BUSY_TIMEOUT_MS}`);
+      db.exec("BEGIN IMMEDIATE");
+      this.inLeaseMutex = true;
+      try {
+        const result = fn();
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // The connection may already have aborted the transaction.
+        }
+        throw error;
+      } finally {
+        this.inLeaseMutex = false;
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  /**
+   * The single mutex-guarded, atomically staged claim primitive shared by
+   * every exclusive lease kind. `checkOrphanChild` gates the JDT-worktree-only
+   * fail-closed rule: a dead owner whose recorded `jdtlsPid` is still alive
+   * must never be reclaimed automatically, or two Eclipse processes could
+   * attach to one workspace.
    */
   private claimLeaseDir(
     dir: string,
@@ -496,52 +539,126 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
     checkOrphanChild: boolean
   ): ClaimAttempt {
     mkdirSync(path.dirname(dir), { recursive: true });
-    if (!this.tryMkdir(dir)) {
-      const inspection = this.inspectLeaseDir(dir);
-      if (inspection.state === "LIVE") {
-        return { ok: false, reason: "BUSY", owner: inspection.owner };
+    return this.withLeaseMutex(() => {
+      const outcome = this.inspectAndReclaimInMutex(dir, checkOrphanChild);
+      if (outcome.state === "LIVE") {
+        return { ok: false, reason: "BUSY", owner: outcome.owner };
       }
-      if (inspection.state === "DEAD_OWNER") {
-        if (checkOrphanChild && inspection.owner.jdtlsPid !== undefined && this.deps.isAlive(inspection.owner.jdtlsPid)) {
-          return { ok: false, reason: "ORPHAN_CHILD_ALIVE", owner: inspection.owner };
-        }
-        this.reclaimDir(dir);
-        this.staleLeaseReclaims += 1;
-      } else if (inspection.state === "METADATA_LESS") {
-        if (this.deps.now() - inspection.createdAtMs < this.deps.orphanGraceMs) {
-          return { ok: false, reason: "BUSY" };
-        }
-        this.reclaimDir(dir);
+      if (outcome.state === "ORPHAN_CHILD_ALIVE") {
+        return { ok: false, reason: "ORPHAN_CHILD_ALIVE", owner: outcome.owner };
+      }
+      if (outcome.state === "METADATA_LESS_GRACE") {
+        return { ok: false, reason: "BUSY" };
+      }
+      if (outcome.state === "RECLAIMED") {
         this.staleLeaseReclaims += 1;
       }
-      // ABSENT (a benign race: the directory vanished between our failed
-      // mkdir and this inspection) falls straight through to the retry below.
-      if (!this.tryMkdir(dir)) {
-        // Lost the reclaim/creation race to a concurrent process.
+      const owner = this.makeOwner(identity);
+      if (!this.publishLeaseDir(dir, owner)) {
         const reinspect = this.inspectLeaseDir(dir);
         return reinspect.state === "LIVE"
           ? { ok: false, reason: "BUSY", owner: reinspect.owner }
           : { ok: false, reason: "BUSY" };
       }
-    }
-    const owner = this.makeOwner(identity);
-    this.writeMetadataAtomic(dir, owner);
-    return { ok: true, handle: this.makeHandle(dir, kind, owner) };
+      return { ok: true, handle: this.makeHandle(dir, kind, owner) };
+    });
   }
 
-  private tryMkdir(dir: string): boolean {
+  /**
+   * Must be called inside `withLeaseMutex`. Inspects `dir` and, if stale,
+   * re-reads metadata.json (or re-confirms expired METADATA_LESS state) and
+   * jdtlsPid liveness before quarantine-rename + rmSync.
+   */
+  private inspectAndReclaimInMutex(dir: string, checkOrphanChild: boolean): ReclaimOutcome {
+    const inspection = this.inspectLeaseDir(dir);
+    if (inspection.state === "ABSENT") return { state: "ABSENT" };
+    if (inspection.state === "LIVE") return { state: "LIVE", owner: inspection.owner };
+    if (inspection.state === "DEAD_OWNER") {
+      return this.confirmAndReclaimDeadOwner(dir, inspection.owner, checkOrphanChild);
+    }
+    if (this.deps.now() - inspection.createdAtMs < this.deps.orphanGraceMs) {
+      return { state: "METADATA_LESS_GRACE" };
+    }
+    const reinspect = this.inspectLeaseDir(dir);
+    if (reinspect.state === "ABSENT") return { state: "ABSENT" };
+    if (reinspect.state === "LIVE") return { state: "LIVE", owner: reinspect.owner };
+    if (reinspect.state === "DEAD_OWNER") {
+      return this.confirmAndReclaimDeadOwner(dir, reinspect.owner, checkOrphanChild);
+    }
+    if (this.deps.now() - reinspect.createdAtMs < this.deps.orphanGraceMs) {
+      return { state: "METADATA_LESS_GRACE" };
+    }
+    return this.quarantineAndRemove(dir, "stale") ? { state: "RECLAIMED" } : { state: "ABSENT" };
+  }
+
+  private confirmAndReclaimDeadOwner(
+    dir: string,
+    observed: LeaseOwner,
+    checkOrphanChild: boolean
+  ): ReclaimOutcome {
+    if (checkOrphanChild && observed.jdtlsPid !== undefined && this.deps.isAlive(observed.jdtlsPid)) {
+      return { state: "ORPHAN_CHILD_ALIVE", owner: observed };
+    }
+    const confirmed = this.readOwner(dir);
+    if (!confirmed) {
+      return existsSync(dir) ? { state: "METADATA_LESS_GRACE" } : { state: "ABSENT" };
+    }
+    if (this.deps.isAlive(confirmed.pid)) {
+      return { state: "LIVE", owner: confirmed };
+    }
+    if (confirmed.ownerToken !== observed.ownerToken) {
+      return { state: "METADATA_LESS_GRACE" };
+    }
+    if (checkOrphanChild && confirmed.jdtlsPid !== undefined && this.deps.isAlive(confirmed.jdtlsPid)) {
+      return { state: "ORPHAN_CHILD_ALIVE", owner: confirmed };
+    }
+    return this.quarantineAndRemove(dir, "stale") ? { state: "RECLAIMED" } : { state: "ABSENT" };
+  }
+
+  /** Publishes a new lease directory atomically by staging metadata.json in a sibling temp dir before rename. */
+  private publishLeaseDir(dir: string, owner: LeaseOwner): boolean {
+    const parentDir = path.dirname(dir);
+    mkdirSync(parentDir, { recursive: true });
+    const candidate = mkdtempSync(path.join(parentDir, `.${path.basename(dir)}.candidate-`));
     try {
-      mkdirSync(dir);
-      return true;
+      writeFileSync(path.join(candidate, "metadata.json"), JSON.stringify(owner), {
+        encoding: "utf8",
+        flag: "wx"
+      });
+      try {
+        renameSync(candidate, dir);
+        return true;
+      } catch (error) {
+        if (isExistingDestination(error)) return false;
+        throw error;
+      }
+    } finally {
+      if (existsSync(candidate)) {
+        rmSync(candidate, { recursive: true, force: true });
+      }
+    }
+  }
+
+  /** Atomically moves a lease directory out of the live path before deleting it. */
+  private quarantineAndRemove(dir: string, reason: "stale" | "released"): boolean {
+    const quarantineDir = path.join(path.dirname(dir), `.${path.basename(dir)}.${reason}-${randomUUID()}`);
+    try {
+      renameSync(dir, quarantineDir);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+      if (isMissingPath(error)) return false;
       throw error;
     }
+    rmSync(quarantineDir, { recursive: true, force: true });
+    return true;
   }
 
-  /** Removes a lease directory left by a confirmed-dead or too-old-to-trust owner. */
-  private reclaimDir(dir: string): void {
-    rmSync(dir, { recursive: true, force: true });
+  /** Removes a lease directory only when holding the mutex and metadata.json confirms expectedOwnerToken. */
+  private releaseOwnedDir(dir: string, expectedOwnerToken: string): void {
+    this.withLeaseMutex(() => {
+      const current = this.readOwner(dir);
+      if (!current || current.ownerToken !== expectedOwnerToken) return;
+      this.quarantineAndRemove(dir, "released");
+    });
   }
 
   private inspectLeaseDir(dir: string): LeaseInspection {
@@ -603,32 +720,19 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
       release: async () => {
         if (released) return;
         released = true;
-        // Reread-and-confirm: never delete a directory reclaimed by another
-        // process (or one we already reclaimed) out from under a new owner.
-        const current = this.readOwner(dir);
-        if (current && current.ownerToken !== owner.ownerToken) return;
-        rmSync(dir, { recursive: true, force: true });
+        // Reread-and-confirm inside the mutex: never delete a directory when
+        // metadata is missing or owned by another ownerToken.
+        this.releaseOwnedDir(dir, owner.ownerToken);
       }
     };
     return handle;
   }
 
-  private async acquireCapacityLock(lockDir: string): Promise<void> {
+  private async acquireCapacityLock(lockDir: string): Promise<string> {
     const deadline = this.deps.now() + this.deps.capacityLockTimeoutMs;
     for (;;) {
-      if (this.tryMkdir(lockDir)) {
-        this.writeMetadataAtomic(lockDir, this.makeOwner());
-        return;
-      }
-      const inspection = this.inspectLeaseDir(lockDir);
-      if (inspection.state === "DEAD_OWNER") {
-        this.reclaimDir(lockDir);
-        continue;
-      }
-      if (inspection.state === "METADATA_LESS" && this.deps.now() - inspection.createdAtMs >= this.deps.orphanGraceMs) {
-        this.reclaimDir(lockDir);
-        continue;
-      }
+      const ownerToken = this.tryAcquireCapacityLockOnce(lockDir);
+      if (ownerToken !== undefined) return ownerToken;
       if (this.deps.now() >= deadline) {
         throw new Error("timed out waiting for capacity.lock");
       }
@@ -636,8 +740,19 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
     }
   }
 
-  private releaseCapacityLock(lockDir: string): void {
-    rmSync(lockDir, { recursive: true, force: true });
+  private tryAcquireCapacityLockOnce(lockDir: string): string | undefined {
+    return this.withLeaseMutex(() => {
+      const outcome = this.inspectAndReclaimInMutex(lockDir, false);
+      if (outcome.state === "LIVE" || outcome.state === "METADATA_LESS_GRACE") {
+        return undefined;
+      }
+      const owner = this.makeOwner();
+      return this.publishLeaseDir(lockDir, owner) ? owner.ownerToken : undefined;
+    });
+  }
+
+  private releaseCapacityLock(lockDir: string, ownerToken: string): void {
+    this.releaseOwnedDir(lockDir, ownerToken);
   }
 
   private readCapacityFile(): { state: "ABSENT" } | { state: "VALID"; value: CapacityFile } | { state: "CORRUPT" } {
@@ -687,15 +802,23 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
       const inspection = this.inspectLeaseDir(dir);
       if (inspection.state === "LIVE") {
         anyLive = true;
-      } else if (inspection.state === "DEAD_OWNER") {
-        if (checkOrphanChild && inspection.owner.jdtlsPid !== undefined && this.deps.isAlive(inspection.owner.jdtlsPid)) {
-          anyLive = true;
-          continue;
-        }
-        this.reclaimDir(dir);
-        this.staleLeaseReclaims += 1;
-      } else if (inspection.state === "METADATA_LESS" && this.deps.now() - inspection.createdAtMs >= this.deps.orphanGraceMs) {
-        this.reclaimDir(dir);
+        continue;
+      }
+      if (inspection.state === "ABSENT") continue;
+      if (inspection.state === "METADATA_LESS" && this.deps.now() - inspection.createdAtMs < this.deps.orphanGraceMs) {
+        continue;
+      }
+      if (inspection.state === "DEAD_OWNER"
+        && checkOrphanChild
+        && inspection.owner.jdtlsPid !== undefined
+        && this.deps.isAlive(inspection.owner.jdtlsPid)) {
+        anyLive = true;
+        continue;
+      }
+      const outcome = this.withLeaseMutex(() => this.inspectAndReclaimInMutex(dir, checkOrphanChild));
+      if (outcome.state === "LIVE" || outcome.state === "ORPHAN_CHILD_ALIVE") {
+        anyLive = true;
+      } else if (outcome.state === "RECLAIMED") {
         this.staleLeaseReclaims += 1;
       }
     }
@@ -724,11 +847,22 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
 
   private listDirs(dir: string): string[] {
     try {
-      return readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name);
+      return readdirSync(dir, { withFileTypes: true })
+        .filter(entry => entry.isDirectory() && !entry.name.startsWith("."))
+        .map(entry => entry.name);
     } catch {
       return [];
     }
   }
+}
+
+function isExistingDestination(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "EEXIST" || code === "ENOTEMPTY";
+}
+
+function isMissingPath(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
 function delay(ms: number): Promise<void> {

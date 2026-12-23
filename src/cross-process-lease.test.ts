@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import test from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   FileCrossProcessLeaseStore,
   LeaseConfigError,
@@ -384,4 +386,263 @@ test("acquireBuild is a single machine-wide slot independent of sweep capacity",
   assert.equal(second.kind, "BUILD_SLOT");
   assert.equal(await countClaimedSlots(secondStore, "build-slots"), 1);
   await second.release();
+});
+
+test("release against a metadata-less directory leaves the directory untouched", async () => {
+  const shared = tempLeaseRoot();
+  const store = await leaseStore(shared, { pid: 101, alive: new Set([101]), jdtSlots: 1 });
+  const id = identity("/repo-a", "a");
+  const a = await store.acquireJdt(id, budget());
+  assert.equal(a.kind, "ACQUIRED");
+  if (a.kind !== "ACQUIRED") throw new Error("unreachable");
+
+  rmSync(path.join(a.lease.worktree.path, "metadata.json"), { force: true });
+  await a.lease.worktree.release();
+  assert.equal(existsSync(a.lease.worktree.path), true, "release must not delete a directory when metadata.json is missing");
+  await a.lease.slot.release();
+});
+
+test("stale releaseCapacityLock does not delete capacity.lock owned by another token or missing metadata", async () => {
+  const shared = tempLeaseRoot();
+  const seed = await leaseStore(shared, { pid: 101, alive: new Set([101]), jdtSlots: 1 });
+  const live = await seed.acquireJdt(identity("/repo-a", "a"), budget());
+  assert.equal(live.kind, "ACQUIRED");
+  if (live.kind !== "ACQUIRED") throw new Error("unreachable");
+
+  const lockDir = path.join(shared, "capacity.lock");
+  let replaced = false;
+  const storeReplaced = new FileCrossProcessLeaseStore(shared, {
+    pid: 202,
+    isAlive: pid => {
+      if (!replaced && existsSync(path.join(lockDir, "metadata.json"))) {
+        replaced = true;
+        const current = JSON.parse(readFileSync(path.join(lockDir, "metadata.json"), "utf8")) as LeaseOwner;
+        writeFileSync(path.join(lockDir, "metadata.json"), JSON.stringify({ ...current, ownerToken: "other-capacity-owner" }));
+      }
+      return pid === 101 || pid === 202;
+    },
+    now: () => Date.now(),
+    orphanGraceMs: 30,
+    capacityLockTimeoutMs: 1000
+  });
+  await storeReplaced.open({ jdtSlots: 1, sweepSlots: 1 });
+  assert.equal(replaced, true);
+  assert.equal(existsSync(lockDir), true, "releaseCapacityLock must not remove capacity.lock with another ownerToken");
+  const retained = JSON.parse(readFileSync(path.join(lockDir, "metadata.json"), "utf8")) as LeaseOwner;
+  assert.equal(retained.ownerToken, "other-capacity-owner");
+
+  rmSync(lockDir, { recursive: true, force: true });
+  let stripped = false;
+  const storeMissingMeta = new FileCrossProcessLeaseStore(shared, {
+    pid: 303,
+    isAlive: pid => {
+      if (!stripped && existsSync(path.join(lockDir, "metadata.json"))) {
+        stripped = true;
+        rmSync(path.join(lockDir, "metadata.json"), { force: true });
+      }
+      return pid === 101 || pid === 303;
+    },
+    now: () => Date.now(),
+    orphanGraceMs: 30,
+    capacityLockTimeoutMs: 1000
+  });
+  await storeMissingMeta.open({ jdtSlots: 1, sweepSlots: 1 });
+  assert.equal(stripped, true);
+  assert.equal(existsSync(lockDir), true, "releaseCapacityLock must not remove capacity.lock when metadata.json is missing");
+  rmSync(lockDir, { recursive: true, force: true });
+  await live.lease.release();
+});
+
+test("open() racing with a live claim does not delete the newly claimed worktree lease", async () => {
+  const shared = tempLeaseRoot();
+  const alive = new Set([101, 202, 303]);
+  const first = await leaseStore(shared, { pid: 101, alive, jdtSlots: 2 });
+  const id = identity("/repo-a", "a");
+  const initial = await first.acquireJdt(id, budget());
+  assert.equal(initial.kind, "ACQUIRED");
+  const claimant = await leaseStore(shared, { pid: 202, alive, jdtSlots: 2 });
+
+  // Owner 101 crashes; its worktree and slot leases are now stale.
+  alive.delete(101);
+
+  let raced = false;
+  let claimedHandle: Awaited<ReturnType<FileCrossProcessLeaseStore["tryAcquireJdt"]>> | undefined;
+  const opener = new FileCrossProcessLeaseStore(shared, {
+    pid: 303,
+    isAlive: pid => {
+      if (pid === 101 && !raced) {
+        raced = true;
+        // Interleave a live claim by pid 202 right after scanFlatRootForLive
+        // inspects the dead owner 101 and before it attempts reclamation.
+        void claimant.tryAcquireJdt(id).then(result => {
+          claimedHandle = result;
+        });
+      }
+      return alive.has(pid);
+    },
+    now: () => Date.now(),
+    orphanGraceMs: 30,
+    capacityLockTimeoutMs: 1000
+  });
+  await opener.open({ jdtSlots: 5, sweepSlots: 1 });
+  assert.equal(raced, true);
+  assert.ok(claimedHandle && claimedHandle.kind === "ACQUIRED", "concurrent claimant should acquire the dead lease");
+  const worktreeDir = path.join(shared, "jdt-worktree", "a");
+  assert.equal(existsSync(worktreeDir), true, "scanFlatRootForLive must not delete the newly claimed live lease");
+  const ownerOnDisk = JSON.parse(readFileSync(path.join(worktreeDir, "metadata.json"), "utf8")) as LeaseOwner;
+  assert.equal(ownerOnDisk.pid, 202);
+  const openerStatus = await opener.status();
+  assert.equal(openerStatus.configuredJdtSlots, 2, "open() must observe the newly claimed live lease and keep existing capacity");
+  assert.equal(openerStatus.capacityConflict, true);
+  if (claimedHandle && claimedHandle.kind === "ACQUIRED") {
+    await claimedHandle.lease.release();
+  }
+});
+
+test("concurrent processes reclaiming a dead worktree lease grant exclusive ownership to exactly one winner", async () => {
+  const shared = tempLeaseRoot();
+  const deadPid = 999_999;
+  const deadOwner: LeaseOwner = {
+    ownerToken: "dead-owner-token",
+    pid: deadPid,
+    repoRoot: "/repo-race",
+    repoHash: "race-hash",
+    acquiredAt: new Date(0).toISOString(),
+    heartbeatAt: new Date(0).toISOString()
+  };
+  const worktreeDir = path.join(shared, "jdt-worktree", "race-hash");
+  const slotDir = path.join(shared, "jdt-slots", "slot-0");
+
+  const leaseModuleUrl = pathToFileURL(path.join(import.meta.dirname, "cross-process-lease.js")).href;
+  const workerCode = `
+    import { createInterface } from "node:readline";
+    import { FileCrossProcessLeaseStore, defaultLeaseClockDeps } from ${JSON.stringify(leaseModuleUrl)};
+    const store = new FileCrossProcessLeaseStore(process.env.LEASE_ROOT, defaultLeaseClockDeps());
+    await store.open({ jdtSlots: 1, sweepSlots: 1 });
+    const rl = createInterface({ input: process.stdin });
+    const nextLine = () => new Promise(resolve => rl.once("line", resolve));
+    process.stdout.write(JSON.stringify({ phase: "READY", pid: process.pid }) + "\\n");
+    await nextLine();
+    const res = await store.tryAcquireJdt({ repoRoot: "/repo-race", repoHash: "race-hash", isLinkedWorktree: false });
+    process.stdout.write(JSON.stringify({
+      phase: "RESULT",
+      pid: process.pid,
+      kind: res.kind,
+      ownerToken: res.kind === "ACQUIRED" ? res.lease.worktree.owner.ownerToken : undefined
+    }) + "\\n");
+    if (res.kind === "ACQUIRED") {
+      await nextLine();
+      await res.lease.release();
+    }
+    rl.close();
+  `;
+
+  type WorkerResult = { phase: string; pid: number; kind?: string; ownerToken?: string };
+  const spawnWorker = (): {
+    ready: Promise<void>;
+    result: Promise<WorkerResult>;
+    done: Promise<void>;
+    send: (line: string) => void;
+    closeInput: () => void;
+  } => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", workerCode], {
+      env: { ...process.env, LEASE_ROOT: shared },
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    let stderr = "";
+    child.stderr.on("data", chunk => {
+      stderr += String(chunk);
+    });
+    let resolveReady: () => void = () => {};
+    let rejectReady: (error: Error) => void = () => {};
+    const ready = new Promise<void>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    let resolveResult: (value: WorkerResult) => void = () => {};
+    let rejectResult: (error: Error) => void = () => {};
+    const result = new Promise<WorkerResult>((resolve, reject) => {
+      resolveResult = resolve;
+      rejectResult = reject;
+    });
+    let stdout = "";
+    let readyDone = false;
+    let resultDone = false;
+    child.stdout.on("data", chunk => {
+      stdout += String(chunk);
+      for (;;) {
+        const newlineIndex = stdout.indexOf("\n");
+        if (newlineIndex === -1) break;
+        const line = stdout.slice(0, newlineIndex);
+        stdout = stdout.slice(newlineIndex + 1);
+        const msg = JSON.parse(line) as WorkerResult;
+        if (msg.phase === "READY" && !readyDone) {
+          readyDone = true;
+          resolveReady();
+        } else if (msg.phase === "RESULT" && !resultDone) {
+          resultDone = true;
+          resolveResult(msg);
+        }
+      }
+    });
+    const done = new Promise<void>((resolve, reject) => {
+      child.on("error", error => {
+        if (!readyDone) rejectReady(error);
+        if (!resultDone) rejectResult(error);
+        reject(error);
+      });
+      child.on("exit", code => {
+        if (code !== 0) {
+          const err = new Error(`worker exited with code ${String(code)}: ${stderr}`);
+          if (!readyDone) rejectReady(err);
+          if (!resultDone) rejectResult(err);
+          reject(err);
+          return;
+        }
+        if (!readyDone) rejectReady(new Error(`worker exited before READY: ${stderr}`));
+        if (!resultDone) rejectResult(new Error(`worker exited before RESULT: ${stderr}`));
+        resolve();
+      });
+    });
+    return {
+      ready,
+      result,
+      done,
+      send: (line: string) => {
+        child.stdin.write(`${line}\n`);
+      },
+      closeInput: () => {
+        child.stdin.end();
+      }
+    };
+  };
+
+  const workers = Array.from({ length: 4 }, () => spawnWorker());
+  try {
+    await Promise.all(workers.map(worker => worker.ready));
+    // Seed the dead worktree and slot leases AFTER all workers have opened,
+    // so they race directly inside claimLeaseDir rather than open().
+    mkdirSync(worktreeDir, { recursive: true });
+    mkdirSync(slotDir, { recursive: true });
+    writeFileSync(path.join(worktreeDir, "metadata.json"), JSON.stringify(deadOwner));
+    writeFileSync(path.join(slotDir, "metadata.json"), JSON.stringify(deadOwner));
+
+    for (const worker of workers) {
+      worker.send("GO");
+    }
+    const results = await Promise.all(workers.map(worker => worker.result));
+    const winners = results.filter(entry => entry.kind === "ACQUIRED");
+    const busy = results.filter(entry => entry.kind === "BUSY_SAME_WORKTREE");
+    assert.equal(winners.length, 1, `expected exactly 1 winner, got ${JSON.stringify(results)}`);
+    assert.equal(busy.length, workers.length - 1, `expected all losers to see BUSY_SAME_WORKTREE, got ${JSON.stringify(results)}`);
+    const ownerOnDisk = JSON.parse(readFileSync(path.join(worktreeDir, "metadata.json"), "utf8")) as LeaseOwner;
+    assert.equal(ownerOnDisk.ownerToken, winners[0]?.ownerToken);
+    assert.equal(ownerOnDisk.pid, winners[0]?.pid);
+  } finally {
+    for (const worker of workers) {
+      worker.send("RELEASE");
+      worker.closeInput();
+    }
+    await Promise.all(workers.map(worker => worker.done));
+  }
 });
