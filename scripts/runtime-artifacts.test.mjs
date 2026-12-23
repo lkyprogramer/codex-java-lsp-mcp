@@ -90,14 +90,170 @@ test("hook installer configures the stable release-following hook runner", () =>
   assert.doesNotMatch(installer, /dist\/hooks\/hook-gate\.js/);
 });
 
-test("runtime installer atomically manages both stable hook entrypoints", () => {
+test("runtime installer atomically manages stable hook and alias entrypoints", () => {
   const installer = readFileSync(path.join(projectRoot, "install-runtime.sh"), "utf8");
-  for (const artifact of ["run-hook-gate.sh", "install-hook.sh"]) {
+  for (const artifact of ["run-hook-gate.sh", "install-hook.sh", "register-alias.sh"]) {
     const escaped = artifact.replaceAll(".", "\\.");
     assert.match(installer, new RegExp(`\\$RUNTIME_DIR/${escaped}`));
     assert.match(installer, new RegExp(`\\$RELEASE_DIR/${escaped}`));
     assert.match(installer, new RegExp(`\\$ROLLBACK_DIR/${escaped}\\.marker`));
   }
+  assert.match(installer, /"CODEX_JAVA_LSP_RUNTIME_DIR=\$RUNTIME_DIR"/);
+});
+
+test("install-hook.sh self-locates in installed runtime, respects override, and prefers ILV2 from checkout", async t => {
+  const fixture = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-install-hook-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const installedDir = path.join(fixture, "Library", "Application Support", "codex-java-lsp-ilv2");
+  await mkdir(installedDir, { recursive: true });
+  const installedHook = path.join(installedDir, "install-hook.sh");
+  await writeFile(installedHook, await readFile(path.join(projectRoot, "install-hook.sh"), "utf8"));
+  await chmod(installedHook, 0o755);
+
+  const parseCommand = (scriptPath, env) => {
+    const output = execFileSync("/bin/bash", [scriptPath], { env, encoding: "utf8" });
+    const parsed = JSON.parse(output);
+    return parsed.hooks.UserPromptSubmit[0].hooks[0].command;
+  };
+
+  // 1. Invoked from installed runtime with CODEX_JAVA_LSP_RUNTIME_DIR unset -> self-locates.
+  assert.equal(
+    parseCommand(installedHook, { PATH: process.env.PATH, HOME: fixture }),
+    `'${path.join(installedDir, "run-hook-gate.sh")}'`
+  );
+
+  // 2. Explicit CODEX_JAVA_LSP_RUNTIME_DIR overrides self-location.
+  const customDir = path.join(fixture, "custom runtime");
+  assert.equal(
+    parseCommand(installedHook, { PATH: process.env.PATH, HOME: fixture, CODEX_JAVA_LSP_RUNTIME_DIR: customDir }),
+    `'${path.join(customDir, "run-hook-gate.sh")}'`
+  );
+
+  // 3. Invoked from source checkout: prefers ILV2 when its state exists, falls back to legacy when only legacy exists.
+  const checkoutHook = path.join(projectRoot, "install-hook.sh");
+  const fakeHome = path.join(fixture, "home");
+  const ilv2State = path.join(fakeHome, "Library", "Application Support", "codex-java-lsp-ilv2", "state");
+  const legacyState = path.join(fakeHome, "Library", "Application Support", "codex-java-lsp-mcp", "state");
+  await mkdir(legacyState, { recursive: true });
+  await writeFile(path.join(legacyState, "daemon.env"), "# legacy\n");
+  assert.equal(
+    parseCommand(checkoutHook, { PATH: process.env.PATH, HOME: fakeHome }),
+    `'${path.join(fakeHome, "Library", "Application Support", "codex-java-lsp-mcp", "run-hook-gate.sh")}'`
+  );
+
+  await mkdir(ilv2State, { recursive: true });
+  await writeFile(path.join(ilv2State, "daemon.env"), "# ilv2\n");
+  assert.equal(
+    parseCommand(checkoutHook, { PATH: process.env.PATH, HOME: fakeHome }),
+    `'${path.join(fakeHome, "Library", "Application Support", "codex-java-lsp-ilv2", "run-hook-gate.sh")}'`
+  );
+
+  // 4. Invoked from source checkout when neither runtime exists -> defaults to ILV2.
+  const emptyHome = path.join(fixture, "empty-home");
+  await mkdir(emptyHome, { recursive: true });
+  assert.equal(
+    parseCommand(checkoutHook, { PATH: process.env.PATH, HOME: emptyHome }),
+    `'${path.join(emptyHome, "Library", "Application Support", "codex-java-lsp-ilv2", "run-hook-gate.sh")}'`
+  );
+});
+
+test("check-codex-mcp.sh auto-resolves ILV2 over legacy, supports --runtime-dir, and quotes enableHint", async t => {
+  const fixture = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-doctor-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const doctorScript = readFileSync(path.join(projectRoot, "check-codex-mcp.sh"), "utf8");
+  const resolveFn = extractBashFunction(doctorScript, "resolve_runtime_dir");
+  const quoteFn = extractBashFunction(doctorScript, "shell_quote");
+
+  const runResolve = (homeDir, envExtra = {}, runtimeArg = "") =>
+    execFileSync("/bin/bash", [
+      "-c",
+      `set -euo pipefail\nRUNTIME_DIR_ARG=${shellValue(runtimeArg)}\nRUNTIME_DIR=""\n${resolveFn}\nresolve_runtime_dir\nprintf '%s' "$RUNTIME_DIR"`,
+    ], { env: { PATH: process.env.PATH, HOME: homeDir, ...envExtra }, encoding: "utf8" });
+
+  const ilv2Dir = path.join(fixture, "Library", "Application Support", "codex-java-lsp-ilv2");
+  const legacyDir = path.join(fixture, "Library", "Application Support", "codex-java-lsp-mcp");
+
+  // Neither exists -> defaults to ILV2.
+  assert.equal(runResolve(fixture), ilv2Dir);
+
+  // Only legacy state exists -> falls back to legacy.
+  await mkdir(path.join(legacyDir, "state"), { recursive: true });
+  await writeFile(path.join(legacyDir, "state", "daemon.env"), "# legacy\n");
+  assert.equal(runResolve(fixture), legacyDir);
+
+  // Both exist -> prefers ILV2.
+  await mkdir(path.join(ilv2Dir, "state"), { recursive: true });
+  await writeFile(path.join(ilv2Dir, "state", "daemon.env"), "# ilv2\n");
+  assert.equal(runResolve(fixture), ilv2Dir);
+
+  // Env override wins over auto-detection; --runtime-dir wins over env override.
+  assert.equal(runResolve(fixture, { CODEX_JAVA_LSP_RUNTIME_DIR: "/env/runtime" }), "/env/runtime");
+  assert.equal(runResolve(fixture, { CODEX_JAVA_LSP_RUNTIME_DIR: "/env/runtime" }, "/flag/runtime"), "/flag/runtime");
+
+  // shell_quote properly quotes paths with spaces and single quotes.
+  const quoted = execFileSync("/bin/bash", [
+    "-c",
+    `set -euo pipefail\n${quoteFn}\nshell_quote "$1"`,
+    "_",
+    path.join(ilv2Dir, "register-alias.sh")
+  ], { encoding: "utf8" });
+  assert.equal(quoted, `'${path.join(ilv2Dir, "register-alias.sh")}'`);
+
+  // End-to-end --fast execution against mocked macOS/Codex/ILV2 daemon environment.
+  const binDir = path.join(fixture, "bin");
+  await mkdir(binDir, { recursive: true });
+  await mkdir(path.join(ilv2Dir, "current", "dist"), { recursive: true });
+  await writeFile(path.join(ilv2Dir, "current", "dist", "http-server.js"), "// ok\n");
+  await writeFile(path.join(ilv2Dir, "current", "dist", "build-stamp.json"), '{"gitSha":"abc1234"}\n');
+  const plist = path.join(fixture, "com.lky.codex-java-lsp-ilv2.plist");
+  await writeFile(plist, "<plist/>\n");
+  await writeFile(path.join(ilv2Dir, "state", "daemon.env"), [
+    `RUNTIME_DIR_FROM_STATE=${shellValue(ilv2Dir)}`,
+    "LAUNCH_AGENT_LABEL=com.lky.codex-java-lsp-ilv2",
+    `LAUNCH_AGENT_PLIST=${shellValue(plist)}`,
+    "JAVA_LSP_HTTP_PORT=38456",
+    "JAVA_LSP_HTTP_INSTANCE_ID=managed-ilv2-test",
+  ].join("\n") + "\n");
+
+  const writeMock = async (name, body) => {
+    const file = path.join(binDir, name);
+    await writeFile(file, `#!/usr/bin/env bash\n${body}\n`);
+    await chmod(file, 0o755);
+  };
+  await writeMock("uname", 'echo Darwin');
+  await writeMock("jdtls", 'exit 0');
+  await writeMock("java", 'echo "openjdk version 21" >&2');
+  await writeMock("launchctl", 'exit 0');
+  await writeMock("curl", 'printf \'{"status":"ok","instanceId":"managed-ilv2-test","buildSha":"abc1234"}\'');
+  await writeMock("codex", 'printf \'{"transport":{"type":"streamable_http","url":"http://127.0.0.1:38456/mcp"}}\'');
+
+  const fastOut = execFileSync("/bin/bash", [path.join(projectRoot, "check-codex-mcp.sh"), "--fast"], {
+    env: {
+      PATH: `${binDir}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      HOME: fixture,
+    },
+    encoding: "utf8",
+  });
+  assert.match(fastOut, new RegExp(`OK   runtime directory: ${escapeRegex(ilv2Dir)}`));
+  assert.match(fastOut, /READY: codex-java-lsp checks passed/);
+
+  // Verify stdio mode emits quoted absolute register-alias.sh enable hint.
+  const stdioCmd = path.join(ilv2Dir, "run.sh");
+  await writeFile(stdioCmd, "#!/usr/bin/env bash\nexit 0\n");
+  await chmod(stdioCmd, 0o755);
+  await writeFile(path.join(ilv2Dir, "current", "dist", "server.js"), "// ok\n");
+  await writeMock("codex", `printf '{"transport":{"type":"stdio","command":"%s"}}' ${shellValue(stdioCmd)}`);
+  const stdioOut = execFileSync("/bin/bash", [path.join(projectRoot, "check-codex-mcp.sh"), "--fast"], {
+    env: {
+      PATH: `${binDir}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      HOME: fixture,
+    },
+    encoding: "utf8",
+  });
+  assert.match(
+    stdioOut,
+    new RegExp(`Enable a project with: '${escapeRegex(path.join(ilv2Dir, "register-alias.sh"))}' --enable-lsp <id> <absolute-root>`)
+  );
 });
 
 test("HTTP entrypoint remains executable through the stable current symlink", async t => {
@@ -482,6 +638,39 @@ test("daemon controller restores the predecessor managed configuration before re
   assert.match(callLog, new RegExp(`launchctl bootstrap gui/${process.getuid()} ${escapeRegex(fixture.plist)}`));
   assert.match(callLog, /node .*smoke-http\.js/);
   assert.equal(await readlink(path.join(fixture.root, "state", "previous-current")), "releases/older");
+});
+
+test("daemon controller restores optional hook and alias entrypoints when rollback markers exist", async t => {
+  const fixture = await createReleaseRollbackFixture(t);
+  for (const [name, currentContent, oldContent] of [
+    ["run-hook-gate.sh", "new hook gate\n", "old hook gate\n"],
+    ["install-hook.sh", "new install hook\n", "old install hook\n"],
+    ["register-alias.sh", "new register alias\n", "old register alias\n"],
+  ]) {
+    await writeFile(path.join(fixture.root, name), currentContent);
+    await writeFile(path.join(fixture.rollbackDir, name), oldContent);
+    await writeFile(path.join(fixture.rollbackDir, `${name}.marker`), "present\n");
+  }
+  await run(path.join(fixture.root, "daemonctl.sh"), ["rollback-release"], {
+    CODEX_JAVA_LSP_RUNTIME_DIR: fixture.root,
+    LAUNCHCTL_BIN: fixture.launchctl,
+    CURL_BIN: fixture.curl,
+  });
+  assert.equal(await readFile(path.join(fixture.root, "run-hook-gate.sh"), "utf8"), "old hook gate\n");
+  assert.equal(await readFile(path.join(fixture.root, "install-hook.sh"), "utf8"), "old install hook\n");
+  assert.equal(await readFile(path.join(fixture.root, "register-alias.sh"), "utf8"), "old register alias\n");
+});
+
+test("daemon controller removes register-alias.sh on rollback when its rollback marker is absent", async t => {
+  const fixture = await createReleaseRollbackFixture(t);
+  await writeFile(path.join(fixture.root, "register-alias.sh"), "new register alias\n");
+  await writeFile(path.join(fixture.rollbackDir, "register-alias.sh.marker"), "absent\n");
+  await run(path.join(fixture.root, "daemonctl.sh"), ["rollback-release"], {
+    CODEX_JAVA_LSP_RUNTIME_DIR: fixture.root,
+    LAUNCHCTL_BIN: fixture.launchctl,
+    CURL_BIN: fixture.curl,
+  });
+  await assert.rejects(readFile(path.join(fixture.root, "register-alias.sh"), "utf8"), { code: "ENOENT" });
 });
 
 test("daemon controller restores an absent predecessor pointer after first-release rollback", async t => {
