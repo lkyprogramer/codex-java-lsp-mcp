@@ -28,7 +28,7 @@ type RepoCapability =
 
 const JAVA_FILE_RE = /\.java\b/i;
 const JAVA_SYMBOL_RE = /\b[A-Z][A-Za-z0-9_$]*#[A-Za-z_$][A-Za-z0-9_$]*/;
-const JAVA_ANNOTATION_RE = /(?:^|[\s([{"'`])@[A-Z][A-Za-z0-9_]*\b/;
+const JAVA_ANNOTATION_RE = /(?<![A-Za-z0-9_])@[A-Z][A-Za-z0-9_]*\b/;
 const TIER1_KEYWORD_RE =
   /\b(?:java|spring|mybatis|gradle|maven|interface|enum)\b|(?:controller|repository|mapper|entity|dto)\b|接口|调用链|影响面|调用方/i;
 const TIER2_CODING_RE =

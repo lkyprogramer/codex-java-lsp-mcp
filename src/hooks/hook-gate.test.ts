@@ -46,7 +46,8 @@ function assertSilentContinue(config: string, cwd: string, prompt: string): void
 }
 
 function assertCompactAdvice(advice: string, expectedRoot: string, expectedMode: "lsp" | "static-only"): void {
-  assert.ok(advice.length < 180, `expected advice < 180 chars, got ${advice.length}: ${advice}`);
+  const overhead = advice.length - expectedRoot.length;
+  assert.ok(overhead < 100, `expected advice template overhead < 100 chars, got ${overhead} (${advice.length} total): ${advice}`);
   assert.ok(advice.includes(expectedRoot), `expected repoRoot ${expectedRoot} in: ${advice}`);
   assert.ok(advice.includes(expectedMode), `expected mode ${expectedMode} in: ${advice}`);
   assert.match(advice, /java_symbol/);
@@ -73,6 +74,7 @@ test("hook emits compact delta advice for English and Chinese Java prompts in LS
     "排查接口实现",
     "check Order.java",
     "inspect @Transactional behavior",
+    "检查@Transactional注解",
     "排查 Order.java 和 app-release.yml",
     "debug UserService callers"
   ]) {
@@ -135,6 +137,7 @@ test("hook stays silent on non-Java file prompts, generic chatter, and non-Java 
     "修复 Dockerfile 构建",
     "排查 styles.css 样式",
     "update package.json scripts",
+    "contact foo@Bar.com for access",
     "hello world",
     ""
   ]) {
