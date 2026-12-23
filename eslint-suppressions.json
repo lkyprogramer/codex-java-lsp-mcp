@@ -936,9 +936,6 @@
     }
   },
   "src/java-index/sql/facts-store.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    },
     "no-restricted-syntax": {
       "count": 2
     }

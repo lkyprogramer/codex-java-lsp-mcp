@@ -22,7 +22,7 @@ import { myBatisQualifiedId } from "../mybatis-types.js";
 import { BoundedCache } from "./bounded-cache.js";
 import { bindChunks, inClause, prepareCached, toSafeInt, type IndexDatabase } from "./driver.js";
 import { decodeFacts, readBundle, STATIC_EDGE_SELECT, staticEdgeFromSqlRow } from "./rows.js";
-import { internSym, symId } from "./sym.js";
+import { internSym, rememberSyms, symId } from "./sym.js";
 
 export { decodeFacts };
 
@@ -364,8 +364,9 @@ export class SqlFactsStore {
   }
 
   anchor(path: string, line: number, column: number): AnchorFacts | undefined {
-    const file = this.filesByPath.get(path);
-    if (!file) return undefined;
+    const loadedFile = this.loadFileForAnchor(path);
+    if (!loadedFile) return undefined;
+    const { file } = loadedFile;
     const position: SourcePosition = { line, column };
     type Candidate = {
       range: SourceRange;
@@ -379,40 +380,69 @@ export class SqlFactsStore {
       method?: JavaMethodFacts;
       field?: JavaFieldFacts;
     };
+    const { types, symById } = this.loadTypesForAnchor(path, file, loadedFile.rowId);
+    const containingTypes = types.filter(type => rangeContains(type.range, position));
     const candidates: Candidate[] = [];
-    for (const typeId of file.allTypeIds) {
-      const type = this.typesById.get(typeId);
-      if (!type) continue;
-      let depth = 0;
-      for (let owner = type.enclosingTypeId; owner; owner = this.typesById.get(owner)?.enclosingTypeId) depth += 1;
-      if (rangeContains(type.range, position)) {
-        candidates.push({ range: type.range, isMember: false, isName: !!type.nameRange && rangeContains(type.nameRange, position), depth, symbolKind: "TYPE", symbolId: type.typeId, symbolName: type.simpleName, type });
-      }
-      for (const fieldId of type.fieldIds) {
-        const field = this.fieldsById.get(fieldId);
-        if (field && rangeContains(field.range, position)) {
-          candidates.push({ range: field.range, isMember: true, isName: false, depth: depth + 1, symbolKind: "FIELD", symbolId: field.fieldId, symbolName: field.name, type, field });
+    if (containingTypes.length > 0) {
+      const typesByIdLocal = new Map(types.map(type => [type.typeId, type] as const));
+      const fieldRowsById = this.loadOwnerMemberRows("field", containingTypes, symById);
+      const methodRowsById = this.loadOwnerMemberRows("method", containingTypes, symById);
+      for (const type of containingTypes) {
+        let depth = 0;
+        for (let owner = type.enclosingTypeId; owner; owner = (typesByIdLocal.get(owner) ?? this.typesById.get(owner))?.enclosingTypeId) {
+          depth += 1;
         }
-      }
-      for (const methodId of type.methodIds) {
-        const method = this.methodsById.get(methodId);
-        if (method && rangeContains(method.range, position)) {
-          candidates.push({
-            range: method.range,
-            isMember: true,
-            isName: !!method.nameRange && rangeContains(method.nameRange, position),
-            depth: depth + 1,
-            symbolKind: method.constructor ? "CONSTRUCTOR" : "METHOD",
-            symbolId: method.methodId,
-            symbolName: method.name,
-            type,
-            method
-          });
+        candidates.push({
+          range: type.range,
+          isMember: false,
+          isName: !!type.nameRange && rangeContains(type.nameRange, position),
+          depth,
+          symbolKind: "TYPE",
+          symbolId: type.typeId,
+          symbolName: type.simpleName,
+          type
+        });
+        for (const fieldId of type.fieldIds) {
+          const field = this.resolveAnchorMember("field", fieldId, fieldRowsById, this.fieldsById);
+          if (field && rangeContains(field.range, position)) {
+            candidates.push({
+              range: field.range,
+              isMember: true,
+              isName: false,
+              depth: depth + 1,
+              symbolKind: "FIELD",
+              symbolId: field.fieldId,
+              symbolName: field.name,
+              type,
+              field
+            });
+          }
+        }
+        for (const methodId of type.methodIds) {
+          const method = this.resolveAnchorMember("method", methodId, methodRowsById, this.methodsById);
+          if (method && rangeContains(method.range, position)) {
+            candidates.push({
+              range: method.range,
+              isMember: true,
+              isName: !!method.nameRange && rangeContains(method.nameRange, position),
+              depth: depth + 1,
+              symbolKind: method.constructor ? "CONSTRUCTOR" : "METHOD",
+              symbolId: method.methodId,
+              symbolName: method.name,
+              type,
+              method
+            });
+          }
         }
       }
     }
-    this.clearRequestCache();
-    if (candidates.length === 0) {
+    if (!this.options.factsAreImmutable) this.clearRequestCache();
+    // A local class name sits inside an outer method range. The exact
+    // declaration name wins there; body positions retain nearest-member rules.
+    candidates.sort((a, b) => a.isName !== b.isName ? (a.isName ? -1 : 1)
+      : a.isMember !== b.isMember ? (a.isMember ? -1 : 1) : b.depth - a.depth);
+    const best = candidates[0];
+    if (!best) {
       return {
         file,
         symbolId: file.fileId,
@@ -423,11 +453,6 @@ export class SqlFactsStore {
         confidence: 1
       };
     }
-    // A local class name sits inside an outer method range. The exact
-    // declaration name wins there; body positions retain nearest-member rules.
-    candidates.sort((a, b) => a.isName !== b.isName ? (a.isName ? -1 : 1)
-      : a.isMember !== b.isMember ? (a.isMember ? -1 : 1) : b.depth - a.depth);
-    const best = candidates[0]!;
     return {
       file,
       symbolId: best.symbolId,
@@ -440,6 +465,111 @@ export class SqlFactsStore {
       coverage: "DEGRADED",
       confidence: 1
     };
+  }
+
+  private loadFileForAnchor(path: string): { file: JavaFileFacts; rowId?: number } | undefined {
+    const cached = this.lruOf("file").get(path);
+    if (cached !== undefined) return { file: cached as JavaFileFacts };
+    const row = prepareCached(this.db, "SELECT id, facts FROM file WHERE path=?").get(path);
+    if (!row) return undefined;
+    const file = decodeFacts<JavaFileFacts>(row.facts);
+    this.lruOf("file").set(path, file);
+    return { file, rowId: toSafeInt(row.id) };
+  }
+
+  private loadTypesForAnchor(
+    path: string,
+    file: JavaFileFacts,
+    fileRowId: number | undefined
+  ): { types: JavaTypeFacts[]; symById: Map<string, number> } {
+    const cache = this.lruOf("type");
+    const symById = new Map<string, number>();
+    const rowsById = new Map<string, SQLOutputValue>();
+    if (file.allTypeIds.some(id => cache.get(id) === undefined)) {
+      let resolvedFileId = fileRowId;
+      if (resolvedFileId === undefined) {
+        const fileRow = prepareCached(this.db, "SELECT id FROM file WHERE path=?").get(path);
+        if (fileRow) resolvedFileId = toSafeInt(fileRow.id);
+      }
+      if (resolvedFileId !== undefined) {
+        const rows = prepareCached(
+          this.db,
+          "SELECT s.text AS id, t.sym AS sym, t.facts AS facts FROM type t JOIN sym s ON s.id=t.sym WHERE t.file_id=?"
+        ).all(resolvedFileId);
+        const syms: Array<{ text: unknown; id: unknown }> = [];
+        for (const row of rows) {
+          if (typeof row.id !== "string") continue;
+          const sym = toSafeInt(row.sym);
+          symById.set(row.id, sym);
+          rowsById.set(row.id, row.facts);
+          syms.push({ text: row.id, id: sym });
+        }
+        rememberSyms(this.db, syms);
+      }
+    }
+    const types: JavaTypeFacts[] = [];
+    for (const typeId of file.allTypeIds) {
+      const cached = cache.get(typeId);
+      if (cached !== undefined) {
+        types.push(cached as JavaTypeFacts);
+        continue;
+      }
+      const raw = rowsById.get(typeId);
+      if (raw !== undefined) {
+        const decoded = decodeFacts<JavaTypeFacts>(raw);
+        cache.set(typeId, decoded);
+        types.push(decoded);
+        continue;
+      }
+      const fallback = this.typesById.get(typeId);
+      if (fallback) types.push(fallback);
+    }
+    return { types, symById };
+  }
+
+  private loadOwnerMemberRows(
+    table: "field" | "method",
+    types: readonly JavaTypeFacts[],
+    symById: ReadonlyMap<string, number>
+  ): Map<string, SQLOutputValue> {
+    const cache = this.lruOf(table);
+    const ownerSyms: number[] = [];
+    const seenOwners = new Set<number>();
+    for (const type of types) {
+      const ids = table === "field" ? type.fieldIds : type.methodIds;
+      if (!ids.some(id => cache.get(id) === undefined)) continue;
+      const ownerSym = symById.get(type.typeId) ?? symId(this.db, type.typeId);
+      if (ownerSym !== undefined && !seenOwners.has(ownerSym)) {
+        seenOwners.add(ownerSym);
+        ownerSyms.push(ownerSym);
+      }
+    }
+    const rowsById = new Map<string, SQLOutputValue>();
+    for (const chunk of bindChunks(ownerSyms, 0)) {
+      const sql = `SELECT s.text AS id, m.facts AS facts FROM ${table} m JOIN sym s ON s.id=m.sym WHERE m.owner_sym IN ${inClause(chunk.length)}`;
+      for (const row of prepareCached(this.db, sql).all(...chunk)) {
+        if (typeof row.id === "string") rowsById.set(row.id, row.facts);
+      }
+    }
+    return rowsById;
+  }
+
+  private resolveAnchorMember<T>(
+    table: "field" | "method",
+    id: string,
+    rowsById: ReadonlyMap<string, SQLOutputValue>,
+    fallback: PointLookup<T>
+  ): T | undefined {
+    const cache = this.lruOf(table);
+    const cached = cache.get(id);
+    if (cached !== undefined) return cached as T;
+    const raw = rowsById.get(id);
+    if (raw !== undefined) {
+      const decoded = decodeFacts<T>(raw);
+      cache.set(id, decoded);
+      return decoded;
+    }
+    return fallback.get(id);
   }
 
   typeLookup(typeText: string, scopeFile?: string): JavaTypeLookupResult {

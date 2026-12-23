@@ -407,3 +407,274 @@ test("methodsNamed equals owner filtering for overloads, constructors, local own
  assert.equal(store.methodsNamed(owner.typeId,"find").length,1);assert.deepEqual(store.methodsNamed(owner.typeId,"finder"),[]);
  }finally{close(db);await rm(repo,{recursive:true,force:true});}
 });
+
+function instrumentPrepare(db: IndexDatabase): {
+  reset(): void;
+  queries(): Array<{ sql: string; rowCount: number; returnedIds: string[] }>;
+} {
+  const executed: Array<{ sql: string; rowCount: number; returnedIds: string[] }> = [];
+  const origPrepare = db.prepare.bind(db);
+  db.prepare = ((sql: string) => {
+    const stmt = origPrepare(sql);
+    const origGet = stmt.get.bind(stmt);
+    const origAll = stmt.all.bind(stmt);
+    stmt.get = ((...args: Parameters<typeof origGet>) => {
+      const row = origGet(...args);
+      const returnedIds: string[] = [];
+      if (row && typeof row === "object" && typeof row.id === "string") returnedIds.push(row.id);
+      executed.push({ sql, rowCount: row ? 1 : 0, returnedIds });
+      return row;
+    }) as typeof stmt.get;
+    stmt.all = ((...args: Parameters<typeof origAll>) => {
+      const rows = origAll(...args);
+      const returnedIds: string[] = [];
+      for (const row of rows) {
+        if (row && typeof row === "object" && typeof row.id === "string") returnedIds.push(row.id);
+      }
+      executed.push({ sql, rowCount: rows.length, returnedIds });
+      return rows;
+    }) as typeof stmt.all;
+    return stmt;
+  }) as typeof db.prepare;
+  return {
+    reset() { executed.length = 0; },
+    queries() { return [...executed]; }
+  };
+}
+
+test("anchor batches queries with type-range pruning and skips non-containing sibling members", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "anchor-batch-"));
+  const dbPath = path.join(repo, "index.sqlite");
+  const backend = await createJavaParserBackend();
+  const cache = new ParseTreeCache({ ...DEFAULT_PARSE_TREE_CACHE_OPTIONS, maxEntries: 8 });
+  const relativePath = "src/main/java/demo/LargeService.java";
+  const filePath = path.join(repo, relativePath);
+  const lines = ["package demo;", ""];
+  for (let c = 0; c < 4; c++) {
+    const name = c === 0 ? "LargeService" : `Sibling${c}`;
+    lines.push(`${c === 0 ? "public " : ""}class ${name} {`);
+    for (let f = 0; f < 15; f++) lines.push(`  private int field_${c}_${f} = ${f};`);
+    for (let m = 0; m < 35; m++) lines.push(`  public int method_${c}_${m}(int x) { return x + ${m}; }`);
+    lines.push("}", "");
+  }
+  try {
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, lines.join("\n"));
+    const bundle = await parseJavaSourceFile({
+      repoRoot: repo,
+      resolvedRepoRoot: await realpath(repo),
+      inputPath: filePath,
+      generation: 1,
+      backend,
+      cache
+    });
+    const setupDb = openIndexDb(dbPath);
+    try {
+      ensureSchema(setupDb);
+      writeBundle(setupDb, bundle);
+    } finally {
+      close(setupDb);
+    }
+
+    const targetMethod = bundle.methods.find(method => method.name === "method_0_5");
+    assert.ok(targetMethod);
+    const sibling0Type = bundle.types.find(type => type.simpleName === "LargeService");
+    assert.ok(sibling0Type);
+    const sibling1Type = bundle.types.find(type => type.simpleName === "Sibling1");
+    assert.ok(sibling1Type);
+
+    // Fresh connection ensures cold statement, sym, and LRU caches.
+    const coldDb = openIndexDb(dbPath, { readOnly: true });
+    try {
+      const tracker = instrumentPrepare(coldDb);
+      const store = new SqlFactsStore(coldDb, { factsAreImmutable: true });
+      tracker.reset();
+      const anchor = store.anchor(relativePath, targetMethod.range.start.line, targetMethod.range.start.column + 2);
+      assert.ok(anchor);
+      assert.equal(anchor.symbolId, targetMethod.methodId);
+      assert.equal(anchor.symbolKind, "METHOD");
+      assert.equal(anchor.symbolName, "method_0_5");
+
+      const queries = tracker.queries();
+      assert.ok(queries.length <= 4, `expected at most 4 cold SQLite queries, got ${queries.length}`);
+      const returnedMemberIds = queries
+        .filter(entry => entry.sql.includes("FROM field ") || entry.sql.includes("FROM method "))
+        .flatMap(entry => entry.returnedIds);
+      // Only the containing class's 50 members (15 fields + 35 methods) should be loaded.
+      assert.equal(returnedMemberIds.length, 50);
+      for (const siblingFieldId of sibling1Type.fieldIds) {
+        assert.ok(!returnedMemberIds.includes(siblingFieldId), `unexpected sibling field loaded: ${siblingFieldId}`);
+      }
+      for (const siblingMethodId of sibling1Type.methodIds) {
+        assert.ok(!returnedMemberIds.includes(siblingMethodId), `unexpected sibling method loaded: ${siblingMethodId}`);
+      }
+    } finally {
+      close(coldDb);
+    }
+
+    // Out-of-range position outside any type should skip member queries completely.
+    const outOfRangeDb = openIndexDb(dbPath, { readOnly: true });
+    try {
+      const tracker = instrumentPrepare(outOfRangeDb);
+      const store = new SqlFactsStore(outOfRangeDb);
+      tracker.reset();
+      const fileAnchor = store.anchor(relativePath, 1, 1);
+      assert.ok(fileAnchor);
+      assert.equal(fileAnchor.symbolKind, "FILE");
+      const queries = tracker.queries();
+      assert.ok(queries.length <= 2, `expected at most 2 queries for out-of-range anchor, got ${queries.length}`);
+      assert.ok(!queries.some(entry => entry.sql.includes("FROM field ") || entry.sql.includes("FROM method ")));
+    } finally {
+      close(outOfRangeDb);
+    }
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("anchor retains cache on immutable stores and clears cache on mutable stores", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "anchor-cache-"));
+  const dbPath = path.join(repo, "index.sqlite");
+  const backend = await createJavaParserBackend();
+  const cache = new ParseTreeCache({ ...DEFAULT_PARSE_TREE_CACHE_OPTIONS, maxEntries: 8 });
+  const relativePath = "src/main/java/demo/CacheService.java";
+  const filePath = path.join(repo, relativePath);
+  const sourceV1 = `package demo;
+public class CacheService {
+  private int alpha = 1;
+  public int work() { return alpha; }
+}
+class OtherService {
+  private int beta = 2;
+  public int other() { return beta; }
+}
+`;
+  try {
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, sourceV1);
+    const bundleV1 = await parseJavaSourceFile({
+      repoRoot: repo,
+      resolvedRepoRoot: await realpath(repo),
+      inputPath: filePath,
+      generation: 1,
+      backend,
+      cache
+    });
+    const db = openIndexDb(dbPath);
+    try {
+      ensureSchema(db);
+      writeBundle(db, bundleV1);
+    } finally {
+      close(db);
+    }
+
+    const workMethod = bundleV1.methods.find(method => method.name === "work");
+    const otherMethod = bundleV1.methods.find(method => method.name === "other");
+    assert.ok(workMethod);
+    assert.ok(otherMethod);
+
+    // Immutable store: second call executes 0 SQLite queries and does not clearRequestCache().
+    const immDb = openIndexDb(dbPath, { readOnly: true });
+    try {
+      const tracker = instrumentPrepare(immDb);
+      const immutableStore = new SqlFactsStore(immDb, { factsAreImmutable: true });
+      let clearCalls = 0;
+      const origClear = immutableStore.clearRequestCache.bind(immutableStore);
+      immutableStore.clearRequestCache = () => { clearCalls += 1; origClear(); };
+
+      const first = immutableStore.anchor(relativePath, workMethod.range.start.line, workMethod.range.start.column + 2);
+      assert.equal(first?.symbolId, workMethod.methodId);
+      assert.equal(clearCalls, 0);
+
+      tracker.reset();
+      const second = immutableStore.anchor(relativePath, workMethod.range.start.line, workMethod.range.start.column + 2);
+      assert.deepEqual(second, first);
+      assert.equal(tracker.queries().length, 0, "expected 0 SQLite queries on warm immutable anchor");
+      assert.equal(clearCalls, 0);
+
+      // Visiting a sibling type reuses cached file and types, then caches its members too.
+      tracker.reset();
+      const siblingAnchor = immutableStore.anchor(relativePath, otherMethod.range.start.line, otherMethod.range.start.column + 2);
+      assert.equal(siblingAnchor?.symbolId, otherMethod.methodId);
+      assert.ok(tracker.queries().length <= 2, `expected only member queries for sibling type, got ${tracker.queries().length}`);
+      tracker.reset();
+      const siblingRepeat = immutableStore.anchor(relativePath, otherMethod.range.start.line, otherMethod.range.start.column + 2);
+      assert.deepEqual(siblingRepeat, siblingAnchor);
+      assert.equal(tracker.queries().length, 0);
+    } finally {
+      close(immDb);
+    }
+
+    // Default mutable store: calls clearRequestCache() and reflects subsequent writeBundle() updates.
+    const mutDb = openIndexDb(dbPath);
+    try {
+      const mutableStore = new SqlFactsStore(mutDb);
+      let clearCalls = 0;
+      const origClear = mutableStore.clearRequestCache.bind(mutableStore);
+      mutableStore.clearRequestCache = () => { clearCalls += 1; origClear(); };
+
+      const before = mutableStore.anchor(relativePath, workMethod.range.start.line, workMethod.range.start.column + 2);
+      assert.equal(before?.symbolName, "work");
+      assert.equal(clearCalls, 1);
+
+      const sourceV2 = sourceV1.replace("public int work()", "public int renamedWork()");
+      await writeFile(filePath, sourceV2);
+      const bundleV2 = await parseJavaSourceFile({
+        repoRoot: repo,
+        resolvedRepoRoot: await realpath(repo),
+        inputPath: filePath,
+        generation: 2,
+        backend,
+        cache
+      });
+      writeBundle(mutDb, bundleV2);
+
+      const after = mutableStore.anchor(relativePath, workMethod.range.start.line, workMethod.range.start.column + 2);
+      assert.equal(after?.symbolName, "renamedWork");
+      assert.equal(clearCalls, 2);
+    } finally {
+      close(mutDb);
+    }
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("anchor falls back to point lookups when a referenced member is absent from batch rows", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "anchor-fallback-"));
+  const db = openIndexDb(":memory:");
+  const backend = await createJavaParserBackend();
+  const cache = new ParseTreeCache({ ...DEFAULT_PARSE_TREE_CACHE_OPTIONS, maxEntries: 8 });
+  const relativePath = "src/main/java/demo/Fallback.java";
+  const filePath = path.join(repo, relativePath);
+  try {
+    ensureSchema(db);
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, "package demo;\npublic class Fallback {\n  private int count = 1;\n  public int run() { return count; }\n}\n");
+    const bundle = await parseJavaSourceFile({
+      repoRoot: repo,
+      resolvedRepoRoot: await realpath(repo),
+      inputPath: filePath,
+      generation: 1,
+      backend,
+      cache
+    });
+    writeBundle(db, bundle);
+
+    // Move the method's owner_sym to a non-matching sym id so batch owner_sym query misses it,
+    // forcing the point-lookup fallback (methodsById).
+    db.prepare("UPDATE method SET owner_sym = owner_sym + 100000").run();
+
+    const runMethod = bundle.methods.find(method => method.name === "run");
+    assert.ok(runMethod);
+    const store = new SqlFactsStore(db);
+    const anchor = store.anchor(relativePath, runMethod.range.start.line, runMethod.range.start.column + 2);
+    assert.ok(anchor);
+    assert.equal(anchor.symbolId, runMethod.methodId);
+    assert.equal(anchor.symbolKind, "METHOD");
+    assert.equal(anchor.symbolName, "run");
+  } finally {
+    close(db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});
