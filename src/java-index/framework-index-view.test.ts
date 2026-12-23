@@ -19,7 +19,7 @@ import {
   ownerTypeIdOf,
   relativePathOfLocalTypeId,
   relativePathOfNamedTypeId
-} from "./framework-index-view.js";
+} from "../agent-router/framework-index-view.js";
 import { javaMethodId, javaParameterId } from "./stable-id.js";
 
 const RANGE = { start: { line: 1, column: 1 }, end: { line: 1, column: 5 } };

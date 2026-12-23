@@ -7,7 +7,7 @@ import {
   type FrameworkMethodDeclaration,
   type FrameworkTypeDeclaration,
   type FrameworkTypeRef
-} from "../../java-index/framework-index-view.js";
+} from "../framework-index-view.js";
 import type { SourceRange } from "../../runtime/source-range.js";
 import type { TypeResolutionStrategy } from "../../java-index/index-types.js";
 import { frameworkEvidenceOriginIds, frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";

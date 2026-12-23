@@ -8,11 +8,12 @@
 //      extractor). Task 33's read-path cutover retired the legacy file-path-keyed
 //      src/edge-store.ts once this store's read side was validated end-to-end;
 //      this is now the sole persisted-semantic-edge store.
-import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { statSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { gunzip, gzip } from "node:zlib";
+import { writeFileAtomic } from "./atomic-file.js";
 import { isPotentiallyWithin } from "./path-utils.js";
 import { repoCacheRoot } from "./repo-layout.js";
 import type { SourceRange } from "./runtime/source-range.js";
@@ -358,25 +359,17 @@ export class FileSemanticEdgeStoreV2 implements SemanticEdgeStoreV2 {
       edges: [...this.edgesBySource.values()].flat()
     };
     const directory = path.dirname(this.snapshotPath);
-    const tmp = `${this.snapshotPath}.tmp-${process.pid}-${Date.now()}`;
     const json = Buffer.from(JSON.stringify(payload));
     const compressed = await gzipAsync(json, { level: 6 });
     await mkdir(directory, { recursive: true });
-    try {
-      const handle = await open(tmp, "w", 0o600);
-      try {
-        await handle.writeFile(compressed);
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await this.hooks.beforeRename?.();
-      await rename(tmp, this.snapshotPath);
-      this.lastSnapshotBytes = compressed.length;
-      this.dirty = false;
-    } finally {
-      await rm(tmp, { force: true }).catch(() => undefined);
-    }
+    await writeFileAtomic(
+      this.snapshotPath,
+      compressed,
+      0o600,
+      this.hooks.beforeRename ? { afterTmp: this.hooks.beforeRename } : undefined
+    );
+    this.lastSnapshotBytes = compressed.length;
+    this.dirty = false;
   }
 
   status(): SemanticEdgeStoreStatus {

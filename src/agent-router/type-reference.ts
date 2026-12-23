@@ -2,8 +2,8 @@
 // output: Evidence-native type-reference and implementation signals without additive CandidateFile scoring.
 // pos: Async type-reference collector for AgentRouter (V3.2-14).
 import path from "node:path";
-import type { RouterIndex } from "../java-index/router-java-index.js";
-import type { FactsForFileItem, JavaSourceFacts } from "../java-index/router-facts.js";
+import type { RouterIndex } from "./java-index-router.js";
+import type { FactsForFileItem, JavaSourceFacts } from "./router-facts.js";
 import type { ImpactOptions, ResolvedAnchor, RouterPosition } from "../agent-types.js";
 import type { EvidenceSignal } from "./evidence.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";

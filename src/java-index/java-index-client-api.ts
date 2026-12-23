@@ -102,8 +102,8 @@ export type EvidenceSourcesResult = { generation: number; anchor?: EvidenceAncho
 
 export type RouterFileProjection = {
   generation: number;
-  source: import("./router-facts.js").JavaSourceFacts;
-  framework: import("./framework-index-view.js").FrameworkFileFacts;
+  source: import("../agent-router/router-facts.js").JavaSourceFacts;
+  framework: import("../agent-router/framework-index-view.js").FrameworkFileFacts;
 };
 
 export interface JavaIndexClientApi {

@@ -132,7 +132,7 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile co
 首次 ILV2 安装必须显式设置 `CODEX_JAVA_LSP_RUNTIME_DIR` 为新的 runtime 目录。脚本默认仍为历史 runtime 路径；已有 daemon.env/current 却没有 verified launcher bundle 时，在停服前拒绝。旧生产 runtime、cache 和 state 保留。未来生产切换须另行批准具体 SHA/digest、固定 launcher 路径、label、端口和停用步骤。
 
 ```text
-<new-ilv2-runtime>/
+~/Library/Application Support/codex-java-lsp-ilv2/
   launcher/
     package.json
     bundle-artifacts.json
@@ -143,6 +143,9 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile co
   state/{daemon.env,previous-current,rollback-<build-id>/,jdt-gradle-home/}
   run-daemon.sh
   run.sh
+  run-hook-gate.sh
+  install-hook.sh
+  register-alias.sh
   daemonctl.sh
 ```
 
@@ -161,7 +164,7 @@ launchd Program 直接指向固定 `launcher/dist/native/ilv2-mac`；HTTP entry 
 启用一个 Java repo：
 
 ```bash
-"$HOME/Library/Application Support/codex-java-lsp-mcp/register-alias.sh" \
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/register-alias.sh" \
   --enable-lsp my-java-app /absolute/path/to/my-java-app \
   --layout-profile maven-reactor
 ```
@@ -169,7 +172,7 @@ launchd Program 直接指向固定 `launcher/dist/native/ilv2-mac`；HTTP entry 
 禁用 LSP 但保留 alias：
 
 ```bash
-"$HOME/Library/Application Support/codex-java-lsp-mcp/register-alias.sh" \
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/register-alias.sh" \
   --disable-lsp my-java-app /absolute/path/to/my-java-app
 ```
 
@@ -194,7 +197,7 @@ launchd Program 直接指向固定 `launcher/dist/native/ilv2-mac`；HTTP entry 
 生成 Codex `UserPromptSubmit` advisory hook 配置：
 
 ```bash
-"$HOME/Library/Application Support/codex-java-lsp-mcp/install-hook.sh"
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/install-hook.sh"
 ```
 
 hook 行为：
@@ -379,7 +382,7 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile ta
 依赖缺失或需要执行 `npm ci` 时，先创建不被在线 runtime 使用的独立 clone；只有在确认
 当前 checkout 未被在线 runtime 使用时，才执行 `npm ci`、生产构建 `npm run build` 或清理命令。
 
-MCP readiness：
+MCP readiness（未设置 `CODEX_JAVA_LSP_RUNTIME_DIR` 时自动选择 runtime：优先 `$HOME/Library/Application Support/codex-java-lsp-ilv2`，仅存在旧版 `state/daemon.env` 时回退到 `codex-java-lsp-mcp`；也可用 `--runtime-dir <path>` 显式指定）：
 
 ```bash
 ./check-codex-mcp.sh --fast
