@@ -312,8 +312,138 @@ test("findRepoRoot and normalizeRepoFile throw classified JavaIntelligenceError"
   assert.throws(() => normalizeRepoFile(repo, "../outside.java"), error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/));
 });
 
+test("resolver rejects spoofed .git files pointing to an enabled repo or its worktree metadata", { skip: !hasGit() }, async () => {
+  const base = await mkdtemp(path.join(tmpdir(), "java-lsp-spoof-"));
+  const trustedRoot = path.join(base, "trusted-repo");
+  const realWorktree = path.join(base, "real-worktree");
+  const spoofPrimary = path.join(base, "untrusted-primary-gitdir");
+  const spoofWorktree = path.join(base, "untrusted-worktree-gitdir");
+
+  await mkdir(path.join(trustedRoot, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(trustedRoot, "pom.xml"), "<project></project>");
+  await writeFile(path.join(trustedRoot, "src", "main", "java", "Demo.java"), "class Demo {}\n");
+  git(trustedRoot, ["init"]);
+  git(trustedRoot, ["add", "."]);
+  git(trustedRoot, ["-c", "user.name=Codex", "-c", "user.email=codex@example.invalid", "commit", "-m", "init"]);
+  git(trustedRoot, ["worktree", "add", "-b", "review", realWorktree]);
+
+  // Spoof 1: .git file pointing directly to <trusted-repo>/.git
+  await mkdir(path.join(spoofPrimary, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(spoofPrimary, "pom.xml"), "<project></project>");
+  await writeFile(path.join(spoofPrimary, ".git"), `gitdir: ${path.join(trustedRoot, ".git")}\n`);
+
+  // Spoof 2: .git file pointing to <trusted-repo>/.git/worktrees/<real-worktree>
+  await mkdir(path.join(spoofWorktree, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(spoofWorktree, "pom.xml"), "<project></project>");
+  await writeFile(
+    path.join(spoofWorktree, ".git"),
+    `gitdir: ${path.join(trustedRoot, ".git", "worktrees", path.basename(realWorktree))}\n`
+  );
+
+  const config = path.join(base, "projects.json");
+  await writeFile(config, JSON.stringify({
+    aliases: [
+      { id: "trusted", root: trustedRoot, lspEnabled: true, layoutProfile: "maven-reactor" }
+    ]
+  }));
+
+  const registry = new AliasRegistry(config);
+  await registry.reloadIfChanged();
+  const resolver = new RepoResolver(registry);
+
+  const spoofPrimaryResult = await resolver.resolve({ repoRoot: spoofPrimary });
+  assert.equal(spoofPrimaryResult.lsp.enabled, false);
+  assert.equal(spoofPrimaryResult.lsp.matchedBy, "unregistered");
+
+  const spoofWorktreeResult = await resolver.resolve({ repoRoot: spoofWorktree });
+  assert.equal(spoofWorktreeResult.lsp.enabled, false);
+  assert.equal(spoofWorktreeResult.lsp.matchedBy, "unregistered");
+
+  // Spoof 3: symlinked .git file pointing to a legitimate worktree's .git file
+  const spoofSymlink = path.join(base, "untrusted-symlink-git");
+  await mkdir(path.join(spoofSymlink, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(spoofSymlink, "pom.xml"), "<project></project>");
+  await symlink(path.join(realWorktree, ".git"), path.join(spoofSymlink, ".git"));
+  const spoofSymlinkResult = await resolver.resolve({ repoRoot: spoofSymlink });
+  assert.equal(spoofSymlinkResult.lsp.enabled, false);
+  assert.equal(spoofSymlinkResult.lsp.matchedBy, "unregistered");
+
+  // Genuine worktree continues to inherit enablement.
+  const realWorktreeResult = await resolver.resolve({ repoRoot: realWorktree });
+  assert.equal(realWorktreeResult.lsp.enabled, true);
+  assert.equal(realWorktreeResult.lsp.matchedBy, "git-worktree-family");
+  assert.equal(realWorktreeResult.lsp.configuredRoot, canonicalPath(trustedRoot));
+});
+
+test("resolver scrubs spoofed Git env vars and supports symlinked and non-ASCII genuine worktrees", { skip: !hasGit() }, async () => {
+  const base = await mkdtemp(path.join(tmpdir(), "java-lsp-wt-edge-"));
+  const trustedRoot = path.join(base, "trusted-repo");
+  const unicodeWorktree = path.join(base, "工作树-review");
+  const symlinkWorktree = path.join(base, "symlink-worktree");
+  const untrustedPlain = path.join(base, "untrusted-plain");
+
+  await mkdir(path.join(trustedRoot, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(trustedRoot, "pom.xml"), "<project></project>");
+  await writeFile(path.join(trustedRoot, "src", "main", "java", "Demo.java"), "class Demo {}\n");
+  git(trustedRoot, ["init"]);
+  git(trustedRoot, ["add", "."]);
+  git(trustedRoot, ["-c", "user.name=Codex", "-c", "user.email=codex@example.invalid", "commit", "-m", "init"]);
+  git(trustedRoot, ["worktree", "add", "-b", "unicode-branch", unicodeWorktree]);
+  await symlink(unicodeWorktree, symlinkWorktree);
+
+  await mkdir(path.join(untrustedPlain, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(untrustedPlain, "pom.xml"), "<project></project>");
+
+  const config = path.join(base, "projects.json");
+  await writeFile(config, JSON.stringify({
+    aliases: [
+      { id: "trusted", root: trustedRoot, lspEnabled: true, layoutProfile: "maven-reactor" }
+    ]
+  }));
+
+  const registry = new AliasRegistry(config);
+  await registry.reloadIfChanged();
+
+  const saved = {
+    GIT_DIR: process.env.GIT_DIR,
+    GIT_COMMON_DIR: process.env.GIT_COMMON_DIR,
+    GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+    GIT_INDEX_FILE: process.env.GIT_INDEX_FILE
+  };
+  try {
+    process.env.GIT_DIR = path.join(trustedRoot, ".git");
+    process.env.GIT_COMMON_DIR = path.join(trustedRoot, ".git");
+    process.env.GIT_WORK_TREE = untrustedPlain;
+    process.env.GIT_INDEX_FILE = path.join(trustedRoot, ".git", "index");
+
+    const resolver = new RepoResolver(registry);
+    const untrustedResult = await resolver.resolve({ repoRoot: untrustedPlain });
+    assert.equal(untrustedResult.lsp.enabled, false);
+    assert.equal(untrustedResult.lsp.matchedBy, "unregistered");
+
+    const unicodeResult = await resolver.resolve({ repoRoot: unicodeWorktree });
+    assert.equal(unicodeResult.lsp.enabled, true);
+    assert.equal(unicodeResult.lsp.matchedBy, "git-worktree-family");
+
+    const symlinkResult = await resolver.resolve({ repoRoot: symlinkWorktree });
+    assert.equal(symlinkResult.lsp.enabled, true);
+    assert.equal(symlinkResult.lsp.matchedBy, "git-worktree-family");
+    assert.equal(symlinkResult.repoRoot, canonicalPath(unicodeWorktree));
+  } finally {
+    restoreEnv("GIT_DIR", saved.GIT_DIR);
+    restoreEnv("GIT_COMMON_DIR", saved.GIT_COMMON_DIR);
+    restoreEnv("GIT_WORK_TREE", saved.GIT_WORK_TREE);
+    restoreEnv("GIT_INDEX_FILE", saved.GIT_INDEX_FILE);
+  }
+});
+
 function isCoded(error: unknown, code: JavaIntelligenceError["code"], pattern: RegExp): boolean {
   return error instanceof JavaIntelligenceError && error.code === code && pattern.test(error.message);
+}
+
+function restoreEnv(key: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
 }
 
 function hasGit(): boolean {

@@ -4,30 +4,61 @@
 // pos: The single owner of Git common-dir discovery. repoHash is the correctness
 //      identity for caches/JDT; familyHash is ONLY for lease/seed/sweep scoping.
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { canonicalPath, repoHash as hashRepoPath } from "./path-utils.js";
+import { canonicalPath, isWithin, repoHash as hashRepoPath } from "./path-utils.js";
 
 const run = promisify(execFile);
+const GIT_COMMAND_TIMEOUT_MS = 2000;
 
 export type WorktreeIdentity = {
   repoRoot: string;
   repoHash: string;
+  gitTopLevel?: string;
   gitDir?: string;
   gitCommonDir?: string;
   familyHash?: string;
   isLinkedWorktree: boolean;
 };
 
-async function gitPath(repoRoot: string, arg: "--git-dir" | "--git-common-dir"): Promise<string | undefined> {
+type ResolvedGitPaths = {
+  gitTopLevel: string;
+  gitDir: string;
+  gitCommonDir: string;
+};
+
+function scrubbedGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1" };
+  delete env.GIT_DIR;
+  delete env.GIT_COMMON_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  return env;
+}
+
+async function resolveGitPaths(repoRoot: string): Promise<ResolvedGitPaths | undefined> {
   try {
-    const { stdout } = await run("git", ["-C", repoRoot, "rev-parse", "--path-format=absolute", arg], {
-      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" }
-    });
-    const value = stdout.trim();
-    return value ? canonicalPath(value) : undefined;
+    const { stdout } = await run(
+      "git",
+      ["-C", repoRoot, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"],
+      { env: scrubbedGitEnv(), timeout: GIT_COMMAND_TIMEOUT_MS }
+    );
+    const [topLevelRaw, gitDirRaw, gitCommonDirRaw, extra] = stdout.trimEnd().split("\n");
+    if (extra !== undefined || !topLevelRaw || !gitDirRaw || !gitCommonDirRaw) {
+      return undefined;
+    }
+    const gitTopLevel = canonicalPath(topLevelRaw);
+    if (!isWithin(gitTopLevel, repoRoot)) {
+      return undefined;
+    }
+    return {
+      gitTopLevel,
+      gitDir: canonicalPath(gitDirRaw),
+      gitCommonDir: canonicalPath(gitCommonDirRaw)
+    };
   } catch {
+    // Non-Git directories, bare repositories, or unavailable git fail closed to undefined.
     return undefined;
   }
 }
@@ -61,18 +92,16 @@ export function familyHashFromGitFiles(repoRoot: string): string | undefined {
 export async function resolveWorktreeIdentity(inputRoot: string): Promise<WorktreeIdentity> {
   const repoRoot = canonicalPath(inputRoot);
   const repoHash = hashRepoPath(repoRoot);
-  const [gitDir, gitCommonDir] = await Promise.all([
-    gitPath(repoRoot, "--git-dir"),
-    gitPath(repoRoot, "--git-common-dir")
-  ]);
-  if (gitDir && gitCommonDir) {
+  const gitPaths = await resolveGitPaths(repoRoot);
+  if (gitPaths) {
     return {
       repoRoot,
       repoHash,
-      gitDir,
-      gitCommonDir,
-      familyHash: hashRepoPath(gitCommonDir),
-      isLinkedWorktree: gitDir !== gitCommonDir
+      gitTopLevel: gitPaths.gitTopLevel,
+      gitDir: gitPaths.gitDir,
+      gitCommonDir: gitPaths.gitCommonDir,
+      familyHash: hashRepoPath(gitPaths.gitCommonDir),
+      isLinkedWorktree: gitPaths.gitDir !== gitPaths.gitCommonDir
     };
   }
   const familyHash = familyHashFromGitFiles(repoRoot);
@@ -82,15 +111,58 @@ export async function resolveWorktreeIdentity(inputRoot: string): Promise<Worktr
   return { repoRoot, repoHash, familyHash, isLinkedWorktree: familyHash !== hashRepoPath(path.join(repoRoot, ".git")) };
 }
 
+/**
+ * Synchronously and bidirectionally verifies that a candidate identity is a
+ * linked Git worktree registered by the trusted repository's `gitCommonDir`.
+ *
+ * Uses pure filesystem metadata (avoiding a per-request `git worktree list`
+ * subprocess) and fails closed on symlinks, missing/corrupted metadata, or
+ * non-direct children of `<trustedCommonDir>/worktrees`.
+ */
+export function isVerifiedLinkedWorktree(identity: WorktreeIdentity, trustedCommonDir: string | undefined): boolean {
+  if (!identity.isLinkedWorktree || !identity.gitCommonDir || !identity.gitDir || !identity.gitTopLevel || !trustedCommonDir) {
+    return false;
+  }
+  const canonicalTrustedCommon = canonicalPath(trustedCommonDir);
+  const canonicalCandidateCommon = canonicalPath(identity.gitCommonDir);
+  const canonicalGitDir = canonicalPath(identity.gitDir);
+  const canonicalTopLevel = canonicalPath(identity.gitTopLevel);
+  if (canonicalCandidateCommon !== canonicalTrustedCommon || !isWithin(canonicalTopLevel, identity.repoRoot)) {
+    return false;
+  }
+  try {
+    const worktreesDir = path.join(canonicalTrustedCommon, "worktrees");
+    if (!existsSync(worktreesDir) || path.dirname(canonicalGitDir) !== canonicalPath(worktreesDir)) {
+      return false;
+    }
+    const expectedGitFile = path.join(canonicalTopLevel, ".git");
+    if (!lstatSync(expectedGitFile).isFile()) {
+      return false;
+    }
+    const gitdirFile = path.join(canonicalGitDir, "gitdir");
+    if (!statSync(gitdirFile).isFile()) {
+      return false;
+    }
+    const rawTarget = readFileSync(gitdirFile, "utf8").replace(/\r?\n$/, "");
+    if (!rawTarget || rawTarget.includes("\n") || rawTarget.includes("\r")) {
+      return false;
+    }
+    const resolvedTarget = path.isAbsolute(rawTarget) ? rawTarget : path.resolve(canonicalGitDir, rawTarget);
+    if (!lstatSync(resolvedTarget).isFile()) {
+      return false;
+    }
+    return canonicalPath(resolvedTarget) === expectedGitFile;
+  } catch {
+    // Fail closed when reverse worktree gitdir metadata is missing, pruned, or unreadable.
+    return false;
+  }
+}
+
 /** Destructive GC requires fresh Git evidence about this exact root, without the family-hash fallback. */
 export async function isLinkedWorktreeRoot(canonicalRoot: string): Promise<boolean> {
   try {
-    const env = { ...process.env };
-    delete env.GIT_DIR;
-    delete env.GIT_COMMON_DIR;
-    delete env.GIT_WORK_TREE;
     const { stdout } = await run("git", ["-C", canonicalRoot, "rev-parse", "--path-format=absolute",
-      "--show-toplevel", "--git-dir", "--git-common-dir"], { env, timeout: 1000 });
+      "--show-toplevel", "--git-dir", "--git-common-dir"], { env: scrubbedGitEnv(), timeout: 1000 });
     const [root, gitDir, commonDir, extra] = stdout.trimEnd().split("\n");
     return extra === undefined && Boolean(root && gitDir && commonDir && canonicalPath(root) === canonicalRoot
       && canonicalPath(gitDir) !== canonicalPath(commonDir));

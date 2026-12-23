@@ -8,7 +8,7 @@ import { AliasRegistry, type ProjectAliasConfig } from "./alias-registry.js";
 import { canonicalPath, isWithin } from "./path-utils.js";
 import { findRepoRoot } from "./repo-layout.js";
 import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
-import { WorktreeIdentityCache, type WorktreeIdentity } from "./worktree-identity.js";
+import { isVerifiedLinkedWorktree, WorktreeIdentityCache, type WorktreeIdentity } from "./worktree-identity.js";
 
 function formatEnableLspCommand(repoRoot: string, aliasId = "<id>"): string {
   return `${resolveRegisterAliasCommand()} --enable-lsp ${aliasId} ${shellQuote(repoRoot)}`;
@@ -112,17 +112,23 @@ export class RepoResolver {
       };
     }
 
-    if (identity.gitCommonDir) {
+    if (identity.isLinkedWorktree && identity.gitCommonDir) {
       const familyMatches: ProjectAliasConfig[] = [];
       for (const alias of enabledAliases) {
         const aliasIdentity = await this.identities.resolve(alias.root);
-        if (aliasIdentity.gitCommonDir === identity.gitCommonDir) familyMatches.push(alias);
+        if (
+          aliasIdentity.gitCommonDir === identity.gitCommonDir
+          && isVerifiedLinkedWorktree(identity, aliasIdentity.gitCommonDir)
+        ) {
+          familyMatches.push(alias);
+        }
       }
-      if (familyMatches.length === 1) {
+      const matched = familyMatches[0];
+      if (familyMatches.length === 1 && matched) {
         return {
           enabled: true,
           matchedBy: "git-worktree-family",
-          configuredRoot: familyMatches[0]!.root,
+          configuredRoot: matched.root,
           effectiveRepoRoot: repoRoot
         };
       }
