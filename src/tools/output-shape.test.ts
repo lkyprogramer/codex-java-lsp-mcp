@@ -90,11 +90,17 @@ test("java_diagnostics summarizes repo-relative diagnostics by default", async (
   } as unknown as ToolContext;
 
   const request = { budget: requestBudget } as never;
-  const summary = record(await javaDiagnostics(context, { files: ["src/main/java/demo/DemoService.java"], waitMs: 0 }, request));
+  const defaultCompact = record(await javaDiagnostics(context, { files: ["src/main/java/demo/DemoService.java"], waitMs: 0 }, request));
+  const summary = record(await javaDiagnostics(context, { files: ["src/main/java/demo/DemoService.java"], waitMs: 0, detail: "summary" }, request));
   const diagnostic = record(await javaDiagnostics(context, { files: ["src/main/java/demo/DemoService.java"], waitMs: 0, detail: "diagnostic" }, request));
 
+  assert.equal(defaultCompact.version, 2);
+  assert.equal(defaultCompact.totalDiagnostics, 1);
+  assert.deepEqual(Object.keys((defaultCompact.files as Array<Record<string, unknown>>)[0] ?? {}).sort(), ["diagnostics", "path"]);
+  assert.equal(Object.hasOwn(summary, "version"), false);
   assert.equal(summary.totalDiagnostics, 1);
   assert.equal((summary.files as Array<Record<string, unknown>>)[0]?.path, "src/main/java/demo/DemoService.java");
+  assert.equal((summary.files as Array<Record<string, unknown>>)[0]?.diagnosticCount, 1);
   assert.equal(Object.hasOwn(summary, "diagnostics"), false);
   assert.equal((diagnostic.files as string[])[0], sourceFile);
   assert.equal(Object.hasOwn(diagnostic, "diagnostics"), true);
@@ -102,8 +108,9 @@ test("java_diagnostics summarizes repo-relative diagnostics by default", async (
   const files = ["src/main/java/demo/DemoService.java", "src/main/java/demo/Other.java"];
   const slim = record(await javaDiagnostics(context, z.object(diagnosticsSchema).parse({ files, detail: "compact", waitMs: 0 }), request));
   const items = slim.files as Array<Record<string, unknown>>;
+  assert.equal(slim.version, 2);
   assert.equal(slim.totalDiagnostics, 1);
-  assert.deepEqual(items[0], { path: files[0], diagnostics: (summary.files as Array<Record<string, unknown>>)[0]?.diagnostics });
+  assert.deepEqual(items[0], { path: files[0], diagnostics: (defaultCompact.files as Array<Record<string, unknown>>)[0]?.diagnostics });
   assert.deepEqual(items[1], { path: files[1], diagnostics: [] });
 });
 

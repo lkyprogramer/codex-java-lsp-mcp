@@ -7,7 +7,20 @@ import path from "node:path";
 import { AliasRegistry, type ProjectAliasConfig } from "./alias-registry.js";
 import { canonicalPath, isWithin } from "./path-utils.js";
 import { findRepoRoot } from "./repo-layout.js";
-import { WorktreeIdentityCache, type WorktreeIdentity } from "./worktree-identity.js";
+import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
+import { isVerifiedLinkedWorktree, WorktreeIdentityCache, type WorktreeIdentity } from "./worktree-identity.js";
+
+function formatEnableLspCommand(repoRoot: string, aliasId = "<id>"): string {
+  return `${resolveRegisterAliasCommand()} --enable-lsp ${aliasId} ${shellQuote(repoRoot)}`;
+}
+
+export function lspDisabledError(
+  lsp?: Pick<LspEnablement, "reason" | "enableHint">
+): JavaIntelligenceError {
+  const parts = [lsp?.reason?.trim(), lsp?.enableHint?.trim()].filter((part): part is string => Boolean(part));
+  const message = parts.length > 0 ? parts.join(" ") : "This repo is not LSP-enabled.";
+  return new JavaIntelligenceError("JDT_CONFIG_ERROR", message);
+}
 
 export type RepoSelector = {
   projectId?: string;
@@ -99,26 +112,34 @@ export class RepoResolver {
       };
     }
 
-    if (identity.gitCommonDir) {
+    if (identity.isLinkedWorktree && identity.gitCommonDir) {
       const familyMatches: ProjectAliasConfig[] = [];
       for (const alias of enabledAliases) {
         const aliasIdentity = await this.identities.resolve(alias.root);
-        if (aliasIdentity.gitCommonDir === identity.gitCommonDir) familyMatches.push(alias);
+        if (
+          aliasIdentity.gitCommonDir === identity.gitCommonDir
+          && isVerifiedLinkedWorktree(identity, aliasIdentity.gitCommonDir)
+        ) {
+          familyMatches.push(alias);
+        }
       }
-      if (familyMatches.length === 1) {
+      const matched = familyMatches[0];
+      if (familyMatches.length === 1 && matched) {
         return {
           enabled: true,
           matchedBy: "git-worktree-family",
-          configuredRoot: familyMatches[0]!.root,
+          configuredRoot: matched.root,
           effectiveRepoRoot: repoRoot
         };
       }
       if (familyMatches.length > 1) {
+        const aliasList = familyMatches.map(alias => alias.id).join(", ");
         return {
           enabled: false,
           matchedBy: "conflict",
           effectiveRepoRoot: repoRoot,
-          reason: "Multiple enabled aliases share this Git common-dir; configure this worktree explicitly."
+          reason: `Multiple enabled aliases (${aliasList}) share this Git common-dir; configure this worktree explicitly.`,
+          enableHint: `Register this worktree explicitly with ${formatEnableLspCommand(repoRoot)} or disable conflicting aliases in projects.json.`
         };
       }
     }
@@ -130,37 +151,37 @@ export class RepoResolver {
       configuredRoot: disabled?.root,
       effectiveRepoRoot: repoRoot,
       reason: disabled ? "Project alias is registered with lspEnabled=false." : "Project root is not LSP-enabled.",
-      enableHint: `${resolveRegisterAliasCommand()} --enable-lsp <id> ${shellQuote(repoRoot)}`
+      enableHint: formatEnableLspCommand(repoRoot, disabled?.id ?? "<id>")
     };
   }
 
   private resolveRoot(selector: RepoSelector): { repoRoot: string; source: RootSource } {
     if (this.options.cwdFallback === "reject" && selector.repoRoot && selector.projectId) {
-      throw new Error("repoRoot and projectId are mutually exclusive in daemon mode.");
+      throw new JavaIntelligenceError("INVALID_INPUT", "repoRoot and projectId are mutually exclusive in daemon mode.");
     }
     let resolved: { repoRoot: string; source: RootSource };
     if (selector.repoRoot) {
       if (this.options.cwdFallback === "reject" && !path.isAbsolute(selector.repoRoot)) {
-        throw new Error("Daemon mode requires repoRoot to be an absolute path.");
+        throw new JavaIntelligenceError("INVALID_INPUT", "Daemon mode requires repoRoot to be an absolute path.");
       }
       resolved = { repoRoot: findRepoRoot(selector.repoRoot), source: "explicit" };
     } else if (selector.projectId) {
       const alias = this.registry.findById(selector.projectId);
       if (!alias) {
-        throw new Error(`Unknown projectId: ${selector.projectId}`);
+        throw new JavaIntelligenceError("INVALID_INPUT", `Unknown projectId: ${selector.projectId}`);
       }
       resolved = { repoRoot: findRepoRoot(alias.root), source: "projectId" };
     } else {
       const file = selectorFiles(selector)[0];
       if (file) {
         if (this.options.cwdFallback === "reject" && !path.isAbsolute(file)) {
-          throw new Error("Daemon mode requires repoRoot/projectId when file paths are relative.");
+          throw new JavaIntelligenceError("INVALID_INPUT", "Daemon mode requires repoRoot/projectId when file paths are relative.");
         }
         const absoluteFile = path.isAbsolute(file) ? file : path.resolve(process.cwd(), file);
         resolved = { repoRoot: findRepoRoot(path.dirname(absoluteFile)), source: "inferred" };
       } else {
         if (this.options.cwdFallback === "reject") {
-          throw new Error("Daemon mode requires an explicit repoRoot, projectId, or absolute file.");
+          throw new JavaIntelligenceError("INVALID_INPUT", "Daemon mode requires an explicit repoRoot, projectId, or absolute file.");
         }
         resolved = { repoRoot: findRepoRoot(process.cwd()), source: "cwd" };
       }
@@ -184,7 +205,7 @@ function assertSelectorFilesWithinRoot(repoRoot: string, files: string[]): void 
   for (const file of files) {
     const candidate = path.isAbsolute(file) ? file : path.resolve(repoRoot, file);
     if (!isWithin(repoRoot, candidate)) {
-      throw new Error(`Selector file is outside resolved repo root: ${file}`);
+      throw new JavaIntelligenceError("OUTSIDE_REPO", `Selector file is outside resolved repo root: ${file}`);
     }
   }
 }

@@ -922,9 +922,6 @@
     }
   },
   "src/java-index/sql/facts-store.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    },
     "no-restricted-syntax": {
       "count": 2
     }
@@ -1158,11 +1155,6 @@
   "src/repo-resolver.test.ts": {
     "no-restricted-syntax": {
       "count": 3
-    }
-  },
-  "src/repo-resolver.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
     }
   },
   "src/repo-runtime-manager.test.ts": {

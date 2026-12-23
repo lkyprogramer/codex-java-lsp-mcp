@@ -64,7 +64,7 @@ type JdtProbe = {
   symbolContextCalls: number;
 };
 
-function makeContext(repoRoot: string, client: JavaIndexClientApi, probe: JdtProbe, extra?: { router?: AgentRouter; javaIndex?: RouterJavaIndex }): ToolContext {
+function makeContext(repoRoot: string, client: JavaIndexClientApi | undefined, probe: JdtProbe, extra?: { router?: AgentRouter; javaIndex?: RouterJavaIndex }): ToolContext {
   const context = {
     repoRoot,
     repoHash: "test-repo-hash",
@@ -461,11 +461,23 @@ test("static symbol query and impact target selection agree on method signatures
 
 test("K26: position/references keep the explicit JDT requirement", async () => {
   assert.equal(symbolNeedsJdt({ operation: "query" }), false, "default query backend is static");
+  assert.equal(symbolNeedsJdt({ operation: "query", detail: "compact" }), false, "static query accepts compact");
+  assert.equal(symbolNeedsJdt({ operation: "query", detail: "locate" }), false, "static query accepts locate");
   assert.equal(symbolNeedsJdt({ operation: "query", backend: "jdt" }), true);
   assert.equal(symbolNeedsJdt({ operation: "position" }), true);
   assert.equal(symbolNeedsJdt({ operation: "references" }), true);
-  const invalid = { operation: "references", detail: "locate" } as const;
-  assert.equal(symbolNeedsJdt(invalid), false, "a rejected locate request must never start JDT");
+  for (const invalid of [
+    { operation: "references", detail: "locate" },
+    { operation: "position", detail: "compact" },
+    { operation: "query", backend: "jdt", detail: "compact" },
+    { operation: "query", backend: "jdt", detail: "locate" }
+  ] as const) {
+    assert.throws(
+      () => symbolNeedsJdt(invalid),
+      error => error instanceof JavaIntelligenceError && error.code === "INVALID_INPUT",
+      `invalid combination must fail fast with INVALID_INPUT: ${JSON.stringify(invalid)}`
+    );
+  }
   assert.equal(symbolNeedsJdt({ operation: "evidence" }), false, "explicit evidence never starts JDT");
   assert.equal(symbolNeedsJdt({ operation: "evidence", backend: "jdt" }), false, "invalid evidence backend is rejected without starting JDT");
   assert.equal(symbolNeedsJdt({ query: "OrderService" }), false, "omitted operation infers query");
@@ -555,4 +567,47 @@ test("query→impact: the returned locator feeds java_impact on the same snapsho
   } finally {
     await fixture.cleanup();
   }
+});
+
+test("javaSymbol classifies all input and missing-index failures with JSON examples and symbolId", async () => {
+  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
+  const withoutIndex: ToolContext = makeContext("/tmp/demo", undefined, probe);
+  const isCoded = (code: JavaIntelligenceError["code"], pattern: RegExp) => (error: unknown): boolean =>
+    error instanceof JavaIntelligenceError
+    && error.code === code
+    && pattern.test(error.message)
+    && !/open the repository/i.test(error.message);
+
+  await assert.rejects(
+    javaSymbol(withoutIndex, args({ operation: "evidence" })),
+    isCoded("INVALID_INPUT", /symbolId[\s\S]*\{"operation":"evidence"/)
+  );
+  await assert.rejects(
+    javaSymbol(withoutIndex, args({ operation: "evidence", backend: "jdt", file: "A.java", line: 1, column: 1 })),
+    isCoded("INVALID_INPUT", /static index[\s\S]*\{"operation":"evidence"/)
+  );
+  await assert.rejects(
+    javaSymbol(withoutIndex, args({ operation: "evidence", file: "A.java", line: 1, column: 1 })),
+    isCoded("INDEX_PARTIAL", /java_status\(start=false\)/)
+  );
+  await assert.rejects(
+    javaSymbol(withoutIndex, args({ operation: "query" })),
+    isCoded("INVALID_INPUT", /\{"operation":"query","query":/)
+  );
+  await assert.rejects(
+    javaSymbol(withoutIndex, args({ operation: "query", query: "OrderService" })),
+    isCoded("INDEX_PARTIAL", /java_status\(start=false\)[\s\S]*"backend":"jdt"/)
+  );
+  await assert.rejects(
+    javaSymbol(withoutIndex, args({})),
+    isCoded("INVALID_INPUT", /symbolId[\s\S]*\{"operation":"position"/)
+  );
+  await assert.rejects(
+    javaSymbol(withoutIndex, args({ operation: "outline", file: "A.java" })),
+    isCoded("INDEX_PARTIAL", /java_status\(start=false\)/)
+  );
+  await assert.rejects(
+    javaSymbol(withoutIndex, args({ operation: "references" })),
+    isCoded("INVALID_INPUT", /symbolId[\s\S]*\{"operation":"references"/)
+  );
 });

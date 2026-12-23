@@ -20,6 +20,7 @@ import { JavaNameResolver, locationOfFile, type DeclarationLocation, type TypeRe
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { myBatisQualifiedId } from "../mybatis-types.js";
 import { BoundedCache } from "./bounded-cache.js";
+import { loadFileForAnchor, loadOwnerMemberRows, loadTypesForAnchor, resolveAnchorMember } from "./anchor-loader.js";
 import { bindChunks, inClause, prepareCached, toSafeInt, type IndexDatabase } from "./driver.js";
 import { decodeFacts, readBundle, STATIC_EDGE_SELECT, staticEdgeFromSqlRow } from "./rows.js";
 import { internSym, symId } from "./sym.js";
@@ -367,8 +368,9 @@ export class SqlFactsStore {
   }
 
   anchor(path: string, line: number, column: number): AnchorFacts | undefined {
-    const file = this.filesByPath.get(path);
-    if (!file) return undefined;
+    const loadedFile = loadFileForAnchor({ db: this.db, fileCache: this.lruOf("file") }, path);
+    if (!loadedFile) return undefined;
+    const { file } = loadedFile;
     const position: SourcePosition = { line, column };
     type Candidate = {
       range: SourceRange;
@@ -382,40 +384,76 @@ export class SqlFactsStore {
       method?: JavaMethodFacts;
       field?: JavaFieldFacts;
     };
+    const { types, symById } = loadTypesForAnchor(
+      { db: this.db, typeCache: this.lruOf("type"), fallbackType: id => this.typesById.get(id) },
+      path,
+      file,
+      loadedFile.rowId
+    );
+    const containingTypes = types.filter(type => rangeContains(type.range, position));
     const candidates: Candidate[] = [];
-    for (const typeId of file.allTypeIds) {
-      const type = this.typesById.get(typeId);
-      if (!type) continue;
-      let depth = 0;
-      for (let owner = type.enclosingTypeId; owner; owner = this.typesById.get(owner)?.enclosingTypeId) depth += 1;
-      if (rangeContains(type.range, position)) {
-        candidates.push({ range: type.range, isMember: false, isName: !!type.nameRange && rangeContains(type.nameRange, position), depth, symbolKind: "TYPE", symbolId: type.typeId, symbolName: type.simpleName, type });
-      }
-      for (const fieldId of type.fieldIds) {
-        const field = this.fieldsById.get(fieldId);
-        if (field && rangeContains(field.range, position)) {
-          candidates.push({ range: field.range, isMember: true, isName: false, depth: depth + 1, symbolKind: "FIELD", symbolId: field.fieldId, symbolName: field.name, type, field });
+    if (containingTypes.length > 0) {
+      const typesByIdLocal = new Map(types.map(type => [type.typeId, type] as const));
+      const fieldCache = this.lruOf("field");
+      const methodCache = this.lruOf("method");
+      const fieldRowsById = loadOwnerMemberRows(this.db, "field", fieldCache, containingTypes, symById);
+      const methodRowsById = loadOwnerMemberRows(this.db, "method", methodCache, containingTypes, symById);
+      for (const type of containingTypes) {
+        let depth = 0;
+        for (let owner = type.enclosingTypeId; owner; owner = (typesByIdLocal.get(owner) ?? this.typesById.get(owner))?.enclosingTypeId) {
+          depth += 1;
         }
-      }
-      for (const methodId of type.methodIds) {
-        const method = this.methodsById.get(methodId);
-        if (method && rangeContains(method.range, position)) {
-          candidates.push({
-            range: method.range,
-            isMember: true,
-            isName: !!method.nameRange && rangeContains(method.nameRange, position),
-            depth: depth + 1,
-            symbolKind: method.constructor ? "CONSTRUCTOR" : "METHOD",
-            symbolId: method.methodId,
-            symbolName: method.name,
-            type,
-            method
-          });
+        candidates.push({
+          range: type.range,
+          isMember: false,
+          isName: !!type.nameRange && rangeContains(type.nameRange, position),
+          depth,
+          symbolKind: "TYPE",
+          symbolId: type.typeId,
+          symbolName: type.simpleName,
+          type
+        });
+        for (const fieldId of type.fieldIds) {
+          const field = resolveAnchorMember(fieldCache, fieldId, fieldRowsById, this.fieldsById);
+          if (field && rangeContains(field.range, position)) {
+            candidates.push({
+              range: field.range,
+              isMember: true,
+              isName: false,
+              depth: depth + 1,
+              symbolKind: "FIELD",
+              symbolId: field.fieldId,
+              symbolName: field.name,
+              type,
+              field
+            });
+          }
+        }
+        for (const methodId of type.methodIds) {
+          const method = resolveAnchorMember(methodCache, methodId, methodRowsById, this.methodsById);
+          if (method && rangeContains(method.range, position)) {
+            candidates.push({
+              range: method.range,
+              isMember: true,
+              isName: !!method.nameRange && rangeContains(method.nameRange, position),
+              depth: depth + 1,
+              symbolKind: method.constructor ? "CONSTRUCTOR" : "METHOD",
+              symbolId: method.methodId,
+              symbolName: method.name,
+              type,
+              method
+            });
+          }
         }
       }
     }
     this.clearIfMutable();
-    if (candidates.length === 0) {
+    // A local class name sits inside an outer method range. The exact
+    // declaration name wins there; body positions retain nearest-member rules.
+    candidates.sort((a, b) => a.isName !== b.isName ? (a.isName ? -1 : 1)
+      : a.isMember !== b.isMember ? (a.isMember ? -1 : 1) : b.depth - a.depth);
+    const best = candidates[0];
+    if (!best) {
       return {
         file,
         symbolId: file.fileId,
@@ -426,11 +464,6 @@ export class SqlFactsStore {
         confidence: 1
       };
     }
-    // A local class name sits inside an outer method range. The exact
-    // declaration name wins there; body positions retain nearest-member rules.
-    candidates.sort((a, b) => a.isName !== b.isName ? (a.isName ? -1 : 1)
-      : a.isMember !== b.isMember ? (a.isMember ? -1 : 1) : b.depth - a.depth);
-    const best = candidates[0]!;
     return {
       file,
       symbolId: best.symbolId,

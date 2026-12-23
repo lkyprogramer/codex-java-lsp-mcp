@@ -11,6 +11,7 @@ import {
 } from "./impact.js";
 import type { ToolContext } from "./context.js";
 import type { ImpactOptions, ImpactResult } from "../agent-types.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 
 test("public impact prefers bounded compact output with explicit standard and diagnostic still available", () => {
   const schema = z.object(impactSchema);
@@ -76,14 +77,39 @@ test("impact schema describes when auto skips JDT and how to retry", () => {
   assert.equal(parsed.semanticPolicy, "auto");
 });
 
-test("impact schema no longer exposes continue", () => {
-  const parsed = z.object(impactSchema).safeParse({
+test("impact schema omits dead action, duplicate anchorRole, and legacy memory warnings", () => {
+  assert.equal(Object.hasOwn(impactSchema, "action"), false);
+  assert.equal(Object.hasOwn(impactSchema, "anchorRole"), false);
+  const anchorShape = impactSchema.anchors.unwrap().element.shape;
+  assert.equal(Object.hasOwn(anchorShape, "role"), true);
+  assert.equal(Object.hasOwn(anchorShape, "anchorRole"), false);
+  const strictRejected = z.strictObject(impactSchema).safeParse({
     file: "src/main/java/demo/Demo.java",
     line: 1,
     column: 1,
     action: "continue"
   });
-  assert.equal(parsed.success, false);
+  assert.equal(strictRejected.success, false);
+  const descriptions = [
+    JAVA_IMPACT_TOOL_DESCRIPTION,
+    IMPACT_DEADLINE_MS_ERROR,
+    IMPACT_READ_PLAN_MAX_ITEMS_ERROR,
+    impactSchema.deadlineMs.description ?? "",
+    impactSchema.readPlanMaxItems.description ?? "",
+    impactSchema.verbosity.description ?? ""
+  ].join("\n");
+  assert.doesNotMatch(descriptions, /\b(40|50|80|60000|120000)\b/);
+  assert.match(impactSchema.verbosity.description ?? "", /detail/i);
+});
+
+test("impact keeps internal legacy anchorRole fallback normalization", async () => {
+  const seen: ImpactOptions[] = [];
+  const context = capturingContext(seen);
+  const legacyAnchor = Object.assign({ file: "src/main/java/demo/Demo.java", line: 1, column: 1 }, { anchorRole: "controller" });
+  const legacyArgs = Object.assign(args("compact"), { anchorRole: "service", anchors: [legacyAnchor] });
+  await javaImpact(context, legacyArgs);
+  assert.equal(seen[0]?.profile, "service");
+  assert.equal(seen[0]?.anchors[0]?.role, "controller");
 });
 
 test("impact projects the absolute deadline onto the internal semantic stage timeout", async () => {
@@ -119,6 +145,26 @@ test("java_impact carries the request's held view labels, counted in resultBytes
   assert.equal(out.cost.resultBytes, Buffer.byteLength(JSON.stringify(out), "utf8"));
   const bare = await javaImpact(contextFor("standard"), args("standard")) as ImpactResult & { indexView?: unknown };
   assert.equal(Object.hasOwn(bare, "indexView"), false, "no view, no labels");
+});
+
+test("java_impact semanticPolicy=required throws JDT_CONFIG_ERROR with both reason and enableHint", async () => {
+  const context: ToolContext = {
+    ...contextFor("compact"),
+    lsp: {
+      enabled: false,
+      matchedBy: "conflict",
+      effectiveRepoRoot: "/tmp/demo",
+      reason: "Multiple enabled aliases (a, b) share this Git common-dir; configure this worktree explicitly.",
+      enableHint: "Register this worktree explicitly with /abs/register-alias.sh --enable-lsp <id> /tmp/demo or disable conflicting aliases in projects.json."
+    }
+  };
+  await assert.rejects(
+    () => javaImpact(context, { ...args("compact"), semanticPolicy: "required" }),
+    error => error instanceof JavaIntelligenceError
+      && error.code === "JDT_CONFIG_ERROR"
+      && error.message.includes(context.lsp?.reason ?? "")
+      && error.message.includes(context.lsp?.enableHint ?? "")
+  );
 });
 
 function capturingContext(seen: ImpactOptions[]): ToolContext {

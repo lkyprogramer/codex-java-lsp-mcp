@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DISCOVERY_DEFAULT_LIMIT, DISCOVERY_MAX_LIMIT, DiscoveryUnsupportedError, runStaticDiscovery } from "./query.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { ENTITY_SEARCH_MAX_LIMIT, type DetailedEntitySearchResult, type EntitySearchOptions } from "../java-index/entity-search.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
 
@@ -63,7 +64,11 @@ test("R07: one limit contract - default 8, 1..20, never silently clamped", async
   await run(calls, { limit: 1 });
   assert.equal(calls[2]!.options?.limit, 1);
   for (const limit of [0, -1, 21, 300, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-    await assert.rejects(() => run(calls, { limit }), /limit must be an integer 1\.\.20/, String(limit));
+    await assert.rejects(
+      () => run(calls, { limit }),
+      error => error instanceof JavaIntelligenceError && error.code === "INVALID_INPUT" && /limit must be an integer 1\.\.20/.test(error.message),
+      String(limit)
+    );
   }
   assert.equal(calls.length, 3, "rejected requests never reach the index");
 });
