@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -159,6 +159,44 @@ test("daemon resolver accepts root-relative files but rejects root escape and mi
     () => resolver.resolve({ repoRoot: root, files: ["src/main/java/Demo.java", "../outside.java"] }),
     /outside resolved repo root/
   );
+});
+
+test("daemon resolver rejects nonexistent selector files under an escaping symlink", async () => {
+  const root = await javaRepo("java-lsp-symlink-selector-");
+  const outside = await mkdtemp(path.join(tmpdir(), "java-lsp-symlink-outside-"));
+  await symlink(outside, path.join(root, "escape"), "dir");
+  const registry = await emptyRegistry(root);
+  const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
+
+  await assert.rejects(
+    () => resolver.resolve({ repoRoot: root, file: path.join(root, "escape", "Missing.java") }),
+    /Selector file is outside resolved repo root/
+  );
+});
+
+test("resolver does not inherit LSP enablement for nonexistent directories under an escaping symlink", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-symlink-enablement-"));
+  const outside = await mkdtemp(path.join(tmpdir(), "java-lsp-symlink-enablement-outside-"));
+  await symlink(outside, path.join(root, "escape"), "dir");
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({
+    aliases: [
+      { id: "demo", root, lspEnabled: true, layoutProfile: "generic-java" }
+    ]
+  }));
+
+  const registry = new AliasRegistry(config);
+  await registry.reloadIfChanged();
+  const resolver = new RepoResolver(registry);
+  const escapedDir = path.join(root, "escape", "nonexistent-sub");
+
+  const enablement = await resolver.resolveEnablement(escapedDir);
+  assert.equal(enablement.enabled, false);
+  assert.equal(enablement.matchedBy, "unregistered");
+
+  const resolved = await resolver.resolve({ repoRoot: escapedDir });
+  assert.equal(resolved.lsp.enabled, false);
+  assert.equal(resolved.lsp.matchedBy, "unregistered");
 });
 
 test("daemon resolver rejects conflicting root identities", async () => {
