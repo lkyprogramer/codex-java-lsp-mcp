@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 // input: Codex hook JSON on stdin.
-// output: Hook JSON that silently continues or adds non-blocking Java LSP advice.
-// pos: Out-of-process advisory gate; shares AliasRegistry and RepoResolver.
+// output: Hook JSON that silently continues or adds compact non-blocking Java advice.
+// pos: Out-of-process advisory gate; shares AliasRegistry, RepoResolver, and build-root detection.
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { AliasRegistry } from "../alias-registry.js";
+import { canonicalPath } from "../path-utils.js";
+import { findBuildRoot } from "../repo-layout.js";
 import { RepoResolver, type LspEnablement } from "../repo-resolver.js";
 import { WorktreeIdentityCache } from "../worktree-identity.js";
 
@@ -18,6 +21,21 @@ type HookPayload = {
   input?: string;
 };
 
+type RepoCapability =
+  | { kind: "lsp-enabled"; repoRoot: string; matchedBy: LspEnablement["matchedBy"] }
+  | { kind: "static-only"; repoRoot: string }
+  | { kind: "skip" };
+
+const JAVA_FILE_RE = /\.java\b/i;
+const JAVA_SYMBOL_RE = /\b[A-Z][A-Za-z0-9_$]*#[A-Za-z_$][A-Za-z0-9_$]*/;
+const JAVA_ANNOTATION_RE = /(?:^|[\s([{"'`])@[A-Z][A-Za-z0-9_]*\b/;
+const TIER1_KEYWORD_RE =
+  /\b(?:java|spring|mybatis|gradle|maven|interface|enum)\b|(?:controller|repository|mapper|entity|dto)\b|接口|调用链|影响面|调用方/i;
+const TIER2_CODING_RE =
+  /\b(?:refactor(?:ing|ed)?|debug(?:ging)?|callers?|class(?:es)?|methods?)\b|services?\b|修复|排查|实现|方法|类/i;
+const NON_JAVA_FILE_RE =
+  /(?:\.(?:ya?ml|json|md|markdown|sh|bash|zsh|css|scss|less|html?|toml|ini|txt|js|jsx|ts|tsx|mjs|cjs|py|go|rs|rb|lock|svg|png|jpe?g|csv|log)\b|\b(?:Dockerfile(?:\.[\w.-]+)?|Makefile)\b)/i;
+
 const payload = readPayload();
 const cwd = payload.cwd || payload.working_directory || payload.workspace_root || process.cwd();
 const prompt = payload.prompt || payload.user_prompt || payload.userPrompt || payload.message || payload.input || "";
@@ -31,32 +49,63 @@ try {
     resolver.resolveEnablement(cwd),
     identities.resolve(cwd)
   ]);
-  if (!lsp.enabled || !looksJavaSemantic(prompt)) {
+  const capability = classifyRepoCapability(cwd, lsp);
+  if (capability.kind === "skip" || !matchesJavaPrompt(prompt)) {
     writeContinue();
   } else {
-    writeAdvice(advisorMessage(lsp, identity.isLinkedWorktree));
+    writeAdvice(advisorMessage(capability, identity.isLinkedWorktree));
   }
 } catch {
+  // Advisory hook must never block prompt submission on unexpected filesystem or config errors.
   writeContinue();
 }
 
-function advisorMessage(lsp: LspEnablement, linkedWorktree: boolean): string {
-  const root = lsp.effectiveRepoRoot;
-  const worktree = linkedWorktree ? "，这是 Git worktree" : "";
-  return `JAVA_LSP_ADVISOR: 当前路径已启用 codex-java-lsp (${lsp.matchedBy})${worktree}。Java 语义任务按 AGENTS.md 的工具指引执行；每次调用显式传 repoRoot:"${root}" 直接调用目标工具，不必先调 java_status（worktree 嵌在另一个 Maven/Gradle 工程目录下时，先用 java_status 核对解析出的 repoRoot；结果的 indexView 标明所用视图与新鲜度）。具名配置用宿主 rg --files 按模块定位，再读匹配文件。Java 符号的未知位置先用 java_symbol(operation=query) 静态定位，或直接 java_impact({symbol:"Type#method"})；结果里的 symbolId 可直接传回，AMBIGUOUS 时从候选选一个 symbolId，不猜重载；静态查询不需要 JDT，started=false 不代表工具不可用。需要语义结果时按需启动 JDT；java_impact 默认 semanticPolicy=auto，只对 service 锚点打 JDT，需要精确实现或引用时传 semanticPolicy=required，或用 java_symbol(position/references)。`;
+function classifyRepoCapability(cwdPath: string, lsp: LspEnablement): RepoCapability {
+  if (lsp.matchedBy === "conflict") {
+    return { kind: "skip" };
+  }
+  if (lsp.enabled) {
+    return { kind: "lsp-enabled", repoRoot: lsp.effectiveRepoRoot, matchedBy: lsp.matchedBy };
+  }
+  const buildRoot = findBuildRoot(path.resolve(cwdPath));
+  if (buildRoot) {
+    return { kind: "static-only", repoRoot: canonicalPath(buildRoot) };
+  }
+  return { kind: "skip" };
+}
+
+function advisorMessage(capability: Exclude<RepoCapability, { kind: "skip" }>, linkedWorktree: boolean): string {
+  const mode = capability.kind === "lsp-enabled" ? "lsp" : "static-only";
+  const worktree = linkedWorktree ? ", Git worktree" : "";
+  return `JAVA_LSP_ADVISOR: repoRoot="${capability.repoRoot}" [${mode}${worktree}]; use java_symbol/java_impact.`;
 }
 
 function readPayload(): HookPayload {
   try {
     const input = readFileSync(0, "utf8").trim();
-    return input ? JSON.parse(input) : {};
+    return input ? (JSON.parse(input) as HookPayload) : {};
   } catch {
+    // Malformed or empty hook stdin falls back to default cwd and empty prompt.
     return {};
   }
 }
 
-function looksJavaSemantic(prompt: string): boolean {
-  return /\bjava\b|controller|service|repository|mapper|entity|dto|调用链|影响面|方法|类|实现|修复|排查/i.test(prompt);
+function matchesJavaPrompt(promptText: string): boolean {
+  if (!promptText.trim()) {
+    return false;
+  }
+  if (
+    JAVA_FILE_RE.test(promptText) ||
+    JAVA_SYMBOL_RE.test(promptText) ||
+    JAVA_ANNOTATION_RE.test(promptText) ||
+    TIER1_KEYWORD_RE.test(promptText)
+  ) {
+    return true;
+  }
+  if (NON_JAVA_FILE_RE.test(promptText)) {
+    return false;
+  }
+  return TIER2_CODING_RE.test(promptText);
 }
 
 function writeContinue(): void {
