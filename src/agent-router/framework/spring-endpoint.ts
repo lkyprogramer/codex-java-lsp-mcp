@@ -5,7 +5,7 @@
 //      string/array-of-strings literal (a constant reference, a concatenation, a SpEL expression) is
 //      real Spring usage this cannot evaluate - `paths: []` records "this is an endpoint, path unknown"
 //      rather than guessing, matching the plan's explicit "unknown expression remains paths: []" rule.
-import type { FrameworkAnnotation } from "../../java-index/framework-index-view.js";
+import type { FrameworkAnnotation } from "../framework-index-view.js";
 import { SPRING_MAPPING_ANNOTATIONS, SPRING_REQUEST_MAPPING_FQN } from "./spring-annotations.js";
 
 export type SpringEndpointFact = {

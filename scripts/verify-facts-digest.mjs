@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { probeLayout } from "../dist/layout-probe.js";
 import { discoverJavaFiles } from "../dist/java-index/manifest.js";
 import { SqlJavaIndexClient } from "../dist/java-index/sql/sql-client.js";
-import { RouterJavaIndex } from "../dist/java-index/router-java-index.js";
+import { RouterJavaIndex } from "../dist/agent-router/java-index-router.js";
 import { digestFileBundle, digestManifest } from "./facts-digest.mjs";
 
 const PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];

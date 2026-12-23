@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { CandidateFile, ImpactOptions, ResolvedAnchor } from "../agent-types.js";
 import { resolveRoutingPolicy } from "../routing-policy.js";
-import type { JavaSourceFacts } from "../java-index/router-facts.js";
+import type { JavaSourceFacts } from "./router-facts.js";
 import { collectTypeGraphCandidates } from "./candidate-collectors.js";
 
 const options: ImpactOptions = {

@@ -9,7 +9,7 @@ import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { computeBuildFingerprint } from "../java-index/build-fingerprint.js";
 import { SqlJavaIndexClient } from "../java-index/sql/sql-client.js";
 import type { JavaIndexStatus } from "../java-index/index-types.js";
-import { RouterJavaIndex } from "../java-index/router-java-index.js";
+import { RouterJavaIndex } from "../agent-router/java-index-router.js";
 import {
   areJavaSourceRootsCompleteAt,
   isJavaIndexCompleteAt
