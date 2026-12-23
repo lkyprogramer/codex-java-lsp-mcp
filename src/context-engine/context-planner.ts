@@ -2,6 +2,7 @@
 // output: Selected bundles. P0 then hop-order among items that fit; file count is not a binding cap.
 // pos: JIN N4-02. P0 forced; ambiguity ≤2; skip over-budget; no hop≤2 all-admit.
 import { bundleTokenCost, isP0Bundle, mergeSpans, type EvidenceBundle } from "./evidence-bundle.js";
+import { layoutPrefix, pathNameTokens } from "./context-helpers.js";
 import { BYTES_DIV_4, estimateTokens } from "./token-estimator.js";
 
 export const DEFAULT_TOKEN_BUDGET = 1400;
@@ -73,12 +74,6 @@ function filesOf(selected: EvidenceBundle[]): Set<string> {
   return new Set(selected.map(bundle => bundle.path));
 }
 
-function pathNameTokens(path: string): Set<string> {
-  const base = path.split("/").pop()?.replace(/\.java$/i, "") ?? "";
-  const parts = base.split(/(?=[A-Z0-9])/).map(part => part.toLowerCase()).filter(part => part.length > 3);
-  return new Set(parts);
-}
-
 function nameOverlap(bundle: EvidenceBundle, selected: EvidenceBundle[]): number {
   const tokens = pathNameTokens(bundle.path);
   if (tokens.size === 0) return 0;
@@ -148,13 +143,6 @@ function proofRank(bundle: EvidenceBundle): number {
 
 function persistenceLayout(path: string): number {
   return path.includes("/persistence/") || path.includes("/mapper/") || path.includes("/entity/") || path.includes("/repository/") ? 1 : 0;
-}
-
-function layoutPrefix(path: string): string {
-  const src = path.indexOf("/src/");
-  if (src >= 0) return path.slice(0, src);
-  if (path === "src" || path.startsWith("src/")) return "src";
-  return path.split("/").slice(0, 2).join("/");
 }
 
 function isTestPath(path: string): boolean {
