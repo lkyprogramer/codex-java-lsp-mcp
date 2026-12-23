@@ -6,8 +6,8 @@ import path from "node:path";
 import { rethrowIfTerminal } from "../runtime/intelligence-error.js";
 import { classifyPath } from "../repo-layout.js";
 import type { RoutingPolicy } from "../routing-policy.js";
-import type { RouterIndex } from "../java-index/router-java-index.js";
-import type { JavaSourceFacts } from "../java-index/router-facts.js";
+import type { RouterIndex } from "./java-index-router.js";
+import type { JavaSourceFacts } from "./router-facts.js";
 import type { PersistedSemanticEdgeRelation, SemanticEdgeStoreV2 } from "../semantic-edge-store.js";
 import type { CandidateFile, ImpactOptions, ResolvedAnchor } from "../agent-types.js";
 import {

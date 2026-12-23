@@ -4,7 +4,7 @@ import { classifySemanticError, isExpectedSemanticOutcome } from "../runtime/int
 import type { JdtlsSession, LspLocation, LspLocationLink } from "../jdtls-session.js";
 import type { RoutingPolicy } from "../routing-policy.js";
 import type { DeadlineBudget } from "../runtime/deadline-budget.js";
-import type { RouterIndex } from "../java-index/router-java-index.js";
+import type { RouterIndex } from "./java-index-router.js";
 import {
   mapSemanticEdgeForPersistence,
   type RawSemanticEdgeCandidate,

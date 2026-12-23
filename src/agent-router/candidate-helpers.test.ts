@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { JavaSourceFacts } from "../java-index/router-facts.js";
+import type { JavaSourceFacts } from "./router-facts.js";
 import { candidateFromFacts, positionFromFacts, positionsFromFacts, selectPreferredImplementers } from "./candidate-helpers.js";
 
 function facts(methods: JavaSourceFacts["methods"]): JavaSourceFacts {

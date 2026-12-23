@@ -4,7 +4,7 @@
 // pos: Task 27 Slice C - generic runner; registers/runs adapters, never interprets their output.
 import type { Completion } from "../../runtime/completion.js";
 import { rethrowIfTerminal } from "../../runtime/intelligence-error.js";
-import type { FrameworkIndexView } from "../../java-index/framework-index-view.js";
+import type { FrameworkIndexView } from "../framework-index-view.js";
 import type { ProviderOutcome } from "../evidence.js";
 import type { FrameworkAdapter, FrameworkAdapterContext, FrameworkAdapterMetadata } from "./adapter.js";
 import { createFrameworkPreflight } from "./shared.js";
