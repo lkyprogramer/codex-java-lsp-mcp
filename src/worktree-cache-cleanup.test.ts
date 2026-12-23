@@ -848,9 +848,11 @@ test("cleanupStaleWorktreeCaches removes dead runtime lease directories", async 
   const leaseBase = path.join(cacheBase, "leases");
   const deadDir = path.join(leaseBase, "runtime", "familydead", "repodead", "token-dead");
   const liveDir = path.join(leaseBase, "runtime", "familylive", "repolive", "token-live");
+  const candidateDir = path.join(leaseBase, "runtime", "familylive", "repolive", ".candidate-in-flight");
   try {
     await mkdir(deadDir, { recursive: true });
     await mkdir(liveDir, { recursive: true });
+    await mkdir(candidateDir, { recursive: true });
     await writeFile(path.join(deadDir, "metadata.json"), JSON.stringify({ pid: 1, ownerToken: "dead" }));
     await writeFile(path.join(liveDir, "metadata.json"), JSON.stringify({ pid: process.pid, ownerToken: "live" }));
     const result = cleanupStaleWorktreeCaches({
@@ -860,6 +862,7 @@ test("cleanupStaleWorktreeCaches removes dead runtime lease directories", async 
     });
     assert.equal(existsSync(deadDir), false);
     assert.equal(existsSync(liveDir), true);
+    assert.equal(existsSync(candidateDir), true, "hidden staging directories must not be deleted");
     assert.ok((result.reclaimedLeases ?? 0) >= 1);
   } finally {
     await rm(cacheBase, { recursive: true, force: true });

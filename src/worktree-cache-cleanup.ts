@@ -557,8 +557,10 @@ export function reclaimDeadRuntimeLeases(
       const repoDir = path.join(familyDir, repo);
       let tokens: string[];
       try {
+        // Ignore hidden staging/quarantine directories (e.g., .candidate-*, .stale-*, .released-*)
+        // created by cross-process-lease staged publishing and reclamation.
         tokens = readdirSync(repoDir, { withFileTypes: true })
-          .filter(entry => entry.isDirectory())
+          .filter(entry => entry.isDirectory() && !entry.name.startsWith("."))
           .map(entry => entry.name);
       } catch {
         continue;
