@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { JavaLspApplication } from "./application.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import type { ImpactOptions, ImpactResult } from "./agent-types.js";
 import { JAVA_IMPACT_TOOL_DESCRIPTION } from "./tools/impact.js";
 import { createMcpServer, javaRuntimeDescription, javaSymbolDescription, PUBLIC_JAVA_TOOLS, type McpTransportMode } from "./mcp-server-factory.js";
 import { experimentalSymbolOpsFromEnvironment } from "./tools/symbol.js";
@@ -98,6 +99,69 @@ test("java_impact tools/list teaches auto-skip and the required/java_symbol retr
   } finally {
     await session.client.close();
     await application.close();
+  }
+});
+
+test("java_impact preserves legacy anchorRole over the MCP wire without advertising it in tools/list", async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "java-lsp-factory-anchor-role-")));
+  const repoRoot = path.join(root, "repo");
+  await mkdir(path.join(repoRoot, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(repoRoot, "pom.xml"), "<project></project>");
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "sample", root: repoRoot, lspEnabled: true }] }));
+  const registry = new AliasRegistry(config);
+  const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
+  const runtimes = new RepoRuntimeManager(resolver, { index: false, gradleDomain: false, transportMode: "streamable_http" },
+    undefined, undefined, new NoopCrossProcessLeaseStore());
+  const application = new JavaLspApplication({ transportMode: "streamable_http", registry, resolver, runtimes,
+    cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] }) });
+  const seen: Array<{ anchors: Array<{ role?: string }>; profile?: string }> = [];
+  await application.initialize();
+  await runtimes.withContext({ repoRoot }, async ({ router }) => {
+    t.mock.method(router, "impact", async (options: ImpactOptions): Promise<ImpactResult> => {
+      seen.push({ anchors: options.anchors, profile: options.profile });
+      return {
+        version: 6,
+        target: {
+          file: "src/main/java/Demo.java",
+          symbol: "Demo",
+          profile: options.profile ?? "auto",
+          range: { start: { line: 1, column: 1 }, end: { line: 1, column: 1 } }
+        },
+        freshness: { requestGeneration: 0, indexedGeneration: 0, coverage: "COMPLETE", changedDuringRequest: false },
+        semantic: { policy: "fast", used: false, completion: "COMPLETE" },
+        files: [],
+        readPlan: [],
+        evidenceGaps: [],
+        cost: { resultBytes: 0, readBytes: 0, estimatedTokens: 0, suppressedRawBytes: 0 }
+      };
+    });
+  });
+  const { client } = await connect(application, "legacy-anchor-role");
+  try {
+    const listed = await client.listTools();
+    const impact = listed.tools.find(tool => tool.name === "java_impact");
+    const props = (impact?.inputSchema?.properties ?? {}) as Record<string, { items?: { properties?: Record<string, unknown> } }>;
+    assert.equal(Object.hasOwn(props, "anchorRole"), false);
+    assert.equal(Object.hasOwn(props.anchors?.items?.properties ?? {}, "anchorRole"), false);
+
+    const result = await client.callTool({
+      name: "java_impact",
+      arguments: {
+        repoRoot,
+        semanticPolicy: "fast",
+        anchorRole: "service",
+        anchors: [{ file: "src/main/java/Demo.java", line: 1, column: 1, anchorRole: "repository" }]
+      }
+    });
+    assert.equal(result.isError, undefined, toolText(result));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]?.profile, "service");
+    assert.equal(seen[0]?.anchors[0]?.role, "repository");
+  } finally {
+    await client.close();
+    await application.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 

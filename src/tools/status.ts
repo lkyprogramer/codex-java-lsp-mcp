@@ -60,7 +60,7 @@ export const statusSchema = {
   repoRoot: z.string().min(1).optional(),
   file: z.string().min(1).optional(),
   start: z.boolean().default(false),
-  detail: detailSchema.describe("Omit for v2 compact, summary for v1, diagnostic for full internals.")
+  detail: detailSchema.describe("Omit for v2 compact when start=false (summary when start=true), summary for v1, diagnostic for full internals.")
 };
 
 export async function javaStatus(

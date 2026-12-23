@@ -44,7 +44,7 @@ const impactProfileSchema = z.enum(IMPACT_PROFILES);
 export const impactSchema = {
   projectId: z.string().min(1).optional(),
   repoRoot: z.string().min(1).optional(),
-  anchors: z.array(z.object({
+  anchors: z.array(z.looseObject({
     file: z.string(),
     line: z.number().int().positive(),
     column: z.number().int().positive(),

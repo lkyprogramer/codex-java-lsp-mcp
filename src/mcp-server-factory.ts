@@ -96,7 +96,9 @@ export function createMcpServer(
   register(track("java_impact"), {
     title: "Java Impact",
     description: JAVA_IMPACT_TOOL_DESCRIPTION,
-    inputSchema: impactSchema
+    // Omit legacy `anchorRole` from tools/list properties while allowing it through to
+    // readLegacyProfile / readLegacyAnchorRoles in javaImpact.
+    inputSchema: z.looseObject(impactSchema)
   }, (args, signal) => withContext(args, (context, request) => javaImpact(context, args, request), {
     observeStaticRead: true,
     mayStartLsp: args.semanticPolicy !== "fast",
