@@ -7,6 +7,16 @@
 | `ilv2-mac-release.mjs` | 正式候选一次验收、复核和原地升级 | [发布流程](../README.md#mac-17-安装合同) |
 | `check-repo-hygiene.mjs` | 仓库卫生门禁（基线模式） | `gate:pr`、AGENTS.md |
 | `ci-runtime-manifest.mjs` | CI 上为 runner 的 Node 生成 runtime manifest | `.github/workflows/gates.yml` |
+| `ilv2-mac-fixture-exec.mjs` | 隔离安装候选准入与受管进程组执行 | `install-runtime.sh` |
+| `ilv2-mac-gradle-prepare.mjs` | 安装阶段 Gradle 依赖与 JAR 索引准备（不启动 JDT 或服务） | `install-runtime.sh` |
+| `verify-candidate-health.mjs` | 校验候选实例健康检查响应与 `instanceId` | `install-runtime.sh` |
+| `verify-clean-source-tree.mjs` | 发布打包前校验源码树干净（无未提交或未跟踪改动） | `install-runtime.sh` |
+| `ilv2-mac-owner-scheduler.mjs` | G06C owner 调度测试入口（真实 `BuildScheduler` 与 `QueryPool`） | `src/index-builder/build-scheduler.test.ts` |
+| `ilv2-mac-removed-paths.mjs` | MAC-14 历史已移除路径与生产可达性核查 | [AGENTS.md](../AGENTS.md) |
+| `eval-pilot-compare.mjs` | MAC-10 frozen kit 试点对照组结果对比与证据汇总 | [MAC-10 验收卡](../docs/deep/ilv2-mac-manual/cards/MAC-10.md) |
+| `generate-commit-tasks.mjs` | MAC-10 从 Java Git 提交历史生成冻结任务与 gold 范围 | [MAC-10 验收卡](../docs/deep/ilv2-mac-manual/cards/MAC-10.md) |
+| `ilv2-mac-dev.mjs` | Tier-0 增量开发循环（持久化补丁树与隔离状态根） | [Mac 验证规范](../docs/deep/ilv2-mac-manual/verification.md) |
+| `task36-fault-suite.mjs` | Task 36 故障注入验收套件（SHA256 绑定用例清单与门禁结果） | `package.json` (`test:task36-fault`)、[README](../README.md) |
 
 存量中未被引用的脚本记录在 `repo-hygiene-baseline.json` 的 `unreferencedScripts`，删除或登记后用 `--write-baseline` 收紧。
 
