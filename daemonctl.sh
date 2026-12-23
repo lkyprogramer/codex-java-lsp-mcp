@@ -301,6 +301,21 @@ assert_release_rollback_backup() {
     echo "No valid predecessor pointer backup is available for release rollback: $rollback_dir" >&2
     exit 2
   fi
+  local optional_target optional_marker optional_state
+  for optional_target in run-hook-gate.sh install-hook.sh register-alias.sh; do
+    optional_marker="$rollback_dir/${optional_target}.marker"
+    if [[ -f "$optional_marker" ]]; then
+      optional_state="$(<"$optional_marker")"
+      if [[ "$optional_state" != "present" && "$optional_state" != "absent" ]]; then
+        echo "Invalid rollback marker for $optional_target in $rollback_dir" >&2
+        exit 2
+      fi
+      if [[ "$optional_state" == "present" && ! -f "$rollback_dir/$optional_target" ]]; then
+        echo "Missing rollback backup for $optional_target in $rollback_dir" >&2
+        exit 2
+      fi
+    fi
+  done
 }
 
 assert_predecessor_managed_state() {
@@ -321,6 +336,26 @@ restore_release_file() {
   local staged="${target}.restore.$$"
   cp -p "$backup" "$staged" || return 1
   mv -f "$staged" "$target" || return 1
+}
+
+restore_optional_release_file() {
+  local target="$1"
+  local backup="$2"
+  local marker="$3"
+  if [[ ! -f "$marker" ]]; then
+    return 0
+  fi
+  local state
+  state="$(<"$marker")"
+  if [[ "$state" == "present" ]]; then
+    restore_release_file "$target" "$backup" "$marker"
+  elif [[ "$state" == "absent" ]]; then
+    if [[ -e "$target" || -L "$target" ]]; then
+      unlink "$target" || return 1
+    fi
+  else
+    return 1
+  fi
 }
 
 restore_release_link() {
@@ -373,6 +408,18 @@ restore_release_managed_configuration() {
     "$RUNTIME_DIR/daemonctl.sh" \
     "$rollback_dir/daemonctl.sh" \
     "$rollback_dir/daemonctl.sh.marker" || return 1
+  restore_optional_release_file \
+    "$RUNTIME_DIR/run-hook-gate.sh" \
+    "$rollback_dir/run-hook-gate.sh" \
+    "$rollback_dir/run-hook-gate.sh.marker" || return 1
+  restore_optional_release_file \
+    "$RUNTIME_DIR/install-hook.sh" \
+    "$rollback_dir/install-hook.sh" \
+    "$rollback_dir/install-hook.sh.marker" || return 1
+  restore_optional_release_file \
+    "$RUNTIME_DIR/register-alias.sh" \
+    "$rollback_dir/register-alias.sh" \
+    "$rollback_dir/register-alias.sh.marker" || return 1
   restore_release_link \
     "$RUNTIME_DIR/state/previous-current" \
     "$rollback_dir/previous-current" \
