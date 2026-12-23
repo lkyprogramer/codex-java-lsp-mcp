@@ -12,7 +12,7 @@ import { recordsFromBundle, type EntityRecord, type EntitySearchOptions } from "
 import type { JavaFileBundle } from "../index-types.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
 import { searchEntitiesDetailed } from "../../test-support/entity-search-oracle.js";
-import { close, openIndexDb } from "./driver.js";
+import { close, openIndexDb, statementCacheSizeForTesting } from "./driver.js";
 import { ensureSchema } from "./schema.js";
 import { writeBundle } from "./rows.js";
 import { replaceAllEntities, writeEntityRecord } from "./entity-tokens.js";
@@ -753,6 +753,69 @@ test("K29 document ranking refills after whole score tiers with missing entities
     const result = new SqlEntitySearch(db).searchDetailed("orphanword", 2, "text");
     assert.deepEqual(result.hits.map(hit => hit.entityId), ["real-a", "real-b"]);
     assert.equal(result.truncated, false);
+  } finally {
+    close(db);
+  }
+});
+
+test("dynamic scopeSql and inClause queries in SqlEntitySearch do not grow statementCache", () => {
+  const records = [
+    r07Record("e-alpha", "alpha/AlphaService.java"),
+    r07Record("e-beta", "beta/BetaService.java"),
+    r07Record("e-cjk", "模块_α/GammaService.java")
+  ];
+  const db = r07Db(records);
+  try {
+    for (const record of records) {
+      replaceSearchDocuments(db, record.relativePath, [{
+        documentId: `doc:${record.entityId}`,
+        declarationId: record.entityId,
+        path: record.relativePath,
+        source: { relativePath: record.relativePath, contentHash: "h", startLine: 1, endLine: 1 },
+        contentHash: "h",
+        representationVersion: 2,
+        sourceKind: "comment",
+        startLine: 1,
+        endLine: 1,
+        normalizedText: "orphanword ledger"
+      }]);
+    }
+    rebuildSearchDocDf(db);
+    commitSearchDocStats(db);
+    const search = new SqlEntitySearch(db);
+
+    // Warm static statements once.
+    search.searchDetailed("refund", 10, "text", { scope: { sourceRoots: ["alpha"] } });
+    search.searchDetailed("orphanword", 10, "text", { scope: { sourceRoots: ["alpha"] } });
+    search.searchDetailed("AlphaService", 10, "exact", { scope: { sourceRoots: ["alpha"] } });
+    search.search("AlphaService BetaService", 10, "exact");
+    const baseline = statementCacheSizeForTesting(db);
+
+    // Vary scopeSql root counts (1..20) including non-ASCII root and vary simple-name IN-list arity.
+    for (let roots = 1; roots <= 20; roots += 1) {
+      const sourceRoots = ["模块_α", ...Array.from({ length: roots }, (_, idx) => `root_${idx}`)];
+      const textHit = search.searchDetailed("refund", 10, "text", { scope: { sourceRoots } });
+      assert.deepEqual(textHit.hits.map(hit => hit.entityId), ["e-cjk"]);
+      const docHit = search.searchDetailed("orphanword", 10, "text", { scope: { sourceRoots } });
+      assert.deepEqual(docHit.hits.map(hit => hit.entityId), ["e-cjk"]);
+      search.searchDetailed("GammaService", 10, "exact", { scope: { sourceRoots } });
+      const lexemes = Array.from({ length: roots }, (_, idx) => `MissingType${idx}`).join(" ");
+      search.search(lexemes, 10, "exact");
+    }
+
+    // Expired deadline still short-circuits cleanly.
+    const expired = search.searchDetailed("refund", 10, "text", {
+      scope: { sourceRoots: ["模块_α", "alpha", "beta"] },
+      budget: { maxPostings: 100, remainingMs: () => 0 }
+    });
+    assert.equal(expired.truncated, true);
+    assert.equal(expired.stopReason, "deadline");
+
+    assert.equal(
+      statementCacheSizeForTesting(db),
+      baseline,
+      "variable-arity inClause and scopeSql queries must not insert entries into statementCache"
+    );
   } finally {
     close(db);
   }
