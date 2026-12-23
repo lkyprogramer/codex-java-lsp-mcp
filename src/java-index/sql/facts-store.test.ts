@@ -678,3 +678,105 @@ test("anchor falls back to point lookups when a referenced member is absent from
     await rm(repo, { recursive: true, force: true });
   }
 });
+
+test("SqlFactsStore guards all nine query methods on factsAreImmutable while keeping default mutable clearing", async t => {
+  const bundles = await loadResolvedBundles();
+  const db = openIndexDb(":memory:");
+  try {
+    fill(db, bundles);
+    const immutable = new SqlFactsStore(db, { factsAreImmutable: true });
+    const types = [...immutable.iterTypes()];
+    const methods = [...immutable.iterMethods()];
+    const sampleType = types.find(item => item.fqn && item.methodIds.length > 0) ?? types[0];
+    const sampleMethod = methods.find(item => immutable.callees(item.methodId).length > 0) ?? methods[0];
+    assert.ok(sampleType);
+    assert.ok(sampleMethod);
+    const sampleFile = relativePathOfFileId(sampleType.fileId);
+    const allTypeIds = types.map(item => item.typeId);
+
+    const queries: Array<[string, (store: SqlFactsStore) => unknown]> = [
+      ["implementers", store => store.implementers(sampleType.typeId)],
+      ["implementers (missing)", store => store.implementers("type:missing.DoesNotExist")],
+      ["files", store => store.files([sampleFile])],
+      ["methodsWithParameterTypes", store => store.methodsWithParameterTypes(allTypeIds)],
+      ["methodsWithParameterTypes (missing)", store => store.methodsWithParameterTypes(["type:missing.DoesNotExist"])],
+      ["anchor", store => store.anchor(sampleFile, sampleType.range.start.line, sampleType.range.start.column)],
+      ["typeLookup", store => store.typeLookup(sampleType.simpleName, sampleFile)],
+      ["repositoryFactMarkers", store => store.repositoryFactMarkers(["org.springframework"], ["org.springframework"])],
+      ["implementersOfAny", store => store.implementersOfAny(allTypeIds)],
+      ["typesBySimpleNameOrFqn", store => store.typesBySimpleNameOrFqn(sampleType.simpleName, sampleType.fqn ?? sampleType.simpleName)],
+      ["references (callees)", store => store.callees(sampleMethod.methodId)]
+    ];
+
+    const immutableClear = t.mock.method(immutable, "clearRequestCache");
+    const prewarmedImmutable = immutable.typesById.get(sampleType.typeId);
+    assert.ok(prewarmedImmutable);
+    for (const [name, run] of queries) {
+      run(immutable);
+      assert.equal(immutableClear.mock.callCount(), 0, `${name} must not call clearRequestCache when factsAreImmutable is true`);
+      assert.equal(immutable.typesById.get(sampleType.typeId), prewarmedImmutable, `${name} must preserve prewarmed typesById entry`);
+    }
+
+    // Public clearRequestCache() remains unconditional for manual invalidation.
+    immutable.clearRequestCache();
+    assert.notEqual(immutable.typesById.get(sampleType.typeId), prewarmedImmutable, "manual clearRequestCache must still evict entries");
+
+    const mutable = new SqlFactsStore(db);
+    const mutableClear = t.mock.method(mutable, "clearRequestCache");
+    for (const [name, run] of queries) {
+      const beforeCalls = mutableClear.mock.callCount();
+      const prewarmedMutable = mutable.typesById.get(sampleType.typeId);
+      assert.ok(prewarmedMutable);
+      const mutableResult = run(mutable);
+      const immutableResult = run(immutable);
+      assert.deepEqual(mutableResult, immutableResult, `${name} must return identical results on mutable and immutable stores`);
+      assert.equal(mutableClear.mock.callCount(), beforeCalls + 1, `${name} must call clearRequestCache on mutable store`);
+      assert.notEqual(mutable.typesById.get(sampleType.typeId), prewarmedMutable, `${name} must leave LRU empty after returning on mutable store`);
+    }
+  } finally {
+    t.mock.restoreAll();
+    close(db);
+  }
+});
+
+test("typeLookup reads resolved type from warm LRU before clearing on mutable store", async t => {
+  const bundles = await loadResolvedBundles();
+  const db = openIndexDb(":memory:");
+  try {
+    fill(db, bundles);
+    const store = new SqlFactsStore(db);
+    const sampleType = [...store.iterTypes()].find(item => item.fqn !== undefined);
+    assert.ok(sampleType);
+    const sampleFile = relativePathOfFileId(sampleType.fileId);
+
+    const prewarmed = store.typesById.get(sampleType.typeId);
+    assert.ok(prewarmed);
+    const clearSpy = t.mock.method(store, "clearRequestCache");
+    const result = store.typeLookup(sampleType.simpleName, sampleFile);
+    assert.equal(result.state, "RESOLVED");
+    assert.equal(result.type, prewarmed, "typeLookup must return the cached type before clearing on mutable store");
+    assert.equal(clearSpy.mock.callCount(), 1, "typeLookup must still clear cache once before returning on mutable store");
+    assert.notEqual(store.typesById.get(sampleType.typeId), prewarmed, "mutable LRU must be cleared after typeLookup returns");
+  } finally {
+    t.mock.restoreAll();
+    close(db);
+  }
+});
+
+test("runSqlColdBuild uses per-file forgetFile instead of clearRequestCache in phase-1 resolution", async t => {
+  const { runSqlColdBuild } = await import("../../index-builder/cold-build.js");
+  const { logicalDigest } = await import("./logical-export.js");
+  const db = openIndexDb(":memory:");
+  ensureSchema(db);
+  try {
+    const clearSpy = t.mock.method(SqlFactsStore.prototype, "clearRequestCache");
+    const forgetSpy = t.mock.method(SqlFactsStore.prototype, "forgetFile");
+    await runSqlColdBuild({ repoRoot: fixturesRoot, db });
+    assert.equal(clearSpy.mock.callCount(), 0, "cold build must not wipe the full LRU during resolution or edge building");
+    assert.ok(forgetSpy.mock.callCount() > 0, "cold build phase-1 resolution must evict each rewritten file via forgetFile");
+    assert.ok(logicalDigest(db).digest.length > 0);
+  } finally {
+    t.mock.restoreAll();
+    close(db);
+  }
+});

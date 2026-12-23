@@ -130,7 +130,7 @@ export class RepoResolver {
       configuredRoot: disabled?.root,
       effectiveRepoRoot: repoRoot,
       reason: disabled ? "Project alias is registered with lspEnabled=false." : "Project root is not LSP-enabled.",
-      enableHint: `./register-alias.sh --enable-lsp <id> ${repoRoot}`
+      enableHint: `${resolveRegisterAliasCommand()} --enable-lsp <id> ${shellQuote(repoRoot)}`
     };
   }
 
@@ -203,4 +203,20 @@ function inferLayoutProfile(repoRoot: string): "ddd-gradle" | "maven-reactor" | 
     return "maven-reactor";
   }
   return "generic-java";
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+export function resolveRegisterAliasCommand(env: NodeJS.ProcessEnv = process.env): string {
+  const explicitRuntime = env.CODEX_JAVA_LSP_RUNTIME_DIR?.trim();
+  if (explicitRuntime && path.isAbsolute(explicitRuntime)) {
+    return shellQuote(path.join(explicitRuntime, "register-alias.sh"));
+  }
+  const stateRoot = env.JAVA_LSP_SERVICE_STATE_ROOT?.trim();
+  if (stateRoot && path.isAbsolute(stateRoot)) {
+    return shellQuote(path.join(path.dirname(path.resolve(stateRoot)), "register-alias.sh"));
+  }
+  return "./register-alias.sh";
 }

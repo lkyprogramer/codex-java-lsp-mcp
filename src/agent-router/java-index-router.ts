@@ -959,7 +959,9 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
       const merged = [...results];
       unresolved.forEach((item, index) => { merged[item.index] = retried[index] ?? item.result!; });
       return merged;
-    } catch {
+    } catch (error) {
+      rethrowIfTerminal(error);
+      // Cold declaration refresh is opportunistic; non-terminal failures keep initial lookup results.
       return [...results];
     }
   }
@@ -1006,7 +1008,8 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
       const retried = await this.client.queryImplementers(typeId, limit, this.currentRequestOptions());
       if (reusableScan) this.foregroundImplementationScans.add(scanKey);
       return mergeTypes(fallback, retried).slice(0, limit);
-    } catch {
+    } catch (error) {
+      rethrowIfTerminal(error);
       // Candidate discovery is opportunistic and cannot turn a valid partial
       // lookup into a request failure or an authoritative negative result.
       return fallback;

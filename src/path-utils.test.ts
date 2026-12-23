@@ -34,10 +34,15 @@ test("a nonexistent child under a symlink that escapes the repo is not contained
   symlinkSync(outside, path.join(repo, "link"), "dir");
   const candidate = path.join(repo, "link", "Missing.java");
 
-  // The naive check passes because the path does not exist and never gets
-  // resolved through the symlink; this is exactly the gap being closed.
-  assert.equal(isWithin(repo, candidate), true, "documents the weaker check");
+  assert.equal(isWithin(repo, candidate), false);
   assert.equal(isPotentiallyWithin(repo, candidate), false);
+});
+
+test("a filename starting with .. inside the repo is contained", () => {
+  const { repo } = scratch();
+  const candidate = path.join(repo, "..notes.java");
+  assert.equal(isWithin(repo, candidate), true);
+  assert.equal(isPotentiallyWithin(repo, candidate), true);
 });
 
 test("an existing file reached through an escaping symlink is not contained", () => {

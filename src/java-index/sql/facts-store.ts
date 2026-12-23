@@ -141,6 +141,10 @@ export class SqlFactsStore {
 
   clearRequestCache(): void { this.lru.clear(); }
 
+  private clearIfMutable(): void {
+    if (!this.options.factsAreImmutable) this.clearRequestCache();
+  }
+
   private lruOf(kind: CacheKind): BoundedCache<string, unknown> {
     let cache = this.lru.get(kind);
     if (!cache) { cache = new BoundedCache(LRU_LIMIT); this.lru.set(kind, cache); }
@@ -177,7 +181,7 @@ export class SqlFactsStore {
       const bundle = readBundle(this.db, path);
       if (bundle) results.push(bundle);
     }
-    this.clearRequestCache();
+    this.clearIfMutable();
     return results;
   }
 
@@ -264,7 +268,7 @@ export class SqlFactsStore {
     const toSym = symId(this.db, typeId);
     const kindIds = this.existingSymIds(["IMPLEMENTS", "EXTENDS"]);
     if (toSym === undefined || kindIds.length === 0) {
-      if (!this.options.factsAreImmutable) this.clearRequestCache();
+      this.clearIfMutable();
       return [];
     }
     for (const row of prepareCached(
@@ -279,7 +283,7 @@ export class SqlFactsStore {
       results.push(type);
     }
     results.sort(compareTypes);
-    if (!this.options.factsAreImmutable) this.clearRequestCache();
+    this.clearIfMutable();
     return results.slice(0, limit);
   }
 
@@ -333,7 +337,7 @@ export class SqlFactsStore {
     const paramKind = symId(this.db, "PARAM_TYPE");
     const toIds = this.existingSymIds(typeIds);
     if (paramKind === undefined || toIds.length === 0) {
-      this.clearRequestCache();
+      this.clearIfMutable();
       return [];
     }
     const rows: Array<Record<string, unknown>> = [];
@@ -359,7 +363,7 @@ export class SqlFactsStore {
         right.range,
         right.methodId
       ));
-    this.clearRequestCache();
+    this.clearIfMutable();
     return methods.slice(0, Math.max(0, limit)).map(method => method.methodId);
   }
 
@@ -436,7 +440,7 @@ export class SqlFactsStore {
         }
       }
     }
-    if (!this.options.factsAreImmutable) this.clearRequestCache();
+    this.clearIfMutable();
     // A local class name sits inside an outer method range. The exact
     // declaration name wins there; body positions retain nearest-member rules.
     candidates.sort((a, b) => a.isName !== b.isName ? (a.isName ? -1 : 1)
@@ -590,21 +594,26 @@ export class SqlFactsStore {
       typeParameterNames: new Set(),
       ...(file ? { location: locationOfFile(file) } : {})
     }).resolution;
-    this.clearRequestCache();
+    let result: JavaTypeLookupResult;
     switch (resolution.state) {
       case "RESOLVED_REPO": {
         const type = this.typesById.get(resolution.typeId);
-        return type ? { state: "RESOLVED", type } : { state: "UNRESOLVED", coverage: "DEGRADED" };
+        result = type ? { state: "RESOLVED", type } : { state: "UNRESOLVED", coverage: "DEGRADED" };
+        break;
       }
       case "AMBIGUOUS": {
         const candidates = resolution.candidates
           .map(id => this.typesById.get(id))
           .filter((type): type is JavaTypeFacts => type !== undefined);
-        return { state: "AMBIGUOUS", candidates };
+        result = { state: "AMBIGUOUS", candidates };
+        break;
       }
       default:
-        return { state: "UNRESOLVED", coverage: "DEGRADED" };
+        result = { state: "UNRESOLVED", coverage: "DEGRADED" };
+        break;
     }
+    this.clearIfMutable();
+    return result;
   }
 
   repositoryFactMarkers(importPrefixes: readonly string[], annotationPrefixes: readonly string[]): {
@@ -666,7 +675,7 @@ export class SqlFactsStore {
         }
       }
     }
-    this.clearRequestCache();
+    this.clearIfMutable();
     return { importPrefixFound, annotationPrefixFound };
   }
 
@@ -677,7 +686,7 @@ export class SqlFactsStore {
     const kindIds = this.existingSymIds(["IMPLEMENTS", "EXTENDS"]);
     const toIds = this.existingSymIds(typeIds);
     if (kindIds.length === 0 || toIds.length === 0) {
-      this.clearRequestCache();
+      this.clearIfMutable();
       return [];
     }
     const rows: Array<Record<string, unknown>> = [];
@@ -699,14 +708,14 @@ export class SqlFactsStore {
       const implementerFile = relativePathOfFileId(type.fileId);
       if (targets.some(target => refs.some(ref => this.refTargetsType(ref, target, implementerFile)))) hits.push(type.typeId);
     }
-    this.clearRequestCache();
+    this.clearIfMutable();
     return hits;
   }
 
   typesBySimpleNameOrFqn(simple: string, fqn: string): JavaTypeFacts[] {
     const rows = prepareCached(this.db, "SELECT facts FROM type WHERE simple_name=? OR fqn=?").all(simple, fqn);
     const hits = rows.map(row => decodeFacts<JavaTypeFacts>(row.facts)).filter(type => type.simpleName === simple || type.fqn === fqn);
-    this.clearRequestCache();
+    this.clearIfMutable();
     return hits;
   }
 
@@ -803,7 +812,7 @@ export class SqlFactsStore {
     for (const item of sliced) {
       item.sourceSet = this.filesByPath.get(item.sourceFile)?.sourceSet ?? "unknown";
     }
-    this.clearRequestCache();
+    this.clearIfMutable();
     return sliced;
   }
 
