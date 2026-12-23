@@ -7,7 +7,7 @@ import type { JavaLspApplication } from "./application.js";
 import { readRuntimeBuild } from "./build-info.js";
 import type { ManagedToolContext } from "./repo-runtime-manager.js";
 import type { RequestOptionsInput } from "./runtime/request-context.js";
-import type { RepoSelector } from "./repo-resolver.js";
+import { lspDisabledError, type RepoSelector } from "./repo-resolver.js";
 import { JavaIntelligenceError, type JavaIntelligenceErrorCode } from "./runtime/intelligence-error.js";
 import { IndexNotReadyError, withIndexReadiness } from "./runtime/index-readiness.js";
 import type { RequestContext } from "./runtime/request-context.js";
@@ -198,7 +198,7 @@ export function createMcpServer(
     if (args.action === "shutdown" && args.all) {
       noteTelemetryRequest({ scope: "daemon" });
       if (transportMode === "streamable_http") {
-        throw new Error("java_runtime(all=true) is not available on the shared daemon; select one worktree.");
+        throw new JavaIntelligenceError("INVALID_INPUT", "java_runtime(all=true) is not available on the shared daemon; select one worktree.");
       }
       const activeRepos = application.runtimes.activeRepos();
       await application.runtimes.shutdownAll();
@@ -227,7 +227,7 @@ export function createMcpServer(
     const route = contextOptions.control ? "withControl" : contextOptions.mayStartLsp ? "withQuery" : "withContext";
     return application.runtimes[route](args, async (context, request) => {
       if (contextOptions.requireLspEnabled && !context.lsp.enabled) {
-        throw new Error(context.lsp.enableHint || "This repo is not LSP-enabled.");
+        throw lspDisabledError(context.lsp);
       }
       return withIndexReadiness(context, () => handler(context, request));
     }, { mayStartLsp: contextOptions.mayStartLsp, observeStaticRead: contextOptions.observeStaticRead,
@@ -282,7 +282,7 @@ export function createMcpServer(
 function raceRequestAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return operation;
   return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(new Error("MCP request was cancelled."));
+    const abort = () => reject(new JavaIntelligenceError("CANCELLED", "MCP request was cancelled."));
     if (signal.aborted) {
       abort();
       return;

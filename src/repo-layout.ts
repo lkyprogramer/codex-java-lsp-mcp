@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { canonicalPath, repoHash } from "./path-utils.js";
+import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
 
 export type PathContext = {
   absolutePath: string;
@@ -32,7 +33,7 @@ export function findRepoRoot(explicitRoot?: string): string {
   if (explicitRoot) {
     return canonicalPath(explicitRoot);
   }
-  throw new Error("Unable to locate Java repo root. Pass repoRoot/projectId/file.");
+  throw new JavaIntelligenceError("INVALID_INPUT", "Unable to locate Java repo root. Pass repoRoot/projectId/file.");
 }
 
 function findBuildRoot(startDir: string): string | undefined {
@@ -110,7 +111,7 @@ export function normalizeRepoFile(repoRoot: string, inputFile: string): string {
     : path.resolve(repoRoot, inputFile);
   const relativePath = path.relative(repoRoot, absolutePath);
   if (relativePath.startsWith("..") || path.isAbsolute(relativePath)) {
-    throw new Error(`File is outside repo root: ${inputFile}`);
+    throw new JavaIntelligenceError("OUTSIDE_REPO", `File is outside repo root: ${inputFile}`);
   }
   return absolutePath;
 }
