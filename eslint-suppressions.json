@@ -615,7 +615,7 @@
   },
   "src/index-builder/cold-build.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 3
+      "count": 2
     },
     "complexity": {
       "count": 1
@@ -654,11 +654,6 @@
     }
   },
   "src/index-builder/parse-pool.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
-  "src/index-builder/parse-pool.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
     }
