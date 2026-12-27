@@ -201,10 +201,6 @@ function provingTouches(bundle: EvidenceBundleCandidate, paths: Set<string>): bo
   return false;
 }
 
-function isCompanionPath(path: string, companions: Set<string>, stems: readonly string[] = []): boolean {
-  return companionRank(path, companions, stems) > 0;
-}
-
 function companionRank(path: string, companions: Set<string>, stems: readonly string[] = []): number {
   const base = javaBaseName(path);
   if (companions.has(base) && /Template$/.test(base)) return 3;

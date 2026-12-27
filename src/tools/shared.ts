@@ -4,7 +4,7 @@
 import { z } from "zod";
 import { classifyPath, publicModule, sourcePreview } from "../repo-layout.js";
 import { normalizeRepoLocation } from "../semantic-location.js";
-import type { LspLocation, LspLocationLink, LspRange } from "../jdtls-session.js";
+import type { LspLocation, LspLocationLink } from "../jdtls-session.js";
 
 export const detailSchema = z.enum(["summary", "diagnostic"]).optional()
   .describe("summary (default) or diagnostic (full internals).");
@@ -121,19 +121,6 @@ export function symbolKindName(kind: number): string {
     "Operator",
     "TypeParameter"
   ][kind] || `Kind${kind}`;
-}
-
-export function oneBasedRange(range: LspRange): Record<string, unknown> {
-  return {
-    start: {
-      line: range.start.line + 1,
-      column: range.start.character + 1
-    },
-    end: {
-      line: range.end.line + 1,
-      column: range.end.character + 1
-    }
-  };
 }
 
 export function compact(value: Record<string, unknown>): Record<string, unknown> {

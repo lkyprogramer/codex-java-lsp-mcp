@@ -236,16 +236,6 @@ export function observeRuntimeLeaseLiveness(
   return { anyLive, matchingOwnerToken };
 }
 
-/** Compatibility helper for callers that only need the authoritative any-owner signal. */
-export function hasLiveRuntimeLease(
-  leaseBase: string,
-  familyHash: string,
-  repoHash: string,
-  isAlive: (pid: number) => boolean = defaultIsAlive
-): boolean {
-  return observeRuntimeLeaseLiveness(leaseBase, familyHash, repoHash, undefined, isAlive).anyLive;
-}
-
 export function defaultLeaseClockDeps(overrides: Partial<LeaseClockDeps> = {}): LeaseClockDeps {
   return {
     pid: process.pid,

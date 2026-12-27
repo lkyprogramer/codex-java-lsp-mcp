@@ -25,8 +25,6 @@ export const NODE_KINDS = [
 
 export type NodeKind = (typeof NODE_KINDS)[number];
 
-export const KNOWLEDGE_GRAPH_SCHEMA_VERSION = 1 as const;
-
 export type GraphNode = {
   id: string;
   kind: NodeKind;
@@ -44,7 +42,3 @@ export type GraphEdge = {
   sourceFile?: string;
   generation: number;
 };
-
-export function isNodeKind(value: string): value is NodeKind {
-  return (NODE_KINDS as readonly string[]).includes(value);
-}

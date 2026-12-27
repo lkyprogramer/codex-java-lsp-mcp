@@ -1,7 +1,7 @@
 // input: JavaIndex CALLS/CONSTRUCTS/METHOD_REFERENCE static edges plus inheritance.
 // output: JIN call kinds with CALLED_BY materialized by the store. Dispatch is a conservative closed set.
 // pos: N2a-01. No pointer analysis; ambiguous overloads emit no edge.
-import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts, StaticEdge } from "../java-index/index-types.js";
+import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts } from "../java-index/index-types.js";
 import type { FactsReader } from "../java-index/facts-reader.js";
 import { resolvedTypeIdentity } from "../java-index/name-resolver.js";
 import type { GraphSink } from "./graph-fragment.js";
@@ -145,8 +145,4 @@ export function addCallEdges(
       push(graph, "DISPATCHES_TO", toId, implId, generation, ownerFile);
     }
   }
-}
-
-export function callEdgesFromStatic(edge: StaticEdge): boolean {
-  return CALL_STATIC_KINDS.has(edge.kind);
 }

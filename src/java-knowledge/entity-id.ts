@@ -4,8 +4,6 @@
 import { createHash } from "node:crypto";
 import { normalizeStableRelativePath } from "../java-index/stable-id.js";
 
-export const KNOWLEDGE_ID_VERSION = 1 as const;
-
 export function knowledgeFileId(relativePath: string): string {
   return normalizeStableRelativePath(relativePath);
 }

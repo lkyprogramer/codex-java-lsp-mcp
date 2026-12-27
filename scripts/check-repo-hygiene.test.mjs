@@ -1,13 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { LIMITS, check, importedModules, timerCount, unreferencedScripts } from "./check-repo-hygiene.mjs";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { ENTRYPOINT_PRODUCTION_FILES, LIMITS, check, importedModules, timerCount, unreferencedScripts, unusedProductionExports } from "./check-repo-hygiene.mjs";
 
 const baseline = {
   ignoredTracked: ["artifacts/v3-a/x.json"],
   productionLoc: { "src/old.ts": 900, "src/small.ts": 100, "src/untested-old.ts": 50 },
   untestedProduction: ["src/untested-old.ts"],
   unreferencedScripts: ["scripts/legacy.mjs"],
-  testTimers: { "src/a.test.ts": 2 }
+  testTimers: { "src/a.test.ts": 2 },
+  unusedExports: ["src/old.ts:legacyExport"]
 };
 const clean = () => JSON.parse(JSON.stringify(baseline));
 const rules = (current) => check(baseline, current).map(violation => violation.rule);
@@ -69,4 +73,48 @@ test("a script counts as referenced by another script, package.json or the index
   const texts = { "scripts/a.mjs": "", "scripts/a.test.mjs": 'import "./a.mjs";', "scripts/b.mjs": "", "scripts/c.mjs": 'run("scripts/b.mjs")',
     "package.json": '"x": "node scripts/c.mjs"' };
   assert.deepEqual(unreferencedScripts(["scripts/a.mjs", "scripts/b.mjs", "scripts/c.mjs"], texts), ["scripts/a.mjs"]);
+});
+
+test("unused exports stay frozen: a new unused export fails, removing one does not", () => {
+  assert.deepEqual(check(baseline, { ...clean(), unusedExports: ["src/old.ts:legacyExport"] }), []);
+  assert.deepEqual(check(baseline, { ...clean(), unusedExports: [] }), []);
+  assert.deepEqual(
+    check(baseline, { ...clean(), unusedExports: ["src/old.ts:legacyExport", "src/small.ts:deadFn"] }),
+    [{ rule: "unused-export", export: "src/small.ts:deadFn" }]
+  );
+});
+
+test("unusedProductionExports detects unreferenced exports and exempts entrypoints and consumers", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "hygiene-unused-exports-"));
+  try {
+    await mkdir(path.join(tmp, "src"), { recursive: true });
+    await mkdir(path.join(tmp, "scripts"), { recursive: true });
+    await writeFile(path.join(tmp, "tsconfig.json"), JSON.stringify({
+      compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", strict: true },
+      include: ["src/**/*.ts"]
+    }));
+    await writeFile(path.join(tmp, "src/lib.ts"), [
+      "export function usedStatic() { return 1; }",
+      "export function usedByTest() { return 2; }",
+      "export function usedByScript() { return 3; }",
+      "export function usedDynamic() { return 4; }",
+      "export type UsedType = string;",
+      "export function unusedDead() { return 0; }",
+      "export const selfOnly = 99;",
+      "export function useSelf() { return selfOnly; }"
+    ].join("\n"));
+    await writeFile(path.join(tmp, "src/server.ts"), [
+      'import { usedStatic, useSelf } from "./lib.js";',
+      'export type ServerEntry = import("./lib.js").UsedType;',
+      'export async function startServer() { const { usedDynamic } = await import("./lib.js"); return usedStatic() + useSelf() + usedDynamic(); }'
+    ].join("\n"));
+    await writeFile(path.join(tmp, "src/lib.test.ts"), 'import { usedByTest } from "./lib.js"; void usedByTest();\n');
+    await writeFile(path.join(tmp, "scripts/run.mjs"), 'import { usedByScript } from "../dist/lib.js"; void usedByScript();\n');
+
+    const productionFiles = ["src/lib.ts", "src/server.ts"];
+    const unused = await unusedProductionExports(tmp, productionFiles, ["scripts/run.mjs"], ENTRYPOINT_PRODUCTION_FILES);
+    assert.deepEqual(unused, ["src/lib.ts:selfOnly", "src/lib.ts:unusedDead"]);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
 });

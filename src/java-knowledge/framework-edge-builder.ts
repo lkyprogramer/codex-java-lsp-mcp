@@ -126,7 +126,3 @@ export function addFrameworkEdges(
     }
   }
 }
-
-export function isAutowiredAnnotation(annotations: readonly JavaAnnotationFact[]): boolean {
-  return hasName(annotations, AUTOWIRED);
-}
