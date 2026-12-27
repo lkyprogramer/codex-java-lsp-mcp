@@ -32,13 +32,6 @@ export type SerializeInput = {
   session?: SessionKey;
 };
 
-function symbolOf(bundle: EvidenceBundle | undefined): string {
-  const step = bundle?.provingPath[0];
-  const id = step?.toId ?? step?.fromId ?? bundle?.path ?? "";
-  const parts = id.split("#");
-  return parts[2] || parts[1] || (bundle?.path.split("/").pop() ?? "unknown");
-}
-
 function evidenceItem(path: string, bundles: EvidenceBundle[]): ContextItem {
   const primary = bundles[0]!;
   return {

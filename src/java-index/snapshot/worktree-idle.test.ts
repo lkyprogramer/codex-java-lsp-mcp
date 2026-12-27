@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { AliasRegistry } from "../../alias-registry.js";
@@ -15,7 +14,7 @@ import { createMcpServer } from "../../mcp-server-factory.js";
 import { IndexOwner, WORKTREE_IDLE_MS } from "./index-owner.js";
 import { PUBLICATION_HISTORY_FILE, type SnapshotPublication } from "./publication-history.js";
 
-const fixturesRoot = fileURLToPath(new URL("../../../fixtures/java-index-v2", import.meta.url));
+const fixturesRoot = path.resolve(import.meta.dirname, "../../../fixtures/java-index-v2");
 
 async function until(probe: () => unknown): Promise<void> {
   const deadline = performance.now() + 15_000;

@@ -4,7 +4,6 @@ import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { runSqlColdBuild } from "../../index-builder/cold-build.js";
 import { applyBuilderJob } from "../../index-builder/incremental.js";
 import { close, openIndexDb, type IndexDatabase } from "./driver.js";
@@ -13,7 +12,7 @@ import { ensureSchema } from "./schema.js";
 import { buildSnapshotManifest, parseSnapshotManifest, SNAPSHOT_MANIFEST_FORMAT } from "./snapshot-manifest.js";
 import { internSym, symId } from "./sym.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 const serviceRel = "src/main/java/demospring/OrderService.java";
 

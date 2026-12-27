@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { callMacNative, cloneSealedDatabase, readMacNativeIdentity } from "./clonefile.js";
 
@@ -28,7 +27,7 @@ test("same-volume-clone-or-explicit-error", async t => {
 test("native identity rejects architecture, runtime and binary drift", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "mac-native-identity-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  await cp(fileURLToPath(new URL("../native/", import.meta.url)), root, { recursive: true });
+  await cp(path.resolve(import.meta.dirname, "../native"), root, { recursive: true });
   const file = path.join(root, "manifest.json");
   const original = JSON.parse(await readFile(file, "utf8"));
   await writeFile(file, JSON.stringify({ ...original, arch: "wrong" }));

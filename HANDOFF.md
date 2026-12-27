@@ -6,7 +6,7 @@
 
 MAC-17 完整 launcher bundle 位于 `<runtime>/launcher/`；launchd Program 指向固定 native binary，HTTP entry 指向具体 immutable release。plist 使用 RunAtLoad、失败重启、1 秒 throttle、`AbandonProcessGroup=false`；native 锁等待最多 5 秒。进程组清理与私有 Gradle daemon 清理分别核验。不新增 heap/RSS 杀进程阈值。
 
-首次安装显式设置 `CODEX_JAVA_LSP_RUNTIME_DIR` 为新 ILV2 runtime。默认 runtime 仍为历史路径；已有 daemon.env/current 却没有 verified bundle 时，在停服前拒绝。默认新缓存 `~/Library/Caches/codex-java-lsp-ilv2`；service-state 是 runtime 的 `state/`，私有 Gradle home 是 `state/jdt-gradle-home/`。旧生产 runtime/cache/state 保留。
+安装与升级默认使用 `~/Library/Application Support/codex-java-lsp-ilv2`，自定义安装通过 `CODEX_JAVA_LSP_RUNTIME_DIR` 显式指定原路径。已有 daemon.env/current 却没有 verified bundle 时，在停服前拒绝。默认新缓存 `~/Library/Caches/codex-java-lsp-ilv2`；service-state 是 runtime 的 `state/`，私有 Gradle home 是 `state/jdt-gradle-home/`。旧生产 runtime/cache/state 保留。
 
 升级与 rollback-release 成对管理完整 bundle、immutable release、env/plist、稳定入口及 predecessor pointer。回滚恢复路径绑定，不删除缓存或 Gradle home；首次安装没有完整前序备份时不具备 release rollback。
 

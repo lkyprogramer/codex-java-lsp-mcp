@@ -2,24 +2,23 @@
 // input: An immutable old revision, a candidate worktree, and the three formal Java repositories.
 // output: The existing source-locked cold matrix plus a V3.2 provenance/LOC/environment manifest.
 // pos: Sprint-level V3.2 matrix entrypoint; delegates semantic gates to the V4 cold runner.
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { countProductionTs } from "./count-production-ts.mjs";
 import {
   JAVA_INDEX_RPC_SIDECAR_ROLE,
   validateDiagnosticRpcGate,
   verifyJavaIndexRpcSidecar
 } from "./aggregate-java-index-rpc-sidecar.mjs";
-import { createDetachedLocalClone, scrubHostNodeRuntimeState } from "./isolation-utils.mjs";
+import { createDetachedLocalClone, scrubHostNodeRuntimeState, sha256 } from "./isolation-utils.mjs";
+import { stableJson } from "./harness-utils.mjs";
 import { assertOutputOutsideSource } from "./run-three-repo-cold-matrix.mjs";
 import { verifyMatrix } from "./verify-three-repo-cold-matrix.mjs";
 
-const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const scriptRoot = path.resolve(import.meta.dirname, "..");
 export const V32_OPTIMIZATION_MANIFEST_VERSION = 3;
 /** Archived V3.2 optimization-cycle identity. No longer the active LOC gate. */
 export const V32_OPTIMIZATION_BASELINE_COMMIT = "94c4ebfb1c174b2ac3cab615d986c3061accd2ed";
@@ -847,29 +846,15 @@ function numeric(value, fallback, flag) {
   return parsed;
 }
 
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
-}
-
 function sha256Value(value) {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-}
-
-function stableJson(value) {
-  return JSON.stringify(sortValue(value));
-}
-
-function sortValue(value) {
-  if (Array.isArray(value)) return value.map(sortValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortValue(value[key])]));
 }
 
 function printUsage() {
   console.log("Usage: node scripts/run-v32-optimization-matrix.mjs --optimization-baseline 4323b3cfead3a368b5a81c880176841d162ceced --baseline SHA --output-dir DIR --lishuedu DIR --cipherlink DIR --exam-parent-v3 DIR [--candidate-root DIR] [--task-ledger FILE] [--allow-gate-failure] [--diagnostic-rpc-sidecar]");
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

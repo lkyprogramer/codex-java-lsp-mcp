@@ -15,7 +15,6 @@ import { mkdtemp, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { AliasRegistry } from "../alias-registry.js";
@@ -345,7 +344,7 @@ function removeScratch(dir: string): void {
 
 function isMainModule(): boolean {
   if (!process.argv[1]) return false;
-  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
+  try { return realpathSync(process.argv[1]) === realpathSync(import.meta.filename); } catch { return false; }
 }
 
 if (isMainModule()) {

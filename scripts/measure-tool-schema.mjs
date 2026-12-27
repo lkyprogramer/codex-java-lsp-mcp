@@ -9,12 +9,11 @@
 import { mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { startOwnerDaemon } from "./owner-daemon.mjs";
 
-const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const scriptDir = import.meta.dirname;
 const projectDir = path.resolve(scriptDir, "..");
 const BYTES_PER_TOKEN = 4;
 const serverJs = path.join(projectDir, "dist", "server.js");

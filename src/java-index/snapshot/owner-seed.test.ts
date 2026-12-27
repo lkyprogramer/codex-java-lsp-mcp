@@ -6,7 +6,6 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { startBuildProcess } from "../../index-builder/build-process.js";
 import type { BuildSchedulerEvent } from "../../index-builder/build-scheduler.js";
@@ -19,7 +18,7 @@ import { PUBLICATION_HISTORY_FILE, type SnapshotPublication } from "./publicatio
 import { readSnapshotContent } from "./seal.js";
 import { FSEVENT_FLAGS, type TrackerSourceFactory } from "./workspace-tracker.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 const serviceRel = "src/main/java/demospring/OrderService.java";
 const FILE_MODIFIED = 0x1000 | FSEVENT_FLAGS.ItemIsFile;

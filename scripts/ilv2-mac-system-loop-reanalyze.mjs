@@ -5,7 +5,6 @@
 // The recorded g11-analysis.json stays as the run wrote it; this output is a separate, reproducible verdict.
 import { readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { cliOptions, isMain, requireValue, sha256 } from "./ilv2-mac-contracts.mjs";
 import { analyze, heartbeatGaps, LIMITS, summarizeTimingAttempts, timingItem } from "./ilv2-mac-system-loop.mjs";
 
@@ -100,7 +99,7 @@ async function compiledJs(root) {
 }
 
 /** Provenance is checked against actual broker results and compiled files, never a claimed digest. */
-export async function reanalyzeWithSupplements(primaryDir, supplementDirs, candidateRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")) {
+export async function reanalyzeWithSupplements(primaryDir, supplementDirs, candidateRoot = path.resolve(import.meta.dirname, "..")) {
   const dirs = await Promise.all([primaryDir, ...supplementDirs].map(dir => realpath(dir)));
   requireValue(new Set(dirs).size === dirs.length, "duplicate evidence directory");
   const current = JSON.parse(await readFile(path.join(candidateRoot, "..", "validation-candidate.json")));

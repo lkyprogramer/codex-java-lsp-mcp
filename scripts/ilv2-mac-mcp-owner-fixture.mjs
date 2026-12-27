@@ -10,7 +10,6 @@ import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile }
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -19,7 +18,7 @@ import { MAC_WORK_ROOT, verifyRuntime } from "./ilv2-mac-contracts.mjs";
 import { eventually, processAlive } from "./ilv2-mac-owner-fixture.mjs";
 import { ownerLaunchArguments } from "../dist/mac-platform/owner-lock.js";
 
-export const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+export const sourceRoot = path.resolve(import.meta.dirname, "..");
 const defaultFixture = path.join(sourceRoot, "fixtures", "java-index-v2");
 
 async function freePort() {

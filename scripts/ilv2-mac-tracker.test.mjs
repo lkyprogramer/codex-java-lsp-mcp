@@ -5,7 +5,6 @@ import { createInterface } from "node:readline";
 import { cp, lstat, mkdir, mkdtemp, readFile, realpath, rename, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { fileURLToPath } from "node:url";
 import { acquireFixtureSlot } from "./ilv2-mac-fixture-quota.mjs";
 import { MAC_WORK_ROOT, execute, verifyRuntime, writeJson } from "./ilv2-mac-contracts.mjs";
 import { eventually, processAlive } from "./ilv2-mac-owner-fixture.mjs";
@@ -13,7 +12,7 @@ import { ownerLaunchArguments } from "../dist/mac-platform/owner-lock.js";
 
 // MAC-03B: the tracker on the real native FSEvents helper, under the owner launcher (not launchd).
 // Real OS events drive every step; drops are not induced here (protocol-level in workspace-tracker.test).
-const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sourceRoot = path.resolve(import.meta.dirname, "..");
 const fixture = path.join(sourceRoot, "fixtures", "java-index-v2");
 const serviceRel = "src/main/java/demospring/OrderService.java";
 

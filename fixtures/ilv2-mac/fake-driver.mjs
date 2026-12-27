@@ -2,12 +2,12 @@
 import { createServer } from "node:http";
 import { appendFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import path from "node:path";
 const port = Number(process.argv[2]);
 const behavior = process.argv[3] ?? "correct";
 const identity = { ...JSON.parse(process.env.ILV2_EXPECTED_IDENTITY), pid: process.pid };
 if (behavior === "descendant") {
-  const descendant = spawn(process.execPath, [fileURLToPath(new URL("./stubborn-descendant.mjs", import.meta.url))], { stdio: "ignore", env: { PATH: process.env.PATH } });
+  const descendant = spawn(process.execPath, [path.resolve(import.meta.dirname, "./stubborn-descendant.mjs")], { stdio: "ignore", env: { PATH: process.env.PATH } });
   identity.descendantPid = descendant.pid;
 }
 let barrier = null;

@@ -5,7 +5,6 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 
 import { parseJavaSourceFile } from "../java-index-file-parse.js";
 import type { JavaFileBundle } from "../index-types.js";
@@ -16,7 +15,7 @@ import { close, openIndexDb, withTransaction } from "./driver.js";
 import { ensureSchema } from "./schema.js";
 import { beginBundleMemo, endBundleMemo, forgetBundle, readBundle, readMyBatisResource, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 
 function listFiles(root: string, suffix: string): string[] {
@@ -302,7 +301,7 @@ const NO_FACTS_TABLES = ["edge", "kg_node", "kg_edge", "entity"] as const;
 const TEXT_BLOB_ALLOW = new Set([
   "meta.key", "meta.value",
   "sym.hash", "sym.text",
-  "file.path", "file.content_hash", "file.source_root", "file.module", "file.package", "file.parse_state", "file.facts",
+  "file.path", "file.path_order", "file.content_hash", "file.source_root", "file.module", "file.source_set", "file.package", "file.parse_state", "file.facts",
   "type.fqn", "type.simple_name", "type.kind", "type.facts",
   "field.name", "field.facts",
   "method.name", "method.facts",
@@ -315,7 +314,9 @@ const TEXT_BLOB_ALLOW = new Set([
   "source_root_coverage.root", "source_root_coverage.state",
   // R08 review: one row per resource XML ever examined (same shape as
   // mybatis_resource's path/hash), so reconcile can skip unchanged XML.
-  "resource_scan.path", "resource_scan.content_hash"
+  "resource_scan.path", "resource_scan.content_hash",
+  // v15: prefix-indexed import/annotation qualified names for repositoryFactMarkers.
+  "fact_marker.qualified_name"
 ]);
 
 test("schema v5 has no facts on reconstructable tables and no extra TEXT/BLOB columns", () => {
@@ -459,5 +460,251 @@ test("T02: the same FQN in main and test source sets keeps source-set-isolated i
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+function countMemoQueries(db: ReturnType<typeof openIndexDb>): { readBundleRows: number; forgetEdgeHolder: number } {
+  const counts = { readBundleRows: 0, forgetEdgeHolder: 0 };
+  const originalPrepare = db.prepare.bind(db);
+  db.prepare = ((sql: string) => {
+    const stmt = originalPrepare(sql);
+    if (sql === "SELECT id, facts FROM file WHERE path=?") {
+      const originalGet = stmt.get.bind(stmt);
+      stmt.get = ((...args: Parameters<typeof originalGet>) => {
+        counts.readBundleRows += 1;
+        return originalGet(...args);
+      }) as typeof stmt.get;
+    } else if (sql.startsWith("SELECT f.path AS path FROM edge e JOIN file f")) {
+      const originalGet = stmt.get.bind(stmt);
+      stmt.get = ((...args: Parameters<typeof originalGet>) => {
+        counts.forgetEdgeHolder += 1;
+        return originalGet(...args);
+      }) as typeof stmt.get;
+    }
+    return stmt;
+  }) as typeof db.prepare;
+  return counts;
+}
+
+test("writeBundle, updateBundleFacts, and replaceBundleEdges write through to the active bundle memo", async () => {
+  const bundles = await parseFixtures();
+  const first = bundles.find(bundle => bundle.types.length > 0);
+  assert.ok(first);
+  const path0 = first.file.relativePath;
+  const typeId = first.types[0]?.typeId;
+  assert.ok(typeId);
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const counts = countMemoQueries(db);
+    beginBundleMemo(db);
+
+    writeBundle(db, first);
+    const afterWrite = readBundle(db, path0);
+    assert.equal(counts.readBundleRows, 0, "readBundle after writeBundle must hit write-through memo");
+    assert.ok(afterWrite);
+    assert.equal("observed" in afterWrite, false, "cached bundle must strip workspace-local observed stat");
+
+    const edge = {
+      edgeId: "",
+      fromId: typeId,
+      toId: typeId,
+      kind: "DECLARES" as const,
+      confidence: 1,
+      range: first.types[0]?.range,
+      sourceFile: "ignored-source-file.java",
+      generation: 3,
+      resolution: { kind: "AST_EXPLICIT" as const }
+    };
+    replaceBundleEdges(db, path0, [edge]);
+    assert.equal(counts.forgetEdgeHolder, 0, "non-conflicting edge insert must not query forgetEdgeHolder");
+    const afterEdges = readBundle(db, path0);
+    assert.equal(counts.readBundleRows, 0, "readBundle after replaceBundleEdges must hit write-through memo");
+    assert.ok(afterEdges);
+    assert.equal(afterEdges.edges.length, 1);
+    assert.equal(afterEdges.edges[0]?.sourceFile, path0);
+    assert.ok(afterEdges.edges[0]?.edgeId.length && afterEdges.edges[0].edgeId !== "");
+
+    updateBundleFacts(db, { ...afterEdges, file: { ...afterEdges.file, generation: 9 }, edges: [] });
+    const afterFacts = readBundle(db, path0);
+    assert.equal(counts.readBundleRows, 0, "readBundle after updateBundleFacts must hit write-through memo");
+    assert.ok(afterFacts);
+    assert.equal(afterFacts.file.generation, 9);
+    assert.deepEqual(afterFacts.edges, afterEdges.edges, "updateBundleFacts must preserve cached edges");
+
+    endBundleMemo(db);
+    const uncached = readBundle(db, path0);
+    assert.equal(counts.readBundleRows, 1);
+    assert.deepEqual(afterFacts, uncached, "write-through memo bundle must match uncached SQLite read byte for byte");
+  } finally {
+    endBundleMemo(db);
+    close(db);
+  }
+});
+
+test("bounded bundle memo evicts older entries under capacity pressure and keeps memberPaths synchronized", async () => {
+  const bundles = await parseFixtures();
+  const sample = bundles.filter(bundle => bundle.types.length > 0).slice(0, 6);
+  assert.equal(sample.length, 6);
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const counts = countMemoQueries(db);
+    beginBundleMemo(db, 4);
+    for (const bundle of sample) writeBundle(db, bundle);
+
+    // Most recently written bundle is still in the bounded memo.
+    const latest = sample[sample.length - 1];
+    assert.ok(latest);
+    const hit = readBundle(db, latest.file.relativePath);
+    assert.ok(hit);
+    assert.equal(counts.readBundleRows, 0, "latest bundle must remain cached");
+
+    // Earliest bundle was evicted when capacity (4) rotated generations.
+    const earliest = sample[0];
+    assert.ok(earliest);
+    const reloaded = readBundle(db, earliest.file.relativePath);
+    assert.ok(reloaded);
+    assert.equal(counts.readBundleRows, 1, "evicted bundle must reload from SQLite");
+  } finally {
+    endBundleMemo(db);
+    close(db);
+  }
+});
+
+test("conflict-only edge check skips forgetEdgeHolder on new edges and invalidates previous holder on duplicate-FQN takeover", async () => {
+  const bundles = await parseFixtures();
+  const first = bundles.find(bundle => bundle.types.length > 0);
+  const other = bundles.find(bundle => bundle !== first && bundle.types.length > 0);
+  assert.ok(first && other);
+  const path0 = first.file.relativePath;
+  const path1 = other.file.relativePath;
+  const typeId = first.types[0]?.typeId;
+  assert.ok(typeId);
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const counts = countMemoQueries(db);
+    beginBundleMemo(db);
+    writeBundle(db, first);
+    writeBundle(db, other);
+
+    const edge = {
+      edgeId: "",
+      fromId: typeId,
+      toId: typeId,
+      kind: "DECLARES" as const,
+      confidence: 1,
+      range: first.types[0]?.range,
+      sourceFile: path0,
+      generation: 1,
+      resolution: { kind: "AST_EXPLICIT" as const }
+    };
+    replaceBundleEdges(db, path0, [edge]);
+    assert.equal(counts.forgetEdgeHolder, 0, "first insert has no conflict");
+
+    // Duplicate-FQN takeover: another file claims the exact same edge key.
+    replaceBundleEdges(db, path1, [{ ...edge, sourceFile: path1 }]);
+    assert.equal(counts.forgetEdgeHolder, 1, "conflict must run forgetEdgeHolder to evict previous holder");
+    assert.deepEqual(readBundle(db, path0)?.edges, [], "previous edge holder must be invalidated");
+    assert.equal(readBundle(db, path1)?.edges.length, 1, "new edge holder keeps normalized edge in memo");
+  } finally {
+    endBundleMemo(db);
+    close(db);
+  }
+});
+
+test("rolled-back writeBundle, updateBundleFacts, and replaceBundleEdges never serve uncommitted memo state", async () => {
+  const bundles = await parseFixtures();
+  const first = bundles.find(bundle => bundle.types.length > 0);
+  assert.ok(first);
+  const path0 = first.file.relativePath;
+  const typeId = first.types[0]?.typeId;
+  assert.ok(typeId);
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    beginBundleMemo(db);
+    writeBundle(db, first);
+    const baseline = readBundle(db, path0);
+    assert.ok(baseline);
+
+    assert.throws(() => withTransaction(db, () => {
+      updateBundleFacts(db, { ...baseline, file: { ...baseline.file, generation: 41 }, edges: [] });
+      assert.equal(readBundle(db, path0)?.file.generation, 41);
+      throw new Error("rollback-facts");
+    }), /rollback-facts/);
+    assert.deepEqual(readBundle(db, path0), baseline);
+
+    const edge = {
+      edgeId: "",
+      fromId: typeId,
+      toId: typeId,
+      kind: "DECLARES" as const,
+      confidence: 1,
+      range: first.types[0]?.range,
+      sourceFile: path0,
+      generation: 42,
+      resolution: { kind: "AST_EXPLICIT" as const }
+    };
+    assert.throws(() => withTransaction(db, () => {
+      replaceBundleEdges(db, path0, [edge]);
+      assert.equal(readBundle(db, path0)?.edges.length, 1);
+      throw new Error("rollback-edges");
+    }), /rollback-edges/);
+    assert.deepEqual(readBundle(db, path0), baseline);
+
+    assert.throws(() => withTransaction(db, () => {
+      writeBundle(db, { ...baseline, file: { ...baseline.file, generation: 43 } });
+      assert.equal(readBundle(db, path0)?.file.generation, 43);
+      throw new Error("rollback-write");
+    }), /rollback-write/);
+    assert.deepEqual(readBundle(db, path0), baseline);
+  } finally {
+    endBundleMemo(db);
+    close(db);
+  }
+});
+
+test("edge memo preserves stored generations and row order through rewrites and annotation takeovers", async () => {
+  const [first, other] = await parseFixtures();
+  assert.ok(first && other);
+  const a = first.file.relativePath;
+  const b = other.file.relativePath;
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    beginBundleMemo(db);
+    const edge = (fromId: string, generation: number) => ({
+      edgeId: "", fromId, toId: "external:例.Marker", kind: "ANNOTATED_WITH" as const,
+      confidence: 1, sourceFile: a, generation, resolution: { kind: "AST_EXPLICIT" as const }
+    });
+    const markers = () => db.prepare(
+      "SELECT f.path FROM fact_marker m JOIN file f ON f.id=m.file_id WHERE m.qualified_name=? ORDER BY f.id"
+    ).all("例.Marker").map(row => row.path);
+    writeBundle(db, { ...first, edges: [edge("x", 1), edge("y", 1)] });
+    writeBundle(db, { ...other, edges: [] });
+    const rewritten = [edge("y", 2), edge("x", 2)];
+    assert.equal(replaceBundleEdges(db, a, rewritten), false);
+    assert.deepEqual(readBundle(db, a)?.edges.map(e => [e.fromId, e.generation]), [["x", 1], ["y", 1]]);
+    writeBundle(db, { ...first, edges: rewritten });
+    assert.deepEqual(readBundle(db, a)?.edges.map(e => [e.fromId, e.generation]), [["x", 1], ["y", 1]]);
+
+    replaceBundleEdges(db, b, [edge("z", 3), edge("x", 3)]);
+    assert.deepEqual(markers(), [a, b], "the remaining edge still contributes the same marker");
+    assert.deepEqual(readBundle(db, b)?.edges.map(e => e.fromId), ["x", "z"]);
+    replaceBundleEdges(db, b, [edge("z", 4), ...rewritten]);
+    assert.deepEqual(markers(), [b]);
+    assert.deepEqual(readBundle(db, a)?.edges, []);
+    const kept = readBundle(db, b)?.edges;
+    endBundleMemo(db);
+    assert.deepEqual(kept, readBundle(db, b)?.edges);
+    replaceBundleEdges(db, a, [edge("x", 5), edge("y", 5), edge("z", 5)]);
+    assert.deepEqual(markers(), [a], "takeover also cleans previous markers outside a memo");
+    replaceBundleEdges(db, a, []);
+    assert.deepEqual(markers(), []);
+  } finally {
+    endBundleMemo(db);
+    close(db);
   }
 });

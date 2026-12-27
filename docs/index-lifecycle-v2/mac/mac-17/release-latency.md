@@ -4,13 +4,13 @@
 
 ## 准备正式候选
 
-按 [README 的 MAC-17 流程](../../../../README.md#mac-17-安装合同)和[长时间验证规范](../../../deep/ilv2-mac-manual/long-running-validation.md)执行。迭代用定向测试。在 full 前取得本地提交授权，确定待发布的干净 main 提交。先查该 SHA 是否已有验收运行根。用 `--profile full --release-sha "$SHA"` 直接进入 `prepare "$SHA"`，一次完成依赖安装、hygiene、lint 和带稳定签名的 full。同一候选无需再串跑本地 compile、PR 或开发 full。准备任务只到封存，不能自动调用安装器。改动候选后需要重新验收。
+按 [MAC-17 安装合同](../../../operations/mac-17-release.md)和[长时间验证规范](../../../deep/ilv2-mac-manual/long-running-validation.md)执行。迭代用定向测试。在 full 前取得本地提交授权，确定待发布的干净 main 提交。先查该 SHA 是否已有验收运行根。用 `--profile full --release-sha "$SHA"` 直接进入 `prepare "$SHA"`，一次完成依赖安装、hygiene、lint 和带稳定签名的 full。同一候选无需再串跑本地 compile、PR 或开发 full。准备任务只到封存，不能自动调用安装器。改动候选后需要重新验收。
 
 在持久运行根保存完整提交、候选路径、冻结环境、`validation-index.jsonl`、测试结果、原跳过清单、`sealed-release.json` 及封存时输出的 SHA-256。独立保存可信回执，不能事后重算文件摘要当作预期值。保留候选和依赖，单独复制 seal 文件无法复用。不要把普通开发 full、targeted 或不同轮的部分成功拼成正式验收。
 
 ## 收到上线指令
 
-1. 从可信回执取得完整提交和封存摘要，恢复原运行根和冻结环境。正常上线直接执行 README 的 deploy 命令。入口校验 `seal-result.json`、原始命令和 TAP、原跳过清单及 stdio smoke。若封存成功后回执写入前中断，原根重试 prepare 可利用 `seal-proof.json` 重新核验并补写回执。无成功证明的失败轮保留现场，排障后另登记新根。
+1. 从可信回执取得完整提交和封存摘要，恢复原运行根和冻结环境。正常上线直接执行 [MAC-17 安装合同](../../../operations/mac-17-release.md)中的 deploy 命令。入口校验 `seal-result.json`、原始命令和 TAP、原跳过清单及 stdio smoke。若封存成功后回执写入前中断，原根重试 prepare 可利用 `seal-proof.json` 重新核验并补写回执。无成功证明的失败轮保留现场，排障后另登记新根。
 2. 仅排障时用 `sh scripts/run-isolated-node.sh scripts/ilv2-mac-release.mjs check "$SHA" "$SEAL_SHA256"` 只读校验。正常切换无需先执行 check。
 3. deploy 核对当前版本并等待在途请求清零。安装器验证候选和安装文件，保留候选端口和固定端口两次 smoke。相同版本已在服务时仅复核，不重启。切换结果未知先核对 current、readyz 和实例 ID。
 4. 核对服务版本、五工具、关键工作树绑定、新旧仓库静态查询、源码哈希和调用方。确认 previous-current 指向切换前版本。升级失败先查安装器是否已回滚，若新版本仍在服务且验收失败，按原回滚流程恢复并复验。单独记录安装耗时、不可用时长和上线后观测时间。

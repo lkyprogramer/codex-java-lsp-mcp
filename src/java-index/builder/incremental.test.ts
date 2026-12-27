@@ -4,7 +4,6 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { close, openIndexDb, SQLITE_MAX_VARIABLE_NUMBER, withTransaction } from "../sql/driver.js";
 import { ensureSchema } from "../sql/schema.js";
 import { readEntityRecords } from "../sql/entity-tokens.js";
@@ -19,7 +18,7 @@ import { currentBuildKey } from "../sql/snapshot-manifest.js";
 import { computeBuildFingerprint } from "../build-fingerprint.js";
 import { discoverJavaFiles } from "../manifest.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 const serviceRel = "src/main/java/demospring/OrderService.java";
 const gatewayRel = "src/main/java/demo/PaymentGateway.java";

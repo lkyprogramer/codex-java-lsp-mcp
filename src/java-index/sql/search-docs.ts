@@ -11,7 +11,6 @@ import { documentTokens } from "../../discovery/search-document.js";
 import { internSym, internSymNullable, symId } from "./sym.js";
 
 export const SEARCH_DOC_STATS_KEY = "searchDocStats";
-export const SEARCH_DOC_STATS_EMPTY = "0:0";
 
 export function searchDocStats(db: IndexDatabase): { docCount: number; totalLen: number } {
   const row = prepareCached(db, "SELECT value FROM meta WHERE key=?").get(SEARCH_DOC_STATS_KEY) as { value: string } | undefined;

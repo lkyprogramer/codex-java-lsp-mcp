@@ -19,10 +19,9 @@ import {
 } from "../framework-index-view.js";
 import { frameworkEvidenceOriginIds, frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";
 import {
-  frameworkBuildMarkerPaths,
-  frameworkRepositoryMarkers,
   frameworkSeedFiles,
   frameworkStatus,
+  isFrameworkAdapterActive,
   resolveFrameworkTargets,
   type FrameworkTarget
 } from "./shared.js";
@@ -30,7 +29,6 @@ import {
 export const MAPSTRUCT_ADAPTER_ID = "mapstruct";
 export const MAPSTRUCT_ADAPTER_VERSION = "1";
 
-const BUILD_MARKER_NAMES = ["pom.xml", "build.gradle", "build.gradle.kts"];
 const MAPSTRUCT_DEPENDENCY_PATTERN = /org\.mapstruct/;
 const MAPSTRUCT_MAPPER_FQN = "org.mapstruct.Mapper";
 const MAPSTRUCT_MAPPING_TARGET_FQN = "org.mapstruct.MappingTarget";
@@ -116,22 +114,18 @@ function usesClassLiterals(argumentsText: string): string[] {
   return [...argumentsText.slice(start, end).matchAll(CLASS_LITERAL_PATTERN)].map(item => item[1]!);
 }
 
-async function isActive(context: FrameworkAdapterContext): Promise<boolean> {
-  if (context.budget.expired()) return false;
-  const buildMarkers = await frameworkRepositoryMarkers(context, frameworkBuildMarkerPaths(context, BUILD_MARKER_NAMES));
-  if ([...buildMarkers.values()].some(content => MAPSTRUCT_DEPENDENCY_PATTERN.test(content))) return true;
-  if (context.budget.expired()) return false;
-  // Do not scan the complete index just to decide whether this pack runs.
-  // The pack can only produce task-relevant evidence from an anchor or a
-  // structurally connected candidate, so this same bounded surface is both
-  // sufficient for activation and already paid by collect() on a hit.
-  const facts = await frameworkFactsForFiles(context, [...frameworkSeedFiles(context)]);
-  if (facts.some(hasMapStructFacts)) return true;
-  if (context.budget.expired()) return false;
-  // A partial index cannot prove that MapStruct is absent. Running a bounded pack
-  // is safe; treating the absence as definitive would not be.
-  const status = await frameworkStatus(context);
-  return status.coverage !== "complete";
+function isActive(context: FrameworkAdapterContext): Promise<boolean> {
+  return isFrameworkAdapterActive(context, {
+    dependencyPattern: MAPSTRUCT_DEPENDENCY_PATTERN,
+    // Do not scan the complete index just to decide whether this pack runs.
+    // The pack can only produce task-relevant evidence from an anchor or a
+    // structurally connected candidate, so this same bounded surface is both
+    // sufficient for activation and already paid by collect() on a hit.
+    hasFrameworkFacts: async ctx => {
+      const facts = await frameworkFactsForFiles(ctx, [...frameworkSeedFiles(ctx)]);
+      return facts.some(hasMapStructFacts);
+    }
+  });
 }
 
 function hasMapStructFacts(facts: FrameworkFileFacts): boolean {

@@ -5,14 +5,13 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { ownerLaunchArguments } from "../dist/mac-platform/owner-lock.js";
 import { acquireFixtureSlot, fixtureQuotaFile, inspectFixtureSlots } from "./ilv2-mac-fixture-quota.mjs";
 import { eventually, processAlive } from "./ilv2-mac-owner-fixture.mjs";
 import { MAC_WORK_ROOT, execute, writeJson } from "./ilv2-mac-contracts.mjs";
 
-const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sourceRoot = path.resolve(import.meta.dirname, "..");
 const xml = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
 for (const phase of ["reserved-before-bootstrap", "bootstrapped-before-pid-registration"]) {

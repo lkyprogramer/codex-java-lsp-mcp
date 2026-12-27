@@ -7,7 +7,7 @@
 import { fork, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { ownerChildStdio } from "../../mac-platform/owner-lock.js";
 import type { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import type { QueryOpName, QueryOps, QueryRequest, SnapshotConnection } from "./query-ops.js";
@@ -24,7 +24,7 @@ export type QueryRunPayload = {
 /** Connections one worker keeps between runs; older ones are closed (and their leases released). */
 export const WORKER_CONNECTIONS = 4;
 
-const workerPath = fileURLToPath(import.meta.url);
+const workerPath = import.meta.filename;
 
 /** Fork one persistent query worker. It keeps the owner's PGID and lock fd (fd4). */
 export function spawnQueryWorker(env?: NodeJS.ProcessEnv): ChildProcess {

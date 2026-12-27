@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { Worker } from "node:worker_threads";
 import { createJavaParserBackend } from "../java-index/java-parser-backend.js";
 import { parseJavaSourceFile } from "../java-index/java-index-file-parse.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../java-index/builder/parse-cache.js";
@@ -12,7 +13,7 @@ import { diffLogical, exportLogical, logicalDigest } from "../java-index/sql/log
 import { ensureSchema } from "../java-index/sql/schema.js";
 import { runSqlColdBuild } from "./cold-build.js";
 import { applyBuilderJob } from "./incremental.js";
-import { parseOffThread } from "./parse-pool.js";
+import { createParseWorkerPool, parseOffThread } from "./parse-pool.js";
 
 const source = (index: number, edit: string) => `package demo;
 import java.util.List;
@@ -89,6 +90,216 @@ test("a progress callback that throws rejects the call instead of crashing the p
     const inputs = Array.from({ length: 4 }, (_, index) => ({ repoRoot: repo, resolvedRepoRoot: repo, inputPath: file(index), generation: 1 }));
     await assert.rejects(parseOffThread(inputs, 2, () => { throw new Error("progress sink failed"); }), /progress sink failed/);
   } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+const mybatisMapperXml = (index: number) => `<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="demo.C${index}">
+  <select id="findOne${index}" resultType="demo.C${index}">
+    SELECT id FROM items_${index} WHERE id = #{id}
+  </select>
+</mapper>
+`;
+
+test("partial pool startup terminates workers already created before rejecting", async () => {
+  const started: Worker[] = [];
+  const failure = new Error("worker startup failed");
+  try {
+    await assert.rejects(createParseWorkerPool(2, () => {
+      if (started.length) throw failure;
+      const worker = new Worker(new URL("./parse-worker.js", import.meta.url));
+      started.push(worker);
+      return worker;
+    }), failure);
+    assert.equal(started.length, 1);
+    assert.equal(started[0].threadId, -1);
+  } finally {
+    await Promise.allSettled(started.map(worker => worker.terminate()));
+  }
+});
+
+test("reusable worker pool serves multiple batches without respawning workers and preserves input order", async () => {
+  const { repo, file } = await fixture();
+  const pool = await createParseWorkerPool(3);
+  try {
+    const initialThreadIds = [...pool.workerThreadIds];
+    assert.equal(pool.workerCount, 3);
+    assert.equal(initialThreadIds.length, 3);
+    assert.equal(new Set(initialThreadIds).size, 3);
+
+    const backend = await createJavaParserBackend();
+    const cache = new ParseTreeCache({ ...DEFAULT_PARSE_TREE_CACHE_OPTIONS, maxEntries: 8 });
+    const allInputs = [];
+    for (let index = 0; index < 30; index++) {
+      allInputs.push({
+        repoRoot: repo,
+        resolvedRepoRoot: repo,
+        inputPath: file(index),
+        generation: 4,
+        capture: await captureSource(repo, file(index))
+      });
+    }
+    const serial = [];
+    for (const input of allInputs) serial.push(await parseJavaSourceFile({ ...input, backend, cache }));
+
+    // Empty batch should succeed immediately without respawning.
+    assert.deepEqual(await pool.parseBatch([]), []);
+
+    // Serve three batches (including a batch smaller than workerCount) on the same pool.
+    const batch1 = await pool.parseBatch(allInputs.slice(0, 14));
+    const batch2 = await pool.parseBatch(allInputs.slice(14, 28));
+    const batch3 = await pool.parseBatch(allInputs.slice(28, 30));
+
+    assert.deepEqual([...pool.workerThreadIds], initialThreadIds);
+    const combined = [...batch1, ...batch2, ...batch3];
+    assert.deepEqual(
+      combined.map(outcome => ("bundle" in outcome ? outcome.bundle : outcome.error)),
+      serial
+    );
+  } finally {
+    await pool.close();
+    await pool.close(); // close() is idempotent
+    await rm(repo, { recursive: true, force: true });
+  }
+  await assert.rejects(pool.parseBatch([]), /closed/);
+});
+
+test("multi-worker cold build matches serial cold build logicalDigest with Java, parse errors, and MyBatis XML", async () => {
+  const { repo, file } = await fixture();
+  const xmlDir = path.join(repo, "src/main/resources/mappers");
+  await mkdir(xmlDir, { recursive: true });
+  // Include parse errors and multiple MyBatis mappers.
+  await writeFile(file(7), "package demo;\npublic class C7 { @#$ !!! }\n");
+  await writeFile(file(23), "package demo;\npublic class C23 { ??? broken }\n");
+  for (let index = 0; index < 12; index++) {
+    await writeFile(path.join(xmlDir, `Mapper${String(index).padStart(2, "0")}.xml`), mybatisMapperXml(index));
+  }
+
+  const serialDb = openIndexDb(":memory:");
+  const threadedDb = openIndexDb(":memory:");
+  const gatedDb = openIndexDb(":memory:");
+  try {
+    for (const db of [serialDb, threadedDb, gatedDb]) ensureSchema(db);
+    const serial = await runSqlColdBuild({ repoRoot: repo, db: serialDb, parallelism: 1, batchSize: 10 });
+    const threaded = await runSqlColdBuild({
+      repoRoot: repo,
+      db: threadedDb,
+      parallelism: 3,
+      batchSize: 10,
+      parseOffThreadMinBytes: 0
+    });
+    // High byte-size gate keeps tiny files on main thread while XML still runs concurrently.
+    const gated = await runSqlColdBuild({
+      repoRoot: repo,
+      db: gatedDb,
+      parallelism: 3,
+      batchSize: 10,
+      parseOffThreadMinBytes: 1024 * 1024 * 10
+    });
+
+    assert.equal(threaded.parseFailed, serial.parseFailed);
+    assert.deepEqual(threaded.parseFailures, serial.parseFailures);
+    assert.equal(gated.parseFailed, serial.parseFailed);
+    assert.deepEqual(gated.parseFailures, serial.parseFailures);
+    assert.ok(threaded.stages.capture.elapsedMs >= 0);
+    assert.ok(threaded.stages.parse.elapsedMs >= 0);
+    assert.ok(gated.stages.capture.elapsedMs >= 0);
+    assert.ok(gated.stages.parse.elapsedMs >= 0);
+
+    assert.equal(
+      logicalDigest(threadedDb).digest,
+      logicalDigest(serialDb).digest,
+      JSON.stringify(diffLogical(exportLogical(threadedDb), exportLogical(serialDb)))
+    );
+    assert.equal(
+      logicalDigest(gatedDb).digest,
+      logicalDigest(serialDb).digest,
+      JSON.stringify(diffLogical(exportLogical(gatedDb), exportLogical(serialDb)))
+    );
+  } finally {
+    for (const db of [serialDb, threadedDb, gatedDb]) close(db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("shouldAbort and fatal I/O errors during off-thread cold builds shut down the reusable pool cleanly", async () => {
+  const { repo, file } = await fixture();
+  const abortedDb = openIndexDb(":memory:");
+  const serialDb = openIndexDb(":memory:");
+  const fatalDb = openIndexDb(":memory:");
+  try {
+    for (const db of [abortedDb, serialDb, fatalDb]) ensureSchema(db);
+
+    // 1. Abort after first committed declare batch while the reusable worker pool is open.
+    let declareCommits = 0;
+    await assert.rejects(
+      runSqlColdBuild({
+        repoRoot: repo,
+        db: abortedDb,
+        parallelism: 3,
+        batchSize: 10,
+        parseOffThreadMinBytes: 0,
+        shouldAbort: progress => {
+          if (progress.phase === "declare") declareCommits += 1;
+          return declareCommits === 1;
+        }
+      }),
+      /injected abort/
+    );
+
+    // Resuming from the committed declare cursor must finish cleanly and match a serial cold build.
+    const resumed = await runSqlColdBuild({
+      repoRoot: repo,
+      db: abortedDb,
+      parallelism: 3,
+      batchSize: 10,
+      parseOffThreadMinBytes: 0
+    });
+    assert.equal(resumed.ok, true);
+    await runSqlColdBuild({ repoRoot: repo, db: serialDb, parallelism: 1, batchSize: 10 });
+    assert.equal(
+      logicalDigest(abortedDb).digest,
+      logicalDigest(serialDb).digest,
+      JSON.stringify(diffLogical(exportLogical(abortedDb), exportLogical(serialDb)))
+    );
+
+    // 2. Fatal I/O error (ENOENT) on a reusable pool must propagate cleanly and allow close() without hanging.
+    const pool = await createParseWorkerPool(2);
+    try {
+      const missingPath = path.join(path.dirname(file(0)), "MissingFatal.java");
+      const outcomes = await pool.parseBatch([
+        { repoRoot: repo, resolvedRepoRoot: repo, inputPath: file(0), generation: 1 },
+        { repoRoot: repo, resolvedRepoRoot: repo, inputPath: missingPath, generation: 1 }
+      ]);
+      const second = outcomes[1];
+      assert.ok(second !== undefined && "error" in second);
+      assert.equal((second.error as NodeJS.ErrnoException).code, "ENOENT");
+    } finally {
+      await pool.close();
+    }
+
+    // 3. Fatal I/O error during cold build (file removed before capture/parse) aborts cleanly without hanging.
+    await unlink(file(29));
+    await assert.rejects(
+      runSqlColdBuild({
+        repoRoot: repo,
+        db: fatalDb,
+        parallelism: 3,
+        batchSize: 10,
+        parseOffThreadMinBytes: 0,
+        onStage: async stage => {
+          if (stage === "capture") {
+            // Simulate a fatal error during stage hook as well as verifying clean build when file is gone.
+            throw Object.assign(new Error("EACCES: simulated fatal IO"), { code: "EACCES" });
+          }
+        }
+      }),
+      /EACCES/
+    );
+  } finally {
+    for (const db of [abortedDb, serialDb, fatalDb]) close(db);
     await rm(repo, { recursive: true, force: true });
   }
 });

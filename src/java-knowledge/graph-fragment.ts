@@ -14,6 +14,35 @@ export type GraphSink = {
 
 export type FragmentEdge = { edgeId: string; kind: EdgeKind; fromId: string; toId: string; ordinal: number; generation: number };
 
+export function createGraphEdge(
+  kind: EdgeKind,
+  fromId: string,
+  toId: string,
+  generation: number,
+  sourceFile?: string,
+  ordinal = 0
+): GraphEdge {
+  return {
+    edgeId: knowledgeEdgeId({ kind, fromId, toId, ordinal }),
+    kind,
+    fromId,
+    toId,
+    sourceFile,
+    generation
+  };
+}
+
+export function emitGraphEdge(
+  graph: GraphSink,
+  kind: EdgeKind,
+  fromId: string,
+  toId: string,
+  generation: number,
+  ownerFile?: string
+): GraphEdge {
+  return graph.addEdge(createGraphEdge(kind, fromId, toId, generation, ownerFile, 0), ownerFile);
+}
+
 /** The ordinal an edge id carries (`e:KIND:from->to:N`); ids of another shape are ordinal 0. */
 export function graphEdgeOrdinal(edge: Pick<GraphEdge, "edgeId" | "kind" | "fromId" | "toId">): number {
   const prefix = `e:${edge.kind}:${edge.fromId}->${edge.toId}:`;

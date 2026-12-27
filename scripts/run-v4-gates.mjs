@@ -6,10 +6,9 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { verifyRuntime } from "./ilv2-mac-contracts.mjs";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = path.resolve(import.meta.dirname, "..");
 
 /**
  * Shipped gate-profile table. Tests import this object; do not duplicate it.
@@ -118,7 +117,7 @@ async function main() {
   if (code !== 0) process.exitCode = code;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

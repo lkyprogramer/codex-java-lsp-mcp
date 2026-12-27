@@ -12,11 +12,10 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writ
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { judgeRepair } from "./repair-judge.mjs";
 import { REPAIR_STATE, evaluateRepair, stageCandidateTree, walkTree } from "../../scripts/eval-repair-adapter.mjs";
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
+const HERE = import.meta.dirname;
 const REPO_ROOT = path.resolve(HERE, "..", "..");
 const KIT = path.resolve(process.env.JSB_KIT_ROOT ?? path.join(REPO_ROOT, "docs/java-specialist-release-audit-v1.1/baseline-kit"));
 const manifest = JSON.parse(readFileSync(path.join(KIT, "dataset/repairs/manifest.json"), "utf8"));

@@ -21,14 +21,25 @@ import { forgetPrepared, prepareCached, type IndexDatabase } from "./driver.js";
 // kg_edge.file_sym and kg_summary (no product reader, derivable from kg_edge)
 // are gone; search_doc identity no longer names the source hash, which
 // evidence reads from the source row.
-export const SCHEMA_VERSION = 13;
+// Three independent v14 candidates used different layouts. Rebuild all of them.
+// v15 combines import/annotation markers, covering postings and edge location
+// indexes with file source sets and UTF-16BE path keys for bounded references.
+export const SCHEMA_VERSION = 15;
+
+export const FACT_MARKER_KIND = {
+  IMPORT: 0,
+  ANNOTATION: 1,
+  EDGE_ANNOTATION: 2
+} as const;
+
+export type FactMarkerKind = (typeof FACT_MARKER_KIND)[keyof typeof FACT_MARKER_KIND];
 
 export const INDEX_SCHEMA_SQL = `
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE sym(id INTEGER PRIMARY KEY, hash BLOB NOT NULL CHECK(length(hash)=16), text TEXT NOT NULL);
 CREATE INDEX sym_hash ON sym(hash);
-CREATE TABLE file(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, content_hash TEXT NOT NULL, size INTEGER,
-  source_root TEXT, module TEXT, package TEXT, parse_state TEXT, generation INTEGER NOT NULL, facts BLOB NOT NULL);
+CREATE TABLE file(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, path_order BLOB, content_hash TEXT NOT NULL, size INTEGER,
+  source_root TEXT, module TEXT, source_set TEXT NOT NULL DEFAULT 'unknown', package TEXT, parse_state TEXT, generation INTEGER NOT NULL, facts BLOB NOT NULL);
 CREATE INDEX file_content_hash ON file(content_hash);
 CREATE INDEX file_source_root ON file(source_root);
 CREATE TABLE type(sym INTEGER PRIMARY KEY REFERENCES sym(id), file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
@@ -50,8 +61,9 @@ CREATE TABLE edge(id INTEGER PRIMARY KEY, kind_sym INTEGER NOT NULL, from_sym IN
   sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL,
   confidence REAL NOT NULL, res_kind_sym INTEGER NOT NULL, res_strategy_sym INTEGER, generation INTEGER NOT NULL,
   UNIQUE(kind_sym, from_sym, to_sym, sl, sc, el, ec));
-CREATE INDEX edge_from_kind ON edge(from_sym, kind_sym);
+CREATE INDEX edge_from_kind ON edge(from_sym, kind_sym, file_id, sl, sc);
 CREATE INDEX edge_to_kind ON edge(to_sym, kind_sym);
+CREATE INDEX edge_to_kind_loc ON edge(to_sym, kind_sym, file_id, sl, sc);
 CREATE INDEX edge_file ON edge(file_id);
 -- Every identifier a file uses in a type position (type refs, imports, call
 -- receivers, annotations), case-sensitive and interned: a superset of the names
@@ -59,6 +71,13 @@ CREATE INDEX edge_file ON edge(file_id);
 CREATE TABLE type_ref_name(name_sym INTEGER NOT NULL, file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
   PRIMARY KEY(name_sym, file_id)) WITHOUT ROWID;
 CREATE INDEX type_ref_name_file ON type_ref_name(file_id);
+-- Distinct per-file import and annotation qualified names (kind: 0=import,
+-- 1=annotation fact, 2=external ANNOTATED_WITH edge target) for indexed prefix
+-- lookups in repositoryFactMarkers without scanning or decompressing BLOBs.
+CREATE TABLE fact_marker(kind INTEGER NOT NULL, qualified_name TEXT NOT NULL,
+  file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
+  PRIMARY KEY(kind, qualified_name, file_id)) WITHOUT ROWID;
+CREATE INDEX fact_marker_file ON fact_marker(file_id, kind);
 -- Every resource XML the builder has looked at (mapper or not) with its
 -- content hash; with a matching workspace stat row reconcile skips it.
 CREATE TABLE resource_scan(path TEXT PRIMARY KEY, content_hash TEXT NOT NULL);
@@ -90,7 +109,7 @@ CREATE INDEX entity_simple ON entity(simple_name_lc);
 CREATE INDEX entity_owner ON entity(owner_sym);
 CREATE TABLE entity_token(entity_sym INTEGER NOT NULL REFERENCES entity(sym) ON DELETE CASCADE, field INTEGER NOT NULL, token_sym INTEGER NOT NULL, tf INTEGER NOT NULL,
   PRIMARY KEY(entity_sym, field, token_sym)) WITHOUT ROWID;
-CREATE INDEX entity_token_lookup ON entity_token(field, token_sym);
+CREATE INDEX entity_token_lookup ON entity_token(field, token_sym, entity_sym, tf);
 CREATE TABLE entity_df(field INTEGER NOT NULL, token_sym INTEGER NOT NULL, df INTEGER NOT NULL, PRIMARY KEY(field, token_sym)) WITHOUT ROWID;
 -- Source-linked search documents (T05). Documents, postings and df are written
 -- in the same file-update transaction as entity rows; queries read writer-
@@ -112,7 +131,7 @@ CREATE INDEX search_doc_source_path ON search_doc(source_path_sym);
 CREATE TABLE search_doc_token(doc_id INTEGER NOT NULL REFERENCES search_doc(id) ON DELETE CASCADE,
   token_sym INTEGER NOT NULL, tf INTEGER NOT NULL,
   PRIMARY KEY(doc_id, token_sym)) WITHOUT ROWID;
-CREATE INDEX search_doc_token_lookup ON search_doc_token(token_sym);
+CREATE INDEX search_doc_token_lookup ON search_doc_token(token_sym, doc_id, tf);
 CREATE TABLE search_doc_df(token_sym INTEGER NOT NULL, df INTEGER NOT NULL, PRIMARY KEY(token_sym)) WITHOUT ROWID;
 `;
 

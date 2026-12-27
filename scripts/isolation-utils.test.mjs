@@ -4,14 +4,16 @@ import { mkdtemp, mkdir, readFile, readlink, rm, symlink, writeFile } from "node
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   bindCandidateNodeCommand,
   copyIsolatedNodeModules,
   dependencyTreeInventory,
   detachedLocalCloneCommands,
+  isolatedDirectoryEnvironment,
+  isWithin,
   sameDependencyInventory,
   scrubHostNodeRuntimeState,
+  sha256,
   validateCandidateNodeCommand
 } from "./isolation-utils.mjs";
 
@@ -63,7 +65,7 @@ test("shell bootstrap clears Node loaders before the isolation broker starts", a
   const output = path.join(root, "environment.json");
   const loader = path.join(root, "loader.cjs");
   const target = path.join(root, "target.mjs");
-  const bootstrap = fileURLToPath(new URL("./run-isolated-node.sh", import.meta.url));
+  const bootstrap = path.resolve(import.meta.dirname, "./run-isolated-node.sh");
   await writeFile(loader, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "loaded")\n`);
   await writeFile(target, [
     "import { writeFile } from \"node:fs/promises\";",
@@ -191,6 +193,38 @@ test("test runs reject candidate test paths that do not exist instead of silentl
   assert.throws(() => bind(["node", "--test", "scripts/missing.test.mjs"]), /candidate test file not found/);
   // Without --test a script argument keeps its existing meaning.
   assert.deepEqual(bind(["node", "scripts/missing.mjs"]).slice(1), ["scripts/missing.mjs"]);
+});
+
+test("isolatedDirectoryEnvironment builds all 13 isolated directory and marker keys", () => {
+  const root = "/tmp/isolated-root";
+  assert.deepEqual(isolatedDirectoryEnvironment(root), {
+    JAVA_LSP_CACHE_ROOT: path.join(root, "cache"),
+    XDG_CACHE_HOME: path.join(root, "xdg-cache"),
+    XDG_CONFIG_HOME: path.join(root, "xdg-config"),
+    XDG_DATA_HOME: path.join(root, "xdg-data"),
+    XDG_STATE_HOME: path.join(root, "xdg-state"),
+    TMPDIR: path.join(root, "tmp"),
+    JDTLS_DATA_DIR: path.join(root, "cache", "jdt-workspace"),
+    JDTLS_LOG_DIR: path.join(root, "cache", "jdt-logs"),
+    JAVA_LSP_PROJECTS_JSON: path.join(root, "projects.json"),
+    GRADLE_USER_HOME: path.join(root, "service-state", "jdt-gradle-home"),
+    JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state"),
+    MAVEN_USER_HOME: path.join(root, "maven-home"),
+    JAVA_LSP_ISOLATED_VALIDATION: "1"
+  });
+});
+
+test("sha256 hashes strings and buffers deterministically", () => {
+  assert.equal(sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  assert.equal(sha256("hello"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+  assert.equal(sha256(Buffer.from("hello", "utf8")), sha256("hello"));
+});
+
+test("isWithin confines descendant and equal paths while rejecting siblings and escapes", () => {
+  assert.equal(isWithin("/tmp/root", "/tmp/root"), true);
+  assert.equal(isWithin("/tmp/root", "/tmp/root/sub/file.txt"), true);
+  assert.equal(isWithin("/tmp/root", "/tmp/root-sibling"), false);
+  assert.equal(isWithin("/tmp/root", "/tmp/root/../outside"), false);
 });
 
 function run(command, args, env) {

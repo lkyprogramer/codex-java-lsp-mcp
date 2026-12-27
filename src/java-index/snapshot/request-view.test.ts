@@ -8,7 +8,6 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test, { after, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { RouterJavaIndex } from "../../agent-router/java-index-router.js";
 import { startBuildProcess } from "../../index-builder/build-process.js";
 import type { BuildAttempt } from "../../index-builder/build-scheduler.js";
@@ -23,7 +22,7 @@ import type { QueryRequest } from "./query-ops.js";
 import { snapshotIndexStatus, SnapshotJavaIndexClient, withRequestView, type RequestView } from "./request-view.js";
 import { FSEVENT_FLAGS, type TrackerSourceFactory } from "./workspace-tracker.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 const serviceRel = "src/main/java/demospring/OrderService.java";
 const orderRel = "src/main/java/demospring/Order.java";

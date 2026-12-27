@@ -3,13 +3,12 @@ import { cp, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFil
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { execute, sha256 } from "./ilv2-mac-contracts.mjs";
 import { dependencyTreeInventory } from "./isolation-utils.mjs";
 import { restoreDependencyArchive } from "./ilv2-mac-dependencies.mjs";
 
-const source = fileURLToPath(new URL("..", import.meta.url));
-const cli = fileURLToPath(new URL("./ilv2-mac-dependencies.mjs", import.meta.url));
+const source = path.resolve(import.meta.dirname, "..");
+const cli = path.resolve(import.meta.dirname, "./ilv2-mac-dependencies.mjs");
 async function fixture(t) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "mac-dependencies-")));
   t.after(() => rm(root, { recursive: true, force: true }));

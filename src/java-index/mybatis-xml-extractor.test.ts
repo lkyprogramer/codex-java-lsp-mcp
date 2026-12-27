@@ -2,10 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { extractMyBatisMapperFacts, locateMapperElementRange } from "./mybatis-xml-extractor.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "fixtures", "framework-mybatis");
 
 function extract(content: string, relativePath = "src/main/resources/mapper/OrderMapper.xml") {

@@ -134,3 +134,7 @@ export function bm25Score(
   }
   return score;
 }
+
+// Reuse the default collator. Even ASCII digraphs such as Czech "ch" can
+// sort differently from a comparison of the first differing letters.
+export const compareEntityIds = new Intl.Collator().compare;

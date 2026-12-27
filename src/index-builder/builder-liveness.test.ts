@@ -4,10 +4,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import type { BuilderHeartbeat } from "./build-process.js";
 
-const liveness = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "builder-liveness.js")).href;
+const liveness = pathToFileURL(path.join(import.meta.dirname, "builder-liveness.js")).href;
 
 test("liveness keeps beating at about 1 Hz while the builder's main thread is blocked; work moves only with real progress", async t => {
   const dir = await mkdtemp(path.join(tmpdir(), "ilv2-liveness-"));

@@ -15,7 +15,7 @@ export const runtimeSchema = {
   action: z.enum(["restart", "shutdown"]),
   clearCache: z.boolean().default(false),
   all: z.boolean().default(false),
-  detail: detailSchema.describe("summary (default) or diagnostic (full session status).")
+  detail: detailSchema.describe("compact/summary (default), diagnostic (full status).")
 };
 
 export type RuntimeArgs = Omit<z.infer<z.ZodObject<typeof runtimeSchema>>, "all"> & { all?: boolean };

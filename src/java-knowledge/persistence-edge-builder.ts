@@ -7,30 +7,11 @@ import {
   myBatisStatementId,
   type MyBatisMapperResourceFacts
 } from "../java-index/mybatis-types.js";
-import type { GraphSink } from "./graph-fragment.js";
-import { knowledgeEdgeId, knowledgeExternalTypeId, knowledgeFileId, knowledgeIdForType } from "./entity-id.js";
-import type { EdgeKind } from "./edge-kinds.js";
+import { emitGraphEdge, type GraphSink } from "./graph-fragment.js";
+import { knowledgeExternalTypeId, knowledgeFileId, knowledgeIdForType, resolveTypeRefKnowledgeId } from "./entity-id.js";
 import type { NodeKind } from "./schema.js";
 
 const JPA_RELATIONS = new Set(["OneToMany", "ManyToOne", "OneToOne", "ManyToMany", "JoinColumn"]);
-
-function push(
-  graph: GraphSink,
-  kind: EdgeKind,
-  fromId: string,
-  toId: string,
-  generation: number,
-  ownerFile?: string
-): void {
-  graph.addEdge({
-    edgeId: knowledgeEdgeId({ kind, fromId, toId, ordinal: 0 }),
-    kind,
-    fromId,
-    toId,
-    sourceFile: ownerFile,
-    generation
-  }, ownerFile);
-}
 
 function upsert(
   graph: GraphSink,
@@ -61,16 +42,7 @@ function typeArgEntity(ref: JavaTypeRef | undefined, store: FactsReader): string
   const argument = ref?.typeArguments[0];
   if (!argument) return undefined;
   return resolveNamedType(argument.qualifiedName ?? argument.simpleName ?? argument.text, store)
-    ?? typeRefResolved(argument, store);
-}
-
-function typeRefResolved(ref: JavaTypeRef, store: FactsReader): string | undefined {
-  if (ref.resolution.state === "RESOLVED_REPO") {
-    const type = store.typesById.get(ref.resolution.typeId);
-    return type ? knowledgeIdForType(type) : undefined;
-  }
-  if (ref.resolution.state === "EXTERNAL") return knowledgeExternalTypeId(ref.resolution.qualifiedName);
-  return resolveNamedType(ref.qualifiedName ?? ref.simpleName ?? ref.text, store);
+    ?? resolveTypeRefKnowledgeId(argument, store, item => resolveNamedType(item.qualifiedName ?? item.simpleName ?? item.text, store));
 }
 
 function isRepositoryLike(type: JavaTypeFacts): boolean {
@@ -117,13 +89,13 @@ function addMapperBindings(
     }, ownerFile);
     const method = bundle.methods.find(item => item.ownerTypeId === type.typeId && item.name === statement.id);
     const methodId = method ? resolve(method.methodId) : undefined;
-    if (methodId) push(graph, "MYBATIS_METHOD_BINDS_STATEMENT", methodId, statementNodeId, generation, ownerFile);
+    if (methodId) emitGraphEdge(graph, "MYBATIS_METHOD_BINDS_STATEMENT", methodId, statementNodeId, generation, ownerFile);
     const entity = resolveNamedType(statement.resultType, store)
       ?? resolveNamedType(statement.parameterType, store)
       ?? (statement.resultMap
         ? resolveNamedType(resource.resultMaps.find(map => map.id === statement.resultMap)?.type, store)
         : undefined);
-    if (entity) push(graph, "MYBATIS_STATEMENT_USES_ENTITY", statementNodeId, entity, generation, ownerFile);
+    if (entity) emitGraphEdge(graph, "MYBATIS_STATEMENT_USES_ENTITY", statementNodeId, entity, generation, ownerFile);
   }
 }
 
@@ -144,7 +116,7 @@ export function addPersistenceEdges(
     }
     if (isRepositoryLike(type)) {
       const entity = typeArgEntity(type.extends[0], store) ?? typeArgEntity(type.implements[0], store);
-      if (entity) push(graph, "REPOSITORY_MANAGES_ENTITY", typeId, entity, generation, ownerFile);
+      if (entity) emitGraphEdge(graph, "REPOSITORY_MANAGES_ENTITY", typeId, entity, generation, ownerFile);
     }
     const isEntity = type.annotations.some(annotation => {
       const name = (annotation.qualifiedName ?? annotation.name).replace(/^@/, "");
@@ -158,8 +130,8 @@ export function addPersistenceEdges(
         return JPA_RELATIONS.has(name) || [...JPA_RELATIONS].some(item => name.endsWith(`.${item}`));
       });
       if (!relation) continue;
-      const target = typeRefResolved(field.type, store);
-      if (target) push(graph, "JPA_RELATION", typeId, target, generation, ownerFile);
+      const target = resolveTypeRefKnowledgeId(field.type, store, item => resolveNamedType(item.qualifiedName ?? item.simpleName ?? item.text, store));
+      if (target) emitGraphEdge(graph, "JPA_RELATION", typeId, target, generation, ownerFile);
     }
   }
 }

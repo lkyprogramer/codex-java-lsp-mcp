@@ -2,12 +2,10 @@
 // input: A baseline Git revision, a candidate source checkout, and three local Java repositories.
 // output: An isolated AB/BA/AB cold-nolsp impact matrix plus a strict paired-gate summary.
 // pos: Reusable real-repository acceptance runner; all code and Java inputs run from private local clones.
-import { createHash } from "node:crypto";
 import { createWriteStream, existsSync } from "node:fs";
 import { access, chmod, copyFile, mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { createRegisteredBrokerRoot, verifyRuntime } from "./ilv2-mac-contracts.mjs";
 import {
   aggregateJavaIndexRpcSidecar,
@@ -34,11 +32,14 @@ import {
   copyIsolatedNodeModules,
   createDetachedLocalClone,
   dependencyTreeInventory,
-  scrubHostNodeRuntimeState
+  isWithin,
+  scrubHostNodeRuntimeState,
+  sha256
 } from "./isolation-utils.mjs";
+import { run } from "./harness-utils.mjs";
 import { inspectHostQuiet, THREE_REPO_LOADAVG_PROCEED_BELOW } from "./host-quiet.mjs";
 
-const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const scriptRoot = path.resolve(import.meta.dirname, "..");
 const COLD_ENV = {
   JDTLS_BIN: "/usr/bin/false",
   JAVA_LSP_JAVA_INDEX_RPC_TELEMETRY: "0",
@@ -170,12 +171,14 @@ async function main() {
     if (cli.comparisonPolicy === COMPARISON_POLICY_ENV_LOCKED && baselineCommit !== candidateCommit) {
       throw new Error("env-locked-same-tree requires --baseline to equal HEAD");
     }
-    await createDetachedLocalClone(sourceRoot, baselineRoot, baselineCommit, run);
-    await createDetachedLocalClone(sourceRoot, candidateRoot, candidateCommit, run);
+    const isolatedRun = (command, args, options = {}) =>
+      run(command, args, { ...options, env: isolatedChildEnvironment(options.env) });
+    await createDetachedLocalClone(sourceRoot, baselineRoot, baselineCommit, isolatedRun);
+    await createDetachedLocalClone(sourceRoot, candidateRoot, candidateCommit, isolatedRun);
     if (candidatePatch.length > 0) {
-      await run("git", ["-C", candidateRoot, "apply", "--index", candidatePatchFile]);
+      await isolatedRun("git", ["-C", candidateRoot, "apply", "--index", candidatePatchFile]);
       if (cli.comparisonPolicy === COMPARISON_POLICY_ENV_LOCKED) {
-        await run("git", ["-C", baselineRoot, "apply", "--index", candidatePatchFile]);
+        await isolatedRun("git", ["-C", baselineRoot, "apply", "--index", candidatePatchFile]);
       }
     }
 
@@ -381,7 +384,7 @@ async function writableTree(dir) {
 async function preflight({ cli, sourceRoot, outputDir }) {
   await access(path.join(sourceRoot, ".git"));
   await access(path.join(sourceRoot, "node_modules"));
-  await run("git", ["-C", sourceRoot, "merge-base", "--is-ancestor", cli.baseline, "HEAD"]);
+  await run("git", ["-C", sourceRoot, "merge-base", "--is-ancestor", cli.baseline, "HEAD"], { env: isolatedChildEnvironment() });
   const baselineCommit = (await capture("git", ["-C", sourceRoot, "rev-parse", `${cli.baseline}^{commit}`])).trim();
   const candidateCommit = (await capture("git", ["-C", sourceRoot, "rev-parse", "HEAD^{commit}"])).trim();
   await assertOutputOutsideSource(sourceRoot, outputDir);
@@ -448,11 +451,12 @@ export function matrixNativeBuildArguments(root, { legacyBaseline = false } = {}
 
 async function build(root, env, options) {
   const nativeArgs = matrixNativeBuildArguments(root, options);
-  await run(process.execPath, [path.join(root, "node_modules", ".bin", "tsc"), "-p", path.join(root, "tsconfig.json")], { cwd: root, env });
+  const isolatedEnv = isolatedChildEnvironment(env);
+  await run(process.execPath, [path.join(root, "node_modules", ".bin", "tsc"), "-p", path.join(root, "tsconfig.json")], { cwd: root, env: isolatedEnv });
   // The frozen historical baseline predates the native implementation. It
   // remains that source tree; only a current candidate must build the helper.
-  if (nativeArgs.length) await run(process.execPath, nativeArgs, { cwd: root, env });
-  await run(process.execPath, [path.join(root, "scripts", "write-build-stamp.mjs")], { cwd: root, env });
+  if (nativeArgs.length) await run(process.execPath, nativeArgs, { cwd: root, env: isolatedEnv });
+  await run(process.execPath, [path.join(root, "scripts", "write-build-stamp.mjs")], { cwd: root, env: isolatedEnv });
 }
 
 async function runCandidateTests(candidateRoot, env, evidenceRoot) {
@@ -615,7 +619,9 @@ async function cloneRepositories(sourceRepositories, destinationRoot) {
   for (const project of MATRIX_PROJECTS) {
     const source = sourceRepositories[project];
     const target = path.join(destinationRoot, project);
-    await createDetachedLocalClone(source.root, target, source.head, run);
+    await createDetachedLocalClone(source.root, target, source.head, (command, args) =>
+      run(command, args, { env: isolatedChildEnvironment() })
+    );
     const isolated = await assertCleanRepository(target, project);
     if (isolated.head !== source.head || isolated.tree !== source.tree) {
       throw new Error(`${project} isolated clone does not match its source identity`);
@@ -822,22 +828,6 @@ function comparePosition(left, right) {
   return left.line - right.line || left.column - right.column;
 }
 
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
-}
-
-function run(command, args, { cwd, env } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd,
-      env: isolatedChildEnvironment(env),
-      stdio: "inherit"
-    });
-    child.once("error", reject);
-    child.once("exit", code => code === 0 ? resolve() : reject(new Error(`${command} exited with ${code}`)));
-  });
-}
-
 function capture(command, args) {
   return captureWithAllowedExitCodes(command, args, new Set([0]));
 }
@@ -1012,11 +1002,6 @@ export function isolatedChildEnvironment(overrides = {}) {
   return environment;
 }
 
-function isWithin(root, target) {
-  const relative = path.relative(path.resolve(root), path.resolve(target));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
 function printResult(result) {
   console.table(result.projects.map(project => ({
     project: project.project,
@@ -1044,7 +1029,7 @@ function printUsage() {
   [--comparison-policy executable-code-baseline|env-locked-same-tree]`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.stack || error.message : String(error));
     process.exitCode = 2;

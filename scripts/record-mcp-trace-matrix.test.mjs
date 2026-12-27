@@ -6,7 +6,6 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
 import {
   buildTraceMatrix,
   loadTraceTasks,
@@ -16,7 +15,7 @@ import {
 } from "./record-mcp-trace-matrix.mjs";
 
 const exec = promisify(execFile);
-const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const projectRoot = path.resolve(import.meta.dirname, "..");
 const sourceGoldenDir = path.join(projectRoot, "golden");
 const runtimeIdentity = { commit: "a".repeat(40), executableTree: "b".repeat(40) };
 const toolSchema = {

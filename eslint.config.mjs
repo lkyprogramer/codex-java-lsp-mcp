@@ -19,6 +19,10 @@ export default tseslint.config(
     rules: {
       "@typescript-eslint/no-explicit-any": "error",
       "@typescript-eslint/no-non-null-assertion": "error",
+      "@typescript-eslint/no-unused-vars": ["error", {
+        argsIgnorePattern: "^_",
+        caughtErrorsIgnorePattern: "^_"
+      }],
       // node:test's test/describe/it return a promise the runner awaits; an unawaited call there is the idiom.
       "@typescript-eslint/no-floating-promises": ["error", {
         allowForKnownSafeCalls: [{ from: "package", package: "node:test", name: ["test", "describe", "it", "suite"] }]
@@ -27,6 +31,12 @@ export default tseslint.config(
       "no-restricted-syntax": ["error", {
         selector: "TSAsExpression > TSAsExpression.expression[typeAnnotation.type='TSUnknownKeyword']",
         message: "Do not launder types with `as unknown as`; narrow with a type guard or a schema."
+      }, {
+        selector: "CallExpression[callee.name='fileURLToPath'][arguments.0.type='MemberExpression'][arguments.0.object.type='MetaProperty'][arguments.0.property.name='url']",
+        message: "Use `import.meta.dirname` or `import.meta.filename` instead of `fileURLToPath(import.meta.url)`."
+      }, {
+        selector: "CallExpression[callee.name='fileURLToPath'][arguments.0.type='NewExpression'][arguments.0.callee.name='URL'][arguments.0.arguments.1.type='MemberExpression'][arguments.0.arguments.1.object.type='MetaProperty'][arguments.0.arguments.1.property.name='url']",
+        message: "Use `path.resolve(import.meta.dirname, ...)` instead of `fileURLToPath(new URL(..., import.meta.url))`."
       }]
     }
   },

@@ -2,14 +2,14 @@
 // input: Existing compiled Task 36 fault-injection tests and an optional JSON output path.
 // output: A SHA256-bound per-case manifest and aggregate gate result.
 // pos: The single reproducible authority runner for Task 36 fault-injection acceptance.
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { sha256 } from "./isolation-utils.mjs";
 import { selectedSubtests } from "./task36-tap-evidence.mjs";
 
-const SCRIPT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SCRIPT_ROOT = path.resolve(import.meta.dirname, "..");
 const DEFAULT_CASE_TIMEOUT_MS = 30_000;
 const CASE_KILL_GRACE_MS = 250;
 
@@ -201,10 +201,6 @@ function spawnAndCapture(command, args, timeoutMs) {
 function tapCount(output, label) {
   const matches = [...output.toString("utf8").matchAll(new RegExp(`^# ${label} (\\d+)\\r?$`, "gm"))];
   return matches.length === 0 ? null : Number(matches.at(-1)[1]);
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 async function writeJsonAtomically(file, value) {

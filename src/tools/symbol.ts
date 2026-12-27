@@ -18,7 +18,7 @@ import type { RequestContext } from "../runtime/request-context.js";
 import { declarationStability, formatSymbolId, type DeclarationIdentity } from "../java-index/symbol-identity.js";
 import type { ToolContext } from "./context.js";
 import { isSymbolIdLike, locateSymbol } from "./symbol-target.js";
-import { compact, describeFile, describeLocation, detailSchema, isDiagnosticDetail, normalizeHover, symbolKindName, type ResponseDetail } from "./shared.js";
+import { CANONICAL_DETAIL_VALUES, compact, describeFile, describeLocation, isDiagnosticDetail, normalizeHover, symbolKindName, type ResponseDetail } from "./shared.js";
 
 // R07: the static query limit contract comes from the one discovery/SQL
 // constant. The schema field is shared with references/jdt (clamped at
@@ -40,7 +40,7 @@ export const symbolSchema = {
   projectId: z.string().min(1).optional(),
   repoRoot: z.string().min(1).optional(),
   operation: z.enum(["query", "position", "references", "evidence", "outline"]).optional(),
-  query: z.string().min(1).max(512).optional(),
+  query: z.string().min(1).max(512).refine(value => value.trim().length > 0, "discovery query must be 1..512 code units").optional(),
   symbolId: z.string().min(1).max(4096).optional()
     .describe("Instead of file/line/column for evidence/references/position: a declaration.symbolId from an earlier java_symbol query."),
   file: z.string().optional(),
@@ -60,12 +60,12 @@ export const symbolSchema = {
   // index, no JDT); backend=jdt keeps the legacy workspace-symbol channel.
   backend: z.enum(["static", "jdt"]).optional(),
   searchMode: z.enum(["auto", "exact", "text"]).optional(),
-  terms: z.array(z.string().min(1).max(64)).max(6).optional(),
+  terms: z.array(z.string().min(1).max(64).refine(value => value.trim().length > 0, "discovery terms must be non-empty strings")).max(6).optional(),
   // Static query previews: head (default, short declaration heads under a
   // small per-request cap), window (12-line windows) or none (locators only).
   preview: z.enum(["none", "head", "window"]).optional(),
-  detail: z.enum([...detailSchema.unwrap().options, "compact", "locate"]).optional()
-    .describe("summary (default), diagnostic, or static-query compact (v2+symbolId) / locate (v2).")
+  detail: z.enum([...CANONICAL_DETAIL_VALUES, "locate"]).optional()
+    .describe("compact (v2+symbolId on static query), summary (default), diagnostic, locate (static query v2).")
 };
 
 /** Owner env switch for operation=outline and operation=evidence (java-evidence-unit/v2); off by default. */
@@ -104,8 +104,8 @@ export function symbolNeedsJdt(args: Pick<SymbolArgs, "operation" | "query" | "b
   const isStaticOnlyOp = operation === "evidence" || operation === "outline";
   const backend = args.backend ?? (operation === "query" ? "static" : "jdt");
   const needsJdt = !isStaticOnlyOp && (operation !== "query" || backend === "jdt");
-  if ((args.detail === "compact" || args.detail === "locate") && (needsJdt || operation !== "query")) {
-    throw new JavaIntelligenceError("INVALID_INPUT", "detail=compact|locate requires a static query.");
+  if (args.detail === "locate" && (needsJdt || operation !== "query")) {
+    throw new JavaIntelligenceError("INVALID_INPUT", 'detail=locate is only supported for static operation=query; use detail="compact", "summary", or "diagnostic" instead.');
   }
   return needsJdt;
 }
@@ -116,8 +116,8 @@ export async function javaSymbol(
   request?: SymbolRequest
 ): Promise<unknown> {
   const operation = args.operation ?? (args.query ? "query" : "position");
-  if ((args.detail === "locate" || args.detail === "compact") && (operation !== "query" || args.backend === "jdt")) {
-    throw new JavaIntelligenceError("INVALID_INPUT", "detail=compact|locate requires a static query.");
+  if (args.detail === "locate" && (operation !== "query" || args.backend === "jdt")) {
+    throw new JavaIntelligenceError("INVALID_INPUT", 'detail=locate is only supported for static operation=query; use detail="compact", "summary", or "diagnostic" instead.');
   }
   if (operation === "outline") return javaSymbolOutline(context, args, request);
   if (args.nearLine !== undefined) {

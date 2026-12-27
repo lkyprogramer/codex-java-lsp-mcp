@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { normalizeRepoFile } from "../repo-layout.js";
-import { rethrowIfTerminal } from "../runtime/intelligence-error.js";
+import { JavaIntelligenceError, rethrowIfTerminal } from "../runtime/intelligence-error.js";
 import type { AnchorFacts, SourcePosition } from "../java-index/index-types.js";
 import type { RouterIndex } from "./java-index-router.js";
 import {
@@ -28,6 +28,8 @@ type ResolveAnchorInput = {
   /** Only AgentRouter's first A1 anchor may reprioritize a live background sweep. */
   readonly primary?: boolean;
   readonly generation?: number;
+  /** True when the request holds a cold NOT_READY index view with no snapshot yet. */
+  readonly indexNotReady?: boolean;
 };
 
 export async function resolveAnchor(input: ResolveAnchorInput): Promise<ResolvedAnchor> {
@@ -59,7 +61,8 @@ export async function resolveAnchor(input: ResolveAnchorInput): Promise<Resolved
     }
   } catch (error) {
     rethrowIfTerminal(error);
-    // Degraded index: keep impact alive with file/token fallback.
+    if (isColdIndexNotReadyError(error, input)) throw error;
+    // Per-file miss or degraded query after a snapshot is ready: keep impact alive with file/token fallback.
     const token = tokenAtColumn(absolutePath, input.input.line, input.input.column);
     facts = fallbackSourceFacts(input.repoRoot, absolutePath, token);
     methodName = undefined;
@@ -99,6 +102,14 @@ export async function resolveAnchor(input: ResolveAnchorInput): Promise<Resolved
     factSource: facts.factSource,
     kind
   };
+}
+
+function isColdIndexNotReadyError(error: unknown, input: ResolveAnchorInput): boolean {
+  if (!(error instanceof JavaIntelligenceError) || error.code !== "INDEX_PARTIAL") return false;
+  if (input.indexNotReady) return true;
+  const state = input.javaIndex.localRouterStatus?.().javaIndex.state;
+  if (state === "BUILDING" || state === "NEW" || state === "OPENING") return true;
+  return error.message.startsWith("NOT_READY:");
 }
 
 function methodIdAtDeclarationName(anchor: AnchorFacts, position: SourcePosition): string | undefined {

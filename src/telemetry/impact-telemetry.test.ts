@@ -69,6 +69,30 @@ test("impact detail records required fields and omits source paths and contents"
   assert.equal(encoded.includes(repoRoot), false);
 });
 
+test("impact telemetry normalizes detail and legacy verbosity into the same buckets", () => {
+  for (const [args, expected] of [
+    [{}, "compact"],
+    [{ detail: "compact" }, "compact"],
+    [{ detail: "summary" }, "standard"],
+    [{ verbosity: "standard" }, "standard"],
+    [{ detail: "summary", verbosity: "standard" }, "standard"],
+    [{ detail: "diagnostic" }, "diagnostic"],
+    [{ verbosity: "diagnostic" }, "diagnostic"]
+  ] as const) {
+    assert.equal(buildImpactDetail({ args, value: {}, elapsedMs: 1, error: false }).verbosity, expected);
+  }
+});
+
+test("failed impact calls never serialize unvalidated detail or legacy verbosity", () => {
+  const source = "私有路径/Pay.java class Pay {}";
+  for (const args of [{ verbosity: source }, { detail: source }, { verbosity: "" },
+    { detail: "compact", verbosity: "standard" }, { detail: "summary", verbosity: source }]) {
+    const row = buildImpactDetail({ args, value: undefined, elapsedMs: 1, error: true, errorCode: "INVALID_INPUT" });
+    assert.equal(row.verbosity, undefined);
+    assert.equal(JSON.stringify(row).includes(source), false);
+  }
+});
+
 test("impact hashes repoRoot when result has no repoHash", () => {
   const repoRoot = "/tmp/java-lsp-telemetry-hash";
   const row = buildImpactDetail({

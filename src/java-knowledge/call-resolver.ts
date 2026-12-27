@@ -1,12 +1,10 @@
 // input: JavaIndex CALLS/CONSTRUCTS/METHOD_REFERENCE static edges plus inheritance.
 // output: JIN call kinds with CALLED_BY materialized by the store. Dispatch is a conservative closed set.
 // pos: N2a-01. No pointer analysis; ambiguous overloads emit no edge.
-import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts, StaticEdge } from "../java-index/index-types.js";
+import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts } from "../java-index/index-types.js";
 import type { FactsReader } from "../java-index/facts-reader.js";
 import { resolvedTypeIdentity } from "../java-index/name-resolver.js";
-import type { GraphSink } from "./graph-fragment.js";
-import { knowledgeEdgeId } from "./entity-id.js";
-import type { EdgeKind } from "./edge-kinds.js";
+import { emitGraphEdge, type GraphSink } from "./graph-fragment.js";
 
 const CALL_STATIC_KINDS = new Set(["CALLS", "CONSTRUCTS", "METHOD_REFERENCE"]);
 /** Implementers per virtual call receiving DISPATCHES_TO, by typeId order. */
@@ -56,24 +54,6 @@ export function dispatchTypeShape(type: JavaTypeFacts): string {
   return JSON.stringify([type.kind, [...type.modifiers].sort()]);
 }
 
-function push(
-  graph: GraphSink,
-  kind: EdgeKind,
-  fromId: string,
-  toId: string,
-  generation: number,
-  ownerFile: string
-): void {
-  graph.addEdge({
-    edgeId: knowledgeEdgeId({ kind, fromId, toId, ordinal: 0 }),
-    kind,
-    fromId,
-    toId,
-    sourceFile: ownerFile,
-    generation
-  }, ownerFile);
-}
-
 export function addCallEdges(
   graph: GraphSink,
   bundle: JavaFileBundle,
@@ -109,11 +89,11 @@ export function addCallEdges(
     const toId = resolve(staticEdge.toId);
     if (!fromId || !toId) continue;
     if (staticEdge.kind === "CONSTRUCTS") {
-      push(graph, "CONSTRUCTS", fromId, toId, generation, ownerFile);
+      emitGraphEdge(graph, "CONSTRUCTS", fromId, toId, generation, ownerFile);
       continue;
     }
     if (staticEdge.kind === "METHOD_REFERENCE") {
-      push(graph, "METHOD_REFERENCE", fromId, toId, generation, ownerFile);
+      emitGraphEdge(graph, "METHOD_REFERENCE", fromId, toId, generation, ownerFile);
       continue;
     }
     const callee = store.methodsById.get(staticEdge.toId);
@@ -135,18 +115,14 @@ export function addCallEdges(
         && !method.modifiers.some(modifier => ["private", "static"].includes(modifier)) ? [method] : [];
     });
     if (!callee || !ownerType || !dispatchable || (!isVirtualOwner(ownerType, callee) && overrides.length === 0)) {
-      push(graph, "CALLS_EXACT", fromId, toId, generation, ownerFile);
+      emitGraphEdge(graph, "CALLS_EXACT", fromId, toId, generation, ownerFile);
       continue;
     }
-    push(graph, "CALLS_VIRTUAL", fromId, toId, generation, ownerFile);
+    emitGraphEdge(graph, "CALLS_VIRTUAL", fromId, toId, generation, ownerFile);
     for (const implMethod of overrides) {
       const implId = resolve(implMethod.methodId);
       if (!implId || implId === toId) continue;
-      push(graph, "DISPATCHES_TO", toId, implId, generation, ownerFile);
+      emitGraphEdge(graph, "DISPATCHES_TO", toId, implId, generation, ownerFile);
     }
   }
-}
-
-export function callEdgesFromStatic(edge: StaticEdge): boolean {
-  return CALL_STATIC_KINDS.has(edge.kind);
 }

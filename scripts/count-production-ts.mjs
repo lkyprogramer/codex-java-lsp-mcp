@@ -2,16 +2,16 @@
 // input: A Git worktree and, optionally, an immutable revision.
 // output: A reproducible manifest of production TypeScript paths, bytes, LOC, and SHA-256 values.
 // pos: V3.2 source-size authority; counts src/**/*.ts and excludes only *.test.ts.
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { sha256 } from "./isolation-utils.mjs";
+import { stableJson } from "./harness-utils.mjs";
 
 const exec = promisify(execFile);
-const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const scriptRoot = path.resolve(import.meta.dirname, "..");
 
 export async function countProductionTs({ root = scriptRoot, revision } = {}) {
   const resolvedRoot = path.resolve(root);
@@ -120,20 +120,6 @@ function execFileBuffer(command, args) {
   });
 }
 
-function stableJson(value) {
-  return JSON.stringify(sortValue(value));
-}
-
-function sortValue(value) {
-  if (Array.isArray(value)) return value.map(sortValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortValue(value[key])]));
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
-}
-
 function parseCli(args) {
   const cli = { root: scriptRoot };
   for (let index = 0; index < args.length; index += 1) {
@@ -163,7 +149,7 @@ async function main() {
   else process.stdout.write(contents);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

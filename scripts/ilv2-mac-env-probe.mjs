@@ -7,12 +7,11 @@ import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises"
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { MAC_WORK_ROOT, cliOptions, execute, isMain, requireValue, runCli, sha256, tccProtectedFolder, verifyRuntime, writeJson } from "./ilv2-mac-contracts.mjs";
 import { acquireLaunchdFixtureSlot } from "./ilv2-mac-fixture-quota.mjs";
 
-const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sourceRoot = path.resolve(import.meta.dirname, "..");
 const escapeXml = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 // A pending prompt or a denial; a line that merely names a protected service may be an allowed access.
 const TCC_PROMPT = /AUTHREQ_PROMPTING|AUTHREQ_RESULT[^\n]*authValue=0/;

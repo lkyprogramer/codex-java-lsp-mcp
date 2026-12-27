@@ -10,6 +10,7 @@ import { noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
 import { lspDisabledError } from "../repo-resolver.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { ToolContext } from "./context.js";
+import { detailSchema, type CanonicalDetail } from "./shared.js";
 import { waitStaticIndexReady } from "./symbol.js";
 import { locateSymbol } from "./symbol-target.js";
 import type { ImpactAnchorInput, ImpactOptions, ImpactResult, ImpactVerbosity } from "../agent-types.js";
@@ -41,6 +42,10 @@ export const IMPACT_TARGET_EXAMPLE =
 
 const IMPACT_PROFILES = ["auto", "controller", "service", "port", "repository", "parser", "dto", "entity", "mapper", "vo", "job", "listener"] as const;
 const impactProfileSchema = z.enum(IMPACT_PROFILES);
+const legacyVerbositySchema = z.enum(["compact", "standard", "diagnostic"]);
+
+export const IMPACT_DETAIL_DESCRIPTION =
+  "compact (default), summary, diagnostic. Spans {s:startLine,e:endLine,b:estimatedBytes}; roles TGT=target,COL=collaborator,IMP=implementation,REF=reference,CFG=config,FW=framework,REL=related. Empty spans=no read range.";
 
 export const impactSchema = {
   projectId: z.string().min(1).optional(),
@@ -68,11 +73,12 @@ export const impactSchema = {
   excludeModules: z.array(z.string().min(1)).max(20).default([]),
   taskKeywords: z.array(z.string().min(1)).max(20).default([]),
   crossModulePolicy: z.enum(["auto", "focused", "all"]).default("auto"),
-  verbosity: z.enum(["compact", "standard", "diagnostic"]).default("compact")
-    .describe("Output detail (like detail): compact (default; omittedContexts counts omitted), standard (summary), diagnostic (full). Empty spans=no read range; role/proof=evidence; semantic.used=false=no live JDT.")
+  detail: detailSchema.describe(IMPACT_DETAIL_DESCRIPTION)
 };
 
-type ImpactArgs = z.input<z.ZodObject<typeof impactSchema>>;
+type ImpactArgs = z.input<z.ZodObject<typeof impactSchema>> & {
+  verbosity?: ImpactVerbosity;
+};
 type ParsedImpactArgs = z.infer<z.ZodObject<typeof impactSchema>>;
 
 export async function javaImpact(
@@ -81,7 +87,9 @@ export async function javaImpact(
   request?: RequestContext
 ): Promise<unknown> {
   const legacyProfile = readLegacyProfile(args);
+  const legacyVerbosity = readLegacyVerbosity(args);
   const parsed = z.object(impactSchema).parse(args);
+  const verbosity = resolveImpactVerbosity(parsed.detail, legacyVerbosity);
   if (parsed.semanticPolicy === "required" && context.lsp && !context.lsp.enabled) {
     throw lspDisabledError(context.lsp);
   }
@@ -99,6 +107,7 @@ export async function javaImpact(
     anchors = [{ file: located.target.relativePath, line: located.target.line, column: located.target.column, role: legacyProfile }];
   } else {
     anchors = normalizeAnchors(parsed, readLegacyAnchorRoles(args), legacyProfile);
+    if (context.javaIndexClient) await waitStaticIndexReady(context.javaIndexClient, request?.budget, "java_impact");
   }
   // The runtime manager's freshness barrier owns the request budget and
   // generation. Fall back to a local budget only when called without one.
@@ -118,10 +127,29 @@ export async function javaImpact(
     excludeModules: parsed.excludeModules,
     taskKeywords: parsed.taskKeywords,
     crossModulePolicy: parsed.crossModulePolicy,
-    verbosity: parsed.verbosity
+    verbosity
   };
   const result = await context.router.impact(options, request);
-  return withIndexView(result, parsed.verbosity, context.indexView);
+  return withIndexView(result, verbosity, context.indexView);
+}
+
+function readLegacyVerbosity(args: unknown): ImpactVerbosity | undefined {
+  if (!args || typeof args !== "object" || !("verbosity" in args)) return undefined;
+  const raw = (args as { verbosity?: unknown }).verbosity;
+  if (raw === undefined) return undefined;
+  const parsed = legacyVerbositySchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new JavaIntelligenceError("INVALID_INPUT", 'Invalid verbosity; use detail="compact"|"summary"|"diagnostic".');
+  }
+  return parsed.data;
+}
+
+function resolveImpactVerbosity(detail?: CanonicalDetail, legacyVerbosity?: ImpactVerbosity): ImpactVerbosity {
+  const mappedDetail: ImpactVerbosity | undefined = detail === "summary" ? "standard" : detail;
+  if (mappedDetail !== undefined && legacyVerbosity !== undefined && mappedDetail !== legacyVerbosity) {
+    throw new JavaIntelligenceError("INVALID_INPUT", 'Conflicting detail and legacy verbosity values; pass only detail="compact"|"summary"|"diagnostic".');
+  }
+  return mappedDetail ?? legacyVerbosity ?? "compact";
 }
 
 function readLegacyProfile(args: unknown): z.infer<typeof impactProfileSchema> | undefined {

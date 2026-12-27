@@ -1,9 +1,8 @@
 import path from "node:path";
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
 import { execute, requireValue, sha256, writeJson } from "./ilv2-mac-contracts.mjs";
 
-const source = fileURLToPath(new URL("./Ilv2JarIndex.java", import.meta.url));
+const source = path.resolve(import.meta.dirname, "./Ilv2JarIndex.java");
 const indexDirectory = "jdt-shared-index";
 
 export function jdtIndexPlugins(plan) {

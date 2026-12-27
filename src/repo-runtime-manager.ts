@@ -46,6 +46,7 @@ import {
   type ResourceDefaults
 } from "./resource-defaults.js";
 import { resolveRoutingPolicy } from "./routing-policy.js";
+import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
 import { DeadlineBudget } from "./runtime/deadline-budget.js";
 import {
   createRequestBudget,
@@ -63,6 +64,7 @@ import type { ToolContext } from "./tools/context.js";
 import { touchRepoCache, type RepoCacheTouch } from "./worktree-cache-cleanup.js";
 import { RuntimeLifecycleGate } from "./runtime-lifecycle-gate.js";
 import {
+  RuntimeOwnership,
   type RepoOwnershipLease,
   type RepoOwnershipProvider,
   type RepoOwnerTransport
@@ -196,6 +198,7 @@ export function defaultIndexOwner(overrides: Partial<IndexOwnerOptions> = {}): (
 export class RepoRuntimeManager {
   private readonly runtimes = new Map<string, RuntimeEntry>();
   private readonly creating = new Map<string, Promise<RuntimeEntry>>();
+  private readonly ownership: RuntimeOwnership;
   private readonly slotWaiters: SlotWaiter[] = [];
   private servicingWaiters = false;
   private readonly options: RuntimeManagerOptions;
@@ -216,9 +219,11 @@ export class RepoRuntimeManager {
     private readonly resolver: Pick<RepoResolver, "resolve">,
     options: Partial<RuntimeManagerOptions> = {},
     runtimeFactory?: (resolved: ResolvedRepo, leases: CrossProcessLeaseStore, shared: SharedRouterState) => ManagedToolContext,
-    private readonly ownership?: RepoOwnershipProvider,
+    ownership?: RepoOwnershipProvider,
     leasesOrTouch: CrossProcessLeaseStore | ((repoRoot: string, extra?: RepoCacheTouch) => void) = createDefaultLeaseStore()
   ) {
+    this.ownership = new RuntimeOwnership(ownership, () => this.assertAcceptingRuntimes(),
+      lockPath => [...this.runtimes.values()].some(entry => entry.ownership?.lockPath === lockPath));
     this.defaults = resourceDefaults();
     this.options = {
       maxActiveRepos: positiveInteger(process.env.JAVA_LSP_MAX_ACTIVE_REPOS, this.defaults.maxActiveRepos),
@@ -457,6 +462,7 @@ export class RepoRuntimeManager {
   }
 
   async forceTerminateOwnedJdtls(deadlineMs = 1000): Promise<void> {
+    this.shuttingDown = true;
     await Promise.all([...this.runtimes.values()].map(async entry => {
       const session = entry.context.session as JdtlsSession & { forceStop?: (ms: number) => Promise<void> };
       if (typeof session.forceStop === "function") {
@@ -758,6 +764,7 @@ export class RepoRuntimeManager {
 
   /** Singleflight so two concurrent requests share one runtime entry. */
   private async getOrCreate(resolved: ResolvedRepo, budget?: DeadlineBudget): Promise<RuntimeEntry> {
+    this.assertAcceptingRuntimes();
     const existing = this.runtimes.get(resolved.repoRoot);
     if (existing) {
       if (existing.retiring) {
@@ -787,34 +794,27 @@ export class RepoRuntimeManager {
     return budget ? budget.race("runtime.create", started) : started;
   }
 
-  private async createEntry(resolved: ResolvedRepo, budget?: DeadlineBudget): Promise<RuntimeEntry> {
-    const ownership = this.ownership?.acquire(resolved.repoRoot);
+  private assertAcceptingRuntimes(): void {
+    if (this.shuttingDown) {
+      throw new JavaIntelligenceError("CANCELLED", "Runtime manager is shutting down");
+    }
+  }
+
+  private async createEntry(resolved: ResolvedRepo, budget: DeadlineBudget): Promise<RuntimeEntry> {
+    const ownership = await this.ownership.acquire(resolved.repoRoot, budget);
     let runtimeLease: LeaseHandle | undefined;
     let entry: RuntimeEntry;
     try {
+      this.assertAcceptingRuntimes();
       entry = await this.createOwnedEntry(resolved, ownership, budget, lease => { runtimeLease = lease; });
     } catch (error) {
       // Not registered yet, so shutdownAll cannot reach what was taken here.
       await runtimeLease?.release().catch(() => undefined);
-      this.releaseUnregisteredOwnership(ownership);
+      this.ownership.releaseUnregistered(ownership);
       throw error;
     }
     this.retireOverflow(entry);
     return entry;
-  }
-
-  /**
-   * A same-process acquire() returns another handle on the one per-repo lock,
-   * and release() removes that lock; keep it while a registered entry holds it.
-   */
-  private releaseUnregisteredOwnership(ownership: RepoOwnershipLease | undefined): void {
-    if (!ownership) return;
-    if ([...this.runtimes.values()].some(entry => entry.ownership?.lockPath === ownership.lockPath)) return;
-    try {
-      ownership.release();
-    } catch {
-      // Best-effort, as in shutdownAll; the creation error is the one to report.
-    }
   }
 
   private async createOwnedEntry(
@@ -829,6 +829,7 @@ export class RepoRuntimeManager {
       rgRunner: new RgRunner(),
       edgeStore: new FileSemanticEdgeStoreV2(resolved.repoRoot)
     };
+    this.assertAcceptingRuntimes();
     const context = this.runtimeFactory(resolved, this.leases, shared);
     context.session.bindOwnershipLifecycle?.(ownership);
     context.runBackgroundTask = operation => {
@@ -850,6 +851,7 @@ export class RepoRuntimeManager {
       ? await budget.race("runtime.lease", leaseOperation, undefined, () => { leaseTimedOut = true; })
       : await leaseOperation;
     onRuntimeLease(runtimeLease);
+    this.assertAcceptingRuntimes();
     const entry: RuntimeEntry = {
       context,
       generation,

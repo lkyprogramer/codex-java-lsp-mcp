@@ -8,7 +8,6 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 const sha = value => createHash("sha256").update(value).digest("hex");
 export const SCHEMA = "ilv2-mac-removed-paths/v1";
@@ -132,9 +131,9 @@ export function removedPaths(root) {
     status: items.every(item => item.status === "PASS") ? "PASS" : "FAIL" };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   const arg = name => { const i = process.argv.indexOf(name); return i >= 0 ? process.argv[i + 1] : undefined; };
-  const root = path.resolve(arg("--root") ?? path.join(path.dirname(fileURLToPath(import.meta.url)), ".."));
+  const root = path.resolve(arg("--root") ?? path.join(import.meta.dirname, ".."));
   const report = removedPaths(root);
   const text = JSON.stringify(report, null, 2) + "\n";
   if (arg("--out")) writeFileSync(path.resolve(arg("--out")), text);

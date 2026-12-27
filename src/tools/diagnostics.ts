@@ -13,8 +13,7 @@ export const diagnosticsSchema = {
   repoRoot: z.string().min(1).optional(),
   files: z.array(z.string()).min(1).max(50),
   waitMs: z.number().int().min(0).max(10000).default(1000),
-  detail: z.enum([...detailSchema.unwrap().options, "compact"]).optional()
-    .describe("Omit/compact for v2 paths+findings, summary for v1, diagnostic for raw JDT.")
+  detail: detailSchema.describe("compact (default, v2), summary (v1), diagnostic (raw JDT).")
 };
 
 export async function javaDiagnostics(

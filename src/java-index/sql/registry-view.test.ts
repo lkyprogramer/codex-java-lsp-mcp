@@ -3,7 +3,6 @@ import { readdirSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { buildStaticEdges, resolveFileRefs } from "../edge-builder.js";
 import type { JavaFileBundle } from "../index-types.js";
 import { parseJavaSourceFile } from "../java-index-file-parse.js";
@@ -16,7 +15,7 @@ import { buildSqlRegistryView } from "./registry-view.js";
 import { ensureSchema } from "./schema.js";
 import { writeBundle } from "./rows.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 
 function listJavaFiles(root: string): string[] {

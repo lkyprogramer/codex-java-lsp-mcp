@@ -4,12 +4,11 @@ import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { SIGNING_IDENTIFIER, buildMacNative, signLauncher } from "./build-macos-native.mjs";
 import { MAC_WORK_ROOT, execute, writeJson } from "./ilv2-mac-contracts.mjs";
 import { acquireFixtureSlot } from "./ilv2-mac-fixture-quota.mjs";
 
-const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sourceRoot = path.resolve(import.meta.dirname, "..");
 
 // These entries exit immediately. Await close even after timeout; a launcher
 // exit cannot stand in for exit of its process group.

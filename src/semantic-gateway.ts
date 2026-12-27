@@ -3,7 +3,7 @@
 // pos: Task 33. Sits between tool/provider callers and JdtlsSession's raw transport:
 //      same-key concurrent requests join one backend call, only COMPLETE results are
 //      cached, and a caller's own deadline never cancels work shared with another caller.
-import { isCacheableCompletion, type Completion } from "./runtime/completion.js";
+import { completionForError, isCacheableCompletion, type Completion } from "./runtime/completion.js";
 import type { DeadlineBudget } from "./runtime/deadline-budget.js";
 import { classifySemanticError, type JavaIntelligenceErrorCode } from "./runtime/intelligence-error.js";
 import type { HierarchyEdge } from "./jdtls-hierarchy-walk.js";
@@ -299,7 +299,7 @@ export class SemanticGateway implements SemanticGatewayApi {
       .catch((error: unknown): BackendSettled<SemanticBackendValue> => {
         const classified = classifySemanticError(error);
         return {
-          completion: completionForCode(classified.code),
+          completion: completionForError(classified.code),
           value: emptyValueFor(key.operation) as SemanticBackendValue,
           elapsedMs: this.now() - startedAt,
           errorCode: classified.code
@@ -376,13 +376,6 @@ function toOutcome<T>(settled: BackendSettled<T>, cacheHit: boolean, shared: boo
     shared,
     errorCode: settled.errorCode
   };
-}
-
-/** Mirrors jdtls-session.ts's local completionForError: only a defensive fallback for a backend that threw instead of returning a classified SemanticBackendResult. */
-function completionForCode(code: JavaIntelligenceErrorCode): Completion {
-  if (code === "DEADLINE_EXCEEDED") return "PARTIAL_TIMEOUT";
-  if (code === "CANCELLED") return "CANCELLED";
-  return "FAILED";
 }
 
 function emptyValueFor(operation: SemanticOperation): SemanticBackendValue {

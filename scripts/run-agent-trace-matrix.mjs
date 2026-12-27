@@ -4,7 +4,6 @@
 // pos: V4-10 harness. External model calls stay off until the user supplies a key and --authorize-external.
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { loadTraceTasks } from "./record-mcp-trace-matrix.mjs";
 import { applyLiveModelProfile, resolveLiveModelProfile } from "./live-model-profiles.mjs";
 import {
@@ -200,7 +199,7 @@ function printUsage() {
   console.log("model profiles: local-qwen=openclaw/Qwen3.8-27B-WORK at 47.106.205.246:1082; openrouter=stealth/ox-alpha.");
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   const cli = parseAgentTraceCli(process.argv.slice(2));
   if (cli.help) {
     printUsage();

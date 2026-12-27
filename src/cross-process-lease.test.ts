@@ -530,10 +530,9 @@ test("concurrent processes reclaiming a dead worktree lease grant exclusive owne
       kind: res.kind,
       ownerToken: res.kind === "ACQUIRED" ? res.lease.worktree.owner.ownerToken : undefined
     }) + "\\n");
-    if (res.kind === "ACQUIRED") {
-      await nextLine();
-      await res.lease.release();
-    }
+    // Every contender must keep stdin open until the parent checks the winner.
+    await nextLine();
+    if (res.kind === "ACQUIRED") await res.lease.release();
     rl.close();
   `;
 
@@ -586,12 +585,16 @@ test("concurrent processes reclaiming a dead worktree lease grant exclusive owne
       }
     });
     const done = new Promise<void>((resolve, reject) => {
-      child.on("error", error => {
+      const onError = (error: Error) => {
         if (!readyDone) rejectReady(error);
         if (!resultDone) rejectResult(error);
         reject(error);
-      });
-      child.on("exit", code => {
+      };
+      child.on("error", onError);
+      child.stdin.on("error", onError);
+      child.stdout.on("error", onError);
+      child.stderr.on("error", onError);
+      child.on("close", code => {
         if (code !== 0) {
           const err = new Error(`worker exited with code ${String(code)}: ${stderr}`);
           if (!readyDone) rejectReady(err);

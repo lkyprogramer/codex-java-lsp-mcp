@@ -3,7 +3,6 @@ import test from "node:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   AGENT_TRACE_SCHEMA_VERSION
 } from "./run-agent-trace-matrix.mjs";
@@ -489,7 +488,7 @@ test("paired hit-rate is per-task and reports unreachable-excluding mean", () =>
 });
 
 test("T2 N5-02 replay keeps v1 fields and adds paired hit-rate", () => {
-  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const root = path.resolve(import.meta.dirname, "..");
   const anchor = JSON.parse(readFileSync(path.join(root, "docs/phase-e/e1-n5-02-v1-anchor.json"), "utf8"));
   const summary = JSON.parse(readFileSync(path.join(root, "docs/phase-jin/jin-n5-02-live-summary.json"), "utf8"));
   const recomputed = summarizeLiveTasks(anchor.tasks, {

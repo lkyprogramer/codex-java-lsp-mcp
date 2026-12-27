@@ -6,7 +6,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile
 import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import { syncBuiltinESMExports } from 'node:module';
 import workerThreads from 'node:worker_threads';
@@ -23,7 +23,7 @@ test('MAC12 actual seal worker task timeline', {
     return sha.digest('hex');
   };
   assert.equal(await digest(file), baseline.sha256);
-  const preload = fileURLToPath(new URL('./ilv2-mac-seal-trace-preload.mjs', import.meta.url));
+  const preload = path.resolve(import.meta.dirname, './ilv2-mac-seal-trace-preload.mjs');
   const workers = [], OriginalWorker = workerThreads.Worker;
   workerThreads.Worker = class extends OriginalWorker {
     constructor(url, options) {
@@ -80,7 +80,7 @@ test('MAC12 actual seal worker task timeline', {
       attempts: [{ startedAtMs, endedAtMs, ms: endedAtMs - startedAtMs, loadStart, loadEnd,
         category: [loadStart, loadEnd].every(load => load >= 0 && load < 20) ? 'VALID' : 'INVALID_EXPERIMENT' }],
       timings, workers: traces, cpuProfiles, dbSha256: baseline.sha256, manifestEquivalent: true, databaseBytesUnchanged: true,
-      preloadSha256: await digest(preload), probeSha256: await digest(fileURLToPath(import.meta.url)),
+      preloadSha256: await digest(preload), probeSha256: await digest(import.meta.filename),
       claim: 'Instrumented real seal task timeline and per-verifier CPU profiles; all/get durations exclude preparation/iteration. Remaining task wall includes iteration, decode, scheduling and profiler overhead. Worker lifetime also includes profile finalization. Not an uninstrumented performance gate.'
     }, null, 2) + '\n');
   } catch (error) {
@@ -120,7 +120,7 @@ test('MAC12 facts decoder allocation costs on a registered database', {
   const quote = name => `"${name.replaceAll('"', '""')}"`;
   const result = { status: 'RUNNING', gateStatus: 'NOT_GATED', costDecision: 'PROFILE_ONLY', attempts: [],
     dbSha256: baseline.sha256, candidateChunkBytes: 1024,
-    probeSha256: createHash('sha256').update(await readFile(fileURLToPath(import.meta.url))).digest('hex'),
+    probeSha256: createHash('sha256').update(await readFile(import.meta.filename)).digest('hex'),
     claim: 'Serial SQL iteration plus inflate/UTF8/JSON parse only; product decoder unchanged. No parallel seal, allocation-count, owner or G12 performance claim.' };
   const save = () => writeFile(path.join(process.env.ILV2_EVIDENCE_ROOT, 'facts-buffer-costs.json'), JSON.stringify(result, null, 2) + '\n');
   await save();
@@ -227,7 +227,7 @@ test('MAC12 bounded verification compares actual complete seal publication', {
     dbSha256: baseline.sha256, baselineSource: old.sourceDigest, baselineRecordSha256: hash(baselineRecord),
     baselineCandidateRecordSha256: hash(oldRecord), baselineCompiledDigest: hash(JSON.stringify(oldFiles)),
     candidateCompiledDigest: hash(JSON.stringify(newFiles)), changedCompiledFiles: changed,
-    probeSha256: hash(await readFile(fileURLToPath(import.meta.url))),
+    probeSha256: hash(await readFile(import.meta.filename)),
     claim: 'Actual sealJobDatabase wall time, including checkpoint, plan scans, worker wait, all checks, hash, manifest, fsync and rename. Clone setup is outside this target cost and recorded separately. No owner, absolute G12 or query claim.' };
   const save = () => writeFile(path.join(process.env.ILV2_EVIDENCE_ROOT, 'parallel-seal-comparison.json'), JSON.stringify(result, null, 2) + '\n');
   await save();
@@ -341,7 +341,7 @@ test('MAC12 complete integrity partition costs on a registered database', {
   await writeFile(path.join(process.env.ILV2_EVIDENCE_ROOT, 'integrity-partition-costs.json'), JSON.stringify({
     status: 'DIAGNOSTIC_ONLY', gateStatus: 'NOT_GATED', costDecision: 'PROFILE_ONLY', attempts: [sample], operations,
     priorFullIntegrityMs: profile.attempts[0].integrityMs, priorProfileSha256: hash(prior),
-    probeSha256: hash(await readFile(fileURLToPath(import.meta.url))), dbSha256: baseline.sha256, databaseBytesUnchanged: true,
+    probeSha256: hash(await readFile(import.meta.filename)), dbSha256: baseline.sha256, databaseBytesUnchanged: true,
     claim: 'Healthy-file serial cost profile only. No corruption equivalence, parallel gain, bounded-worker proof or product-check replacement is claimed.'
   }, null, 2) + '\n');
 });
@@ -389,7 +389,7 @@ test('MAC12 posting reference validation alternatives', {
   await writeFile(path.join(process.env.ILV2_EVIDENCE_ROOT, 'posting-reference-alternatives.json'), JSON.stringify({
     status: 'DIAGNOSTIC_ONLY', gateStatus: 'NOT_GATED', costDecision: 'PROFILE_ONLY', attempts,
     baselineOrphanQueries: profile.queries.filter(row => row.kind === 'orphan' && row.table in targets),
-    inputProfileSha256: hash(input), probeSha256: hash(await readFile(fileURLToPath(import.meta.url))),
+    inputProfileSha256: hash(input), probeSha256: hash(await readFile(import.meta.filename)),
     dbSha256: baseline.sha256, databaseBytesUnchanged: true,
     claim: 'One diagnostic per alternative, not repeated improvement evidence. Original query costs are reused from the prior valid profile. No product change or G12 claim.'
   }, null, 2) + '\n');
@@ -499,7 +499,7 @@ test('MAC12 remaining seal validation check costs', {
   const result = { status: 'DIAGNOSTIC_ONLY', gateStatus: 'NOT_GATED', costDecision: 'PROFILE_ONLY',
     measurementComplete: true, attempts: [sample], queries, tableCosts,
     measuredProductSource: candidate.sourceDigest, compiledDigest: hash(JSON.stringify(compiled)),
-    probeSha256: hash(await readFile(fileURLToPath(import.meta.url))), baselineRecordSha256: hash(await readFile(baselineFile)),
+    probeSha256: hash(await readFile(import.meta.filename)), baselineRecordSha256: hash(await readFile(baselineFile)),
     dbSha256: baseline.sha256, databaseBytesUnchanged: true,
     claim: 'One instrumented serial verification diagnostic. Per-table wall time includes metadata, reference/scalar SQL and caller facts decode; lazy iterator next() separately excludes caller decode. No parallel timeline, speedup or G12 claim.' };
   await writeFile(path.join(process.env.ILV2_EVIDENCE_ROOT, 'check-profile.json'), JSON.stringify(result, null, 2) + '\n');
@@ -546,7 +546,7 @@ test('MAC12 seal validation preserves data checks without an unused logical mani
   };
   const implementations = { baseline: await load(previous), candidate: await load(process.cwd()) };
   const evidence = process.env.ILV2_EVIDENCE_ROOT;
-  const result = { status: 'RUNNING', gateStatus: 'NOT_GATED', probeSha256: hash(await readFile(fileURLToPath(import.meta.url))),
+  const result = { status: 'RUNNING', gateStatus: 'NOT_GATED', probeSha256: hash(await readFile(import.meta.filename)),
     baselineRecordSha256: hash(await readFile(baselineFile)), dbSha256: baseline.sha256, changedCompiledFiles: changed, baselineCompiledDigest: hash(JSON.stringify(oldFiles)),
     candidateCompiledDigest: hash(JSON.stringify(newFiles)), attempts: [],
     claim: 'Combined verification+manifest cost only, including explicit data validation. No owner, absolute G12 or query claim.' };

@@ -2,10 +2,9 @@
 // input: One or two source-locked three-repository progressive-index manifests.
 // output: Integrity validation and a zero-absolute-slack quiet progressive comparison.
 // pos: V3.2-16/17/18 verifier; deliberately separate from the cold Token gate.
-import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { isWithin, sha256 } from "./isolation-utils.mjs";
 
 export const PROGRESSIVE_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
 export const PROGRESSIVE_RUNS = 5;
@@ -342,15 +341,6 @@ function parseJson(bytes, file) {
   }
 }
 
-function isWithin(root, target) {
-  const relative = path.relative(path.resolve(root), path.resolve(target));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
-}
-
 function stableJson(value) {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
   if (value && typeof value === "object") {
@@ -378,7 +368,7 @@ function printUsage() {
   console.log("Usage: node scripts/verify-progressive-index.mjs --baseline-manifest FILE [--candidate-manifest FILE] [--summary-file FILE]");
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] === import.meta.filename) {
   try {
     const cli = parseCli(process.argv.slice(2));
     if (cli.help) printUsage();

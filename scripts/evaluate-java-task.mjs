@@ -18,7 +18,6 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   runLiveAgentTask,
   openImpactSession,
@@ -1431,7 +1430,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     indexReadyTimeoutMs ??= 900_000;
     publicAnswerContract = adapter.publicAnswerContract;
   }
-  const serverJs = flag("--server-js") ?? path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "dist", "server.js");
+  const serverJs = flag("--server-js") ?? path.join(import.meta.dirname, "..", "dist", "server.js");
   const { serverJsSha256, ...identityCheck } = checkRunIdentity({ tasks, allTaskIds: new Set(allTasks.map(task => task.id)), filter, arms, productProfile, dataset, repoRoots, kitRoot, serverJs });
   if (requireIdentity && identityCheck.status !== "VERIFIED") {
     // Fail closed before a schedule is frozen or any request is sent.

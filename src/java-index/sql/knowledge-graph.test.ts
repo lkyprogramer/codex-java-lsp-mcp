@@ -3,7 +3,6 @@ import { readdirSync, readFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { KnowledgeGraphBuilder } from "../../java-knowledge/graph-builder.js";
 import { knowledgeEdgeId } from "../../java-knowledge/entity-id.js";
@@ -17,14 +16,14 @@ import { createJavaParserBackend } from "../java-parser-backend.js";
 import { extractMyBatisMapperFacts } from "../mybatis-xml-extractor.js";
 import { buildTypeRegistryView, JavaNameResolver } from "../name-resolver.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
-import { close, openIndexDb, type IndexDatabase } from "./driver.js";
+import { close, forgetPrepared, openIndexDb, type IndexDatabase } from "./driver.js";
 import { SqlKnowledgeGraph } from "./knowledge-graph.js";
 import { ensureSchema } from "./schema.js";
 import { exportLogical } from "./logical-export.js";
 import { checkGraphInvariants } from "./index-invariants.js";
 import { GraphFragment } from "../../java-knowledge/graph-fragment.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 
 function listFiles(root: string, suffix: string): string[] {
@@ -358,6 +357,109 @@ test("full graph batch size bounds commits and preserves residual-batch graph", 
     }
     assert.ok(counts.get(200)! < counts.get(1)!);
     assert.throws(() => writeKnowledgeAndEntities(db, 1, fixturesRoot, undefined, 0), /positive graph batch/);
+  } finally {
+    t.mock.restoreAll();
+    close(db);
+  }
+});
+
+test("prefetched nodesByPath matches SQLite results, sort order, and defensive copy", () => {
+  const db = emptyDb();
+  try {
+    const graph = new SqlKnowledgeGraph(db);
+    // Node without relativePath must not appear in nodesByPath.
+    graph.upsertNode({ id: "repo", kind: "REPOSITORY", generation: 1 });
+    // SQLite BINARY differs from locale order and from UTF-16 for the last pair.
+    const ids = ["a#m", "Z#m", "_#m", "A#m", "b#m", "é#m", "𠀀#m", "Ａ#m"];
+    for (const id of ids) {
+      graph.upsertNode({ id, kind: "METHOD", generation: 1, relativePath: "src/Alpha.java", simpleName: id }, "src/Alpha.java");
+    }
+    graph.upsertNode({ id: "Beta#run", kind: "METHOD", generation: 1, relativePath: "src/Beta.java", javaIndexId: "m:beta" }, "src/Beta.java");
+
+    const unprefetchedAlpha = graph.nodesByPath("src/Alpha.java");
+    const unprefetchedBeta = graph.nodesByPath("src/Beta.java");
+    const unprefetchedMissing = graph.nodesByPath("src/Missing.java");
+    assert.deepEqual(unprefetchedAlpha.map(node => node.id), ["A#m", "Z#m", "_#m", "a#m", "b#m", "é#m", "Ａ#m", "𠀀#m"]);
+    assert.deepEqual(unprefetchedMissing, []);
+
+    graph.prefetch();
+    const prefetchedAlpha = graph.nodesByPath("src/Alpha.java");
+    assert.deepEqual(prefetchedAlpha, unprefetchedAlpha);
+    assert.deepEqual(graph.nodesByPath("src/Beta.java"), unprefetchedBeta);
+    assert.deepEqual(graph.nodesByPath("src/Missing.java"), []);
+    assert.deepEqual(graph.nodesByPath(""), []);
+
+    // Mutating returned array must not affect cached bucket.
+    prefetchedAlpha.pop();
+    prefetchedAlpha.push({ id: "injected", kind: "METHOD", generation: 9, relativePath: "src/Alpha.java" });
+    assert.deepEqual(graph.nodesByPath("src/Alpha.java"), unprefetchedAlpha);
+  } finally {
+    close(db);
+  }
+});
+
+test("prefetched nodesByPath invalidates on upsertNode, replaceOwner, removeFiles, and clear", () => {
+  const db = emptyDb();
+  try {
+    const graph = new SqlKnowledgeGraph(db);
+    graph.replaceOwner(fragment("A.java", ["A#b", "A#a"], []));
+    graph.replaceOwner(fragment("B.java", ["B#x"], []));
+
+    graph.prefetch();
+    assert.deepEqual(graph.nodesByPath("A.java").map(node => node.id), ["A#a", "A#b"]);
+
+    // upsertNode invalidates cache
+    graph.upsertNode({ id: "A#0", kind: "METHOD", generation: 2, relativePath: "A.java" }, "A.java");
+    assert.deepEqual(graph.nodesByPath("A.java").map(node => node.id), ["A#0", "A#a", "A#b"]);
+    graph.prefetch();
+    assert.deepEqual(graph.nodesByPath("A.java").map(node => node.id), ["A#0", "A#a", "A#b"]);
+
+    // replaceOwner invalidates cache
+    graph.replaceOwner(fragment("A.java", ["A#c"], []));
+    assert.deepEqual(graph.nodesByPath("A.java").map(node => node.id), ["A#c"]);
+    graph.prefetch();
+    assert.deepEqual(graph.nodesByPath("A.java").map(node => node.id), ["A#c"]);
+
+    // removeFiles invalidates cache
+    graph.removeFiles(["B.java"]);
+    assert.deepEqual(graph.nodesByPath("B.java"), []);
+    graph.prefetch();
+    assert.deepEqual(graph.nodesByPath("B.java"), []);
+    assert.deepEqual(graph.nodesByPath("A.java").map(node => node.id), ["A#c"]);
+
+    // clear invalidates cache
+    graph.clear();
+    assert.deepEqual(graph.nodesByPath("A.java"), []);
+    graph.prefetch();
+    assert.deepEqual(graph.nodesByPath("A.java"), []);
+  } finally {
+    close(db);
+  }
+});
+
+test("prefetched nodesByPath serves from memory without querying SQLite", t => {
+  const db = emptyDb();
+  try {
+    const graph = new SqlKnowledgeGraph(db);
+    graph.replaceOwner(fragment("A.java", ["A#m2", "A#m1"], []));
+    graph.replaceOwner(fragment("B.java", ["B#k"], []));
+
+    // Control check: unprefetched nodesByPath queries SQLite.
+    forgetPrepared(db);
+    const prepareBefore = t.mock.method(db, "prepare");
+    const unprefetched = graph.nodesByPath("A.java");
+    assert.ok(prepareBefore.mock.callCount() > 0, "unprefetched nodesByPath should query SQLite");
+    t.mock.restoreAll();
+
+    // After prefetch(), clearing the statement cache and spying on db.prepare
+    // proves nodesByPath does not touch SQLite for hits or misses.
+    graph.prefetch();
+    forgetPrepared(db);
+    const prepareAfter = t.mock.method(db, "prepare");
+    assert.deepEqual(graph.nodesByPath("A.java"), unprefetched);
+    assert.deepEqual(graph.nodesByPath("B.java").map(node => node.id), ["B#k"]);
+    assert.deepEqual(graph.nodesByPath("Missing.java"), []);
+    assert.equal(prepareAfter.mock.callCount(), 0, "prefetched nodesByPath must not query SQLite");
   } finally {
     t.mock.restoreAll();
     close(db);

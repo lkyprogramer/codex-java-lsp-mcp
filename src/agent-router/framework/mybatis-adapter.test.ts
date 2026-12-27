@@ -8,7 +8,6 @@ import test from "node:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ResolvedAnchor } from "../../agent-types.js";
 import { RouterJavaIndex } from "../java-index-router.js";
 import { localRouterIndex } from "../../java-index/local-index.js";
@@ -22,7 +21,7 @@ import { runFrameworkAdapters } from "./runner.js";
 import { mybatisAdapter } from "./mybatis-adapter.js";
 import { springAdapter } from "./spring-adapter.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const repoRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "framework-mybatis");
 
 async function waitFor(condition: () => Promise<boolean> | boolean, timeoutMs: number): Promise<void> {

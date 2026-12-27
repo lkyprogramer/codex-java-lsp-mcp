@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import path from "node:path";
 import test from "node:test";
 
-const scriptPath = fileURLToPath(new URL("./verify-candidate-health.mjs", import.meta.url));
+const scriptPath = path.resolve(import.meta.dirname, "./verify-candidate-health.mjs");
 
 function check(payload, expectedInstanceId = "candidate-expected") {
   return spawnSync(process.execPath, [scriptPath, expectedInstanceId], {

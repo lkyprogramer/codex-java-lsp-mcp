@@ -4,7 +4,6 @@ import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, realpath, symlink } f
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { pathToFileURL, fileURLToPath } from "node:url";
 import { execute, sha256, writeJson, verifyFrozenInput, verifyRuntime, cliOptions, MAC_WORK_ROOT, tccProtectedFolder, requireUnprotectedRoot } from "./ilv2-mac-contracts.mjs";
 import { validateCloseout } from "./ilv2-mac-closeout.mjs";
 import { scanStaged } from "./ilv2-mac-staged-scan.mjs";
@@ -30,7 +29,7 @@ test("isMain runs a script started through a symlinked directory and stays false
   const root = await directory(t, "ilv2-is-main-test-");
   const real = path.join(root, "real");
   await mkdir(real);
-  const contracts = pathToFileURL(fileURLToPath(new URL("./ilv2-mac-contracts.mjs", import.meta.url))).href;
+  const contracts = new URL("./ilv2-mac-contracts.mjs", import.meta.url).href;
   await writeFile(path.join(real, "entry.mjs"), `import { isMain } from ${JSON.stringify(contracts)};\nprocess.stdout.write(String(isMain(import.meta.url)));\n`);
   await writeFile(path.join(real, "importer.mjs"), `import "./entry.mjs";\n`);
   await symlink(real, path.join(root, "link"));
@@ -98,7 +97,7 @@ test("scanner inspects staged blobs even when working text is clean, without lea
   const result = await scanStaged(root, { rules: [{ id: "fixture-private", source: sensitive }] });
   assert.equal(result.status, "FAIL"); assert.equal(result.findings[0].path, "docs/note.md");
   assert.equal(JSON.stringify(result).includes(sensitive), false);
-  const cli = fileURLToPath(new URL("./ilv2-mac-staged-scan.mjs", import.meta.url));
+  const cli = path.resolve(import.meta.dirname, "./ilv2-mac-staged-scan.mjs");
   const policy = path.join(await directory(t, "ilv2-policy-test-"), "policy.json");
   await writeJson(policy, { rules: [{ id: "fixture-private", source: sensitive }] });
   const output = await new Promise(resolve => {
@@ -164,7 +163,7 @@ test("RAW and BULK without an expiry or explicit later carry-over cannot pass cl
 test("broker announces a new managed root before clone work, and SIGKILL cannot lose parent ownership", async t => {
   const root = await directory(t, "ilv2-broker-test-");
   await mkdir(path.join(root, "tmp")); await writeFile(path.join(root, "run-root.txt"), `${root}\n`);
-  const module = pathToFileURL(fileURLToPath(new URL("./ilv2-mac-contracts.mjs", import.meta.url))).href;
+  const module = new URL("./ilv2-mac-contracts.mjs", import.meta.url).href;
   const code = `import {createRegisteredBrokerRoot} from ${JSON.stringify(module)}; await createRegisteredBrokerRoot('broker-child-'); setInterval(()=>{},1000);`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", code], { env: { ...process.env, ILV2_RUN_ROOT: root, TMPDIR: path.join(root, "tmp") } });
   const closed = new Promise(resolve => child.once("close", resolve));

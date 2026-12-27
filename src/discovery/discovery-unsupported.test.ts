@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DiscoveryUnsupportedError, runStaticDiscovery } from "./query.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
 
 function fakeClient(calls: string[]): JavaIndexClientApi {
@@ -40,7 +41,8 @@ test("exact search with generics throws a structured unsupported-shape error", a
     }),
     (error: unknown) => {
       assert.ok(error instanceof DiscoveryUnsupportedError, `expected DiscoveryUnsupportedError, got ${String(error)}`);
-      assert.equal((error as DiscoveryUnsupportedError).code, "DISCOVERY_UNSUPPORTED");
+      assert.ok(error instanceof JavaIntelligenceError, "DiscoveryUnsupportedError must extend JavaIntelligenceError");
+      assert.equal(error.code, "DISCOVERY_UNSUPPORTED");
       return true;
     }
   );

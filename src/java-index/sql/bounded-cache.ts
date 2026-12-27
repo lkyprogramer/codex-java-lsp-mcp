@@ -10,8 +10,13 @@ export class BoundedCache<K, V> {
   private old = new Map<K, V>();
   private readonly half: number;
 
-  constructor(limit: number) {
+  constructor(limit: number, private readonly onEvict?: (key: K, value: V) => void) {
     this.half = Math.max(1, Math.floor(limit / 2));
+  }
+
+  peek(key: K): V | undefined {
+    const hit = this.young.get(key);
+    return hit !== undefined ? hit : this.old.get(key);
   }
 
   get(key: K): V | undefined {
@@ -25,8 +30,14 @@ export class BoundedCache<K, V> {
   set(key: K, value: V): void {
     this.young.set(key, value);
     if (this.young.size >= this.half) {
+      const dropped = this.old;
       this.old = this.young;
       this.young = new Map();
+      if (this.onEvict) {
+        for (const [evictedKey, evictedValue] of dropped) {
+          if (!this.old.has(evictedKey)) this.onEvict(evictedKey, evictedValue);
+        }
+      }
     }
   }
 

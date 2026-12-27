@@ -445,26 +445,7 @@ export abstract class JdtlsLspClient {
     limit: number,
     budget: DeadlineBudget
   ): Promise<HierarchyResult> {
-    const key: SemanticCacheKey<"callHierarchy"> = {
-      repoHash: this.worktree.repoHash,
-      generation: this.semanticGeneration(),
-      operation: "callHierarchy",
-      file,
-      fileFingerprint: fileFingerprint(file),
-      line,
-      column,
-      optionsKey: `direction=${direction}&depth=${depth}&limit=${limit}`
-    };
-    const outcome = await this.semanticGateway.execute(key, budget, DEFAULT_LSP_REQUEST_TIMEOUT_MS);
-    return {
-      roots: [...outcome.value.roots],
-      edges: [...outcome.value.edges],
-      completion: outcome.completion,
-      truncated: outcome.value.truncated,
-      requests: outcome.value.requests,
-      visited: outcome.value.visited,
-      errorCode: outcome.errorCode
-    };
+    return this.runHierarchyQuery("callHierarchy", { file, line, column }, direction, depth, limit, budget);
   }
 
   /** Uncached primitive for SemanticGateway; see rawReferences. */
@@ -513,14 +494,25 @@ export abstract class JdtlsLspClient {
     limit: number,
     budget: DeadlineBudget
   ): Promise<HierarchyResult> {
-    const key: SemanticCacheKey<"typeHierarchy"> = {
+    return this.runHierarchyQuery("typeHierarchy", { file, line, column }, direction, depth, limit, budget);
+  }
+
+  private async runHierarchyQuery(
+    operation: "callHierarchy" | "typeHierarchy",
+    position: { file: string; line: number; column: number },
+    direction: "incoming" | "outgoing" | "supertypes" | "subtypes",
+    depth: number,
+    limit: number,
+    budget: DeadlineBudget
+  ): Promise<HierarchyResult> {
+    const key: SemanticCacheKey<"callHierarchy" | "typeHierarchy"> = {
       repoHash: this.worktree.repoHash,
       generation: this.semanticGeneration(),
-      operation: "typeHierarchy",
-      file,
-      fileFingerprint: fileFingerprint(file),
-      line,
-      column,
+      operation,
+      file: position.file,
+      fileFingerprint: fileFingerprint(position.file),
+      line: position.line,
+      column: position.column,
       optionsKey: `direction=${direction}&depth=${depth}&limit=${limit}`
     };
     const outcome = await this.semanticGateway.execute(key, budget, DEFAULT_LSP_REQUEST_TIMEOUT_MS);

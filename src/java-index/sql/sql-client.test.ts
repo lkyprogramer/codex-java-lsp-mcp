@@ -3,7 +3,6 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { runSqlColdBuild } from "../../index-builder/cold-build.js";
 import { readIndexCounts } from "../../index-builder/progress.js";
 
@@ -11,7 +10,7 @@ import { close, openIndexDb } from "./driver.js";
 import { ensureSchema } from "./schema.js";
 import { SqlJavaIndexClient } from "./sql-client.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 const paymentGateway = path.join(fixturesRoot, "src/main/java/demo/PaymentGateway.java");
 const orderMapper = "src/main/resources/mapper/OrderMapper.xml";
@@ -70,7 +69,7 @@ test("SqlJavaIndexClient point RPCs match a real forked JavaIndexClient on java-
     assert.equal(sqlStatus.methods, counts.methods);
     assert.equal(sqlStatus.edges, counts.edges);
     assert.equal(sqlStatus.pendingForeground, 0);
-    assert.doesNotMatch(readFileSync(fileURLToPath(new URL("./sql-client.js", import.meta.url)), "utf8"), /count\(\*\)/);
+    assert.doesNotMatch(readFileSync(path.resolve(import.meta.dirname, "./sql-client.js"), "utf8"), /count\(\*\)/);
 
     const files = await sql.queryFiles([paymentGateway]);
     assert.deepEqual(jsonClone(files), jsonClone(await heap.queryFiles([paymentGateway])));

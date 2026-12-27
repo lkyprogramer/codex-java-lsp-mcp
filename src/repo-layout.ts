@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { canonicalPath, repoHash } from "./path-utils.js";
+import { canonicalPath, canonicalPotentialPath, isWithin, repoHash } from "./path-utils.js";
 import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
 
 export type PathContext = {
@@ -109,11 +109,11 @@ export function normalizeRepoFile(repoRoot: string, inputFile: string): string {
   const absolutePath = path.isAbsolute(inputFile)
     ? path.normalize(inputFile)
     : path.resolve(repoRoot, inputFile);
-  const relativePath = path.relative(repoRoot, absolutePath);
-  if (relativePath.startsWith("..") || path.isAbsolute(relativePath)) {
+  if (!isWithin(repoRoot, absolutePath)) {
     throw new JavaIntelligenceError("OUTSIDE_REPO", `File is outside repo root: ${inputFile}`);
   }
-  return absolutePath;
+  const relativePath = path.relative(canonicalPotentialPath(repoRoot), canonicalPotentialPath(absolutePath));
+  return path.resolve(repoRoot, relativePath);
 }
 
 /**

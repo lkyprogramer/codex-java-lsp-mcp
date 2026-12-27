@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,7 +9,9 @@ import {
   RepoOwnershipConflictError,
   RepoOwnershipOrphanJdtlsError,
   RepoOwnershipManager,
+  parsePsStatAndLstart,
   processStartIdentityForPid,
+  type RepoOwnershipLease,
   type RepoOwnerLiveness
 } from "./repo-ownership-lease.js";
 import { repoCacheRoot } from "./repo-layout.js";
@@ -269,6 +271,202 @@ test("a reused PID with a different readable start identity is reclaimable", asy
   successor.release();
 });
 
+for (const mode of ["sync", "async"]) {
+  test(`${mode} stale lock reclamation refuses to delete a live successor acquired during liveness inspection`, async () => {
+    const baseDir = await mkdtemp(path.join(tmpdir(), "java-lsp-ownership-toctou-"));
+    const root = await mkdtemp(path.join(tmpdir(), "java-lsp-owner-toctou-root-"));
+    const dead = manager(baseDir, "dead-owner", 111, () => "alive").acquire(root);
+
+    let leaseA: RepoOwnershipLease | undefined;
+    const processA = new RepoOwnershipManager({
+      baseDir,
+      transport: "stdio",
+      buildSha: "test-build",
+      ownerToken: "process-a",
+      pid: 222,
+      processStartIdentity: "test:222",
+      ownerLiveness: owner => (owner.ownerToken === "dead-owner" ? "dead" : "alive")
+    });
+    const processB = new RepoOwnershipManager({
+      baseDir,
+      transport: "streamable_http",
+      buildSha: "test-build",
+      ownerToken: "process-b",
+      pid: 333,
+      processStartIdentity: "test:333",
+      ownerLiveness: owner => {
+        if (owner.ownerToken === "dead-owner") {
+          if (!leaseA) {
+            leaseA = processA.acquire(root);
+          }
+          return "dead";
+        }
+        return "alive";
+      }
+    });
+
+    try {
+      const conflict = (error: unknown) => error instanceof RepoOwnershipConflictError && /pid=222/.test(error.message);
+      if (mode === "async") {
+        await assert.rejects(processB.acquireAsync(root), conflict);
+      } else {
+        assert.throws(() => processB.acquire(root), conflict);
+      }
+      assert.ok(leaseA, "Process A should have acquired the stale lock during Process B's liveness check");
+      const onDisk = JSON.parse(await readFile(path.join(dead.lockPath, "owner.json"), "utf8")) as {
+        ownerToken: string;
+        pid: number;
+      };
+      assert.equal(onDisk.ownerToken, "process-a");
+      assert.equal(onDisk.pid, 222);
+    } finally {
+      leaseA?.release();
+    }
+  });
+}
+
+test("two concurrent child processes reclaiming the same stale lock yield one owner and one conflict", { timeout: 15000 }, async () => {
+  const baseDir = await mkdtemp(path.join(tmpdir(), "java-lsp-ownership-race-"));
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-owner-race-root-"));
+  const crashedHolder = await startHolder(baseDir, root, "crashed-owner");
+  await stopHolder(crashedHolder, "SIGKILL");
+
+  const lockPath = new RepoOwnershipManager({ baseDir, transport: "stdio", buildSha: "test-build" }).lockPath(root);
+  const racers = [
+    startRacer(baseDir, root, "racer-a"),
+    startRacer(baseDir, root, "racer-b")
+  ];
+  try {
+    await Promise.all(racers.map(racer => racer.armed));
+    for (const racer of racers) {
+      racer.go();
+    }
+    const outcomes = await Promise.all(racers.map(racer => racer.outcome));
+    const winners = outcomes.filter(outcome => outcome.kind === "acquired");
+    const conflicts = outcomes.filter(outcome => outcome.kind === "conflict");
+    assert.equal(winners.length, 1, `expected exactly one winner, got: ${JSON.stringify(outcomes)}`);
+    assert.equal(conflicts.length, 1, `expected exactly one RepoOwnershipConflictError, got: ${JSON.stringify(outcomes)}`);
+
+    const winner = winners[0];
+    const onDisk = JSON.parse(await readFile(path.join(lockPath, "owner.json"), "utf8")) as {
+      ownerToken: string;
+    };
+    assert.equal(onDisk.ownerToken, winner.ownerToken);
+
+    const winnerRacer = racers.find(racer => racer.ownerToken === winner.ownerToken);
+    assert.ok(winnerRacer, "winner process handle must exist");
+    await stopHolder(winnerRacer.child, "SIGTERM");
+  } finally {
+    for (const racer of racers) {
+      if (racer.child.exitCode === null && racer.child.signalCode === null) {
+        racer.child.kill("SIGKILL");
+      }
+    }
+  }
+});
+
+test("parsePsStatAndLstart parses stat and spaced lstart values without truncation", () => {
+  assert.deepEqual(
+    parsePsStatAndLstart("  Ss   Sat Dec 26 18:15:13 2026\n"),
+    { stat: "Ss", startIdentity: "ps:Sat Dec 26 18:15:13 2026" }
+  );
+  assert.deepEqual(
+    parsePsStatAndLstart("Z+   Sat Dec  6 09:05:01 2026"),
+    { stat: "Z+", startIdentity: "ps:Sat Dec  6 09:05:01 2026" }
+  );
+  assert.equal(parsePsStatAndLstart(""), undefined);
+  assert.equal(parsePsStatAndLstart("   "), undefined);
+  assert.equal(parsePsStatAndLstart("Ss"), undefined);
+});
+
+test("acquireAsync enforces exclusivity, fail-closed starting markers, unreadable locks, and dead-owner reclaim", async t => {
+  const baseDir = await mkdtemp(path.join(tmpdir(), "java-lsp-ownership-async-"));
+  const rootA = await mkdtemp(path.join(tmpdir(), "java-lsp-owner-async-a-"));
+  const rootB = await mkdtemp(path.join(tmpdir(), "java-lsp-owner-async-b-"));
+  t.after(async () => {
+    await Promise.all([baseDir, rootA, rootB].map(dir => rm(dir, { recursive: true, force: true })));
+  });
+
+  const first = manager(baseDir, "first-async", 1101, () => "alive");
+  const second = manager(baseDir, "second-async", 1202, () => "alive");
+
+  const leaseA = await first.acquireAsync(rootA);
+  await assert.rejects(() => second.acquireAsync(rootA), RepoOwnershipConflictError);
+
+  leaseA.markJdtlsStarting?.();
+  const deadChecker = new RepoOwnershipManager({
+    baseDir,
+    transport: "streamable_http",
+    buildSha: "test-build",
+    ownerToken: "async-successor",
+    ownerLiveness: () => "dead",
+    orphanJdtlsLiveness: () => "dead"
+  });
+  await assert.rejects(() => deadChecker.acquireAsync(rootA), RepoOwnershipOrphanJdtlsError);
+
+  leaseA.clearJdtlsState?.();
+  const reclaimed = await deadChecker.acquireAsync(rootA);
+  assert.throws(() => leaseA.release(), /refusing to release another owner/);
+  reclaimed.release();
+
+  const corruptLockPath = deadChecker.lockPath(rootB);
+  await mkdir(corruptLockPath, { recursive: true });
+  await writeFile(path.join(corruptLockPath, "owner.json"), "corrupt-json\n");
+  await assert.rejects(() => deadChecker.acquireAsync(rootB), /refusing to steal unknown owner/);
+});
+
+test("acquireAsync keeps the event loop responsive while waiting on a slow-exiting orphan child", { timeout: 10000 }, async t => {
+  const baseDir = await mkdtemp(path.join(tmpdir(), "java-lsp-ownership-async-recover-"));
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-owner-async-recover-root-"));
+  // Child traps SIGTERM and delays exit by 250 ms so acquireAsync must poll asynchronously.
+  const child = spawn(
+    process.execPath,
+    ["-e", "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 250)); setInterval(() => undefined, 1000); process.send('READY');"], // hygiene: allow-timer
+    { stdio: ["ignore", "ignore", "ignore", "ipc"] }
+  );
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await Promise.all([baseDir, root].map(dir => rm(dir, { recursive: true, force: true })));
+  });
+  assert.ok(child.pid);
+  const childPid = child.pid;
+  const [ready] = await once(child, "message");
+  assert.equal(ready, "READY");
+  const identity = await waitForProcessIdentity(childPid);
+  const stale = manager(baseDir, "crashed-async-owner", 2001, () => "alive").acquire(root);
+  stale.markJdtlsRunning?.(childPid, identity);
+  const childExit = once(child, "exit");
+
+  const successor = new RepoOwnershipManager({
+    baseDir,
+    transport: "streamable_http",
+    buildSha: "test-build",
+    ownerToken: "async-recovered-owner",
+    ownerLiveness: () => "dead"
+  });
+
+  let recoverySettled = false;
+  let timerFiredBeforeRecovery = false;
+  let timerElapsedMs = 0;
+  const timerStart = performance.now();
+  const timerPromise = new Promise<void>(resolve => {
+    setTimeout(() => { // hygiene: allow-timer
+      timerElapsedMs = performance.now() - timerStart;
+      timerFiredBeforeRecovery = !recoverySettled;
+      resolve();
+    }, 10);
+  });
+
+  const lease = await successor.acquireAsync(root);
+  recoverySettled = true;
+  await Promise.all([timerPromise, childExit]);
+  lease.release();
+
+  assert.equal(timerFiredBeforeRecovery, true, "10 ms timer must fire before 250 ms orphan recovery finishes");
+  assert.ok(timerElapsedMs < 150, `expected 10 ms timer to fire promptly during async recovery, took ${timerElapsedMs.toFixed(1)} ms`);
+  assert.throws(() => process.kill(childPid, 0), (error: NodeJS.ErrnoException) => error.code === "ESRCH");
+});
+
 function manager(
   baseDir: string,
   ownerToken: string,
@@ -307,6 +505,115 @@ const acquireOnceScript = `
   console.log("ACQUIRED");
   lease.release();
 `;
+
+const raceScript = `
+  import { RepoOwnershipConflictError, RepoOwnershipManager } from ${JSON.stringify(moduleUrl)};
+  const [baseDir, repoRoot, ownerToken] = process.argv.slice(1);
+  const manager = new RepoOwnershipManager({ baseDir, transport: "streamable_http", buildSha: "process-test", ownerToken });
+  let buffer = "";
+  let started = false;
+  let lease;
+  process.on("SIGTERM", () => {
+    try {
+      lease?.release();
+    } finally {
+      process.exit(0);
+    }
+  });
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", chunk => {
+    buffer += chunk;
+    if (started || !buffer.includes("GO")) return;
+    started = true;
+    try {
+      lease = manager.acquire(repoRoot);
+      console.log("ACQUIRED");
+      setInterval(() => undefined, 1000);
+    } catch (error) {
+      if (error instanceof RepoOwnershipConflictError) {
+        console.log("CONFLICT");
+        process.exit(0);
+      }
+      console.error(error);
+      process.exit(2);
+    }
+  });
+  console.log("ARMED");
+`;
+
+type RacerHandle = {
+  ownerToken: string;
+  child: ChildProcessWithoutNullStreams;
+  armed: Promise<void>;
+  outcome: Promise<{ ownerToken: string; kind: "acquired" | "conflict" }>;
+  go: () => void;
+};
+
+function startRacer(baseDir: string, repoRoot: string, ownerToken: string): RacerHandle {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", raceScript, baseDir, repoRoot, ownerToken]);
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  child.stdin.on("error", () => undefined);
+
+  let resolveArmed: (() => void) | undefined;
+  let rejectArmed: ((error: Error) => void) | undefined;
+  let resolveOutcome: ((value: { ownerToken: string; kind: "acquired" | "conflict" }) => void) | undefined;
+  let rejectOutcome: ((error: Error) => void) | undefined;
+  let armedDone = false;
+  let outcomeDone = false;
+
+  const armed = new Promise<void>((resolve, reject) => {
+    resolveArmed = resolve;
+    rejectArmed = reject;
+  });
+  const outcome = new Promise<{ ownerToken: string; kind: "acquired" | "conflict" }>((resolve, reject) => {
+    resolveOutcome = resolve;
+    rejectOutcome = reject;
+  });
+
+  const failPending = (error: Error) => {
+    if (!armedDone) {
+      armedDone = true;
+      rejectArmed?.(error);
+    }
+    if (!outcomeDone) {
+      outcomeDone = true;
+      rejectOutcome?.(error);
+    }
+  };
+
+  child.on("error", error => failPending(error));
+  child.stdout.on("data", chunk => {
+    stdout += chunk;
+    if (!armedDone && stdout.includes("ARMED")) {
+      armedDone = true;
+      resolveArmed?.();
+    }
+    if (!outcomeDone && stdout.includes("ACQUIRED")) {
+      outcomeDone = true;
+      resolveOutcome?.({ ownerToken, kind: "acquired" });
+    } else if (!outcomeDone && stdout.includes("CONFLICT")) {
+      outcomeDone = true;
+      resolveOutcome?.({ ownerToken, kind: "conflict" });
+    }
+  });
+  child.once("exit", code => {
+    failPending(new Error(`Racer ${ownerToken} exited unexpectedly (${code}): stdout=${stdout} stderr=${stderr}`));
+  });
+
+  return {
+    ownerToken,
+    child,
+    armed,
+    outcome,
+    go: () => {
+      child.stdin.write("GO\n");
+    }
+  };
+}
 
 async function startHolder(baseDir: string, repoRoot: string, ownerToken: string): Promise<ChildProcessWithoutNullStreams> {
   const child = spawn(process.execPath, ["--input-type=module", "-e", holderScript, baseDir, repoRoot, ownerToken]);

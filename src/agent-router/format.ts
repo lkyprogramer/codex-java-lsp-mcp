@@ -10,6 +10,7 @@ import type {
 import type { Completion } from "../runtime/completion.js";
 import { unique } from "./candidate-helpers.js";
 import type { ImportGraphMetrics } from "./candidate-collectors.js";
+import { EVIDENCE_GAP_DEFINITIONS, shortEvidenceGap } from "./evidence-gaps.js";
 import type { SemanticMetrics } from "./impact-metrics.js";
 import { toCompactImpact, type CompactImpact } from "./output-compact.js";
 import { buildImpactFileV6, buildImpactTargetV6, withConvergedCostV6 } from "./output-v6.js";
@@ -165,37 +166,6 @@ export function projectImpactResultV6(
   return withConvergedCostV6(payload, payload.cost.readBytes, payload.cost.suppressedRawBytes);
 }
 
-function shortEvidenceGap(gap: string): string {
-  if (gap === "Run Gradle compile/test before claiming behavior.") {
-    return "Run compile/test before claims.";
-  }
-  if (gap === "Use rg/runtime evidence for Spring wiring, SQL/XML/YAML, logs, Nacos, and DB state.") {
-    return "Check rg/runtime evidence for wiring and DB/config.";
-  }
-  if (gap === "LSP semantic enrichment is not available (JDT_NOT_READY; java_status reports semantic admission); results are JavaIndex plus rg evidence only.") {
-    return "Semantic unavailable (JDT_NOT_READY); JavaIndex plus rg only.";
-  }
-  if (gap === "LSP semantic enrichment was skipped by policy; raise semanticPolicy or mode if exact symbol binding is required.") {
-    return "Semantic skipped; raise semanticPolicy for exact binding.";
-  }
-  if (gap === "LSP semantic enrichment hit the configured timeout and fell back to JavaIndex plus rg evidence.") {
-    return "Semantic timed out; using JavaIndex plus rg.";
-  }
-  if (gap === "Some source facts used the degraded fallback because JavaIndex facts were unavailable.") {
-    return "Some source facts used fallback evidence.";
-  }
-  if (gap === "Review persistence/config evidence in the returned files (role=config or framework) before changing behavior.") {
-    return "Review persistence/config evidence.";
-  }
-  if (gap === "Tests are returned as lower-priority candidates; use testReadMode=priority when verification planning is the main task.") {
-    return "Tests are lower-priority; use testReadMode=priority for verification.";
-  }
-  if (gap === "Lombok is detected but the JDT javaagent is missing/disabled; generated members (getters/setters/builders) on types in scope may not resolve - verify with a full compile before assuming a member is absent.") {
-    return "Lombok agent missing; generated members may not resolve.";
-  }
-  return gap;
-}
-
 function isLombokCompletenessGap(gap: string): boolean {
-  return gap.startsWith("Lombok is detected but the JDT javaagent is missing/disabled;");
+  return gap === EVIDENCE_GAP_DEFINITIONS.LOMBOK_INCOMPLETE.full || gap === EVIDENCE_GAP_DEFINITIONS.LOMBOK_INCOMPLETE.short;
 }
