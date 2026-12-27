@@ -734,8 +734,10 @@ test("concurrent ensureStarted shares one transactional start", async () => {
   await session.stop();
 });
 
-test("Gradle import receives the managed init script and the isolated network profile", async t => {
+test("JDT and Gradle import receive the managed background JVM options", async t => {
+  const backgroundJvmArgs = ["-Djava.awt.headless=true", "-Dapple.awt.UIElement=true"];
   const isolatedEnv = {
+    JAVA_LSP_BACKGROUND_JVM_OPTIONS: backgroundJvmArgs.join(" "),
     JAVA_LSP_ISOLATED_VALIDATION: "1",
     JAVA_LSP_ISOLATED_GRADLE_PROXY_PORT: "8888"
   };
@@ -767,7 +769,8 @@ test("Gradle import receives the managed init script and the isolated network pr
     const expected = ["--init-script", file];
     const network = ["-Djdk.tls.client.protocols=TLSv1.2", "-Dhttps.protocols=TLSv1.2",
       "-Dhttps.proxyHost=127.0.0.1", "-Dhttps.proxyPort=8888"];
-    const gradleJvmArgs = ["-Dorg.gradle.parallel=false", ...network];
+    const gradleJvmArgs = ["-Dorg.gradle.parallel=false", ...network, ...backgroundJvmArgs];
+    assert.equal(factory.spawnInputs[0].env.JAVA_TOOL_OPTIONS, backgroundJvmArgs.join(" "));
     assert.deepEqual((initializeSettings as any).java.import.gradle.arguments, expected);
     assert.deepEqual((initializeSettings as any).java.import.gradle.jvmArguments, gradleJvmArgs);
     assert.deepEqual(factory.spawnInputs[0].args.filter(argument => /--jvm-arg=-D(?:jdk\.tls|https\.)/.test(argument)),

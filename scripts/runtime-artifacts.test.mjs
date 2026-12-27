@@ -1043,3 +1043,58 @@ test("sealed upgrade presents the installed runtime manifest path unless given a
   assert.equal(await resolve(runtime, other), other, "a different manifest is kept, so the state check rejects it");
   assert.equal(await resolve(path.join(root, "absent"), frozenCopy), frozenCopy, "no installed copy: nothing to map to");
 });
+
+test("fresh and upgraded LaunchAgents persist the managed background JVM options", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-background-jvm-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const installer = readFileSync(path.join(projectRoot, "install-runtime.sh"), "utf8");
+  const functions = ["stage_sealed_upgrade_configuration", "write_state", "write_launch_agent"].map(name => {
+    const start = installer.indexOf(`${name}() {`);
+    const end = installer.indexOf("\n}\n", start);
+    assert.ok(start >= 0 && end > start, name);
+    return installer.slice(start, end + "\n}".length);
+  });
+  const fixture = path.join(root, "install-fixture.sh");
+  await writeFile(fixture, `
+    ${installer.slice(0, installer.indexOf("\nusage() {"))}
+    ${functions.join("\n")}
+    RUNTIME_DIR="$1/runtime"
+    STATE_DIR="$RUNTIME_DIR/state"
+    LOG_DIR="$1/log"
+    LAUNCH_AGENT_LABEL="com.lky.codex-java-lsp-test-background"
+    LAUNCH_AGENT_PLIST="$1/agent.plist"
+    JAVA_LSP_CACHE_BASE="$1/cache"
+    JAVA_LSP_OWNERSHIP_BASE="$1/ownership"
+    MANAGED_GRADLE_HOME="$STATE_DIR/jdt-gradle-home"
+    MANAGED_INSTANCE_ID="previous-instance"
+    NODE_BIN="$2"
+    ILV2_NODE_BIN="$NODE_BIN"
+    ILV2_RUNTIME_MANIFEST="$1/runtime.json"
+    RELEASE_DIR="$3"
+    JDTLS_BIN="$1/jdtls"
+    PROJECT_JDK_ENV=()
+    mkdir -p "$STATE_DIR"
+    write_state
+    write_launch_agent
+    /usr/bin/plutil -extract EnvironmentVariables.JAVA_LSP_BACKGROUND_JVM_OPTIONS raw -o - "$LAUNCH_AGENT_PLIST"
+    (source "$STATE_DIR/daemon.env"; printf '%s\\n' "$JAVA_LSP_BACKGROUND_JVM_OPTIONS")
+
+    # Reproduce an installed release from before the option was managed.
+    /usr/bin/plutil -remove EnvironmentVariables.JAVA_LSP_BACKGROUND_JVM_OPTIONS "$LAUNCH_AGENT_PLIST"
+    awk '!/^JAVA_LSP_BACKGROUND_JVM_OPTIONS=/' "$STATE_DIR/daemon.env" > "$STATE_DIR/previous.env"
+    mv "$STATE_DIR/previous.env" "$STATE_DIR/daemon.env"
+    UPGRADE_FROM_RELEASE="$RELEASE_DIR"
+    RELEASE_DIR="$1/new-release"
+    MANAGED_INSTANCE_ID="next-instance"
+    CANDIDATE_STATE="$STATE_DIR/candidate.env"
+    CANDIDATE_PLIST="$1/candidate.plist"
+    stage_sealed_upgrade_configuration
+    /usr/bin/plutil -extract EnvironmentVariables.JAVA_LSP_BACKGROUND_JVM_OPTIONS raw -o - "$CANDIDATE_PLIST"
+    (source "$CANDIDATE_STATE"; printf '%s\\n' "$JAVA_LSP_BACKGROUND_JVM_OPTIONS")
+    /usr/bin/plutil -extract EnvironmentVariables.JDTLS_BIN raw -o - "$CANDIDATE_PLIST"
+  `);
+  const result = execFileSync("/bin/bash", [fixture, root, process.execPath, projectRoot],
+    { encoding: "utf8" }).trim().split("\n");
+  const options = "-Djava.awt.headless=true -Dapple.awt.UIElement=true";
+  assert.deepEqual(result, [options, options, options, options, path.join(root, "jdtls")]);
+});

@@ -795,6 +795,8 @@ export function buildJdtlsEnv(runtimeJavaHome?: string, gradleHome = jdtGradleHo
     LANG: process.env.LANG,
     LC_ALL: process.env.LC_ALL,
     JAVA_HOME: runtimeJavaHome,
+    // Only forward the installer-managed options; host JVM options can change the toolchain.
+    JAVA_TOOL_OPTIONS: process.env.JAVA_LSP_BACKGROUND_JVM_OPTIONS,
     GRADLE_USER_HOME: gradleHome,
     ILV2_OWNER_CACHE_ROOT: process.env.ILV2_OWNER_CACHE_ROOT
   };

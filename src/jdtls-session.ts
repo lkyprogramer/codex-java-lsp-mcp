@@ -1262,7 +1262,7 @@ export class JdtlsSession extends JdtlsLspClient {
       generatedCode: this.generatedCode,
       gradleHome: this.gradleDomain?.home,
       gradleImport: this.gradleDomain?.gradleImport,
-      gradleJvmArgs: this.isolatedGradleJvmArgs,
+      gradleJvmArgs: [...this.isolatedGradleJvmArgs, ...splitArgs(process.env.JAVA_LSP_BACKGROUND_JVM_OPTIONS)], // The Tooling API passes these to the Gradle daemon.
       gradleImportInitScript: this.buildSystem !== "maven" ? path.join(this.dataDir, "gradle-import.init.gradle") : undefined
     });
   }

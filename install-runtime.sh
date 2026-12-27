@@ -20,6 +20,7 @@ FORMAL_INSTALL="false"
 SEALED_UPGRADE="false"
 SEALED_RELEASE=""
 SEALED_RELEASE_SHA=""
+BACKGROUND_JVM_OPTIONS="-Djava.awt.headless=true -Dapple.awt.UIElement=true"
 
 usage() {
   cat <<'EOF'
@@ -537,6 +538,7 @@ run_candidate_smoke() {
       "CODEX_HOME=$CANDIDATE_TEST_ROOT/codex-home" \
       "HOME=$CANDIDATE_TEST_ROOT/home" \
       "JDTLS_BIN=$JDTLS_BIN" \
+      "JAVA_LSP_BACKGROUND_JVM_OPTIONS=$BACKGROUND_JVM_OPTIONS" \
       "${candidate_command[@]}"
   ) >"$CANDIDATE_LOG" 2>&1 &
   CANDIDATE_PID="$!"
@@ -836,8 +838,9 @@ stage_sealed_upgrade_configuration() {
   # Keep the existing Gradle/JDT and cache paths, including plist-only settings.
   (
     umask 077
-    awk '!/^JAVA_LSP_HTTP_INSTANCE_ID=/' "$existing" >"$CANDIDATE_STATE"
+    awk '!/^(JAVA_LSP_HTTP_INSTANCE_ID|JAVA_LSP_BACKGROUND_JVM_OPTIONS)=/' "$existing" >"$CANDIDATE_STATE"
     printf 'JAVA_LSP_HTTP_INSTANCE_ID=%q\n' "$MANAGED_INSTANCE_ID" >>"$CANDIDATE_STATE"
+    printf 'JAVA_LSP_BACKGROUND_JVM_OPTIONS=%q\n' "$BACKGROUND_JVM_OPTIONS" >>"$CANDIDATE_STATE"
     cp "$LAUNCH_AGENT_PLIST" "$CANDIDATE_PLIST"
     chmod 600 "$CANDIDATE_PLIST"
     local arguments
@@ -846,6 +849,7 @@ stage_sealed_upgrade_configuration() {
     /usr/bin/plutil -replace ProgramArguments -json "$arguments" "$CANDIDATE_PLIST"
     /usr/bin/plutil -replace EnvironmentVariables.JAVA_LSP_HTTP_INSTANCE_ID -string "$MANAGED_INSTANCE_ID" "$CANDIDATE_PLIST"
     /usr/bin/plutil -replace EnvironmentVariables.CODEX_JAVA_LSP_RUNTIME_DIR -string "$RUNTIME_DIR" "$CANDIDATE_PLIST"
+    /usr/bin/plutil -replace EnvironmentVariables.JAVA_LSP_BACKGROUND_JVM_OPTIONS -string "$BACKGROUND_JVM_OPTIONS" "$CANDIDATE_PLIST"
   )
 }
 
@@ -859,6 +863,7 @@ write_state() {
       printf 'LAUNCH_AGENT_PLIST=%q\n' "$LAUNCH_AGENT_PLIST"
       printf 'JAVA_LSP_HTTP_PORT=%q\n' "$HTTP_PORT"
       printf 'JAVA_LSP_HTTP_INSTANCE_ID=%q\n' "$MANAGED_INSTANCE_ID"
+      printf 'JAVA_LSP_BACKGROUND_JVM_OPTIONS=%q\n' "$BACKGROUND_JVM_OPTIONS"
       printf 'JAVA_LSP_CACHE_BASE=%q\n' "$JAVA_LSP_CACHE_BASE"
       printf 'JAVA_LSP_OWNERSHIP_BASE=%q\n' "$JAVA_LSP_OWNERSHIP_BASE"
       printf 'ILV2_NODE_BIN=%q\n' "$ILV2_NODE_BIN"
@@ -903,6 +908,7 @@ write_launch_agent() {
     "PATH=$daemon_path"
     "NODE_BIN=$NODE_BIN"
     "JDTLS_BIN=$JDTLS_BIN"
+    "JAVA_LSP_BACKGROUND_JVM_OPTIONS=$BACKGROUND_JVM_OPTIONS"
     "CODEX_JAVA_LSP_RUNTIME_DIR=$RUNTIME_DIR"
     "JAVA_LSP_HTTP_PORT=$HTTP_PORT"
     "JAVA_LSP_HTTP_INSTANCE_ID=$MANAGED_INSTANCE_ID"
