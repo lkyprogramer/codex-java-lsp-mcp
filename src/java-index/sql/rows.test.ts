@@ -5,7 +5,6 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 
 import { parseJavaSourceFile } from "../java-index-file-parse.js";
 import type { JavaFileBundle } from "../index-types.js";
@@ -16,7 +15,7 @@ import { close, openIndexDb, withTransaction } from "./driver.js";
 import { ensureSchema } from "./schema.js";
 import { beginBundleMemo, endBundleMemo, forgetBundle, readBundle, readMyBatisResource, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 
 function listFiles(root: string, suffix: string): string[] {

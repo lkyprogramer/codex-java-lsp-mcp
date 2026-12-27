@@ -8,7 +8,6 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { createHash } from "node:crypto";
 import { mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { buildSubmitAnswerTool, validateSubmission } from "./eval-answer-contract.mjs";
 import { serializeModelToolResult, MODEL_TOOL_MESSAGE_MAX_BYTES } from "./eval-tool-wire.mjs";
 import { startOwnerDaemon } from "./owner-daemon.mjs";
@@ -25,7 +24,7 @@ import {
   usageFromCompletion
 } from "./openai-compatible-chat.mjs";
 
-const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const scriptRoot = path.resolve(import.meta.dirname, "..");
 export const LIVE_TRACE_SCHEMA_VERSION = "java-intelligence-v5r-live-agent-trace/v2";
 export const LIVE_TRACE_V1_FIELD_NAMES = Object.freeze([
   "status",

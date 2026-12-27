@@ -8,7 +8,6 @@ import { randomBytes } from "node:crypto";
 import { chmod, mkdtemp, mkdir, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ImpactOptions } from "../agent-types.js";
 import { AgentRouter } from "../agent-router/index.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
@@ -537,6 +536,6 @@ function parseOutput(args: string[]): string | undefined {
   return path.resolve(args[1]);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   await main();
 }

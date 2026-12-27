@@ -2,11 +2,10 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { resourceDefaults } from "../dist/resource-defaults.js";
 import { verifyRuntime } from "./ilv2-mac-contracts.mjs";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = path.resolve(import.meta.dirname, "..");
 const runtime = await verifyRuntime();
 const native = JSON.parse(readFileSync(path.join(root, "dist/native/manifest.json"), "utf8"));
 if (native.runtime.runtimeManifestSha256 !== runtime.runtimeManifestSha256 || native.arch !== runtime.arch ||

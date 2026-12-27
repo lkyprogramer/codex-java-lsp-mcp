@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { realpath } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
+import path from "node:path";
 import { readMacNativeIdentity } from "./clonefile.js";
 import { ownerCacheRoot, ownerChildStdio } from "./owner-lock.js";
 import { MAC_NATIVE_PROTOCOL } from "./native-protocol.js";
@@ -134,7 +134,7 @@ export class MacFSEvents {
     if (!cache) throw new Error("FSEvents requires an owner binding");
     if (!root.startsWith("/") || await realpath(root) !== root) throw new Error("canonical FSEvents root required");
     await readMacNativeIdentity();
-    const binary = fileURLToPath(new URL("../native/ilv2-mac", import.meta.url));
+    const binary = path.resolve(import.meta.dirname, "../native/ilv2-mac");
     const child = spawn(binary, ["watch", cache, root], { stdio: ownerChildStdio(["pipe", "pipe", "pipe"]), env: process.env });
     return new MacFSEvents(child as ChildProcessWithoutNullStreams, onEvent, onResume);
   }

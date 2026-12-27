@@ -2,12 +2,11 @@
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { fileURLToPath } from "node:url";
 import { execute, isMain, runCli, sha256, verifyRuntime } from "./ilv2-mac-contracts.mjs";
 
 export const NATIVE_PROTOCOL = "ilv2-mac-native/v2";
 export const DEPLOYMENT_TARGET = "14.0";
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = path.resolve(import.meta.dirname, "..");
 
 /** Native build inputs; their digest is the manifest's sourceDigest. */
 export async function nativeSourceFiles(repoRoot = root) {

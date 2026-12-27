@@ -4,7 +4,6 @@ import { once } from "node:events";
 import { mkdir } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { acquireFixtureSlot, fixtureQuotaFile } from "../../scripts/ilv2-mac-fixture-quota.mjs";
 import { MAC_WORK_ROOT } from "../../scripts/ilv2-mac-contracts.mjs";
 
@@ -22,7 +21,7 @@ if (phase === "uncommitted-quota") {
   await new Promise(() => {});
 }
 const cwd = path.join(root, "service"); await mkdir(cwd);
-const launcher = spawn(process.execPath, [fileURLToPath(new URL("../../scripts/ilv2-mac-fixture-launch.mjs", import.meta.url))], { cwd, detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+const launcher = spawn(process.execPath, [path.resolve(import.meta.dirname, "../../scripts/ilv2-mac-fixture-launch.mjs")], { cwd, detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"] });
 await once(launcher, "spawn");
 if (phase === "before-registration") {
   process.send({ phase, launcherPid: launcher.pid });
@@ -41,7 +40,7 @@ if (phase === "before-start") {
   await new Promise(() => {});
 }
 const started = new Promise(resolve => launcher.once("message", resolve));
-launcher.send({ type: "start", argv: [process.execPath, fileURLToPath(new URL("./fake-driver.mjs", import.meta.url)), portText, behavior],
+launcher.send({ type: "start", argv: [process.execPath, path.resolve(import.meta.dirname, "./fake-driver.mjs"), portText, behavior],
   env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, ILV2_EXPECTED_IDENTITY: JSON.stringify({ instanceId: "fixture-crash-window", contractVersion: "ilv2-mac-run/v1" }) } });
 const service = await started;
 process.send({ phase, launcherPid: launcher.pid, servicePid: service.pid });

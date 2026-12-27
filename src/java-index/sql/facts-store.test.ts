@@ -5,7 +5,6 @@ import { realpath, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { buildStaticEdges, resolveFileRefs } from "../edge-builder.js";
 import type { FactsIter, FactsReader } from "../facts-reader.js";
 
@@ -25,7 +24,7 @@ import { SqlFactsStore } from "./facts-store.js";
 import { ensureSchema } from "./schema.js";
 import { updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 
 function listFiles(root: string, suffix: string): string[] {

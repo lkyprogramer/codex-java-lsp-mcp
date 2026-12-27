@@ -5,7 +5,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 export const PROGRESSIVE_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
 export const PROGRESSIVE_RUNS = 5;
@@ -378,7 +377,7 @@ function printUsage() {
   console.log("Usage: node scripts/verify-progressive-index.mjs --baseline-manifest FILE [--candidate-manifest FILE] [--summary-file FILE]");
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] === import.meta.filename) {
   try {
     const cli = parseCli(process.argv.slice(2));
     if (cli.help) printUsage();

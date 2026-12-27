@@ -12,7 +12,6 @@ import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { openIndexDb, close, type IndexDatabase } from "../java-index/sql/driver.js";
 import { ensureSchema } from "../java-index/sql/schema.js";
 import { runSqlColdBuild } from "../index-builder/cold-build.js";
@@ -452,7 +451,7 @@ function round3(value: number): number {
 function isMainModule(): boolean {
   if (!process.argv[1]) return false;
   try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+    return realpathSync(process.argv[1]) === realpathSync(import.meta.filename);
   } catch {
     return false;
   }

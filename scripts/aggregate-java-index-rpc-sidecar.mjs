@@ -5,7 +5,6 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   FORMAL_REQUEST_DEADLINE_MS,
   MATRIX_PROJECTS,
@@ -856,7 +855,7 @@ async function main() {
   console.log(JSON.stringify({ sidecarFile: path.resolve(cli.outputFile), payloadSha256: sidecar.payloadSha256 }));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.stack || error.message : String(error));
     process.exitCode = 1;

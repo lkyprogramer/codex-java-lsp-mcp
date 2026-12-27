@@ -7,7 +7,6 @@ import { createWriteStream, existsSync } from "node:fs";
 import { access, chmod, copyFile, mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { createRegisteredBrokerRoot, verifyRuntime } from "./ilv2-mac-contracts.mjs";
 import {
   aggregateJavaIndexRpcSidecar,
@@ -38,7 +37,7 @@ import {
 } from "./isolation-utils.mjs";
 import { inspectHostQuiet, THREE_REPO_LOADAVG_PROCEED_BELOW } from "./host-quiet.mjs";
 
-const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const scriptRoot = path.resolve(import.meta.dirname, "..");
 const COLD_ENV = {
   JDTLS_BIN: "/usr/bin/false",
   JAVA_LSP_JAVA_INDEX_RPC_TELEMETRY: "0",
@@ -1044,7 +1043,7 @@ function printUsage() {
   [--comparison-policy executable-code-baseline|env-locked-same-tree]`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.stack || error.message : String(error));
     process.exitCode = 2;

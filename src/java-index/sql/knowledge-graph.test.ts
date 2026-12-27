@@ -3,7 +3,6 @@ import { readdirSync, readFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { KnowledgeGraphBuilder } from "../../java-knowledge/graph-builder.js";
 import { knowledgeEdgeId } from "../../java-knowledge/entity-id.js";
@@ -24,7 +23,7 @@ import { exportLogical } from "./logical-export.js";
 import { checkGraphInvariants } from "./index-invariants.js";
 import { GraphFragment } from "../../java-knowledge/graph-fragment.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 
 function listFiles(root: string, suffix: string): string[] {

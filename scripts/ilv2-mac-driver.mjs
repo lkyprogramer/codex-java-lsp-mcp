@@ -5,7 +5,6 @@ import { createServer } from "node:net";
 import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { CONTRACT_VERSION, MAC_WORK_ROOT, managedPath, newOutput, requireValue, sha256, writeJson, resolvedPath } from "./ilv2-mac-contracts.mjs";
 import { acquireFixtureSlot } from "./ilv2-mac-fixture-quota.mjs";
@@ -148,8 +147,8 @@ export async function connectDriver(config, options) {
         ILV2_EXPECTED_IDENTITY: JSON.stringify(expected), ILV2_RUNTIME_MANIFEST: options.runtimeManifest
       };
       const launcher = path.join(serviceWork, "ilv2-mac-fixture-launch.mjs");
-      await copyFile(fileURLToPath(new URL("./ilv2-mac-fixture-launch.mjs", import.meta.url)), launcher);
-      await copyFile(fileURLToPath(new URL("./ilv2-mac-contracts.mjs", import.meta.url)), path.join(serviceWork, "ilv2-mac-contracts.mjs"));
+      await copyFile(path.resolve(import.meta.dirname, "./ilv2-mac-fixture-launch.mjs"), launcher);
+      await copyFile(path.resolve(import.meta.dirname, "./ilv2-mac-contracts.mjs"), path.join(serviceWork, "ilv2-mac-contracts.mjs"));
       // The supervisor waits on IPC. The service cannot start in the registration gap.
       child = spawn(process.execPath, [launcher], { cwd: serviceWork, env, detached: true, stdio: ["ignore", "pipe", "pipe", "ipc"] });
       childClosed = new Promise(resolve => child.once("close", resolve));

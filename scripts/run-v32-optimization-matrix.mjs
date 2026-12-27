@@ -8,7 +8,6 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { countProductionTs } from "./count-production-ts.mjs";
 import {
   JAVA_INDEX_RPC_SIDECAR_ROLE,
@@ -19,7 +18,7 @@ import { createDetachedLocalClone, scrubHostNodeRuntimeState } from "./isolation
 import { assertOutputOutsideSource } from "./run-three-repo-cold-matrix.mjs";
 import { verifyMatrix } from "./verify-three-repo-cold-matrix.mjs";
 
-const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const scriptRoot = path.resolve(import.meta.dirname, "..");
 export const V32_OPTIMIZATION_MANIFEST_VERSION = 3;
 /** Archived V3.2 optimization-cycle identity. No longer the active LOC gate. */
 export const V32_OPTIMIZATION_BASELINE_COMMIT = "94c4ebfb1c174b2ac3cab615d986c3061accd2ed";
@@ -869,7 +868,7 @@ function printUsage() {
   console.log("Usage: node scripts/run-v32-optimization-matrix.mjs --optimization-baseline 4323b3cfead3a368b5a81c880176841d162ceced --baseline SHA --output-dir DIR --lishuedu DIR --cipherlink DIR --exam-parent-v3 DIR [--candidate-root DIR] [--task-ledger FILE] [--allow-gate-failure] [--diagnostic-rpc-sidecar]");
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

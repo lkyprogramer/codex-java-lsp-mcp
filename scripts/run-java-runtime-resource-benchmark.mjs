@@ -8,7 +8,6 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { validateCandidateNodeCommand } from "./isolation-utils.mjs";
 
 async function main() {
@@ -30,7 +29,7 @@ async function main() {
   const temporaryInProcess = path.join(root, "in-process.json");
   try {
     await mkdir(path.dirname(output), { recursive: true });
-    const sampler = path.join(path.dirname(fileURLToPath(import.meta.url)), "sample-java-runtime-resources.mjs");
+    const sampler = path.join(import.meta.dirname, "sample-java-runtime-resources.mjs");
     const samplerArgs = [
       sampler,
       "--output", temporaryProcessTree,
@@ -217,7 +216,7 @@ function printUsage() {
   console.log("Usage: node scripts/run-java-runtime-resource-benchmark.mjs --output FILE --profile NAME --java-index present|absent|unknown -- COMMAND [ARGS]");
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

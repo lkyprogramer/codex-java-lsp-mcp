@@ -3,7 +3,6 @@ import test from "node:test";
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { bindCandidateNodeCommand, expandCandidateTestGlobs } from "./isolation-utils.mjs";
@@ -16,7 +15,7 @@ import { inspectFixtureSlots } from "./ilv2-mac-fixture-quota.mjs";
 import { MAC_WORK_ROOT } from "./ilv2-mac-contracts.mjs";
 
 const execute = promisify(execFile);
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = path.resolve(import.meta.dirname, "..");
 async function foreignNode(directory) {
   const value = process.env.ILV2_FOREIGN_NODE_BIN;
   if (value) { assert.ok(path.isAbsolute(value), "alternate test Node must be absolute"); return value; }

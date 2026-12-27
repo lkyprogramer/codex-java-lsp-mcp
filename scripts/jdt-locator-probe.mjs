@@ -5,7 +5,6 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { splitSourceLines } from './eval-tool-wire.mjs';
@@ -76,7 +75,7 @@ async function main() {
   const repoRoot = path.resolve(arg('--repo-root'));
   if (process.env.JAVA_LSP_ISOLATED_VALIDATION !== '1' || process.env.JAVA_LSP_ISOLATED_REPO_WORKTREE !== '1' || !process.env.JAVA_LSP_PROJECTS_JSON) throw new Error('run inside run-isolated-jdt-benchmark');
   writeFileSync(process.env.JAVA_LSP_PROJECTS_JSON, `${JSON.stringify({ aliases: [{ id: 'jdt-locator-probe', root: repoRoot, lspEnabled: true }], defaults: {} })}\n`);
-  const projectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const projectDir = path.resolve(import.meta.dirname, '..');
   const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(projectDir, 'dist/server.js')], cwd: projectDir, env: { ...process.env, JAVA_LSP_REPO_ROOT: repoRoot }, stderr: 'inherit' });
   const client = new Client({ name: 'jdt-locator-probe', version: '0.2.0' });
   const call = async (name, args) => {
@@ -95,6 +94,6 @@ async function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });
 }

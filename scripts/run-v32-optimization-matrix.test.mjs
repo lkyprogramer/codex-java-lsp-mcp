@@ -6,7 +6,6 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
 import { countProductionTs } from "./count-production-ts.mjs";
 import { DIAGNOSTIC_RPC_GATE_POLICY } from "./aggregate-java-index-rpc-sidecar.mjs";
 import {
@@ -21,7 +20,7 @@ import {
 } from "./run-v32-optimization-matrix.mjs";
 
 const exec = promisify(execFile);
-const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repositoryRoot = path.resolve(import.meta.dirname, "..");
 const frozenOptimizationBaseline = await countProductionTs({
   root: repositoryRoot,
   revision: V4_OPTIMIZATION_BASELINE_COMMIT

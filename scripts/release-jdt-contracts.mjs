@@ -11,7 +11,6 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cp, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { runLocatorProbe } from './jdt-locator-probe.mjs';
 import { candidateIdentity } from './run-release-contracts.mjs';
 
@@ -210,7 +209,7 @@ async function main() {
   const repoRoot = path.resolve(arg('--repo-root'));
   const identity = candidateIdentity();
   for (const [file, source] of Object.entries(fixtureSources)) assert.equal(readFileSync(path.join(repoRoot, file), 'utf8'), source, `fixture drift: ${file}`);
-  const projectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const projectDir = path.resolve(import.meta.dirname, '..');
   const native = JSON.parse(readFileSync(path.join(projectDir, 'dist/native/manifest.json'), 'utf8'));
   const result = await contracts(repoRoot);
   assert.equal(candidateIdentity().sourceDigest, identity.sourceDigest, 'candidate changed during JDT measurement');
@@ -219,6 +218,6 @@ async function main() {
   if (arg('--output')) writeFileSync(path.resolve(arg('--output')), output + '\n');
   console.log(output);
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => { console.error(error instanceof Error ? error.stack : String(error)); process.exitCode = 1; });
 }

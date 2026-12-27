@@ -8,7 +8,6 @@ import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "nod
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import {
   createDetachedLocalClone,
   dependencyTreeInventory
@@ -26,7 +25,7 @@ import {
   verifyProgressiveManifest
 } from "./verify-progressive-index.mjs";
 
-const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const scriptRoot = path.resolve(import.meta.dirname, "..");
 const SOURCE_LOCK_FILES = [
   "src/benchmark/progressive-index.ts",
   "src/benchmark/java-index-idle.ts",
@@ -404,7 +403,7 @@ function printUsage() {
   console.log("Usage: node scripts/run-progressive-index-three-repo.mjs --output-dir DIR --lishuedu DIR --cipherlink DIR --exam-parent-v3 DIR [--candidate-root DIR] [--scenario-lock FILE] [--runs 5] [--generation 1] [--poll-ms 50] [--timeout-ms 180000]");
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.stack : String(error));
     process.exitCode = 1;

@@ -3,12 +3,11 @@ import test from "node:test";
 import { cp, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { createOwnerFixture, eventually, processAlive, processGroup } from "./ilv2-mac-owner-fixture.mjs";
 import { execute, readJson, sha256, writeJson } from "./ilv2-mac-contracts.mjs";
 import { GradleDomain, defaultGradleCleanupIO } from "../dist/mac-platform/gradle-domain.js";
 
-const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sourceRoot = path.resolve(import.meta.dirname, "..");
 async function toolchains() {
   const tools = await readJson(process.env.ILV2_TOOLCHAINS ?? "ILV2_TOOLCHAINS is unset: name the frozen toolchain INPUT");
   for (const file of tools.files) assert.equal(sha256(await readFile(file.path)), file.sha256, `frozen toolchain drift: ${file.path}`);

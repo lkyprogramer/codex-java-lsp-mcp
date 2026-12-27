@@ -5,7 +5,6 @@ import { createServer } from "node:net";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
-import { fileURLToPath } from "node:url";
 import { execute, sha256, writeJson, CONTRACT_VERSION, MAC_WORK_ROOT } from "./ilv2-mac-contracts.mjs";
 import { inspectFixtureSlots } from "./ilv2-mac-fixture-quota.mjs";
 
@@ -26,7 +25,7 @@ async function setup(t) {
   const server = createServer(); await new Promise(resolve => server.listen(0, "127.0.0.1", resolve)); const port = server.address().port; await new Promise(resolve => server.close(resolve));
   const driver = path.join(root, "driver.json");
   const config = { contractVersion: CONTRACT_VERSION, protocol: "http-json/v1", startTimeoutMs: 2000,
-    argv: [process.execPath, fileURLToPath(new URL("../fixtures/ilv2-mac/fake-driver.mjs", import.meta.url)), "{port}"],
+    argv: [process.execPath, path.resolve(import.meta.dirname, "../fixtures/ilv2-mac/fake-driver.mjs"), "{port}"],
     expected: { sourceDigest: "fixture-source", buildDigest: "fixture-build", nativeDigest: "NOT_BUILT", runtimeManifestSha256: sha256(await readFile(runtime)) },
     operations: Object.fromEntries(["identity", "query", "status", "barrier-arm", "barrier-wait", "barrier-release"].map(operation => [operation, { method: "POST", path: `/${operation}`, readOnlyField: "start", body: { start: "{start}", phase: "{phase}" }, normalize: Object.fromEntries([
       "instanceId", "sourceDigest", "buildDigest", "nativeDigest", "runtimeManifestSha256", "cacheRoot", "ownerRoot", "contractVersion", "pid", "status", "workspaceId", "sourceHash", "snapshotId", "token", "phase", "blocked"
@@ -45,7 +44,7 @@ async function setup(t) {
 }
 async function cli(script, args, env) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [fileURLToPath(new URL(script, import.meta.url)), ...args], { env }); const stdout = [], stderr = [];
+    const child = spawn(process.execPath, [path.resolve(import.meta.dirname, script), ...args], { env }); const stdout = [], stderr = [];
     child.stdout.on("data", chunk => stdout.push(chunk)); child.stderr.on("data", chunk => stderr.push(chunk)); child.once("error", reject);
     child.once("close", code => resolve({ code, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString() }));
   });
@@ -85,7 +84,7 @@ test("SIGTERM cancels the CLI, reaps its fixture and releases the shared slot", 
   const data = await setup(t);
   data.config.argv.push("hang"); await writeJson(data.driver, data.config);
   data.workload.slots[0].deadlineMs = 10000; data.workload.slots[0].stopAfterMs = 10000; await writeJson(data.plan, data.workload);
-  const child = spawn(process.execPath, [fileURLToPath(new URL("./ilv2-mac-burst-replay.mjs", import.meta.url)), ...data.startArgs], { env: data.env, stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn(process.execPath, [path.resolve(import.meta.dirname, "./ilv2-mac-burst-replay.mjs"), ...data.startArgs], { env: data.env, stdio: ["ignore", "ignore", "pipe"] });
   child.stderr.resume();
   const closed = new Promise(resolve => child.once("close", resolve));
   let ready = false;
@@ -105,9 +104,9 @@ test("SIGTERM cancels the CLI, reaps its fixture and releases the shared slot", 
 });
 test("identity write failure still reaps the process group and releases its quota", async t => {
   const data = await setup(t);
-  const injection = fileURLToPath(new URL("../fixtures/ilv2-mac/fail-identity-write.mjs", import.meta.url));
+  const injection = path.resolve(import.meta.dirname, "../fixtures/ilv2-mac/fail-identity-write.mjs");
   const result = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--import", injection, fileURLToPath(new URL("./ilv2-mac-burst-replay.mjs", import.meta.url)), ...data.startArgs], { env: data.env });
+    const child = spawn(process.execPath, ["--import", injection, path.resolve(import.meta.dirname, "./ilv2-mac-burst-replay.mjs"), ...data.startArgs], { env: data.env });
     const chunks = []; child.stderr.on("data", chunk => chunks.push(chunk)); child.stdout.resume(); child.once("error", reject);
     child.once("close", code => resolve({ code, stderr: Buffer.concat(chunks).toString() }));
   });

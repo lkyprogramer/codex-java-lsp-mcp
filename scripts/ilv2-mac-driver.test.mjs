@@ -4,7 +4,6 @@ import { mkdtemp, readFile, rm, mkdir } from "node:fs/promises";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { CONTRACT_VERSION, MAC_WORK_ROOT } from "./ilv2-mac-contracts.mjs";
 import { connectDriver } from "./ilv2-mac-driver.mjs";
@@ -25,7 +24,7 @@ async function fixture(t, behavior = "correct") {
   t.after(async () => { await driver?.stop(); await rm(root, { recursive: true, force: true }); });
   const config = {
     contractVersion: CONTRACT_VERSION, protocol: "http-json/v1", startTimeoutMs: 2000,
-    argv: [process.execPath, fileURLToPath(new URL("../fixtures/ilv2-mac/fake-driver.mjs", import.meta.url)), "{port}", behavior],
+    argv: [process.execPath, path.resolve(import.meta.dirname, "../fixtures/ilv2-mac/fake-driver.mjs"), "{port}", behavior],
     expected: { sourceDigest: "fixture-source", buildDigest: "fixture-build", nativeDigest: "NOT_BUILT", runtimeManifestSha256: "fixture-runtime" },
     operations: Object.fromEntries(["identity", "status", "query", "prewarm", "barrier-arm", "barrier-wait", "barrier-release"].map(operation => [operation, {
       method: "POST", path: `/${operation}`, body: { start: "{start}", phase: "{phase}" }, readOnlyField: "start", normalize: { ...Object.fromEntries([

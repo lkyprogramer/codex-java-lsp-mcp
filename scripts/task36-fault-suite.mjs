@@ -6,10 +6,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { selectedSubtests } from "./task36-tap-evidence.mjs";
 
-const SCRIPT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SCRIPT_ROOT = path.resolve(import.meta.dirname, "..");
 const DEFAULT_CASE_TIMEOUT_MS = 30_000;
 const CASE_KILL_GRACE_MS = 250;
 

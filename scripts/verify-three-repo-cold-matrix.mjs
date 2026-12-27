@@ -5,7 +5,6 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 export const MATRIX_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
 export const MATRIX_ROUNDS = [1, 2, 3];
@@ -921,7 +920,7 @@ function printUsage() {
   console.log(`usage: node scripts/verify-three-repo-cold-matrix.mjs --matrix-dir <dir> [--manifest <run-manifest.json>] [--expected-runs 5] [--p95-limit 1.25] [--summary-file <file>] [--require-p95-contract ${P95_CONTRACT_STRICT}]`);
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename;
 if (isMain) {
   try {
     const cli = parseCli(process.argv.slice(2));

@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { AliasRegistry } from "../../alias-registry.js";
 import { runSqlColdBuild } from "../../index-builder/cold-build.js";
 import { close, openIndexDb } from "../sql/driver.js";
@@ -20,7 +19,7 @@ import { PUBLICATION_HISTORY_FILE, PUBLICATION_HISTORY_LIMIT, recordSnapshotPubl
 import { DB_FILE, MANIFEST_FILE, openSealedDatabase, readSealedManifest } from "./seal.js";
 import { BindRejected, SnapshotStore, type BindPlan, type BuildJob, type RejectReason } from "./snapshot-store.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 const serviceRel = "src/main/java/demospring/OrderService.java";
 const WS = "ws-alpha-0001";

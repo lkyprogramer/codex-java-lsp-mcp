@@ -11,11 +11,10 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { createDetachedLocalClone, scrubHostNodeRuntimeState } from "./isolation-utils.mjs";
 
-const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const scriptRoot = path.resolve(import.meta.dirname, "..");
 const MATRIX_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
 const STORM_FILE_COUNT = 500;
 const SAMPLES_PER_WINDOW = 8;

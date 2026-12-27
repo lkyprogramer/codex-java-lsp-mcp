@@ -6,10 +6,9 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { renderLaunchAgent } from "./render-launch-agent-plist.mjs";
 
-const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const projectRoot = path.resolve(import.meta.dirname, "..");
 
 test("LaunchAgent renderer escapes absolute paths and daemon environment values", () => {
   const template = `__LABEL__|__RUNNER__|__RUNTIME_DIR__|__LOG_DIR__|__ENVIRONMENT_ENTRIES__|__CACHE_ROOT__|__SERVER_ENTRY__`;

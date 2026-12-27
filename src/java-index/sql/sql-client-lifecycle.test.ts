@@ -4,7 +4,6 @@ import { existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { LocalBuilder } from "../local-builder.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { runSqlColdBuild } from "../../index-builder/cold-build.js";
@@ -13,7 +12,7 @@ import { ensureSchema } from "./schema.js";
 import { JAVA_FACTS_REVISION } from "../build-fingerprint.js";
 import { SqlJavaIndexClient } from "./sql-client.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 
 type ClientInternals = { db?: unknown };

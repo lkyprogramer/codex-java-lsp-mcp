@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
-import { fileURLToPath } from "node:url";
 import { buildStaticEdges, resolveFileRefs } from "../edge-builder.js";
 import { writeBundle, writeMyBatisResource } from "../sql/rows.js";
 import { SqlFactsStore } from "../sql/facts-store.js";
@@ -32,7 +31,7 @@ function sqlGraph() {
   return new SqlKnowledgeGraph(db);
 }
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 
 async function memoryStoreFromFixtures(): Promise<SqlFactsStore> {

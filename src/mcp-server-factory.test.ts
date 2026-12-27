@@ -9,7 +9,6 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { JavaLspApplication } from "./application.js";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import type { ImpactOptions, ImpactResult } from "./agent-types.js";
 import { JAVA_IMPACT_TOOL_DESCRIPTION } from "./tools/impact.js";
 import { createMcpServer, javaRuntimeDescription, javaSymbolDescription, PUBLIC_JAVA_TOOLS, type McpTransportMode } from "./mcp-server-factory.js";
@@ -36,7 +35,7 @@ test("PUBLIC_JAVA_TOOLS drops java_context after L1 kill and keeps java_impact",
 });
 
 test("production MCP factory, java_impact, and java_context do not read JAVA_LSP_ENGINE", () => {
-  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
+  const root = path.resolve(import.meta.dirname, "..", "src");
   for (const relative of ["mcp-server-factory.ts", "tools/impact.ts", "application.ts"]) {
     const source = readFileSync(path.join(root, relative), "utf8");
     assert.equal(source.includes("JAVA_LSP_ENGINE"), false, relative);
@@ -44,14 +43,14 @@ test("production MCP factory, java_impact, and java_context do not read JAVA_LSP
 });
 
 test("withContext notes repoHash for telemetry without putting it on the wire", () => {
-  const source = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp-server-factory.ts"), "utf8");
+  const source = readFileSync(path.resolve(import.meta.dirname, "..", "src", "mcp-server-factory.ts"), "utf8");
   assert.match(source, /withTelemetryRequestScope/);
-  const manager = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "repo-runtime-manager.ts"), "utf8");
+  const manager = readFileSync(path.resolve(import.meta.dirname, "..", "src", "repo-runtime-manager.ts"), "utf8");
   assert.match(manager, /noteTelemetryRepoHash\(resolved\.repoHash\)/);
 });
 
 test("repo-scoped java_status reads memory only without start and keeps the 15s budget with start", () => {
-  const source = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp-server-factory.ts"), "utf8");
+  const source = readFileSync(path.resolve(import.meta.dirname, "..", "src", "mcp-server-factory.ts"), "utf8");
   // Contract §2.6 (MAC-08B): start=false never enters withContext; the behavior is covered by
   // repo-runtime-manager statusOnly tests and the MCP status-only-does-not-bootstrap contract.
   assert.match(source, /if \(!args\.start\) \{[\s\S]*?application\.runtimes\.statusOnly\(args,/);

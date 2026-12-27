@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { combinedObservations } from "./run-java-runtime-resource-benchmark.mjs";
 
 test("resource manifest combines external and in-process observations without inventing missing values", () => {
@@ -21,7 +20,7 @@ test("resource manifest combines external and in-process observations without in
 test("formal resource runner binds sidecars and truthfully reports optional fd sampling", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "resource-runner-test-"));
   const output = path.join(root, "manifest.json");
-  const script = fileURLToPath(new URL("./run-java-runtime-resource-benchmark.mjs", import.meta.url));
+  const script = path.resolve(import.meta.dirname, "./run-java-runtime-resource-benchmark.mjs");
   try {
     const result = await run(process.execPath, [
       script,

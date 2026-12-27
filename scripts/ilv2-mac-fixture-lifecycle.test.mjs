@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
 import { acquireFixtureSlot, inspectFixtureSlots } from "./ilv2-mac-fixture-quota.mjs";
@@ -32,7 +31,7 @@ for (const phase of ["uncommitted-quota", "before-registration", "uncommitted-re
   test(`controller SIGKILL at ${phase} cannot leave a serving unregistered child`, { timeout: 10000 }, async t => {
     const root = await mkdtemp(path.join(os.tmpdir(), "ilv2-launch-window-test-"));
     const port = await freePort();
-    const holder = spawn(process.execPath, [fileURLToPath(new URL("../fixtures/ilv2-mac/quota-holder.mjs", import.meta.url)), root, phase, String(port)], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+    const holder = spawn(process.execPath, [path.resolve(import.meta.dirname, "../fixtures/ilv2-mac/quota-holder.mjs"), root, phase, String(port)], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
     holder.stderr.resume();
     const closed = new Promise(resolve => holder.once("close", resolve));
     let marker;
@@ -69,7 +68,7 @@ for (const action of ["controller SIGKILL", "service exit"]) {
   test(`${action} reaps a live same-group descendant`, { timeout: 10000 }, async t => {
     const root = await mkdtemp(path.join(os.tmpdir(), "ilv2-descendant-window-test-"));
     const port = await freePort();
-    const holder = spawn(process.execPath, [fileURLToPath(new URL("../fixtures/ilv2-mac/quota-holder.mjs", import.meta.url)), root, "running", String(port), "descendant"], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+    const holder = spawn(process.execPath, [path.resolve(import.meta.dirname, "../fixtures/ilv2-mac/quota-holder.mjs"), root, "running", String(port), "descendant"], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
     holder.stderr.resume();
     const closed = new Promise(resolve => holder.once("close", resolve));
     const marker = await new Promise((resolve, reject) => { holder.once("message", resolve); holder.once("close", () => reject(new Error("controller exited before child started"))); });

@@ -6,7 +6,6 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
 import { AgentRouter, type ImpactInternalObserver } from "./agent-router/index.js";
 import {
   asImpactResult,
@@ -99,7 +98,7 @@ type Cli = {
 
 const DEFAULT_INDEX_PREPARE_TIMEOUT_MS = 600_000;
 
-const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const scriptDir = import.meta.dirname;
 const projectDir = path.resolve(scriptDir, "..");
 const cli = parseCli(process.argv.slice(2), projectDir);
 const jinEngine = false;

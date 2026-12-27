@@ -5,7 +5,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 export const V4_SPRINT0_SCHEMA_VERSION = "v4-sprint0-baseline/v1";
 export const V4_SPRINT0_IDENTITY_COMMIT = "4323b3cfead3a368b5a81c880176841d162ceced";
 export const V4_SPRINT0_PRODUCTION_TREE = "1be810da3cc7a2895e143be204542174367e0b30";
@@ -195,7 +194,7 @@ function parseCli(args) {
   };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   const cli = parseCli(process.argv.slice(2));
   if (cli.help) {
     printUsage();

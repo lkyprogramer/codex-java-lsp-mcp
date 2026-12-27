@@ -7,7 +7,6 @@ import { existsSync } from "node:fs";
 import { link, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { validateCandidateNodeCommand } from "./isolation-utils.mjs";
 
 export function parsePsTable(text) {
@@ -381,7 +380,7 @@ function printUsage() {
   console.log("Usage: node scripts/sample-java-runtime-resources.mjs --output FILE [--interval-ms 250] [--warmup-ms 1000] [--java-index present|absent|unknown] -- COMMAND [ARGS]");
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

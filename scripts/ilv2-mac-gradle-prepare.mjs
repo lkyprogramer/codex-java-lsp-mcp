@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Installer dependency preparation. This phase never starts JDT or the service.
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { lstat, mkdir, readFile, readdir, realpath, unlink, writeFile } from "node:fs/promises";
 import { openSync, closeSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -114,7 +113,7 @@ async function validateInstallation([planFile, runtime, plist, logs, cache, owne
 
 async function verifyGradleInputs(plan) {
   for (const file of plan.runtimeFiles) requireValue(sha256(await readFile(file.path)) === file.sha256, "consumed runtime drift");
-  const source = path.join(path.dirname(fileURLToPath(import.meta.url)), "Ilv2GradlePrepare.java");
+  const source = path.join(import.meta.dirname, "Ilv2GradlePrepare.java");
   requireValue(sha256(await readFile(source)) === plan.javaSourceSha256, "preparation Java source drift");
   requireValue(sha256(await readFile(plan.jdtCoreJar)) === plan.jdtCoreJarSha256, "frozen JDT core changed");
   return source;

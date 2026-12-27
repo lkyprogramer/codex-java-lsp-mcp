@@ -6,10 +6,9 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { selectedSubtests } from "./task36-tap-evidence.mjs";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
+const here = import.meta.dirname;
 const repoRoot = path.resolve(here, "..");
 const workerScript = path.join(here, "task36-multiprocess-worker.mjs");
 const JDT_SLOTS = 2;

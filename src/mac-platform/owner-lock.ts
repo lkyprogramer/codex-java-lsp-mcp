@@ -1,10 +1,9 @@
 import { execFileSync, type StdioOptions } from "node:child_process";
 import { fstatSync, lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { MAC_NATIVE_PROTOCOL } from "./native-protocol.js";
 
-const nativeBinary = fileURLToPath(new URL("../native/ilv2-mac", import.meta.url));
+const nativeBinary = path.resolve(import.meta.dirname, "../native/ilv2-mac");
 
 export function ownerCacheRoot(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const root = env.ILV2_OWNER_CACHE_ROOT;

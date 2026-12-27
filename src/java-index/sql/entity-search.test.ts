@@ -3,7 +3,6 @@ import { readFileSync, readdirSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { buildStaticEdges, resolveFileRefs } from "../edge-builder.js";
 import { recordsFromBundle, type EntityRecord } from "../entity-search.js";
 import { searchEntities } from "../../test-support/entity-search-oracle.js";
@@ -17,7 +16,7 @@ import { replaceAllEntities } from "./entity-tokens.js";
 import { SqlEntitySearch } from "./entity-search.js";
 import { ensureSchema } from "./schema.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 const goldenPath = path.resolve(dirname, "..", "..", "..", "golden", "java-index-v2.scenarios.jsonl");
 

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { mkdir, mkdtemp, realpath, readdir, rm, stat, symlink, writeFile, access } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -12,7 +11,7 @@ import { prepareLishueduMavenLocal, verifyPreparedLishuedu } from "./ilv2-mac-li
 import { sha256 } from "./ilv2-mac-contracts.mjs";
 
 const exec = promisify(execFile);
-const prepareScript = fileURLToPath(new URL("./ilv2-mac-gradle-prepare.mjs", import.meta.url));
+const prepareScript = path.resolve(import.meta.dirname, "./ilv2-mac-gradle-prepare.mjs");
 
 test("formal model artifacts may use the canonical owner Maven repository", async t => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "formal-gradle-boundary-")));
@@ -162,7 +161,7 @@ test("installer rejects non-isolated preparation before runtime writes", async t
   const root = await mkdtemp(path.join(os.tmpdir(), "gradle-prepare-installer-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const runtime = path.join(root, "runtime");
-  const installer = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../install-runtime.sh");
+  const installer = path.resolve(import.meta.dirname, "../install-runtime.sh");
   for (const flag of ["--prepare-gradle", "--install-with-gradle"]) {
     await assert.rejects(exec("/bin/bash", [installer, flag, path.join(root, "unused.json")], {
       env: { ...process.env, JAVA_LSP_ISOLATED_VALIDATION: "", HOME: root, CODEX_JAVA_LSP_RUNTIME_DIR: runtime }, timeout: 5000

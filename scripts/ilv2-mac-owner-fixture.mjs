@@ -6,14 +6,13 @@ import { appendFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { acquireFixtureSlot, acquireLaunchdFixtureSlot } from "./ilv2-mac-fixture-quota.mjs";
 import { MAC_WORK_ROOT, execute, writeJson } from "./ilv2-mac-contracts.mjs";
 import { ownerLaunchArguments } from "../dist/mac-platform/owner-lock.js";
 import { diagnoseLaunchdJob } from "./ilv2-mac-env-probe.mjs";
 
-const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sourceRoot = path.resolve(import.meta.dirname, "..");
 const escapeXml = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const dict = values => `<dict>${Object.entries(values).map(([key, value]) => `<key>${escapeXml(key)}</key><string>${escapeXml(value)}</string>`).join("")}</dict>`;
 export async function eventually(operation, timeoutMs = 10000) {

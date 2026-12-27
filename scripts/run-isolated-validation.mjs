@@ -7,7 +7,6 @@ import { openSync, writeSync, closeSync, writeFileSync, renameSync } from "node:
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { captureCandidatePatch } from "./run-three-repo-cold-matrix.mjs";
 import { createRegisteredBrokerRoot, verifyRuntime, managedPath, readJson, writeJson, contains, execute, runCli } from "./ilv2-mac-contracts.mjs";
 import { assertReleaseInventory, releaseInventory, writeReleaseSeal } from "./ilv2-mac-sealed-release.mjs";
@@ -21,7 +20,7 @@ import {
   expandCandidateTestGlobs
 } from "./isolation-utils.mjs";
 
-const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sourceRoot = path.resolve(import.meta.dirname, "..");
 const CANDIDATE_CWD_REPO_SELECTORS = new Set([
   "JAVA_LSP_REPO_ROOT",
   "JAVA_LSP_SMOKE_REPO_ROOT",
@@ -454,7 +453,7 @@ function printUsage() {
   console.log("Development: [--keep | --reuse BROKER_ROOT] [--name UNIQUE_NAME] --profile compile | --profile full --development-only | --profile targeted -- COMMAND [ARGS...]");
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

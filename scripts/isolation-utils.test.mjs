@@ -4,7 +4,6 @@ import { mkdtemp, mkdir, readFile, readlink, rm, symlink, writeFile } from "node
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   bindCandidateNodeCommand,
   copyIsolatedNodeModules,
@@ -63,7 +62,7 @@ test("shell bootstrap clears Node loaders before the isolation broker starts", a
   const output = path.join(root, "environment.json");
   const loader = path.join(root, "loader.cjs");
   const target = path.join(root, "target.mjs");
-  const bootstrap = fileURLToPath(new URL("./run-isolated-node.sh", import.meta.url));
+  const bootstrap = path.resolve(import.meta.dirname, "./run-isolated-node.sh");
   await writeFile(loader, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "loaded")\n`);
   await writeFile(target, [
     "import { writeFile } from \"node:fs/promises\";",

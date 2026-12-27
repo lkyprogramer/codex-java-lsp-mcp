@@ -6,7 +6,6 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 
 export function parseProgressiveCli(args) {
@@ -98,7 +97,7 @@ async function main() {
     capture("git", ["-C", repoRoot, "rev-parse", "HEAD^{commit}"]),
     capture("git", ["-C", repoRoot, "rev-parse", "HEAD^{tree}"]),
     capture("git", ["-C", repoRoot, "status", "--porcelain=v1"]),
-    readFile(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "dist", "build-stamp.json"))
+    readFile(path.resolve(import.meta.dirname, "..", "dist", "build-stamp.json"))
   ]);
   const scenarioDocument = JSON.parse(scenarioBytes.toString("utf8"));
   const scenario = selectProgressiveScenario(scenarioDocument, cli.projectId);
@@ -190,7 +189,7 @@ function printUsage() {
   console.log("Usage: node scripts/run-progressive-index.mjs --repo-root DIR --project-id ID --scenario-lock FILE --index-cache-dir DIR --output FILE [--generation 1] [--poll-ms 50] [--timeout-ms 180000]");
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] === import.meta.filename) {
   main().catch(error => {
     console.error(error instanceof Error ? error.stack : String(error));
     process.exitCode = 1;

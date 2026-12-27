@@ -12,12 +12,11 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { countProductionTs } from "./count-production-ts.mjs";
 
 const exec = promisify(execFile);
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repoRoot = path.resolve(import.meta.dirname, "..");
 export const BASELINE_FILE = "scripts/repo-hygiene-baseline.json";
 export const SCHEMA = "repo-hygiene-baseline/v1";
 export const LIMITS = Object.freeze({ newProductionLoc: 600, frozenProductionLoc: 800 });
@@ -135,7 +134,7 @@ async function main(args) {
   if (violations.length > 0) process.exitCode = 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main(process.argv.slice(2)).catch(error => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
