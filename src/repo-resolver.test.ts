@@ -327,19 +327,40 @@ test("normalizeRepoFile enforces canonical symlink containment and returns canon
     await symlink(outside, path.join(repo, "escape"), "dir");
     await symlink(realFile, path.join(repo, "src", "main", "java", "IntraLink.java"));
 
+    const canonicalRepo = canonicalPath(repo);
     assert.throws(
-      () => normalizeRepoFile(repo, "src/main/java/Link.java"),
+      () => normalizeRepoFile(canonicalRepo, "src/main/java/Link.java"),
       error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
     );
     assert.throws(
-      () => normalizeRepoFile(repo, "escape/Missing.java"),
+      () => normalizeRepoFile(canonicalRepo, "escape/Missing.java"),
       error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
     );
-    assert.equal(normalizeRepoFile(repo, "src/main/java/IntraLink.java"), canonicalPath(realFile));
+    assert.equal(normalizeRepoFile(canonicalRepo, "src/main/java/IntraLink.java"), canonicalPath(realFile));
     assert.equal(
-      normalizeRepoFile(repo, "src/main/java/MissingInside.java"),
-      path.join(canonicalPath(repo), "src", "main", "java", "MissingInside.java")
+      normalizeRepoFile(canonicalRepo, "src/main/java/MissingInside.java"),
+      path.join(canonicalRepo, "src", "main", "java", "MissingInside.java")
     );
+
+    const symlinkParent = await mkdtemp(path.join(tmpdir(), "java-lsp-normalize-symlink-root-"));
+    try {
+      const aliasedRepo = path.join(symlinkParent, "repo-link");
+      await symlink(repo, aliasedRepo, "dir");
+      assert.equal(
+        normalizeRepoFile(aliasedRepo, "src/main/java/IntraLink.java"),
+        path.join(aliasedRepo, "src", "main", "java", "Real.java")
+      );
+      assert.equal(
+        normalizeRepoFile(aliasedRepo, "src/main/java/MissingInside.java"),
+        path.join(aliasedRepo, "src", "main", "java", "MissingInside.java")
+      );
+      assert.throws(
+        () => normalizeRepoFile(aliasedRepo, "src/main/java/Link.java"),
+        error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
+      );
+    } finally {
+      await rm(symlinkParent, { recursive: true, force: true });
+    }
   } finally {
     await rm(repo, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });

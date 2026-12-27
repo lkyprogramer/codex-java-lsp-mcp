@@ -112,7 +112,8 @@ export function normalizeRepoFile(repoRoot: string, inputFile: string): string {
   if (!isWithin(repoRoot, absolutePath)) {
     throw new JavaIntelligenceError("OUTSIDE_REPO", `File is outside repo root: ${inputFile}`);
   }
-  return canonicalPotentialPath(absolutePath);
+  const relativePath = path.relative(canonicalPotentialPath(repoRoot), canonicalPotentialPath(absolutePath));
+  return path.resolve(repoRoot, relativePath);
 }
 
 /**
