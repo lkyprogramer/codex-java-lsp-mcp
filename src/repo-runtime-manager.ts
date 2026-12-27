@@ -722,6 +722,11 @@ export class RepoRuntimeManager {
     }
   }
 
+  async stopAllSessions(signal?: AbortSignal): Promise<void> {
+    await Promise.all([...this.runtimes.values()].map(entry =>
+      entry.gate.withControl(() => this.stopEntry(entry), this.options.requestTimeoutMs, signal)));
+  }
+
   async shutdownAll(options: { releaseOwnership?: boolean; terminal?: boolean } = {}): Promise<void> {
     this.shuttingDown = true;
     this.stopPressureWatch();

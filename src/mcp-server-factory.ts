@@ -218,7 +218,7 @@ export function createMcpServer(
         throw new JavaIntelligenceError("INVALID_INPUT", "java_runtime(all=true) is not available on the shared daemon; select one worktree.");
       }
       const activeRepos = application.runtimes.activeRepos();
-      await application.runtimes.shutdownAll();
+      await application.runtimes.stopAllSessions(signal);
       return { stoppedRepos: activeRepos };
     }
     return withContext(args, context => javaRuntime(context, args), {

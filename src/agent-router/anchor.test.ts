@@ -118,7 +118,7 @@ test("anchor foreground warmup prioritizes a referenced interface over an earlie
     t.mock.method(javaIndex, "queryAnchor", async () => { throw buildingPartial; });
     await assert.rejects(resolveAnchor({ ...request, indexNotReady: true }), error => error === buildingPartial);
   });
-  await t.test("per-file misses after a snapshot is ready still degrade to fallback facts", async t => {
+  await t.test("per-file misses after a snapshot is ready still degrade to fallback facts", async () => {
     const readyIndex = {
       ...javaIndex,
       localRouterStatus() { return { coverage: "complete", javaIndex: { state: "READY" } }; },

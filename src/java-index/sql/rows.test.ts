@@ -708,3 +708,52 @@ test("edge memo preserves stored generations and row order through rewrites and 
     close(db);
   }
 });
+
+test("duplicate members and nested declarations keep the same markers and order after memo eviction", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "java-index-duplicate-members-"));
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const inputPath = path.join(root, "Demo.java");
+    await writeFile(inputPath, `class Demo {
+      @例.Dropped int x;
+      @例.Kept int x;
+      @例.Dropped void run() {}
+      class Inner { void nested() {} }
+      @例.Kept void run() {}
+      void last() {}
+    }`);
+    const bundle = await parseJavaSourceFile({
+      repoRoot: root, resolvedRepoRoot: await realpath(root), inputPath, generation: 1,
+      backend: await createJavaParserBackend(), cache: new ParseTreeCache()
+    });
+    assert.equal(bundle.methods.length, 4);
+    assert.equal(bundle.fields.length, 2);
+    const counts = countMemoQueries(db);
+    beginBundleMemo(db);
+    writeBundle(db, bundle);
+    const verify = (wanted: string, expectedReads: number) => {
+      const cached = readBundle(db, bundle.file.relativePath);
+      assert.ok(cached);
+      assert.equal(counts.readBundleRows, expectedReads);
+      assert.deepEqual(cached.methods.map(method => method.name), ["run", "last", "nested"]);
+      assert.equal(cached.fields.length, 1);
+      assert.deepEqual(db.prepare("SELECT qualified_name FROM fact_marker").all().map(row => row.qualified_name), [wanted]);
+      forgetBundle(db, bundle.file.relativePath);
+      assert.deepEqual(readBundle(db, bundle.file.relativePath), cached);
+      assert.equal(counts.readBundleRows, expectedReads + 1);
+    };
+    verify("例.Kept", 0);
+    const methods = bundle.methods.map(method => ({
+      ...method,
+      annotations: method.annotations.map(annotation => annotation.name === "Kept"
+        ? { ...annotation, name: "New", qualifiedName: "例.New" } : annotation)
+    }));
+    updateBundleFacts(db, { ...bundle, methods, fields: bundle.fields.map(field => ({ ...field, annotations: [] })) });
+    verify("例.New", 1);
+  } finally {
+    endBundleMemo(db);
+    close(db);
+    await rm(root, { recursive: true, force: true });
+  }
+});

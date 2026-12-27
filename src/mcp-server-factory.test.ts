@@ -1100,6 +1100,14 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
           const shutdownAll = await client.callTool({ name: "java_runtime", arguments: { action: "shutdown", all: true } });
           assert.equal(shutdownAll.isError, undefined, toolText(shutdownAll));
           assert.deepEqual(toolJson(shutdownAll), { stoppedRepos: [] });
+          // A tool-level stop must leave this stdio server able to acquire and reuse a repo.
+          const afterStop = await client.callTool({ name: "java_runtime", arguments: { repoRoot: root, action: "shutdown" } });
+          assert.equal(afterStop.isError, undefined, toolText(afterStop));
+          const stopExisting = await client.callTool({ name: "java_runtime", arguments: { action: "shutdown", all: true } });
+          assert.equal(stopExisting.isError, undefined, toolText(stopExisting));
+          assert.equal(runtimes.activeRepos().length, 1);
+          const reuse = await client.callTool({ name: "java_runtime", arguments: { repoRoot: root, action: "shutdown" } });
+          assert.equal(reuse.isError, undefined, toolText(reuse));
         }
 
         for (const name of ["java_status", "java_impact", "java_diagnostics", "java_runtime", "java_symbol"] as const) {

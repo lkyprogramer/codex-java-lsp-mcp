@@ -248,6 +248,7 @@ export type WriteBundleOptions = {
  * of being cascade-deleted and re-inserted; unchanged rows are not written.
  */
 export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: WriteBundleOptions = {}): number {
+  bundle = uniqueMemberRows(bundle);
   const memo = memos.get(db);
   const previous = memo?.bundles.peek(bundle.file.relativePath);
   forgetBundle(db, bundle);
@@ -520,6 +521,7 @@ function fileIdByPath(db: IndexDatabase, path: string): number {
 
 /** Rewrites one file's facts in place; true when any row changed. */
 export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): boolean {
+  bundle = uniqueMemberRows(bundle);
   const memo = memos.get(db);
   const previous = memo?.bundles.peek(bundle.file.relativePath);
   forgetBundle(db, bundle);
@@ -699,14 +701,39 @@ function memoEdges(
   return readStoredEdges(db, fileId);
 }
 
-function cachedBundleFrom(bundle: JavaFileBundle, edges: StaticEdge[]): JavaFileBundle {
-  return {
-    file: bundle.file,
-    types: bundle.types,
-    fields: bundle.fields,
-    methods: bundle.methods,
-    edges
+// SQLite upserts by symbol. An in-progress edit can declare the same member
+// twice, so only the final declaration may contribute facts or markers.
+function uniqueMemberRows(bundle: JavaFileBundle): JavaFileBundle {
+  const latest = <T>(items: T[], id: (item: T) => string): T[] => {
+    if (items.length < 2) return items;
+    const rows = new Map<string, T>();
+    for (const item of items) rows.set(id(item), item);
+    return rows.size === items.length ? items : [...rows.values()];
   };
+  const types = latest(bundle.types, type => type.typeId);
+  const fields = latest(bundle.fields, field => field.fieldId);
+  const methods = latest(bundle.methods, method => method.methodId);
+  if (types === bundle.types && fields === bundle.fields && methods === bundle.methods) return bundle;
+  return { ...bundle, types, fields, methods };
+}
+
+function cachedBundleFrom(bundle: JavaFileBundle, edges: StaticEdge[]): JavaFileBundle {
+  // The parser interleaves nested methods with their enclosing type's
+  // methods. A database read follows the owning declarations instead.
+  const { file, types, fields, methods } = bundle;
+  let fieldIndex = 0;
+  let methodIndex = 0;
+  const ordered = file.allTypeIds.length === types.length && types.every((type, index) =>
+    type.typeId === file.allTypeIds[index]
+    && type.fieldIds.every(id => fields[fieldIndex++]?.fieldId === id)
+    && type.methodIds.every(id => methods[methodIndex++]?.methodId === id));
+  if (ordered && fieldIndex === fields.length && methodIndex === methods.length) {
+    return { file, types, fields, methods, edges };
+  }
+  const byType = new Map(types.map(type => [type.typeId, type]));
+  const byField = new Map(fields.map(field => [field.fieldId, field]));
+  const byMethod = new Map(methods.map(method => [method.methodId, method]));
+  return assembleBundle(file, id => byType.get(id), id => byField.get(id), id => byMethod.get(id), edges);
 }
 
 function unlinkMemberPaths(memberPaths: Map<string, string>, path: string, bundle: JavaFileBundle): void {
@@ -792,18 +819,32 @@ function readBundleRows(db: IndexDatabase, path: string, onForeign: () => void):
   const rows = { type: owned("type"), field: owned("field"), method: owned("method") };
   const member = <T>(table: "type" | "field" | "method", id: string): T | undefined =>
     rows[table].has(id) ? decodeFacts<T>(rows[table].get(id)!) : (onForeign(), lookupMemberFacts<T>(db, table, id));
+  return assembleBundle(fileFacts,
+    id => member<JavaTypeFacts>("type", id),
+    id => member<JavaFieldFacts>("field", id),
+    id => member<JavaMethodFacts>("method", id),
+    readStoredEdges(db, fileId));
+}
+
+function assembleBundle(
+  fileFacts: JavaFileFacts,
+  typeById: (id: string) => JavaTypeFacts | undefined,
+  fieldById: (id: string) => JavaFieldFacts | undefined,
+  methodById: (id: string) => JavaMethodFacts | undefined,
+  edges: StaticEdge[]
+): JavaFileBundle {
   const types: JavaTypeFacts[] = [];
   const fields: JavaFieldFacts[] = [];
   const methods: JavaMethodFacts[] = [];
   const seenField = new Set<string>();
   const seenMethod = new Set<string>();
   for (const typeId of fileFacts.allTypeIds) {
-    const type = member<JavaTypeFacts>("type", typeId);
+    const type = typeById(typeId);
     if (!type) continue;
     types.push(type);
     for (const fieldId of type.fieldIds) {
       if (seenField.has(fieldId)) continue;
-      const field = member<JavaFieldFacts>("field", fieldId);
+      const field = fieldById(fieldId);
       if (field) {
         seenField.add(fieldId);
         fields.push(field);
@@ -811,14 +852,14 @@ function readBundleRows(db: IndexDatabase, path: string, onForeign: () => void):
     }
     for (const methodId of type.methodIds) {
       if (seenMethod.has(methodId)) continue;
-      const method = member<JavaMethodFacts>("method", methodId);
+      const method = methodById(methodId);
       if (method) {
         seenMethod.add(methodId);
         methods.push(method);
       }
     }
   }
-  return { file: fileFacts, types, fields, methods, edges: readStoredEdges(db, fileId) };
+  return { file: fileFacts, types, fields, methods, edges };
 }
 
 function readStoredEdges(db: IndexDatabase, fileId: number): StaticEdge[] {
