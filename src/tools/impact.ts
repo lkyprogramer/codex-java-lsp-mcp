@@ -99,6 +99,7 @@ export async function javaImpact(
     anchors = [{ file: located.target.relativePath, line: located.target.line, column: located.target.column, role: legacyProfile }];
   } else {
     anchors = normalizeAnchors(parsed, readLegacyAnchorRoles(args), legacyProfile);
+    if (context.javaIndexClient) await waitStaticIndexReady(context.javaIndexClient, request?.budget, "java_impact");
   }
   // The runtime manager's freshness barrier owns the request budget and
   // generation. Fall back to a local budget only when called without one.

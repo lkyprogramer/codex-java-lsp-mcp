@@ -2,6 +2,7 @@
 // output: A fresh MCP protocol server exposing the public read-only Java tools.
 // pos: Protocol-instance factory; never owns or closes the shared application lifecycle.
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { JavaLspApplication } from "./application.js";
 import { readRuntimeBuild } from "./build-info.js";
@@ -82,6 +83,7 @@ export function createMcpServer(
   });
 
   const registered: string[] = [];
+  const toolHandlers = new Map<string, RegisteredToolHandler>();
   const track = (name: string): string => {
     registered.push(name);
     return name;
@@ -160,6 +162,7 @@ export function createMcpServer(
   if (registered.join("\0") !== PUBLIC_JAVA_TOOLS.join("\0")) {
     throw new Error(`MCP registration drifted from PUBLIC_JAVA_TOOLS: ${registered.join(",")}`);
   }
+  installValidatedCallToolHandler(server, toolHandlers);
   return server;
 
   async function javaStatusFor(args: z.infer<z.ZodObject<typeof statusSchema>>, signal?: AbortSignal): Promise<unknown> {
@@ -290,7 +293,33 @@ export function createMcpServer(
       }
     };
     server.registerTool(name, config as any, callback as any);
+    const schema = config.inputSchema instanceof z.ZodObject ? config.inputSchema : z.object(config.inputSchema);
+    toolHandlers.set(name, { schema, callback });
   }
+}
+
+type RegisteredToolHandler = {
+  schema: z.ZodObject<z.ZodRawShape>;
+  callback: (args: unknown, extra: { signal?: AbortSignal }) => Promise<ToolResult>;
+};
+
+function installValidatedCallToolHandler(
+  server: McpServer,
+  toolHandlers: ReadonlyMap<string, RegisteredToolHandler>
+): void {
+  server.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const toolName = request.params.name;
+    const tool = toolHandlers.get(toolName);
+    if (!tool) {
+      return errorResult(new JavaIntelligenceError("INVALID_INPUT", `Tool ${toolName} not found`));
+    }
+    const parsed = await tool.schema.safeParseAsync(request.params.arguments ?? {});
+    if (!parsed.success) {
+      const detail = parsed.error.issues.map(issue => `${issue.path.join(".") || "input"}: ${issue.message}`).join("; ");
+      return errorResult(new JavaIntelligenceError("INVALID_INPUT", `Input validation error: Invalid arguments for tool ${toolName}: ${detail}`));
+    }
+    return tool.callback(parsed.data, { signal: extra.signal });
+  });
 }
 
 function raceRequestAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {

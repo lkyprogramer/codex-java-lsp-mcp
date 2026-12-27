@@ -118,7 +118,22 @@ test("java_impact preserves legacy anchorRole over the MCP wire without advertis
     cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] }) });
   const seen: Array<{ anchors: Array<{ role?: string }>; profile?: string }> = [];
   await application.initialize();
-  await runtimes.withContext({ repoRoot }, async ({ router }) => {
+  await runtimes.withContext({ repoRoot }, async ({ router, javaIndexClient }) => {
+    if (javaIndexClient) {
+      t.mock.method(javaIndexClient, "status", async () => ({
+        state: "READY" as const,
+        indexedGeneration: 1,
+        files: 1,
+        types: 1,
+        methods: 1,
+        edges: 0,
+        snapshotBytes: 0,
+        pendingForeground: 0,
+        pendingBackground: 0,
+        coverage: [],
+        resourceCoverage: []
+      }));
+    }
     t.mock.method(router, "impact", async (options: ImpactOptions): Promise<ImpactResult> => {
       seen.push({ anchors: options.anchors, profile: options.profile });
       return {
@@ -306,6 +321,26 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
     assert.deepEqual(JSON.parse(toolText(impact)), symbolRecovery);
     assert.deepEqual(impact._meta, { errorCode: "INDEX_PARTIAL" });
 
+    for (const target of [
+      { file: "src/main/java/demo/Sample.java", line: 1, column: 1 },
+      { anchors: [{ file: "src/main/java/demo/Sample.java", line: 1, column: 1 }] }
+    ]) {
+      const targetImpact = await client.callTool({ name: "java_impact", arguments: { projectId: "sample", ...target } });
+      assert.equal(targetImpact.isError, true, JSON.stringify(target));
+      assert.deepEqual(JSON.parse(toolText(targetImpact)), symbolRecovery, JSON.stringify(target));
+      assert.deepEqual(targetImpact._meta, { errorCode: "INDEX_PARTIAL" }, JSON.stringify(target));
+    }
+
+    for (const badSymbolArgs of [
+      { repoRoot, query: "   " },
+      { repoRoot, query: "Sample", terms: ["   "] },
+      { repoRoot, query: "Sample", preview: "invalid" }
+    ]) {
+      const badSymbol = await client.callTool({ name: "java_symbol", arguments: badSymbolArgs });
+      assert.equal(badSymbol.isError, true, JSON.stringify(badSymbolArgs));
+      assert.deepEqual(badSymbol._meta, { errorCode: "INVALID_INPUT" }, JSON.stringify(badSymbolArgs));
+    }
+
     const status = await client.callTool({ name: "java_status", arguments: { repoRoot, start: false } });
     assert.equal(status.isError, undefined);
     assert.equal(JSON.parse(toolText(status)).indexPreparation.state, "UNAVAILABLE");
@@ -341,6 +376,66 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
     assert.equal(uncoded.isError, true);
     assert.equal(toolText(uncoded), "unexpected internal failure");
     assert.equal(uncoded._meta, undefined);
+  } finally {
+    await client.close();
+    await application.close();
+  }
+});
+
+test("java_symbol static discovery returns DISCOVERY_UNSUPPORTED and java_impact cold build returns retryable INDEX_NOT_READY through MCP", { timeout: 20000 }, async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "java-lsp-factory-discovery-codes-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repoRoot = path.join(root, "repo");
+  await mkdir(repoRoot);
+  await writeFile(path.join(repoRoot, "pom.xml"), "<project></project>");
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "sample", root: repoRoot }] }));
+  const registry = new AliasRegistry(config);
+  const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
+  const runtimes = new RepoRuntimeManager(resolver, { index: false, gradleDomain: false, transportMode: "streamable_http" },
+    undefined, undefined, new NoopCrossProcessLeaseStore());
+  const application = new JavaLspApplication({ transportMode: "streamable_http", registry, resolver, runtimes,
+    cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] }) });
+  await application.initialize();
+
+  const readyStatus = { state: "READY" as const, indexedGeneration: 1, files: 1, types: 1, methods: 1, edges: 0, snapshotBytes: 0, pendingForeground: 0, pendingBackground: 0, coverage: [], resourceCoverage: [] };
+  const readyClient = { status: async () => readyStatus };
+  const originalWithContext = runtimes.withContext.bind(runtimes);
+  t.mock.method(runtimes, "withContext", async (selector: Parameters<typeof runtimes.withContext>[0], handler: Parameters<typeof runtimes.withContext>[1], options?: Parameters<typeof runtimes.withContext>[2]) =>
+    originalWithContext(selector, async (context, request) => {
+      if (options?.requestOptions?.semanticPolicy === "auto") {
+        return handler({ ...context, indexView: { state: "FRESH", workspaceId: "ws-1", snapshotId: "snap-1" }, indexPreparation: undefined, javaIndexClient: readyClient as never }, request);
+      }
+      return handler({ ...context, indexView: { state: "NOT_READY" }, indexPreparation: { state: "BUILDING", phase: "full" } }, request);
+    }, options)
+  );
+
+  const { client } = await connect(application, "discovery-codes");
+  try {
+    for (const unsupportedArgs of [
+      { repoRoot, query: "Map<String, V>", searchMode: "exact" },
+      { repoRoot, query: "OrderService", searchMode: "exact", terms: ["refund"] }
+    ]) {
+      const res = await client.callTool({ name: "java_symbol", arguments: unsupportedArgs });
+      assert.equal(res.isError, true, JSON.stringify(unsupportedArgs));
+      assert.deepEqual(res._meta, { errorCode: "DISCOVERY_UNSUPPORTED" }, JSON.stringify(unsupportedArgs));
+    }
+
+    for (const target of [
+      { file: "src/main/java/demo/Sample.java", line: 1, column: 1 },
+      { anchors: [{ file: "src/main/java/demo/Sample.java", line: 1, column: 1 }] }
+    ]) {
+      const res = await client.callTool({ name: "java_impact", arguments: { repoRoot, semanticPolicy: "fast", ...target } });
+      assert.equal(res.isError, true, JSON.stringify(target));
+      assert.deepEqual(res._meta, { errorCode: "INDEX_PARTIAL" }, JSON.stringify(target));
+      const recovery = JSON.parse(toolText(res));
+      assert.equal(recovery.status, "INDEX_NOT_READY");
+      assert.deepEqual(recovery.preparation, { state: "BUILDING", phase: "full" });
+      assert.equal(recovery.retryable, true);
+      assert.equal(recovery.retryAfterMs, 15000);
+      assert.deepEqual(recovery.nextAction, { tool: "java_status", arguments: { repoRoot, start: false } });
+      assert.match(recovery.instructions, /retryAfterMs/);
+    }
   } finally {
     await client.close();
     await application.close();

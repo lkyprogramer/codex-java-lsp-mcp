@@ -40,7 +40,7 @@ export const symbolSchema = {
   projectId: z.string().min(1).optional(),
   repoRoot: z.string().min(1).optional(),
   operation: z.enum(["query", "position", "references", "evidence", "outline"]).optional(),
-  query: z.string().min(1).max(512).optional(),
+  query: z.string().min(1).max(512).refine(value => value.trim().length > 0, "discovery query must be 1..512 code units").optional(),
   symbolId: z.string().min(1).max(4096).optional()
     .describe("Instead of file/line/column for evidence/references/position: a declaration.symbolId from an earlier java_symbol query."),
   file: z.string().optional(),
@@ -60,7 +60,7 @@ export const symbolSchema = {
   // index, no JDT); backend=jdt keeps the legacy workspace-symbol channel.
   backend: z.enum(["static", "jdt"]).optional(),
   searchMode: z.enum(["auto", "exact", "text"]).optional(),
-  terms: z.array(z.string().min(1).max(64)).max(6).optional(),
+  terms: z.array(z.string().min(1).max(64).refine(value => value.trim().length > 0, "discovery terms must be non-empty strings")).max(6).optional(),
   // Static query previews: head (default, short declaration heads under a
   // small per-request cap), window (12-line windows) or none (locators only).
   preview: z.enum(["none", "head", "window"]).optional(),

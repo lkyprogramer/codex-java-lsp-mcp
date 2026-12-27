@@ -17,7 +17,8 @@ export type JavaIntelligenceErrorCode =
   | "INDEX_PARTIAL"
   | "INDEX_CORRUPT"
   | "OUTSIDE_REPO"
-  | "INVALID_INPUT";
+  | "INVALID_INPUT"
+  | "DISCOVERY_UNSUPPORTED";
 
 export class JavaIntelligenceError extends Error {
   constructor(

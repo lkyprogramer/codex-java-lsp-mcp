@@ -266,7 +266,8 @@ export class AgentRouter {
       requested: options.profile,
       id: `A${index + 1}`,
       primary: index === 0,
-      generation
+      generation,
+      indexNotReady: freshness.freshnessMode === "WATCHER_NOT_READY"
     }))));
 
     const providerInputBase: Omit<ProviderInput, "existingCandidatePaths"> = {

@@ -35,10 +35,10 @@ export const DISCOVERY_SCHEMA_VERSION = "java-discovery/v1" as const;
  * stable structured code keeps callers from reading a silent zero-hit result
  * as "symbol absent" and tells them the raw-name retry.
  */
-export class DiscoveryUnsupportedError extends Error {
-  readonly code = "DISCOVERY_UNSUPPORTED" as const;
+export class DiscoveryUnsupportedError extends JavaIntelligenceError {
+  override readonly code = "DISCOVERY_UNSUPPORTED" as const;
   constructor(message: string) {
-    super(message);
+    super("DISCOVERY_UNSUPPORTED", message);
     this.name = "DiscoveryUnsupportedError";
   }
 }
@@ -214,22 +214,22 @@ const LAYER_MATCH: Record<EntityHit["layer"], DiscoveryCandidate["matchedBy"][nu
 function validateArgs(args: StaticDiscoveryArgs): { task: string; limit: number; intent: "exact" | "text" } {
   const query = args.query;
   if (typeof query !== "string" || query.trim().length === 0) {
-    throw new Error("discovery query must be 1..512 code units");
+    throw new JavaIntelligenceError("INVALID_INPUT", "discovery query must be 1..512 code units");
   }
   if (query.length > DISCOVERY_QUERY_MAX_UNITS) {
-    throw new Error(`discovery query exceeds ${DISCOVERY_QUERY_MAX_UNITS} code units`);
+    throw new JavaIntelligenceError("INVALID_INPUT", `discovery query exceeds ${DISCOVERY_QUERY_MAX_UNITS} code units`);
   }
   const terms: string[] = [];
   if (args.terms !== undefined) {
     if (!Array.isArray(args.terms) || args.terms.length > DISCOVERY_MAX_TERMS) {
-      throw new Error(`discovery terms are limited to ${DISCOVERY_MAX_TERMS}`);
+      throw new JavaIntelligenceError("INVALID_INPUT", `discovery terms are limited to ${DISCOVERY_MAX_TERMS}`);
     }
     for (const term of args.terms) {
       if (typeof term !== "string" || term.trim().length === 0) {
-        throw new Error("discovery terms must be non-empty strings");
+        throw new JavaIntelligenceError("INVALID_INPUT", "discovery terms must be non-empty strings");
       }
       if (term.length > DISCOVERY_TERM_MAX_UNITS) {
-        throw new Error(`discovery terms are limited to ${DISCOVERY_TERM_MAX_UNITS} code units`);
+        throw new JavaIntelligenceError("INVALID_INPUT", `discovery terms are limited to ${DISCOVERY_TERM_MAX_UNITS} code units`);
       }
       terms.push(term.trim());
     }
@@ -238,7 +238,7 @@ function validateArgs(args: StaticDiscoveryArgs): { task: string; limit: number;
     throw new JavaIntelligenceError("INVALID_INPUT", `discovery limit must be an integer 1..${ENTITY_SEARCH_MAX_LIMIT}`);
   }
   if (args.preview !== undefined && !["none", "head", "window"].includes(args.preview)) {
-    throw new Error("discovery preview must be none, head or window");
+    throw new JavaIntelligenceError("INVALID_INPUT", "discovery preview must be none, head or window");
   }
   const limit = args.limit ?? DISCOVERY_DEFAULT_LIMIT;
   const searchMode: EntitySearchMode = args.searchMode ?? "auto";

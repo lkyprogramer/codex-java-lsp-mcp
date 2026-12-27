@@ -13,7 +13,8 @@ import path from "node:path";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { ToolContext } from "./context.js";
-import { javaSymbol, symbolNeedsJdt } from "./symbol.js";
+import { z } from "zod";
+import { javaSymbol, symbolNeedsJdt, symbolSchema } from "./symbol.js";
 import { javaImpact } from "./impact.js";
 import { locateSymbol } from "./symbol-target.js";
 import { openIndexDb, close } from "../java-index/sql/driver.js";
@@ -329,7 +330,19 @@ test("a NOT_READY index fails java_symbol and java_impact with a coded error tha
   await assert.rejects(javaSymbol(context, args({ operation: "query", query: "OrderService" }), request), notReady("java_symbol"));
   await assert.rejects(javaImpact(context, { symbol: "com.acme.OrderService" } as unknown as Parameters<typeof javaImpact>[1], request),
     notReady("java_impact"));
+  await assert.rejects(javaImpact(context, { file: "src/main/java/com/acme/OrderService.java", line: 4, column: 14 }, request),
+    notReady("java_impact"));
+  await assert.rejects(javaImpact(context, { anchors: [{ file: "src/main/java/com/acme/OrderService.java", line: 4, column: 14 }] }, request),
+    notReady("java_impact"));
   assert.deepEqual(probe, { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 });
+});
+
+test("symbolSchema rejects whitespace-only query and terms without mutating valid queries", () => {
+  const schema = z.object(symbolSchema);
+  assert.equal(schema.safeParse({ query: "   \t\n " }).success, false);
+  assert.equal(schema.safeParse({ query: "OrderService", terms: ["   "] }).success, false);
+  const parsed = schema.parse({ query: "  OrderService 试卷  ", terms: ["refund"] });
+  assert.equal(parsed.query, "  OrderService 试卷  ", "valid query text stays verbatim");
 });
 
 test("K25: static query succeeds with JDT disabled and zero JDT interactions", async () => {

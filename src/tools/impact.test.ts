@@ -12,6 +12,9 @@ import {
 import type { ToolContext } from "./context.js";
 import type { ImpactOptions, ImpactResult } from "../agent-types.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
+import { DeadlineBudget } from "../runtime/deadline-budget.js";
+import { createRequestContext } from "../runtime/request-context.js";
+import { NotReadyJavaIndexClient } from "../java-index/snapshot/request-view.js";
 
 test("public impact prefers bounded compact output with explicit standard and diagnostic still available", () => {
   const schema = z.object(impactSchema);
@@ -165,6 +168,81 @@ test("java_impact semanticPolicy=required throws JDT_CONFIG_ERROR with both reas
       && error.message.includes(context.lsp?.reason ?? "")
       && error.message.includes(context.lsp?.enableHint ?? "")
   );
+});
+
+test("java_impact gates file/line/column and anchors[] targets on static index readiness before routing", async () => {
+  const seen: ImpactOptions[] = [];
+  const context: ToolContext = {
+    ...capturingContext(seen),
+    javaIndexClient: new NotReadyJavaIndexClient()
+  };
+  const request = createRequestContext({
+    repoRoot: "/tmp/demo",
+    repoHash: "demo",
+    generation: 0,
+    freshnessMode: "WATCHER_NOT_READY",
+    cacheReadAllowed: false,
+    cacheWriteAllowed: false,
+    negativeLookupAllowed: false,
+    mode: "balanced",
+    semanticPolicy: "fast",
+    budget: DeadlineBudget.fromTimeout(5000)
+  });
+  for (const target of [
+    { file: "src/main/java/demo/Demo.java", line: 1, column: 1 },
+    { anchors: [{ file: "src/main/java/demo/Demo.java", line: 1, column: 1 }] }
+  ]) {
+    await assert.rejects(
+      () => javaImpact(context, target, request),
+      error => error instanceof JavaIntelligenceError
+        && error.code === "INDEX_PARTIAL"
+        && error.cause instanceof JavaIntelligenceError
+        && error.cause.code === "INDEX_PARTIAL"
+    );
+  }
+  assert.equal(seen.length, 0, "cold NOT_READY index must fail before calling AgentRouter.impact");
+});
+
+test("java_impact forwards DeadlineBudget to waitStaticIndexReady and does not alter FRESH/STALE output", async () => {
+  const seenBudgets: Array<DeadlineBudget | undefined> = [];
+  class ExpiringBuildingClient extends NotReadyJavaIndexClient {
+    override async awaitPrewarmReady(options?: { budget?: DeadlineBudget }): Promise<never> {
+      seenBudgets.push(options?.budget);
+      throw new JavaIntelligenceError("DEADLINE_EXCEEDED", "budget expired");
+    }
+  }
+  const budget = DeadlineBudget.fromTimeout(250);
+  const request = createRequestContext({
+    repoRoot: "/tmp/demo",
+    repoHash: "demo",
+    generation: 0,
+    freshnessMode: "WATCHER_NOT_READY",
+    cacheReadAllowed: false,
+    cacheWriteAllowed: false,
+    negativeLookupAllowed: false,
+    mode: "balanced",
+    semanticPolicy: "fast",
+    budget
+  });
+  await assert.rejects(
+    () => javaImpact({ ...contextFor("compact"), javaIndexClient: new ExpiringBuildingClient() }, { file: "src/main/java/demo/Demo.java", line: 1, column: 1 }, request),
+    error => error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED"
+  );
+  assert.equal(seenBudgets[0], budget);
+
+  class ReadyStubClient extends NotReadyJavaIndexClient {
+    override async status() {
+      return { state: "READY" as const, indexedGeneration: 1, files: 1, types: 1, methods: 1, edges: 0, snapshotBytes: 0, pendingForeground: 0, pendingBackground: 0, coverage: [], resourceCoverage: [] };
+    }
+    override async awaitPrewarmReady(): Promise<never> {
+      assert.fail("READY index must not await prewarm");
+    }
+  }
+  const indexView = { state: "FRESH" as const, workspaceId: "w-demo", snapshotId: "s-1", contentManifestId: "a".repeat(64), bindingVersion: 1, coveredThroughSeq: 1 };
+  const withoutClient = await javaImpact({ ...contextFor("compact"), indexView }, args("compact")) as ImpactResult;
+  const withClient = await javaImpact({ ...contextFor("compact"), indexView, javaIndexClient: new ReadyStubClient() }, args("compact")) as ImpactResult;
+  assert.deepEqual(withClient, withoutClient);
+  assert.equal(withClient.cost.resultBytes, withoutClient.cost.resultBytes);
 });
 
 function capturingContext(seen: ImpactOptions[]): ToolContext {
