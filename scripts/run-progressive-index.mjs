@@ -2,12 +2,12 @@
 // input: One detached Java repository, a frozen project scenario and private state paths.
 // output: One source-locked progressive JavaIndex attempt JSON.
 // pos: Isolated CLI boundary for V3.2-16; the active checkout/cache is never a valid target.
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
+import { sha256 } from "./isolation-utils.mjs";
 
 export function parseProgressiveCli(args) {
   const result = { generation: 1, pollMs: 50, timeoutMs: 180_000 };
@@ -168,10 +168,6 @@ async function canonicalProspectivePath(value) {
     cursor = parent;
   }
   return path.resolve(await realpath(cursor), ...suffix);
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 function capture(command, args) {

@@ -16,10 +16,12 @@ import {
   copyIsolatedNodeModules,
   createDetachedLocalClone,
   dependencyTreeInventory,
+  isolatedDirectoryEnvironment,
   sameDependencyInventory,
   scrubHostNodeRuntimeState,
   expandCandidateTestGlobs
 } from "./isolation-utils.mjs";
+import { capture, run } from "./harness-utils.mjs";
 
 const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CANDIDATE_CWD_REPO_SELECTORS = new Set([
@@ -55,19 +57,7 @@ export function isolatedValidationEnvironment(root, overrides = {}) {
     ...process.env,
     ...safeOverrides,
     HOME: path.join(root, "home"),
-    JAVA_LSP_CACHE_ROOT: path.join(root, "cache"),
-    XDG_CACHE_HOME: path.join(root, "xdg-cache"),
-    XDG_CONFIG_HOME: path.join(root, "xdg-config"),
-    XDG_DATA_HOME: path.join(root, "xdg-data"),
-    XDG_STATE_HOME: path.join(root, "xdg-state"),
-    TMPDIR: path.join(root, "tmp"),
-    JDTLS_DATA_DIR: path.join(root, "cache", "jdt-workspace"),
-    JDTLS_LOG_DIR: path.join(root, "cache", "jdt-logs"),
-    JAVA_LSP_PROJECTS_JSON: path.join(root, "projects.json"),
-    GRADLE_USER_HOME: path.join(root, "service-state", "jdt-gradle-home"),
-    JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state"),
-    MAVEN_USER_HOME: path.join(root, "maven-home"),
-    JAVA_LSP_ISOLATED_VALIDATION: "1",
+    ...isolatedDirectoryEnvironment(root),
     ILV2_RUN_ROOT: process.env.ILV2_RUN_ROOT,
     ILV2_RUNTIME_MANIFEST: process.env.ILV2_RUNTIME_MANIFEST,
     JDTLS_BIN: typeof overrides.JDTLS_BIN === "string" ? overrides.JDTLS_BIN : "/usr/bin/false"
@@ -96,13 +86,7 @@ export function isolatedValidationEnvironment(root, overrides = {}) {
     "_JAVA_OPTIONS",
     "JDK_JAVA_OPTIONS",
     "MAVEN_OPTS",
-    "GRADLE_OPTS",
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "NODE_REPL_HISTORY",
-    "NODE_V8_COVERAGE",
-    "NODE_COMPILE_CACHE",
-    "NODE_REDIRECT_WARNINGS"
+    "GRADLE_OPTS"
   ]) {
     if (CANDIDATE_CWD_REPO_SELECTORS.has(inheritedSelector) && safeOverrides[inheritedSelector] === ".") {
       environment[inheritedSelector] = ".";
@@ -425,28 +409,6 @@ function parseCli(args) {
   }
   if (profile === "targeted" && command.length === 0) throw new Error("targeted validation requires a command after --");
   return { profile, keep, reuse, name, environment, command, sealRelease };
-}
-
-function run(command, args, { cwd, env } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, env: env ?? process.env, stdio: "inherit" });
-    child.once("error", reject);
-    child.once("exit", code => code === 0 ? resolve() : reject(new Error(`${command} exited with ${code}`)));
-  });
-}
-
-function capture(command, args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
-    const stdout = [];
-    const stderr = [];
-    child.stdout.on("data", chunk => stdout.push(chunk));
-    child.stderr.on("data", chunk => stderr.push(chunk));
-    child.once("error", reject);
-    child.once("exit", code => code === 0
-      ? resolve(Buffer.concat(stdout).toString("utf8"))
-      : reject(new Error(`${command} exited with ${code}: ${Buffer.concat(stderr).toString("utf8")}`)));
-  });
 }
 
 function printUsage() {

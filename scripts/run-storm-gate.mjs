@@ -5,15 +5,19 @@
 // pos: V3.2-17/18 storm gate (new script; the existing quiet progressive
 //   verifier is not modified). Each cell uses its own detached golden-repo
 //   clone and private cache/JDT-disabled runtime, per the isolation contract.
-import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { createDetachedLocalClone, scrubHostNodeRuntimeState } from "./isolation-utils.mjs";
+import {
+  createDetachedLocalClone,
+  isolatedDirectoryEnvironment,
+  scrubHostNodeRuntimeState,
+  sha256
+} from "./isolation-utils.mjs";
+import { capture, run, stableJson } from "./harness-utils.mjs";
 
 const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MATRIX_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
@@ -492,61 +496,13 @@ function applyIsolatedEnv(root) {
   const isolated = scrubHostNodeRuntimeState(process.env);
   Object.assign(process.env, isolated, {
     HOME: path.join(root, "home"),
-    JAVA_LSP_CACHE_ROOT: path.join(root, "cache"),
-    XDG_CACHE_HOME: path.join(root, "xdg-cache"),
-    XDG_CONFIG_HOME: path.join(root, "xdg-config"),
-    XDG_DATA_HOME: path.join(root, "xdg-data"),
-    XDG_STATE_HOME: path.join(root, "xdg-state"),
-    TMPDIR: path.join(root, "tmp"),
-    JDTLS_DATA_DIR: path.join(root, "cache", "jdt-workspace"),
-    JDTLS_LOG_DIR: path.join(root, "cache", "jdt-logs"),
-    JAVA_LSP_PROJECTS_JSON: path.join(root, "projects.json"),
-    GRADLE_USER_HOME: path.join(root, "service-state", "jdt-gradle-home"),
-    JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state"),
-    MAVEN_USER_HOME: path.join(root, "maven-home"),
-    JAVA_LSP_ISOLATED_VALIDATION: "1",
+    ...isolatedDirectoryEnvironment(root),
     JDTLS_BIN: "/usr/bin/false"
   });
   return () => {
     for (const key of Object.keys(process.env)) delete process.env[key];
     Object.assign(process.env, previous);
   };
-}
-
-function run(command, args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: "inherit" });
-    child.once("error", reject);
-    child.once("exit", code => (code === 0 ? resolve() : reject(new Error(`${command} exited with ${code}`))));
-  });
-}
-
-function capture(command, args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
-    const stdout = [];
-    const stderr = [];
-    child.stdout.on("data", chunk => stdout.push(chunk));
-    child.stderr.on("data", chunk => stderr.push(chunk));
-    child.once("error", reject);
-    child.once("exit", code => code === 0
-      ? resolve(Buffer.concat(stdout).toString("utf8"))
-      : reject(new Error(`${command} exited with ${code}: ${Buffer.concat(stderr).toString("utf8")}`)));
-  });
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
-}
-
-function stableJson(value) {
-  return JSON.stringify(sortValue(value));
-}
-
-function sortValue(value) {
-  if (Array.isArray(value)) return value.map(sortValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortValue(value[key])]));
 }
 
 function parseCli(args) {

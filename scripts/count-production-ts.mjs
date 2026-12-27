@@ -2,13 +2,14 @@
 // input: A Git worktree and, optionally, an immutable revision.
 // output: A reproducible manifest of production TypeScript paths, bytes, LOC, and SHA-256 values.
 // pos: V3.2 source-size authority; counts src/**/*.ts and excludes only *.test.ts.
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { sha256 } from "./isolation-utils.mjs";
+import { stableJson } from "./harness-utils.mjs";
 
 const exec = promisify(execFile);
 const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -118,20 +119,6 @@ function execFileBuffer(command, args) {
       resolve({ stdout, stderr });
     });
   });
-}
-
-function stableJson(value) {
-  return JSON.stringify(sortValue(value));
-}
-
-function sortValue(value) {
-  if (Array.isArray(value)) return value.map(sortValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortValue(value[key])]));
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 function parseCli(args) {

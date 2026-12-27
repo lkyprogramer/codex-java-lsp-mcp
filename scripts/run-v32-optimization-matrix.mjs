@@ -2,7 +2,6 @@
 // input: An immutable old revision, a candidate worktree, and the three formal Java repositories.
 // output: The existing source-locked cold matrix plus a V3.2 provenance/LOC/environment manifest.
 // pos: Sprint-level V3.2 matrix entrypoint; delegates semantic gates to the V4 cold runner.
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -15,7 +14,8 @@ import {
   validateDiagnosticRpcGate,
   verifyJavaIndexRpcSidecar
 } from "./aggregate-java-index-rpc-sidecar.mjs";
-import { createDetachedLocalClone, scrubHostNodeRuntimeState } from "./isolation-utils.mjs";
+import { createDetachedLocalClone, scrubHostNodeRuntimeState, sha256 } from "./isolation-utils.mjs";
+import { stableJson } from "./harness-utils.mjs";
 import { assertOutputOutsideSource } from "./run-three-repo-cold-matrix.mjs";
 import { verifyMatrix } from "./verify-three-repo-cold-matrix.mjs";
 
@@ -847,22 +847,8 @@ function numeric(value, fallback, flag) {
   return parsed;
 }
 
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
-}
-
 function sha256Value(value) {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-}
-
-function stableJson(value) {
-  return JSON.stringify(sortValue(value));
-}
-
-function sortValue(value) {
-  if (Array.isArray(value)) return value.map(sortValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortValue(value[key])]));
 }
 
 function printUsage() {

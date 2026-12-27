@@ -2,13 +2,13 @@
 // input: Six source-locked local task traces plus an exact MCP tools/list payload.
 // output: A replayable, hash-bound MCP request/tool/read trace matrix with deterministic TTFUC evidence.
 // pos: V3.2-07a local-only trace contract; it never calls a model or claims TaskSuccess.
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { sha256 } from "./isolation-utils.mjs";
 
 const exec = promisify(execFile);
 const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -491,10 +491,6 @@ function fullGitObjectId(value) {
 
 function sha256Value(value) {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 async function writeExclusive(file, value) {

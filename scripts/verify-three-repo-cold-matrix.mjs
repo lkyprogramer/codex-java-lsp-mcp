@@ -2,10 +2,10 @@
 // input: A three-repository AB/BA/AB cold-nolsp impact matrix.
 // output: Reproducible paired quality/latency gate summary with a failing exit code on any hard-gate regression.
 // pos: Shared verifier for Task 30 and later ranking/framework changes.
-import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { sha256 } from "./isolation-utils.mjs";
 
 export const MATRIX_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
 export const MATRIX_ROUNDS = [1, 2, 3];
@@ -826,10 +826,6 @@ function gitObjectId(value) {
 
 function sha256Value(value) {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 export function parseEnvAssignment(raw, flag) {

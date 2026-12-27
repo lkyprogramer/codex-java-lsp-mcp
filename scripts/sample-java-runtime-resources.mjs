@@ -2,13 +2,12 @@
 // input: An isolated validation command plus sampling configuration.
 // output: Raw process-tree RSS/CPU/fd samples and a hashable resource summary.
 // pos: V3.2-05 sidecar; it only observes the child tree it spawns and can never attach to the active LSP.
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { link, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { validateCandidateNodeCommand } from "./isolation-utils.mjs";
+import { sha256, validateCandidateNodeCommand } from "./isolation-utils.mjs";
 
 export function parsePsTable(text) {
   const rows = [];
@@ -367,10 +366,6 @@ function enumValue(value, label, allowed) {
 
 function roundedMs(value) {
   return Math.round(Math.max(0, value) * 1000) / 1000;
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 function errorMessage(error) {

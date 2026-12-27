@@ -2,10 +2,11 @@
 // input: A source-locked cold manifest and matching diagnostic benchmark cells.
 // output: A hash-bound JavaIndex RPC telemetry sidecar that is separate from the standard Token gate.
 // pos: Sprint 2 diagnostic-only evidence extractor; never changes public ImpactResultV6 or standard matrix accounting.
-import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isWithin, sha256 } from "./isolation-utils.mjs";
+import { stableJson } from "./harness-utils.mjs";
 import {
   FORMAL_REQUEST_DEADLINE_MS,
   MATRIX_PROJECTS,
@@ -770,11 +771,6 @@ function pathsOverlap(left, right) {
   return isWithin(left, right) || isWithin(right, left);
 }
 
-function isWithin(root, target) {
-  const relative = path.relative(path.resolve(root), path.resolve(target));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
 function finite(value) {
   if (!Number.isFinite(value)) throw new Error(`expected a finite number, received ${String(value)}`);
   return value;
@@ -802,20 +798,6 @@ function nonEmpty(value) {
 
 function sha256Value(value) {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
-}
-
-function stableJson(value) {
-  return JSON.stringify(sortValue(value));
-}
-
-function sortValue(value) {
-  if (Array.isArray(value)) return value.map(sortValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortValue(value[key]) ]));
 }
 
 export function parseCli(args) {

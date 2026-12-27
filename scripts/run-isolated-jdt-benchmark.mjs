@@ -7,13 +7,15 @@ import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   createDetachedLocalClone,
+  isolatedDirectoryEnvironment,
+  isWithin,
   scrubHostNodeRuntimeState,
   validateCandidateNodeCommand
 } from "./isolation-utils.mjs";
+import { capture, run } from "./harness-utils.mjs";
 
 const ISOLATED_STATE_FLAGS = new Set([
   "--index-cache-dir",
@@ -54,13 +56,7 @@ export function isolatedJdtBenchmarkEnvironment(root, repoRoot, overrides = {}) 
     "GRADLE_OPTS",
     "GRADLE_USER_HOME",
     "JAVA_LSP_SERVICE_STATE_ROOT",
-    "MAVEN_USER_HOME",
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "NODE_REPL_HISTORY",
-    "NODE_V8_COVERAGE",
-    "NODE_COMPILE_CACHE",
-    "NODE_REDIRECT_WARNINGS"
+    "MAVEN_USER_HOME"
   ]) {
     delete safeOverrides[protectedName];
   }
@@ -69,19 +65,7 @@ export function isolatedJdtBenchmarkEnvironment(root, repoRoot, overrides = {}) 
     ...process.env,
     ...safeOverrides,
     HOME: path.join(root, "jdt-home"),
-    JAVA_LSP_CACHE_ROOT: path.join(root, "cache"),
-    XDG_CACHE_HOME: path.join(root, "xdg-cache"),
-    XDG_CONFIG_HOME: path.join(root, "xdg-config"),
-    XDG_DATA_HOME: path.join(root, "xdg-data"),
-    XDG_STATE_HOME: path.join(root, "xdg-state"),
-    TMPDIR: path.join(root, "tmp"),
-    JDTLS_DATA_DIR: path.join(root, "cache", "jdt-workspace"),
-    JDTLS_LOG_DIR: path.join(root, "cache", "jdt-logs"),
-    JAVA_LSP_PROJECTS_JSON: path.join(root, "projects.json"),
-    GRADLE_USER_HOME: path.join(root, "service-state", "jdt-gradle-home"),
-    JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state"),
-    MAVEN_USER_HOME: path.join(root, "maven-home"),
-    JAVA_LSP_ISOLATED_VALIDATION: "1",
+    ...isolatedDirectoryEnvironment(root),
     JAVA_LSP_ISOLATED_REPO_WORKTREE: "1",
     JAVA_LSP_ISOLATED_REPO_ROOT: repoRoot,
     JAVA_LSP_REPO_ROOT: repoRoot,
@@ -98,13 +82,7 @@ export function isolatedJdtBenchmarkEnvironment(root, repoRoot, overrides = {}) 
     "_JAVA_OPTIONS",
     "JDK_JAVA_OPTIONS",
     "MAVEN_OPTS",
-    "GRADLE_OPTS",
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "NODE_REPL_HISTORY",
-    "NODE_V8_COVERAGE",
-    "NODE_COMPILE_CACHE",
-    "NODE_REDIRECT_WARNINGS"
+    "GRADLE_OPTS"
   ]) {
     delete environment[inherited];
   }
@@ -266,35 +244,8 @@ function parseCli(args) {
   return { repoRoot, revision, keep, environment, exports, command };
 }
 
-function run(command, args, { cwd, env } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, env: env ?? process.env, stdio: "inherit" });
-    child.once("error", reject);
-    child.once("exit", code => code === 0 ? resolve() : reject(new Error(`${command} exited with ${code}`)));
-  });
-}
-
-function capture(command, args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
-    const stdout = [];
-    const stderr = [];
-    child.stdout.on("data", chunk => stdout.push(chunk));
-    child.stderr.on("data", chunk => stderr.push(chunk));
-    child.once("error", reject);
-    child.once("exit", code => code === 0
-      ? resolve(Buffer.concat(stdout).toString("utf8"))
-      : reject(new Error(`${command} exited with ${code}: ${Buffer.concat(stderr).toString("utf8")}`)));
-  });
-}
-
 function printUsage() {
   console.log("Usage: node scripts/run-isolated-jdt-benchmark.mjs --repo-root PATH [--revision SHA] [--env NAME=VALUE] [--export NAME=DEST] -- COMMAND [ARGS with {repo}/{state}]");
-}
-
-function isWithin(root, target) {
-  const relative = path.relative(path.resolve(root), path.resolve(target));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

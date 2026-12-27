@@ -2,10 +2,10 @@
 // input: A V4 Sprint0' manifest plus the git-tracked summary files it names.
 // output: A hash-bound non-empty baseline verdict; exit 2 on any 0-byte or SHA mismatch.
 // pos: Closes the V3.2 Sprint0 failure mode where artifacts/v3-baseline/ was all empty files.
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isWithin, sha256 } from "./isolation-utils.mjs";
 export const V4_SPRINT0_SCHEMA_VERSION = "v4-sprint0-baseline/v1";
 export const V4_SPRINT0_IDENTITY_COMMIT = "4323b3cfead3a368b5a81c880176841d162ceced";
 export const V4_SPRINT0_PRODUCTION_TREE = "1be810da3cc7a2895e143be204542174367e0b30";
@@ -161,15 +161,6 @@ function parseJson(bytes, file) {
   } catch (error) {
     throw new Sprint0ValidationError(`${file}: invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
   }
-}
-
-function isWithin(root, target) {
-  const relative = path.relative(path.resolve(root), path.resolve(target));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 function printUsage() {

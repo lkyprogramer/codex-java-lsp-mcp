@@ -2,7 +2,6 @@
 // input: The isolated candidate runtime, three clean Java repositories and a frozen progressive scenario lock.
 // output: Fifteen fresh-cache progressive attempts plus a hash-bound manifest and integrity summary.
 // pos: Formal V3.2-16 quiet baseline/candidate runner; never uses the active runtime or its caches.
-import { createHash } from "node:crypto";
 import { createWriteStream, existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -11,8 +10,11 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   createDetachedLocalClone,
-  dependencyTreeInventory
+  dependencyTreeInventory,
+  isWithin,
+  sha256
 } from "./isolation-utils.mjs";
+import { capture, run } from "./harness-utils.mjs";
 import {
   assertCleanRepository,
   assertOutputOutsideSource,
@@ -147,7 +149,9 @@ async function main() {
       }
       const target = path.join(workspaceRoot, "repositories", project);
       await mkdir(path.dirname(target), { recursive: true });
-      await createDetachedLocalClone(source.root, target, source.head, run);
+      await createDetachedLocalClone(source.root, target, source.head, (command, args) =>
+        run(command, args, { env: isolatedChildEnvironment() })
+      );
       const isolated = await assertCleanRepository(target, project);
       if (isolated.head !== source.head || isolated.tree !== source.tree) {
         throw new Error(`${project} isolated clone identity mismatch`);
@@ -333,14 +337,6 @@ async function stampAttempt(file, provenance) {
   await writeFile(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-function run(command, args, { cwd, env } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, env: isolatedChildEnvironment(env), stdio: "inherit" });
-    child.once("error", reject);
-    child.once("exit", code => code === 0 ? resolve() : reject(new Error(`${command} exited with ${code}`)));
-  });
-}
-
 function runToFiles(command, args, stdoutFile, stderrFile, { cwd, env } = {}) {
   return new Promise((resolve, reject) => {
     const stdout = createWriteStream(stdoutFile, { flags: "wx" });
@@ -366,20 +362,6 @@ function finished(stream) {
   });
 }
 
-function capture(command, args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
-    const stdout = [];
-    const stderr = [];
-    child.stdout.on("data", chunk => stdout.push(chunk));
-    child.stderr.on("data", chunk => stderr.push(chunk));
-    child.once("error", reject);
-    child.once("exit", code => code === 0
-      ? resolve(Buffer.concat(stdout).toString("utf8"))
-      : reject(new Error(`${command} exited with ${code}: ${Buffer.concat(stderr).toString("utf8")}`)));
-  });
-}
-
 function required(value, flag) {
   if (!value) throw new Error(`${flag} is required`);
   return value;
@@ -389,15 +371,6 @@ function positiveInteger(value, flag) {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${flag} must be a positive integer`);
   return parsed;
-}
-
-function isWithin(root, target) {
-  const relative = path.relative(path.resolve(root), path.resolve(target));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 function printUsage() {

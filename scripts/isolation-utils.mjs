@@ -218,11 +218,29 @@ export function expandCandidateTestGlobs(values, candidateRoot) {
   });
 }
 
-function sha256(value) {
+export function isolatedDirectoryEnvironment(root) {
+  return {
+    JAVA_LSP_CACHE_ROOT: path.join(root, "cache"),
+    XDG_CACHE_HOME: path.join(root, "xdg-cache"),
+    XDG_CONFIG_HOME: path.join(root, "xdg-config"),
+    XDG_DATA_HOME: path.join(root, "xdg-data"),
+    XDG_STATE_HOME: path.join(root, "xdg-state"),
+    TMPDIR: path.join(root, "tmp"),
+    JDTLS_DATA_DIR: path.join(root, "cache", "jdt-workspace"),
+    JDTLS_LOG_DIR: path.join(root, "cache", "jdt-logs"),
+    JAVA_LSP_PROJECTS_JSON: path.join(root, "projects.json"),
+    GRADLE_USER_HOME: path.join(root, "service-state", "jdt-gradle-home"),
+    JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state"),
+    MAVEN_USER_HOME: path.join(root, "maven-home"),
+    JAVA_LSP_ISOLATED_VALIDATION: "1"
+  };
+}
+
+export function sha256(value) {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function isWithin(root, target) {
+export function isWithin(root, target) {
   const relative = path.relative(path.resolve(root), path.resolve(target));
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }

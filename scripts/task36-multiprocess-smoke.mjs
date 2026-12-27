@@ -2,11 +2,11 @@
 // processes and coordinates them with IPC barriers and explicit releases; it
 // never substitutes in-process stores for the multiprocess gate.
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { sha256 } from "./isolation-utils.mjs";
 import { selectedSubtests } from "./task36-tap-evidence.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -448,10 +448,6 @@ function terminateProcessTree(child, signal) {
 function tapCount(output, label) {
   const matches = [...output.matchAll(new RegExp(`^# ${label} (\\d+)\\r?$`, "gm"))];
   return matches.length > 0 ? Number(matches.at(-1)[1]) : undefined;
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 async function runSmoke() {

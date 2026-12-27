@@ -4,12 +4,11 @@
 // pos: V3.2-05 formal resource evidence runner; it never observes processes it did not spawn.
 import { constants, existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { validateCandidateNodeCommand } from "./isolation-utils.mjs";
+import { sha256, validateCandidateNodeCommand } from "./isolation-utils.mjs";
 
 async function main() {
   const cli = parseCli(process.argv.slice(2));
@@ -207,10 +206,6 @@ function enumValue(value, label, allowed) {
 function percentile(sorted, percentileValue) {
   if (sorted.length === 0) return undefined;
   return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * percentileValue) - 1))];
-}
-
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
 }
 
 function printUsage() {
