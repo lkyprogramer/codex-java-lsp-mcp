@@ -5,10 +5,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RUNTIME_DIR="${CODEX_JAVA_LSP_RUNTIME_DIR:-$HOME/Library/Application Support/codex-java-lsp-mcp}"
+RUNTIME_DIR="${CODEX_JAVA_LSP_RUNTIME_DIR:-$HOME/Library/Application Support/codex-java-lsp-ilv2}"
 LAUNCH_AGENTS_DIR="${CODEX_JAVA_LSP_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
-LOG_DIR="${CODEX_JAVA_LSP_LOG_DIR:-$HOME/Library/Logs/codex-java-lsp-mcp}"
-LAUNCH_AGENT_LABEL="${CODEX_JAVA_LSP_LAUNCH_AGENT_LABEL:-com.lky.codex-java-lsp-mcp}"
+LOG_DIR="${CODEX_JAVA_LSP_LOG_DIR:-$HOME/Library/Logs/codex-java-lsp-ilv2}"
+LAUNCH_AGENT_LABEL="${CODEX_JAVA_LSP_LAUNCH_AGENT_LABEL:-com.lky.codex-java-lsp-ilv2}"
 HTTP_PORT="${JAVA_LSP_HTTP_PORT:-38456}"
 HTTP_CANARY_PORT="${JAVA_LSP_HTTP_CANARY_PORT:-38457}"
 PREFLIGHT_RUNTIME="false"
@@ -134,6 +134,10 @@ if [[ -n "$GRADLE_PREPARATION_PLAN" ]]; then
     exec sh "$SCRIPT_DIR/scripts/run-isolated-node.sh" "$SCRIPT_DIR/scripts/ilv2-mac-gradle-prepare.mjs" --plan "$GRADLE_PREPARATION_PLAN"
   fi
 fi
+
+shell_quote() {
+  printf "'%s'" "${1//\'/\'\\\'\'}"
+}
 
 require_command() {
   local command_name="$1"
@@ -1190,4 +1194,4 @@ prune_unreferenced_releases || true
 
 echo "HTTP daemon is healthy, but existing Codex MCP registration was preserved." >&2
 echo "Current immutable release: $RUNTIME_DIR/current -> $(readlink "$CURRENT_LINK")" >&2
-echo "HTTP smoke: $RUNTIME_DIR/daemonctl.sh smoke" >&2
+echo "HTTP smoke: $(shell_quote "$RUNTIME_DIR/daemonctl.sh") smoke" >&2

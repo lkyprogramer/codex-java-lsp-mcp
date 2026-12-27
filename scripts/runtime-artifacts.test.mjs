@@ -236,6 +236,17 @@ test("check-codex-mcp.sh auto-resolves ILV2 over legacy, supports --runtime-dir,
   });
   assert.match(fastOut, new RegExp(`OK   runtime directory: ${escapeRegex(ilv2Dir)}`));
   assert.match(fastOut, /READY: codex-java-lsp checks passed/);
+  assert.match(
+    fastOut,
+    new RegExp(`Managed daemon control: '${escapeRegex(path.join(ilv2Dir, "daemonctl.sh"))}' status`)
+  );
+  // Execute the printed daemon control command directly in bash to prove no word splitting.
+  const controlMatch = fastOut.match(/^Managed daemon control: (.+)$/m);
+  assert.ok(controlMatch);
+  const fakeDaemonctl = path.join(ilv2Dir, "daemonctl.sh");
+  await writeFile(fakeDaemonctl, '#!/usr/bin/env bash\nprintf "ran:%s" "$1"\n');
+  await chmod(fakeDaemonctl, 0o755);
+  assert.equal(execFileSync("/bin/bash", ["-c", controlMatch[1]], { encoding: "utf8" }), "ran:status");
 
   // Verify stdio mode emits quoted absolute register-alias.sh enable hint.
   const stdioCmd = path.join(ilv2Dir, "run.sh");
@@ -842,6 +853,161 @@ async function waitForHttp(url) {
   }
   throw new Error(`Timed out waiting for ${url}`);
 }
+
+test("install-runtime.sh defaults fresh installs to ILV2 paths, preserves explicit overrides, and quotes HTTP smoke command", async t => {
+  const fixture = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-installer-defaults-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const installer = readFileSync(path.join(projectRoot, "install-runtime.sh"), "utf8");
+  const defaultLines = installer.split("\n").slice(7, 11).join("\n");
+
+  const evalDefaults = (homeDir, extraEnv = {}) =>
+    execFileSync(
+      "/bin/bash",
+      [
+        "-c",
+        `set -euo pipefail\n${defaultLines}\nprintf '%s\\n%s\\n%s\\n' "$RUNTIME_DIR" "$LOG_DIR" "$LAUNCH_AGENT_LABEL"`
+      ],
+      { env: { PATH: process.env.PATH, HOME: homeDir, ...extraEnv }, encoding: "utf8" }
+    ).trim().split("\n");
+
+  const fakeHome = path.join(fixture, "home");
+  assert.deepEqual(evalDefaults(fakeHome), [
+    path.join(fakeHome, "Library", "Application Support", "codex-java-lsp-ilv2"),
+    path.join(fakeHome, "Library", "Logs", "codex-java-lsp-ilv2"),
+    "com.lky.codex-java-lsp-ilv2"
+  ]);
+
+  // Explicit overrides for custom or legacy targets are preserved.
+  assert.deepEqual(
+    evalDefaults(fakeHome, {
+      CODEX_JAVA_LSP_RUNTIME_DIR: "/custom/runtime",
+      CODEX_JAVA_LSP_LOG_DIR: "/custom/logs",
+      CODEX_JAVA_LSP_LAUNCH_AGENT_LABEL: "com.lky.codex-java-lsp-mcp"
+    }),
+    ["/custom/runtime", "/custom/logs", "com.lky.codex-java-lsp-mcp"]
+  );
+
+  // shell_quote and post-install HTTP smoke line execute cleanly on paths with spaces and quotes.
+  const quoteFn = extractBashFunction(installer, "shell_quote");
+  const smokeLineMatch = installer.match(/^echo "HTTP smoke: .*$/m);
+  assert.ok(smokeLineMatch, "install-runtime.sh should print HTTP smoke command");
+  assert.match(smokeLineMatch[0], /\$\(shell_quote "\$RUNTIME_DIR\/daemonctl\.sh"\)/);
+
+  const spacedDir = path.join(fixture, "Application Support", "Bob's ilv2");
+  await mkdir(spacedDir, { recursive: true });
+  const fakeDaemonctl = path.join(spacedDir, "daemonctl.sh");
+  await writeFile(fakeDaemonctl, '#!/usr/bin/env bash\nprintf "smoke-ok:%s" "$1"\n');
+  await chmod(fakeDaemonctl, 0o755);
+
+  const smokeOutput = execFileSync(
+    "/bin/bash",
+    ["-c", `set -euo pipefail\nRUNTIME_DIR="$1"\n${quoteFn}\n{ ${smokeLineMatch[0]}; } 2>&1`, "_", spacedDir],
+    { encoding: "utf8" }
+  ).trim();
+  const smokeCmdMatch = smokeOutput.match(/^HTTP smoke: (.+)$/);
+  assert.ok(smokeCmdMatch, `unexpected smoke output: ${smokeOutput}`);
+  assert.equal(execFileSync("/bin/bash", ["-c", smokeCmdMatch[1]], { encoding: "utf8" }), "smoke-ok:smoke");
+});
+
+test("install-hook.sh supports --help, --print, --write, --check, --uninstall, and --config safely", async t => {
+  const fixture = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-hook-flags-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const hookScript = path.join(projectRoot, "install-hook.sh");
+  const fakeHome = path.join(fixture, "home");
+  const runtimeDir = path.join(fakeHome, "Library", "Application Support", "codex-java-lsp-ilv2");
+  const expectedCommand = `'${path.join(runtimeDir, "run-hook-gate.sh")}'`;
+  const env = {
+    PATH: `${path.dirname(process.execPath)}:${process.env.PATH}`,
+    HOME: fakeHome
+  };
+
+  // --help exits 0 and documents all flags and target hooks file path.
+  const helpOut = execFileSync("/bin/bash", [hookScript, "--help"], { env, encoding: "utf8" });
+  for (const token of ["--print", "--check", "--write", "--uninstall", "--config", "hooks.json", "CODEX_HOME"]) {
+    assert.ok(helpOut.includes(token), `--help output should mention ${token}`);
+  }
+
+  // Bare invocation and --print produce identical valid JSON.
+  const bareOut = execFileSync("/bin/bash", [hookScript], { env, encoding: "utf8" });
+  const printOut = execFileSync("/bin/bash", [hookScript, "--print"], { env, encoding: "utf8" });
+  assert.equal(printOut, bareOut);
+  assert.equal(JSON.parse(printOut).hooks.UserPromptSubmit[0].hooks[0].command, expectedCommand);
+
+  // Lifecycle against a temporary config file with --config.
+  const configFile = path.join(fixture, "nested", "hooks.json");
+
+  // --check fails when config does not exist.
+  await assert.rejects(run("/bin/bash", [hookScript, "--check", "--config", configFile], env), /does not exist/);
+
+  // --uninstall on missing file is an idempotent no-op.
+  await run("/bin/bash", [hookScript, "--uninstall", "--config", configFile], env);
+
+  // --write creates parent directory and writes valid hook JSON.
+  await run("/bin/bash", [hookScript, "--write", "--config", configFile], env);
+  await run("/bin/bash", [hookScript, "--check", "--config", configFile], env);
+
+  // Second --write is idempotent (no duplicate entry).
+  await run("/bin/bash", [hookScript, "--write", "--config", configFile], env);
+  const afterSecondWrite = JSON.parse(await readFile(configFile, "utf8"));
+  assert.equal(afterSecondWrite.hooks.UserPromptSubmit.length, 1);
+  assert.equal(afterSecondWrite.hooks.UserPromptSubmit[0].hooks.length, 1);
+  assert.equal(afterSecondWrite.hooks.UserPromptSubmit[0].hooks[0].command, expectedCommand);
+
+  // --uninstall removes the hook idempotently, and --check then fails.
+  await run("/bin/bash", [hookScript, "--uninstall", "--config", configFile], env);
+  await assert.rejects(run("/bin/bash", [hookScript, "--check", "--config", configFile], env), /not configured/);
+  await run("/bin/bash", [hookScript, "--uninstall", "--config", configFile], env);
+
+  // Preserves unrelated top-level keys, other hook events, and other UserPromptSubmit hooks.
+  const existingConfig = {
+    version: 1,
+    hooks: {
+      PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "/usr/local/bin/audit.sh" }] }],
+      UserPromptSubmit: [
+        {
+          matcher: ".*",
+          hooks: [{ type: "command", command: "/usr/local/bin/user-hook.sh", timeout: 3 }]
+        }
+      ]
+    }
+  };
+  await writeFile(configFile, `${JSON.stringify(existingConfig, null, 2)}\n`);
+  await run("/bin/bash", [hookScript, "--write", `--config=${configFile}`], env);
+  await run("/bin/bash", [hookScript, "--check", "--config", configFile], env);
+  const merged = JSON.parse(await readFile(configFile, "utf8"));
+  assert.equal(merged.version, 1);
+  assert.deepEqual(merged.hooks.PreToolUse, existingConfig.hooks.PreToolUse);
+  assert.equal(merged.hooks.UserPromptSubmit.length, 2);
+  assert.equal(merged.hooks.UserPromptSubmit[0].hooks[0].command, "/usr/local/bin/user-hook.sh");
+  assert.equal(merged.hooks.UserPromptSubmit[1].hooks[0].command, expectedCommand);
+
+  // --uninstall removes only our hook and preserves unrelated hooks.
+  await run("/bin/bash", [hookScript, "--uninstall", "--config", configFile], env);
+  const afterUninstall = JSON.parse(await readFile(configFile, "utf8"));
+  assert.deepEqual(afterUninstall, existingConfig);
+
+  // Respects CODEX_HOME when --config is omitted.
+  const codexHome = path.join(fixture, "custom-codex-home");
+  await run("/bin/bash", [hookScript, "--write"], { ...env, CODEX_HOME: codexHome });
+  await run("/bin/bash", [hookScript, "--check"], { ...env, CODEX_HOME: codexHome });
+  assert.equal(
+    JSON.parse(await readFile(path.join(codexHome, "hooks.json"), "utf8")).hooks.UserPromptSubmit[0].hooks[0].command,
+    expectedCommand
+  );
+
+  // Fails closed on invalid JSON without modifying the file.
+  const brokenConfig = path.join(fixture, "broken.json");
+  await writeFile(brokenConfig, "{not-json\n");
+  for (const flag of ["--check", "--write", "--uninstall"]) {
+    await assert.rejects(run("/bin/bash", [hookScript, flag, "--config", brokenConfig], env), /Invalid JSON/);
+  }
+  assert.equal(await readFile(brokenConfig, "utf8"), "{not-json\n");
+
+  // Rejects conflicting or invalid flags with exit code 2.
+  await assert.rejects(run("/bin/bash", [hookScript, "--write", "--uninstall"], env), /exited 2/);
+  await assert.rejects(run("/bin/bash", [hookScript, "--unknown-flag"], env), /exited 2/);
+  await assert.rejects(run("/bin/bash", [hookScript, "--config"], env), /exited 2/);
+});
 
 test("sealed upgrade presents the installed runtime manifest path unless given a different one", async t => {
   const root = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-upgrade-manifest-"));

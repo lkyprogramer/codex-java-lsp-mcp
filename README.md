@@ -129,7 +129,7 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile co
 
 安装器支持 `--port`、`--canary-port`、`--preflight-runtime`，要求冻结 Node/runtime manifest 和 `ILV2_CODESIGN_IDENTITY` 稳定签名，不修改 Codex MCP registration。隔离构建还需显式 `ILV2_CODESIGN_KEYCHAIN`；仅 codesign 签名子进程使用账户 HOME 查找该身份，其他构建与运行进程保持隔离。
 
-首次 ILV2 安装必须显式设置 `CODEX_JAVA_LSP_RUNTIME_DIR` 为新的 runtime 目录。脚本默认仍为历史 runtime 路径；已有 daemon.env/current 却没有 verified launcher bundle 时，在停服前拒绝。旧生产 runtime、cache 和 state 保留。未来生产切换须另行批准具体 SHA/digest、固定 launcher 路径、label、端口和停用步骤。
+默认安装目标为 `~/Library/Application Support/codex-java-lsp-ilv2`（日志 `~/Library/Logs/codex-java-lsp-ilv2`，label `com.lky.codex-java-lsp-ilv2`），仍可通过 `CODEX_JAVA_LSP_RUNTIME_DIR`、`CODEX_JAVA_LSP_LOG_DIR`、`CODEX_JAVA_LSP_LAUNCH_AGENT_LABEL` 显式覆盖。已有 `daemon.env`/`current` 却没有 verified launcher bundle 时，在停服前拒绝。旧生产 runtime、cache 和 state 保留。未来生产切换须另行批准具体 SHA/digest、固定 launcher 路径、label、端口和停用步骤。
 
 ```text
 ~/Library/Application Support/codex-java-lsp-ilv2/
@@ -194,10 +194,21 @@ launchd Program 直接指向固定 `launcher/dist/native/ilv2-mac`；HTTP entry 
 
 ## Codex Hook
 
-生成 Codex `UserPromptSubmit` advisory hook 配置：
+管理 Codex `UserPromptSubmit` advisory hook 配置（默认目标文件为 `${CODEX_HOME:-$HOME/.codex}/hooks.json`，可用 `--config <path>` 指定其他路径）：
 
 ```bash
-"$HOME/Library/Application Support/codex-java-lsp-ilv2/install-hook.sh"
+# 查看用法与默认目标文件路径
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/install-hook.sh" --help
+
+# 仅输出 JSON 到 stdout（不带参数与 --print 等价）
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/install-hook.sh" --print
+
+# 幂等写入或校验 hook（不覆盖文件中其他无关 hook）
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/install-hook.sh" --write
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/install-hook.sh" --check
+
+# 移除本项目的 hook（保留其他 hook）
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/install-hook.sh" --uninstall
 ```
 
 hook 行为：
@@ -326,7 +337,7 @@ hook 行为：
 | `JAVA_LSP_HTTP_ALLOWED_ORIGINS` | 逗号分隔的精确 loopback HTTP origins；未配置时只允许不带 Origin 的原生 MCP client。 |
 | `CODEX_JAVA_LSP_RUNTIME_DIR` | immutable release、`current` symlink 与 daemon state 的根目录。 |
 | `CODEX_JAVA_LSP_LAUNCH_AGENTS_DIR` | LaunchAgent plist 的目录；默认 `~/Library/LaunchAgents`，主要用于隔离验证。 |
-| `CODEX_JAVA_LSP_LOG_DIR` | daemon stdout/stderr 日志目录；默认 `~/Library/Logs/codex-java-lsp-mcp`。 |
+| `CODEX_JAVA_LSP_LOG_DIR` | daemon stdout/stderr 日志目录；默认 `~/Library/Logs/codex-java-lsp-ilv2`。 |
 | `JAVA_LSP_AUTOBUILD` | 设为 `on` 时启用 JDT LS auto build；默认关闭以降低 import 等待。 |
 | `JAVA_LSP_IMPORT_CONCURRENCY` | 透传给 JDT LS `java.maxConcurrentBuilds`。 |
 | `JAVA_LSP_RG_CONCURRENCY` | `java_impact` 内部 rg section 并行度。 |
