@@ -1,11 +1,10 @@
 // input: JavaIndex types/fields/methods plus already-resolved ANNOTATED_WITH / call facts.
 // output: Spring inject/bean/event knowledge-graph edges. Annotation set matches the existing Spring adapter.
 // pos: N2a-02. Does not invent extra annotations. Multi-implementer injection binds the declared type only.
-import type { JavaAnnotationFact, JavaFileBundle, JavaMethodFacts, JavaTypeRef } from "../java-index/index-types.js";
+import type { JavaAnnotationFact, JavaFileBundle, JavaMethodFacts } from "../java-index/index-types.js";
 import type { FactsReader } from "../java-index/facts-reader.js";
-import type { GraphSink } from "./graph-fragment.js";
-import { knowledgeEdgeId, knowledgeExternalTypeId, knowledgeIdForType } from "./entity-id.js";
-import type { EdgeKind } from "./edge-kinds.js";
+import { emitGraphEdge, type GraphSink } from "./graph-fragment.js";
+import { resolveTypeRefKnowledgeId } from "./entity-id.js";
 
 const AUTOWIRED = "org.springframework.beans.factory.annotation.Autowired";
 const EVENT_LISTENER = "org.springframework.context.event.EventListener";
@@ -27,34 +26,6 @@ function hasName(annotations: readonly JavaAnnotationFact[], fqn: string): boole
   const names = annotationNames(annotations);
   const simple = fqn.slice(fqn.lastIndexOf(".") + 1);
   return names.has(fqn) || names.has(simple);
-}
-
-function typeRefId(ref: JavaTypeRef | undefined, store: FactsReader): string | undefined {
-  if (!ref) return undefined;
-  if (ref.resolution.state === "RESOLVED_REPO") {
-    const type = store.typesById.get(ref.resolution.typeId);
-    return type ? knowledgeIdForType(type) : undefined;
-  }
-  if (ref.resolution.state === "EXTERNAL") return knowledgeExternalTypeId(ref.resolution.qualifiedName);
-  return undefined;
-}
-
-function push(
-  graph: GraphSink,
-  kind: EdgeKind,
-  fromId: string,
-  toId: string,
-  generation: number,
-  ownerFile: string
-): void {
-  graph.addEdge({
-    edgeId: knowledgeEdgeId({ kind, fromId, toId, ordinal: 0 }),
-    kind,
-    fromId,
-    toId,
-    sourceFile: ownerFile,
-    generation
-  }, ownerFile);
 }
 
 function injectingConstructor(methods: readonly JavaMethodFacts[]): JavaMethodFacts | undefined {
@@ -88,27 +59,27 @@ export function addFrameworkEdges(
     if (constructor) {
       const fromId = resolve(constructor.methodId) ?? typeId;
       for (const parameter of constructor.parameters) {
-        const toId = typeRefId(parameter.type, store);
-        if (toId) push(graph, "SPRING_INJECTS", fromId, toId, generation, ownerFile);
+        const toId = resolveTypeRefKnowledgeId(parameter.type, store);
+        if (toId) emitGraphEdge(graph, "SPRING_INJECTS", fromId, toId, generation, ownerFile);
       }
     }
     for (const field of bundle.fields) {
       if (field.ownerTypeId !== type.typeId) continue;
       if (!hasName(field.annotations, AUTOWIRED)) continue;
       const fieldId = resolve(field.fieldId);
-      const toId = typeRefId(field.type, store);
-      if (fieldId && toId) push(graph, "SPRING_INJECTS", fieldId, toId, generation, ownerFile);
+      const toId = resolveTypeRefKnowledgeId(field.type, store);
+      if (fieldId && toId) emitGraphEdge(graph, "SPRING_INJECTS", fieldId, toId, generation, ownerFile);
     }
     for (const method of methods) {
       const methodId = resolve(method.methodId);
       if (!methodId) continue;
       if (hasName(method.annotations, BEAN)) {
-        const toId = typeRefId(method.returnType, store);
-        if (toId) push(graph, "SPRING_BEAN_BINDS_TO", methodId, toId, generation, ownerFile);
+        const toId = resolveTypeRefKnowledgeId(method.returnType, store);
+        if (toId) emitGraphEdge(graph, "SPRING_BEAN_BINDS_TO", methodId, toId, generation, ownerFile);
       }
       if (hasName(method.annotations, EVENT_LISTENER)) {
-        const toId = typeRefId(method.parameters[0]?.type, store);
-        if (toId) push(graph, "CONSUMES_EVENT", methodId, toId, generation, ownerFile);
+        const toId = resolveTypeRefKnowledgeId(method.parameters[0]?.type, store);
+        if (toId) emitGraphEdge(graph, "CONSUMES_EVENT", methodId, toId, generation, ownerFile);
       }
       for (const call of method.callSites) {
         if (call.name !== "publishEvent" || call.arity !== 1) continue;
@@ -120,8 +91,8 @@ export function addFrameworkEdges(
             : undefined;
         const isPublisher = receiverFqn === PUBLISHER || (receiver?.text.includes("ApplicationEventPublisher") ?? false);
         if (!isPublisher) continue;
-        const eventId = typeRefId(call.argumentTypeHints[0], store);
-        if (eventId) push(graph, "PUBLISHES_EVENT", methodId, eventId, generation, ownerFile);
+        const eventId = resolveTypeRefKnowledgeId(call.argumentTypeHints[0], store);
+        if (eventId) emitGraphEdge(graph, "PUBLISHES_EVENT", methodId, eventId, generation, ownerFile);
       }
     }
   }

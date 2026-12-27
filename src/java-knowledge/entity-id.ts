@@ -2,6 +2,7 @@
 // output: Deterministic JIN entity ids of the form file#type#member#signatureHash.
 // pos: N1 id constructor. No AST parse. Absolute worktree roots never enter the id.
 import { createHash } from "node:crypto";
+import type { JavaTypeRef } from "../java-index/index-types.js";
 import { normalizeStableRelativePath } from "../java-index/stable-id.js";
 
 export const KNOWLEDGE_ID_VERSION = 1 as const;
@@ -28,6 +29,22 @@ export function knowledgeIdForType(type: { fileId: string; fqn?: string; typeId:
 export function knowledgeExternalTypeId(typeName: string): string {
   if (!typeName) throw new Error("external type id requires a type name");
   return `ext:${typeName}`;
+}
+
+export function resolveTypeRefKnowledgeId(
+  ref: JavaTypeRef | undefined,
+  store: { readonly typesById: { get(key: string): { fileId: string; fqn?: string; typeId: string } | undefined } },
+  onUnresolved?: (ref: JavaTypeRef) => string | undefined
+): string | undefined {
+  if (!ref) return undefined;
+  if (ref.resolution.state === "RESOLVED_REPO") {
+    const type = store.typesById.get(ref.resolution.typeId);
+    return type ? knowledgeIdForType(type) : undefined;
+  }
+  if (ref.resolution.state === "EXTERNAL") {
+    return knowledgeExternalTypeId(ref.resolution.qualifiedName);
+  }
+  return onUnresolved?.(ref);
 }
 
 export function signatureHash(signatureKey: string): string {
