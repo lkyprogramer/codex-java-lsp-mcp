@@ -2,7 +2,6 @@ import type { SQLOutputValue } from "node:sqlite";
 import type {
   AnchorFacts,
   IndexedReference,
-  JavaAnnotationFact,
   JavaFieldFacts,
   JavaFileBundle,
   JavaFileFacts,
@@ -23,6 +22,7 @@ import { BoundedCache } from "./bounded-cache.js";
 import { loadFileForAnchor, loadOwnerMemberRows, loadTypesForAnchor, resolveAnchorMember } from "./anchor-loader.js";
 import { bindChunks, inClause, prepareCached, toSafeInt, type IndexDatabase } from "./driver.js";
 import { decodeFacts, readBundle, STATIC_EDGE_SELECT, staticEdgeFromSqlRow } from "./rows.js";
+import { FACT_MARKER_KIND, type FactMarkerKind } from "./schema.js";
 import { internSym, symId } from "./sym.js";
 
 export { decodeFacts };
@@ -51,6 +51,18 @@ function rangeContains(range: SourceRange, position: SourcePosition): boolean {
 
 function relativePathOfFileId(fileId: string): string {
   return fileId.startsWith("file:") ? fileId.slice("file:".length) : fileId;
+}
+
+/** Strict upper bound for SQLite BINARY prefix range queries (`name >= prefix AND name < upper`). */
+function prefixUpperBound(prefix: string): string | undefined {
+  const codePoints = Array.from(prefix, char => char.codePointAt(0) ?? 0);
+  for (let index = codePoints.length - 1; index >= 0; index -= 1) {
+    const cp = codePoints[index];
+    if (cp === undefined || cp >= 0x10ffff) continue;
+    const next = cp === 0xd7ff ? 0xe000 : cp + 1;
+    return String.fromCodePoint(...codePoints.slice(0, index), next);
+  }
+  return undefined;
 }
 
 function compareByLocation(fileIdA: string, rangeA: SourceRange, idA: string, fileIdB: string, rangeB: SourceRange, idB: string): number {
@@ -525,60 +537,26 @@ export class SqlFactsStore {
     if (importPrefixes.length === 0 && annotationPrefixes.length === 0) {
       return { importPrefixFound: false, annotationPrefixFound: false };
     }
-    const hasPrefix = (value: string | undefined, prefixes: readonly string[]) =>
-      value !== undefined && prefixes.some(prefix => value.startsWith(prefix));
-    const annotationsMatch = (items: readonly JavaAnnotationFact[] | undefined): boolean =>
-      (items ?? []).some(item => hasPrefix(item.qualifiedName, annotationPrefixes));
-    let importPrefixFound = false;
-    if (importPrefixes.length > 0) {
-      for (const file of this.iterFiles()) {
-        if (file.imports.some(item => hasPrefix(item.qualifiedName, importPrefixes))) {
-          importPrefixFound = true;
-          break;
-        }
-      }
-    }
-    let annotationPrefixFound = false;
-    if (annotationPrefixes.length > 0) {
-      for (const type of this.iterTypes()) {
-        if (annotationsMatch(type.annotations)) {
-          annotationPrefixFound = true;
-          break;
-        }
-      }
-      if (!annotationPrefixFound) {
-        for (const field of this.iterFields()) {
-          if (annotationsMatch(field.annotations)) {
-            annotationPrefixFound = true;
-            break;
-          }
-        }
-      }
-      if (!annotationPrefixFound) {
-        for (const method of this.iterMethods()) {
-          if (annotationsMatch(method.annotations) || method.parameters.some(parameter => annotationsMatch(parameter.annotations))) {
-            annotationPrefixFound = true;
-            break;
-          }
-        }
-      }
-      if (!annotationPrefixFound) {
-        const annotated = symId(this.db, "ANNOTATED_WITH");
-        for (const row of annotated === undefined ? [] : prepareCached(
-          this.db,
-          `SELECT s.text AS id FROM edge e JOIN sym s ON s.id=e.to_sym WHERE e.kind_sym=?`
-        ).iterate(annotated)) {
-          const toId = typeof row.id === "string" ? row.id : "";
-          const name = toId.startsWith("external:") ? toId.slice("external:".length) : undefined;
-          if (hasPrefix(name, annotationPrefixes)) {
-            annotationPrefixFound = true;
-            break;
-          }
-        }
-      }
-    }
+    const importPrefixFound = this.hasFactMarker(FACT_MARKER_KIND.IMPORT, importPrefixes);
+    const annotationPrefixFound = this.hasFactMarker(FACT_MARKER_KIND.ANNOTATION, annotationPrefixes)
+      || this.hasFactMarker(FACT_MARKER_KIND.EDGE_ANNOTATION, annotationPrefixes);
     this.clearIfMutable();
     return { importPrefixFound, annotationPrefixFound };
+  }
+
+  private hasFactMarker(kind: FactMarkerKind, prefixes: readonly string[]): boolean {
+    for (const prefix of prefixes) {
+      if (prefix.length === 0) {
+        if (prepareCached(this.db, "SELECT 1 FROM fact_marker WHERE kind=? LIMIT 1").get(kind)) return true;
+        continue;
+      }
+      const upper = prefixUpperBound(prefix);
+      const hit = upper === undefined
+        ? prepareCached(this.db, "SELECT 1 FROM fact_marker WHERE kind=? AND qualified_name>=? LIMIT 1").get(kind, prefix)
+        : prepareCached(this.db, "SELECT 1 FROM fact_marker WHERE kind=? AND qualified_name>=? AND qualified_name<? LIMIT 1").get(kind, prefix, upper);
+      if (hit) return true;
+    }
+    return false;
   }
 
   implementersOfAny(typeIds: readonly string[]): string[] {

@@ -21,7 +21,17 @@ import { forgetPrepared, prepareCached, type IndexDatabase } from "./driver.js";
 // kg_edge.file_sym and kg_summary (no product reader, derivable from kg_edge)
 // are gone; search_doc identity no longer names the source hash, which
 // evidence reads from the source row.
-export const SCHEMA_VERSION = 13;
+// v14: prefix-indexed fact_marker table for import/annotation framework marker
+// lookups without scanning or decompressing file/member facts BLOBs.
+export const SCHEMA_VERSION = 14;
+
+export const FACT_MARKER_KIND = {
+  IMPORT: 0,
+  ANNOTATION: 1,
+  EDGE_ANNOTATION: 2
+} as const;
+
+export type FactMarkerKind = (typeof FACT_MARKER_KIND)[keyof typeof FACT_MARKER_KIND];
 
 export const INDEX_SCHEMA_SQL = `
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -59,6 +69,13 @@ CREATE INDEX edge_file ON edge(file_id);
 CREATE TABLE type_ref_name(name_sym INTEGER NOT NULL, file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
   PRIMARY KEY(name_sym, file_id)) WITHOUT ROWID;
 CREATE INDEX type_ref_name_file ON type_ref_name(file_id);
+-- Distinct per-file import and annotation qualified names (kind: 0=import,
+-- 1=annotation fact, 2=external ANNOTATED_WITH edge target) for indexed prefix
+-- lookups in repositoryFactMarkers without scanning or decompressing BLOBs.
+CREATE TABLE fact_marker(kind INTEGER NOT NULL, qualified_name TEXT NOT NULL,
+  file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
+  PRIMARY KEY(kind, qualified_name, file_id)) WITHOUT ROWID;
+CREATE INDEX fact_marker_file ON fact_marker(file_id, kind);
 -- Every resource XML the builder has looked at (mapper or not) with its
 -- content hash; with a matching workspace stat row reconcile skips it.
 CREATE TABLE resource_scan(path TEXT PRIMARY KEY, content_hash TEXT NOT NULL);

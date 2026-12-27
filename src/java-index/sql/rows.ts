@@ -1,6 +1,7 @@
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import type { SQLOutputValue } from "node:sqlite";
 import type {
+  JavaAnnotationFact,
   JavaFieldFacts,
   JavaFileBundle,
   JavaFileFacts,
@@ -16,6 +17,7 @@ import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { javaEdgeId } from "../stable-id.js";
 import { BoundedCache } from "./bounded-cache.js";
 import { onRollback, prepareCached, runInWriteTx, toSafeInt, type IndexDatabase } from "./driver.js";
+import { FACT_MARKER_KIND, type FactMarkerKind } from "./schema.js";
 import { internSym, internSymNullable, rememberSyms, symId } from "./sym.js";
 
 export type FileRow = {
@@ -319,6 +321,7 @@ export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: 
     }
     const insertRefName = prepareCached(db, "INSERT OR IGNORE INTO type_ref_name(name_sym, file_id) VALUES (?, ?)");
     for (const name of names) insertRefName.run(name, id);
+    syncBundleFactMarkers(db, id, bundle, existing !== undefined);
     return id;
   });
 }
@@ -406,7 +409,14 @@ function syncStaticEdges(db: IndexDatabase, fileId: number, edges: readonly Stat
   for (const [key, old] of [...stale]) if (moved.has(old.id)) stale.delete(key);
   const drop = prepareCached(db, "DELETE FROM edge WHERE id=?");
   for (const old of stale.values()) drop.run(old.id);
-  return changed || stale.size > 0;
+  const edgeMarkersChanged = syncFileFactMarkers(
+    db,
+    fileId,
+    FACT_MARKER_KIND.EDGE_ANNOTATION,
+    collectEdgeAnnotationMarkers(edges),
+    existed
+  );
+  return changed || stale.size > 0 || edgeMarkersChanged;
 }
 
 function forgetEdgeHolder(db: IndexDatabase, key: readonly (number | null)[], fileId: number): void {
@@ -511,8 +521,74 @@ export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): bo
       const blob = encodeFacts(method.facts);
       count(updateMethod.run(blob, method.arity, internSym(db, method.methodId), blob, method.arity));
     }
-    return changes > 0;
+    const markersChanged = syncBundleFactMarkers(db, id, bundle, true);
+    return changes > 0 || markersChanged;
   });
+}
+
+function addAnnotationMarkers(target: Set<string>, annotations: readonly JavaAnnotationFact[] | undefined): void {
+  if (!annotations) return;
+  for (const item of annotations) {
+    if (typeof item.qualifiedName === "string") target.add(item.qualifiedName);
+  }
+}
+
+function collectBundleFactMarkers(bundle: JavaFileBundle): { imports: Set<string>; annotations: Set<string> } {
+  const imports = new Set<string>();
+  for (const item of bundle.file.imports) {
+    if (typeof item.qualifiedName === "string") imports.add(item.qualifiedName);
+  }
+  const annotations = new Set<string>();
+  for (const type of bundle.types) addAnnotationMarkers(annotations, type.annotations);
+  for (const field of bundle.fields) addAnnotationMarkers(annotations, field.annotations);
+  for (const method of bundle.methods) {
+    addAnnotationMarkers(annotations, method.annotations);
+    for (const parameter of method.parameters) addAnnotationMarkers(annotations, parameter.annotations);
+  }
+  return { imports, annotations };
+}
+
+function collectEdgeAnnotationMarkers(edges: readonly StaticEdge[]): Set<string> {
+  const annotations = new Set<string>();
+  for (const edge of edges) {
+    if (edge.kind === "ANNOTATED_WITH" && edge.toId.startsWith("external:")) {
+      annotations.add(edge.toId.slice("external:".length));
+    }
+  }
+  return annotations;
+}
+
+function syncFileFactMarkers(
+  db: IndexDatabase,
+  fileId: number,
+  kind: FactMarkerKind,
+  wanted: Set<string>,
+  existed: boolean
+): boolean {
+  let changed = false;
+  if (existed) {
+    const remove = prepareCached(db, "DELETE FROM fact_marker WHERE kind=? AND qualified_name=? AND file_id=?");
+    const stored = prepareCached(db, "SELECT qualified_name AS name FROM fact_marker WHERE file_id=? AND kind=?").all(fileId, kind) as Array<{ name: string }>;
+    for (const row of stored) {
+      if (!wanted.delete(row.name)) {
+        remove.run(kind, row.name, fileId);
+        changed = true;
+      }
+    }
+  }
+  if (wanted.size === 0) return changed;
+  const insert = prepareCached(db, "INSERT OR IGNORE INTO fact_marker(kind, qualified_name, file_id) VALUES (?, ?, ?)");
+  for (const name of wanted) {
+    if (Number(insert.run(kind, name, fileId).changes) > 0) changed = true;
+  }
+  return changed;
+}
+
+function syncBundleFactMarkers(db: IndexDatabase, fileId: number, bundle: JavaFileBundle, existed: boolean): boolean {
+  const markers = collectBundleFactMarkers(bundle);
+  const importsChanged = syncFileFactMarkers(db, fileId, FACT_MARKER_KIND.IMPORT, markers.imports, existed);
+  const annotationsChanged = syncFileFactMarkers(db, fileId, FACT_MARKER_KIND.ANNOTATION, markers.annotations, existed);
+  return importsChanged || annotationsChanged;
 }
 
 /** Replaces one file's static edges by difference; true when any row changed. */
