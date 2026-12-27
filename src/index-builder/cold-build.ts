@@ -30,7 +30,7 @@ import { buildSearchDocuments } from "../discovery/search-document.js";
 import { SqlFactsStore } from "../java-index/sql/facts-store.js";
 import { SqlKnowledgeGraph } from "../java-index/sql/knowledge-graph.js";
 import { buildSqlRegistryView } from "../java-index/sql/registry-view.js";
-import { readBundle, readMyBatisResource, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
+import { beginBundleMemo, endBundleMemo, readBundle, readMyBatisResource, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
 import { attachWorkspaceStat, clearStats, observedStats, recordStats, type StatRow } from "../java-index/sql/workspace-stat.js";
 import {
   clearIndexData,
@@ -114,6 +114,15 @@ async function afterCommit(progress: BuildProgress, options: SqlColdBuildOptions
 }
 
 export async function runSqlColdBuild(options: SqlColdBuildOptions): Promise<SqlColdBuildResult> {
+  beginBundleMemo(options.db);
+  try {
+    return await runSqlColdBuildBody(options);
+  } finally {
+    endBundleMemo(options.db);
+  }
+}
+
+async function runSqlColdBuildBody(options: SqlColdBuildOptions): Promise<SqlColdBuildResult> {
   const stages=pipelineMetrics("full","explicit full or incompatible base");
   stages.onStage=options.onStage;
   const start=performance.now();

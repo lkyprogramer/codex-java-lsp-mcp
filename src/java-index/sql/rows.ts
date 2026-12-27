@@ -136,8 +136,24 @@ export function staticEdgeFromSqlRow(row: Record<string, SQLOutputValue>): Stati
   };
 }
 
-function insertStaticEdge(db: IndexDatabase, edge: StaticEdge, fileId: number): void {
-  const [sl, sc, el, ec] = rangeColumns(edge.range);
+function insertOrTakeoverStaticEdge(
+  db: IndexDatabase,
+  fileId: number,
+  entry: { edge: StaticEdge; key: [number, number, number, number, number, number, number]; resKind: number; resStrategy: number | null }
+): void {
+  const { edge, key, resKind, resStrategy } = entry;
+  const inserted = prepareCached(
+    db,
+    `INSERT OR IGNORE INTO edge(kind_sym, from_sym, to_sym, file_id, sl, sc, el, ec, confidence, res_kind_sym, res_strategy_sym, generation)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    key[0], key[1], key[2], fileId, key[3], key[4], key[5], key[6],
+    edge.confidence, resKind, resStrategy, edge.generation
+  );
+  if (Number(inserted.changes) > 0) return;
+  // Conflict on UNIQUE(kind_sym, from_sym, to_sym, sl, sc, el, ec):
+  // another file may hold this row (duplicate FQNs), so drop its kept bundle before takeover.
+  if (memos.has(db)) forgetEdgeHolder(db, key, fileId);
   prepareCached(
     db,
     `INSERT INTO edge(kind_sym, from_sym, to_sym, file_id, sl, sc, el, ec, confidence, res_kind_sym, res_strategy_sym, generation)
@@ -146,18 +162,8 @@ function insertStaticEdge(db: IndexDatabase, edge: StaticEdge, fileId: number): 
        file_id=excluded.file_id, confidence=excluded.confidence, res_kind_sym=excluded.res_kind_sym,
        res_strategy_sym=excluded.res_strategy_sym, generation=excluded.generation`
   ).run(
-    internSym(db, edge.kind),
-    internSym(db, edge.fromId),
-    internSym(db, edge.toId),
-    fileId,
-    sl,
-    sc,
-    el,
-    ec,
-    edge.confidence,
-    internSym(db, edge.resolution.kind),
-    internSymNullable(db, edge.resolution.typeStrategy),
-    edge.generation
+    key[0], key[1], key[2], fileId, key[3], key[4], key[5], key[6],
+    edge.confidence, resKind, resStrategy, edge.generation
   );
 }
 
@@ -229,6 +235,8 @@ export type WriteBundleOptions = {
  * of being cascade-deleted and re-inserted; unchanged rows are not written.
  */
 export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: WriteBundleOptions = {}): number {
+  const memo = memos.get(db);
+  const previous = memo?.bundles.peek(bundle.file.relativePath);
   forgetBundle(db, bundle);
   return runInWriteTx(db, () => {
     const row = fileRow(bundle);
@@ -319,6 +327,13 @@ export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: 
     }
     const insertRefName = prepareCached(db, "INSERT OR IGNORE INTO type_ref_name(name_sym, file_id) VALUES (?, ?)");
     for (const name of names) insertRefName.run(name, id);
+    if (memo) {
+      if (existing && options.edges === "keep") {
+        if (previous) setMemoBundle(memo, row.path, cachedBundleFrom(bundle, previous.edges));
+      } else {
+        setMemoBundle(memo, row.path, cachedBundleFrom(bundle, normalizeBundleEdges(row.path, bundle.edges)));
+      }
+    }
     return id;
   });
 }
@@ -388,7 +403,8 @@ function syncStaticEdges(db: IndexDatabase, fileId: number, edges: readonly Stat
   const taken = prepareCached(db, "SELECT 1 AS hit FROM edge WHERE kind_sym=? AND from_sym=? AND to_sym=? AND sl=? AND sc=? AND el=? AND ec=?");
   const move = prepareCached(db, "UPDATE edge SET sl=?, sc=?, el=?, ec=?, confidence=?, res_kind_sym=?, res_strategy_sym=?, generation=? WHERE id=?");
   const moved = new Set<number>();
-  for (const { edge, key, resKind, resStrategy } of unmatched) {
+  for (const entry of unmatched) {
+    const { edge, key, resKind, resStrategy } = entry;
     const group = movable.get(key.slice(0, 3).join(":"));
     // The range is free unless another file holds it (duplicate FQNs) or a duplicate edge here took it: then upsert as before.
     if (group && group.next < group.ids.length && !taken.get(...key)) {
@@ -398,9 +414,7 @@ function syncStaticEdges(db: IndexDatabase, fileId: number, edges: readonly Stat
       changed = true;
       continue;
     }
-    // The upsert takes over a row another file wrote (duplicate FQNs): that file's kept bundle is stale.
-    if (memos.has(db)) forgetEdgeHolder(db, key, fileId);
-    insertStaticEdge(db, edge, fileId);
+    insertOrTakeoverStaticEdge(db, fileId, entry);
     changed = true;
   }
   for (const [key, old] of [...stale]) if (moved.has(old.id)) stale.delete(key);
@@ -413,7 +427,9 @@ function forgetEdgeHolder(db: IndexDatabase, key: readonly (number | null)[], fi
   const holder = prepareCached(db,
     "SELECT f.path AS path FROM edge e JOIN file f ON f.id=e.file_id WHERE e.kind_sym=? AND e.from_sym=? AND e.to_sym=? AND e.sl IS ? AND e.sc IS ? AND e.el IS ? AND e.ec IS ? AND e.file_id<>?"
   ).get(...key, fileId) as { path: string } | undefined;
-  if (holder) memos.get(db)?.bundles.delete(holder.path);
+  if (!holder) return;
+  const memo = memos.get(db);
+  if (memo) deleteMemoBundle(memo, holder.path);
 }
 
 /** Records that a resource XML (mapper or not) with this content was examined. Its stat lives in the workspace store. */
@@ -479,6 +495,8 @@ function fileIdByPath(db: IndexDatabase, path: string): number {
 
 /** Rewrites one file's facts in place; true when any row changed. */
 export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): boolean {
+  const memo = memos.get(db);
+  const previous = memo?.bundles.peek(bundle.file.relativePath);
   forgetBundle(db, bundle);
   return runInWriteTx(db, () => {
     const id = fileIdByPath(db, bundle.file.relativePath);
@@ -511,14 +529,33 @@ export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): bo
       const blob = encodeFacts(method.facts);
       count(updateMethod.run(blob, method.arity, internSym(db, method.methodId), blob, method.arity));
     }
+    if (memo) {
+      if (previous) {
+        setMemoBundle(memo, row.path, cachedBundleFrom(bundle, previous.edges));
+      } else if (bundle.edges.length === 0) {
+        const hasEdges = prepareCached(db, "SELECT 1 FROM edge WHERE file_id=? LIMIT 1").get(id) !== undefined;
+        if (!hasEdges) setMemoBundle(memo, row.path, cachedBundleFrom(bundle, []));
+      }
+    }
     return changes > 0;
   });
 }
 
 /** Replaces one file's static edges by difference; true when any row changed. */
 export function replaceBundleEdges(db: IndexDatabase, filePath: string, edges: readonly StaticEdge[]): boolean {
-  memos.get(db)?.bundles.delete(filePath);
-  return runInWriteTx(db, () => syncStaticEdges(db, fileIdByPath(db, filePath), edges, true));
+  const memo = memos.get(db);
+  const previous = memo?.bundles.peek(filePath);
+  return runInWriteTx(db, () => {
+    const changed = syncStaticEdges(db, fileIdByPath(db, filePath), edges, true);
+    if (memo) {
+      if (previous) {
+        memo.bundles.set(filePath, { ...previous, edges: normalizeBundleEdges(filePath, edges) });
+      } else if (previous === null) {
+        memo.bundles.delete(filePath);
+      }
+    }
+    return changed;
+  });
 }
 
 /**
@@ -527,15 +564,82 @@ export function replaceBundleEdges(db: IndexDatabase, filePath: string, edges: r
  * id, since a member row can move between files). A rollback drops it all.
  * Callers treat bundles as immutable, so a kept one is shared.
  */
-type BundleMemo = { bundles: Map<string, JavaFileBundle | undefined>; memberPaths: Map<string, string> };
+const DEFAULT_BUNDLE_MEMO_LIMIT = 4_096;
+type BundleMemo = { bundles: BoundedCache<string, JavaFileBundle | null>; memberPaths: Map<string, string> };
 const memos = new WeakMap<IndexDatabase, BundleMemo>();
 const memoRollbackHooked = new WeakSet<IndexDatabase>();
 
+function normalizeStaticEdge(filePath: string, edge: StaticEdge): StaticEdge {
+  const range = edge.range
+    ? { start: { line: edge.range.start.line, column: edge.range.start.column }, end: { line: edge.range.end.line, column: edge.range.end.column } }
+    : undefined;
+  return {
+    edgeId: javaEdgeId({ kind: edge.kind, fromId: edge.fromId, toId: edge.toId, range }),
+    fromId: edge.fromId,
+    toId: edge.toId,
+    kind: edge.kind,
+    confidence: edge.confidence,
+    ...(range ? { range } : {}),
+    sourceFile: filePath,
+    generation: edge.generation,
+    resolution: {
+      kind: edge.resolution.kind,
+      ...(edge.resolution.typeStrategy ? { typeStrategy: edge.resolution.typeStrategy } : {})
+    }
+  };
+}
+
+function normalizeBundleEdges(filePath: string, edges: readonly StaticEdge[]): StaticEdge[] {
+  if (edges.length === 0) return [];
+  const byKey = new Map<string, StaticEdge>();
+  for (const edge of edges) {
+    const [sl, sc, el, ec] = rangeColumns(edge.range);
+    const key = `${edge.kind}\0${edge.fromId}\0${edge.toId}\0${sl}:${sc}:${el}:${ec}`;
+    byKey.set(key, normalizeStaticEdge(filePath, edge));
+  }
+  return [...byKey.values()];
+}
+
+function cachedBundleFrom(bundle: JavaFileBundle, edges: StaticEdge[]): JavaFileBundle {
+  return {
+    file: bundle.file,
+    types: bundle.types,
+    fields: bundle.fields,
+    methods: bundle.methods,
+    edges
+  };
+}
+
+function unlinkMemberPaths(memberPaths: Map<string, string>, path: string, bundle: JavaFileBundle): void {
+  for (const id of memberIdsOf(bundle)) {
+    if (memberPaths.get(id) === path) memberPaths.delete(id);
+  }
+}
+
+function deleteMemoBundle(memo: BundleMemo, path: string): void {
+  const existing = memo.bundles.peek(path);
+  if (existing) unlinkMemberPaths(memo.memberPaths, path, existing);
+  memo.bundles.delete(path);
+}
+
+function setMemoBundle(memo: BundleMemo, path: string, bundle: JavaFileBundle | undefined): void {
+  const existing = memo.bundles.peek(path);
+  if (existing) unlinkMemberPaths(memo.memberPaths, path, existing);
+  memo.bundles.set(path, bundle ?? null);
+  if (bundle) {
+    for (const id of memberIdsOf(bundle)) memo.memberPaths.set(id, path);
+  }
+}
+
 /** Keeps readBundle's results on this connection until endBundleMemo. Only the
  * connection's writer may hold one: other writers' rows are not seen. */
-export function beginBundleMemo(db: IndexDatabase): void {
+export function beginBundleMemo(db: IndexDatabase, limit = DEFAULT_BUNDLE_MEMO_LIMIT): void {
   if (!memos.has(db) && decodeScopes++ === 0) decoded = new BoundedCache(DECODED_LIMIT);
-  memos.set(db, { bundles: new Map(), memberPaths: new Map() });
+  const memberPaths = new Map<string, string>();
+  const bundles = new BoundedCache<string, JavaFileBundle | null>(limit, (evictedPath, evictedValue) => {
+    if (evictedValue) unlinkMemberPaths(memberPaths, evictedPath, evictedValue);
+  });
+  memos.set(db, { bundles, memberPaths });
   if (memoRollbackHooked.has(db)) return;
   memoRollbackHooked.add(db);
   onRollback(db, () => {
@@ -553,11 +657,11 @@ export function endBundleMemo(db: IndexDatabase): void {
 export function forgetBundle(db: IndexDatabase, target: string | JavaFileBundle): void {
   const memo = memos.get(db);
   if (!memo) return;
-  if (typeof target === "string") { memo.bundles.delete(target); return; }
-  memo.bundles.delete(target.file.relativePath);
+  if (typeof target === "string") { deleteMemoBundle(memo, target); return; }
+  deleteMemoBundle(memo, target.file.relativePath);
   for (const id of memberIdsOf(target)) {
     const holder = memo.memberPaths.get(id);
-    if (holder !== undefined) memo.bundles.delete(holder);
+    if (holder !== undefined) deleteMemoBundle(memo, holder);
   }
 }
 
@@ -567,14 +671,12 @@ function memberIdsOf(bundle: JavaFileBundle): string[] {
 
 export function readBundle(db: IndexDatabase, path: string): JavaFileBundle | undefined {
   const memo = memos.get(db);
-  if (memo?.bundles.has(path)) return memo.bundles.get(path);
+  const cached = memo?.bundles.get(path);
+  if (cached !== undefined) return cached ?? undefined;
   let foreign = false;
   const bundle = readBundleRows(db, path, () => { foreign = true; });
   // A member read by id from another file's rows is not tracked: not kept.
-  if (memo && !foreign) {
-    memo.bundles.set(path, bundle);
-    if (bundle) for (const id of memberIdsOf(bundle)) memo.memberPaths.set(id, path);
-  }
+  if (memo && !foreign) setMemoBundle(memo, path, bundle);
   return bundle;
 }
 

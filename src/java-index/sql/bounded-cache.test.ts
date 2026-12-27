@@ -31,3 +31,19 @@ test("delete and clear remove entries from both generations", () => {
   assert.equal(cache.get(3), undefined);
   assert.equal(cache.size, 0);
 });
+
+test("peek reads without promoting and onEvict fires only for dropped keys", () => {
+  const evicted: Array<[string, number]> = [];
+  const cache = new BoundedCache<string, number>(4, (key, value) => evicted.push([key, value]));
+  cache.set("a", 1);
+  cache.set("b", 2);
+  // a and b rotated into old generation; peeking "a" must not promote it.
+  assert.equal(cache.peek("a"), 1);
+  // Promoting "b" via get keeps "b" across the next rotation, so only "a" evicts.
+  assert.equal(cache.get("b"), 2);
+  cache.set("c", 3);
+  assert.deepEqual(evicted, [["a", 1]]);
+  assert.equal(cache.peek("a"), undefined);
+  assert.equal(cache.peek("b"), 2);
+  assert.equal(cache.peek("c"), 3);
+});
