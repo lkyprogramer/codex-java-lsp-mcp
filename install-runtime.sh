@@ -137,7 +137,8 @@ if [[ -n "$GRADLE_PREPARATION_PLAN" ]]; then
 fi
 
 shell_quote() {
-  printf "'%s'" "${1//\'/\'\\\'\'}"
+  local escaped_quote="'\\''"
+  printf "'%s'" "${1//\'/$escaped_quote}"
 }
 
 require_command() {

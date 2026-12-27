@@ -42,6 +42,7 @@ export const LEDGER = [
     explain: {
       "src/java-index/local-builder.ts": "test-only", "src/java-index/local-index.ts": "test-only", "src/java-index/sql/sql-client.ts": "test-only",
       "src/README.md": "comment", "scripts/release-k-contract-matrix.json": "comment",
+      "scripts/repo-hygiene-baseline.json": "comment",
       "scripts/ilv2-s3-callers-probe.mjs": "offline-driver"
     },
     explainPattern: [[/^src\/benchmark\//, "offline-driver"], [/^scripts\/(run-jin-|run-fsr|run-memory-benchmark|attribute-impact-payload|diff-index-impl|replay-entity-entry|verify-facts-digest)/, "offline-driver"]] },

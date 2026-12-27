@@ -76,7 +76,8 @@ resolve_runtime_dir() {
 }
 
 shell_quote() {
-  printf "'%s'" "${1//\'/\'\\\'\'}"
+  local escaped_quote="'\\''"
+  printf "'%s'" "${1//\'/$escaped_quote}"
 }
 
 resolve_runtime_dir

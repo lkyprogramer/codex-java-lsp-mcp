@@ -197,6 +197,11 @@ test("check-codex-mcp.sh auto-resolves ILV2 over legacy, supports --runtime-dir,
     path.join(ilv2Dir, "register-alias.sh")
   ], { encoding: "utf8" });
   assert.equal(quoted, `'${path.join(ilv2Dir, "register-alias.sh")}'`);
+  const customPath = "/安装/Bob's ilv2/daemonctl.sh";
+  const customQuoted = execFileSync("/bin/bash", [
+    "-c", `${quoteFn}\nshell_quote "$1"`, "_", customPath
+  ], { encoding: "utf8" });
+  assert.equal(execFileSync("/bin/bash", ["-c", `printf %s ${customQuoted}`], { encoding: "utf8" }), customPath);
 
   // End-to-end --fast execution against mocked macOS/Codex/ILV2 daemon environment.
   const binDir = path.join(fixture, "bin");
