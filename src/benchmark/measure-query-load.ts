@@ -115,7 +115,7 @@ function explainPlans(db: IndexDatabase, sampleFqn: string, sampleSimple: string
       `EXPLAIN QUERY PLAN SELECT e.sym FROM entity e WHERE e.kind='type' AND e.simple_name_lc = '${sampleSimple.toLowerCase()}' LIMIT 10`
     ],
     "bm25:entity_postings": [
-      "EXPLAIN QUERY PLAN SELECT t.token_sym FROM entity_token t WHERE t.field = 0 AND t.token_sym IN (1, 2, 3)"
+      "EXPLAIN QUERY PLAN SELECT t.entity_sym, t.tf FROM entity_token t WHERE t.field = 0 AND t.token_sym IN (1, 2, 3)"
     ],
     "doc:search_doc_postings": [
       "EXPLAIN QUERY PLAN SELECT t.doc_id, t.tf FROM search_doc_token t WHERE t.token_sym IN (1, 2, 3)"

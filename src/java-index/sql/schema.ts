@@ -21,7 +21,10 @@ import { forgetPrepared, prepareCached, type IndexDatabase } from "./driver.js";
 // kg_edge.file_sym and kg_summary (no product reader, derivable from kg_edge)
 // are gone; search_doc identity no longer names the source hash, which
 // evidence reads from the source row.
-export const SCHEMA_VERSION = 13;
+// v14: append entity_sym, tf to entity_token_lookup and doc_id, tf to
+// search_doc_token_lookup so BM25 and document posting scans are covered
+// without primary-table lookups.
+export const SCHEMA_VERSION = 14;
 
 export const INDEX_SCHEMA_SQL = `
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -90,7 +93,7 @@ CREATE INDEX entity_simple ON entity(simple_name_lc);
 CREATE INDEX entity_owner ON entity(owner_sym);
 CREATE TABLE entity_token(entity_sym INTEGER NOT NULL REFERENCES entity(sym) ON DELETE CASCADE, field INTEGER NOT NULL, token_sym INTEGER NOT NULL, tf INTEGER NOT NULL,
   PRIMARY KEY(entity_sym, field, token_sym)) WITHOUT ROWID;
-CREATE INDEX entity_token_lookup ON entity_token(field, token_sym);
+CREATE INDEX entity_token_lookup ON entity_token(field, token_sym, entity_sym, tf);
 CREATE TABLE entity_df(field INTEGER NOT NULL, token_sym INTEGER NOT NULL, df INTEGER NOT NULL, PRIMARY KEY(field, token_sym)) WITHOUT ROWID;
 -- Source-linked search documents (T05). Documents, postings and df are written
 -- in the same file-update transaction as entity rows; queries read writer-
@@ -112,7 +115,7 @@ CREATE INDEX search_doc_source_path ON search_doc(source_path_sym);
 CREATE TABLE search_doc_token(doc_id INTEGER NOT NULL REFERENCES search_doc(id) ON DELETE CASCADE,
   token_sym INTEGER NOT NULL, tf INTEGER NOT NULL,
   PRIMARY KEY(doc_id, token_sym)) WITHOUT ROWID;
-CREATE INDEX search_doc_token_lookup ON search_doc_token(token_sym);
+CREATE INDEX search_doc_token_lookup ON search_doc_token(token_sym, doc_id, tf);
 CREATE TABLE search_doc_df(token_sym INTEGER NOT NULL, df INTEGER NOT NULL, PRIMARY KEY(token_sym)) WITHOUT ROWID;
 `;
 
