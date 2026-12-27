@@ -13,12 +13,15 @@ import {
   writeFileSync
 } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { writeFileAtomicSync } from "./atomic-file.js";
 import { readRuntimeBuild } from "./build-info.js";
 import { canonicalPath } from "./path-utils.js";
 import { repoCacheBase, repoCacheRoot, resolveConfiguredBase } from "./repo-layout.js";
 
 const OWNER_FILE = "owner.json";
+const OWNERSHIP_MUTEX_FILE = ".ownership-mutex.sqlite";
+const OWNERSHIP_MUTEX_BUSY_TIMEOUT_MS = 5000;
 
 export type RepoOwnerTransport = "stdio" | "streamable_http";
 
@@ -138,25 +141,8 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
     };
 
     for (let attempt = 0; attempt < 8; attempt += 1) {
-      const candidate = mkdtempSync(path.join(this.baseDir, `.${path.basename(lockPath)}.candidate-`));
-      try {
-        writeFileSync(path.join(candidate, OWNER_FILE), `${JSON.stringify(metadata, null, 2)}\n`, {
-          encoding: "utf8",
-          mode: 0o600,
-          flag: "wx"
-        });
-        try {
-          renameSync(candidate, lockPath);
-          return new FileRepoOwnershipLease(lockPath, metadata, this.now);
-        } catch (error) {
-          if (!isExistingDestination(error)) {
-            throw error;
-          }
-        }
-      } finally {
-        if (existsSync(candidate)) {
-          rmSync(candidate, { recursive: true, force: true });
-        }
+      if (publishCandidateLock(this.baseDir, lockPath, metadata)) {
+        return new FileRepoOwnershipLease(lockPath, metadata, this.now);
       }
 
       const current = readOwner(lockPath);
@@ -169,9 +155,7 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
       if (current.repoRoot !== root) {
         throw new Error(`Repository ownership key collision; refusing unsafe reuse: ${lockPath}`);
       }
-      if (current.ownerToken === metadata.ownerToken
-        && current.pid === metadata.pid
-        && current.processStartIdentity === metadata.processStartIdentity) {
+      if (isSameOwner(current, metadata)) {
         return new FileRepoOwnershipLease(lockPath, current, this.now);
       }
       const liveness = this.ownerLiveness(current);
@@ -182,11 +166,38 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
       if (jdtlsLiveness !== "dead") {
         throw new RepoOwnershipOrphanJdtlsError(root, jdtlsLiveness);
       }
-      if (!quarantineStaleLock(lockPath)) {
-        continue;
+      const reclaimed = this.reclaimConfirmedDeadOwner(lockPath, current, metadata);
+      if (reclaimed) {
+        return reclaimed;
       }
     }
     throw new Error(`Unable to acquire repository ownership after concurrent retries: ${root}`);
+  }
+
+  private reclaimConfirmedDeadOwner(
+    lockPath: string,
+    observed: RepoOwnershipMetadata,
+    metadata: RepoOwnershipMetadata
+  ): RepoOwnershipLease | undefined {
+    return withOwnershipMutex(this.baseDir, () => {
+      const confirmed = readOwner(lockPath);
+      if (!confirmed) {
+        if (!existsSync(lockPath)) {
+          return undefined;
+        }
+        throw new Error(`Repository ownership is unreadable; refusing to steal unknown owner: ${lockPath}`);
+      }
+      if (!isSameOwner(confirmed, observed)) {
+        return undefined;
+      }
+      if (!quarantineStaleLock(lockPath)) {
+        return undefined;
+      }
+      if (publishCandidateLock(this.baseDir, lockPath, metadata)) {
+        return new FileRepoOwnershipLease(lockPath, metadata, this.now);
+      }
+      return undefined;
+    });
   }
 
   private recoverOrInspectJdtls(repoRoot: string, owner: RepoOwnershipMetadata): RepoOwnerLiveness {
@@ -254,31 +265,31 @@ class FileRepoOwnershipLease implements RepoOwnershipLease {
     if (this.released) {
       return;
     }
-    const current = readOwner(this.lockPath);
-    if (!current) {
-      if (!existsSync(this.lockPath)) {
-        this.released = true;
-        return;
+    withOwnershipMutex(path.dirname(this.lockPath), () => {
+      const current = readOwner(this.lockPath);
+      if (!current) {
+        if (!existsSync(this.lockPath)) {
+          this.released = true;
+          return;
+        }
+        throw new Error(`Repository ownership is unreadable; refusing unsafe release: ${this.lockPath}`);
       }
-      throw new Error(`Repository ownership is unreadable; refusing unsafe release: ${this.lockPath}`);
-    }
-    if (current.ownerToken !== this.metadata.ownerToken
-      || current.pid !== this.metadata.pid
-      || current.processStartIdentity !== this.metadata.processStartIdentity) {
-      throw new Error(`Repository ownership changed; refusing to release another owner: ${this.lockPath}`);
-    }
-    const releasedPath = `${this.lockPath}.released-${randomUUID()}`;
-    try {
-      renameSync(this.lockPath, releasedPath);
-    } catch (error) {
-      if (isMissingPath(error)) {
-        this.released = true;
-        return;
+      if (!isSameOwner(current, this.metadata)) {
+        throw new Error(`Repository ownership changed; refusing to release another owner: ${this.lockPath}`);
       }
-      throw error;
-    }
-    rmSync(releasedPath, { recursive: true, force: true });
-    this.released = true;
+      const releasedPath = `${this.lockPath}.released-${randomUUID()}`;
+      try {
+        renameSync(this.lockPath, releasedPath);
+      } catch (error) {
+        if (isMissingPath(error)) {
+          this.released = true;
+          return;
+        }
+        throw error;
+      }
+      rmSync(releasedPath, { recursive: true, force: true });
+      this.released = true;
+    });
   }
 
   private updateJdtlsState(jdtls: RepoOwnershipJdtlsState | undefined): void {
@@ -345,6 +356,59 @@ function isJdtlsState(value: unknown): value is RepoOwnershipJdtlsState {
 
 function writeOwnerAtomically(lockPath: string, metadata: RepoOwnershipMetadata): void {
   writeFileAtomicSync(path.join(lockPath, OWNER_FILE), `${JSON.stringify(metadata, null, 2)}\n`, 0o600);
+}
+
+function withOwnershipMutex<T>(baseDir: string, fn: () => T): T {
+  mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(path.join(baseDir, OWNERSHIP_MUTEX_FILE));
+  try {
+    db.exec(`PRAGMA busy_timeout=${OWNERSHIP_MUTEX_BUSY_TIMEOUT_MS}`);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // The connection may already have aborted the transaction.
+      }
+      throw error;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+function publishCandidateLock(baseDir: string, lockPath: string, metadata: RepoOwnershipMetadata): boolean {
+  const candidate = mkdtempSync(path.join(baseDir, `.${path.basename(lockPath)}.candidate-`));
+  try {
+    writeFileSync(path.join(candidate, OWNER_FILE), `${JSON.stringify(metadata, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx"
+    });
+    try {
+      renameSync(candidate, lockPath);
+      return true;
+    } catch (error) {
+      if (isExistingDestination(error)) {
+        return false;
+      }
+      throw error;
+    }
+  } finally {
+    if (existsSync(candidate)) {
+      rmSync(candidate, { recursive: true, force: true });
+    }
+  }
+}
+
+function isSameOwner(a: RepoOwnershipMetadata, b: RepoOwnershipMetadata): boolean {
+  return a.ownerToken === b.ownerToken
+    && a.pid === b.pid
+    && a.processStartIdentity === b.processStartIdentity;
 }
 
 function quarantineStaleLock(lockPath: string): boolean {
