@@ -71,6 +71,7 @@ const PREVIEW_PROFILES: Record<Exclude<DiscoveryPreviewMode, "none">, { lines: n
 };
 export const DISCOVERY_FILE_READ_MAX_BYTES = 2 * 1024 * 1024;
 export const DISCOVERY_REQUEST_READ_MAX_BYTES = 8 * 1024 * 1024;
+export const DISCOVERY_READ_CONCURRENCY = 8;
 
 export type DiscoverySourceSet = DiscoverySourceSetFilter;
 
@@ -379,6 +380,42 @@ export function splitSourceLines(content: string): string[] {
   return lines;
 }
 
+export type SourceReaderIo = {
+  stat?: (filePath: string) => Promise<{ size: number }>;
+  readFile?: (filePath: string) => Promise<Buffer>;
+};
+
+async function runBoundedPool<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+  let next = 0;
+  const runWorker = async (): Promise<void> => {
+    for (;;) {
+      const index = next;
+      if (index >= items.length) return;
+      next += 1;
+      const item = items[index];
+      if (item !== undefined) await worker(item, index);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, runWorker));
+}
+
+type PendingPrefetch = {
+  relativePath: string;
+  absolute: string;
+  resolve: (result: SourceRead) => void;
+};
+
+type PrefetchStat =
+  | { kind: "ok"; size: number }
+  | { kind: "missing" }
+  | { kind: "deadline" };
+
 /**
  * One request's file reads: each unique path is read at most once (shared by
  * every candidate in that file), asynchronously, under per-file and
@@ -387,10 +424,18 @@ export function splitSourceLines(content: string): string[] {
  */
 export class RequestSourceReader {
   private readonly cache = new Map<string, Promise<SourceRead>>();
+  private readonly root: string;
+  private readonly statFn: (filePath: string) => Promise<{ size: number }>;
+  private readonly readFileFn: (filePath: string) => Promise<Buffer>;
   private bytesRead = 0;
+  private reservedBytes = 0;
   private reads = 0;
 
-  constructor(private readonly repoRoot: string, private readonly remainingMs?: () => number) {}
+  constructor(repoRoot: string, private readonly remainingMs?: () => number, io?: SourceReaderIo) {
+    this.root = path.resolve(repoRoot);
+    this.statFn = io?.stat ?? stat;
+    this.readFileFn = io?.readFile ?? readFile;
+  }
 
   /** Physical file reads and bytes read so far (profiling and tests). */
   work(): { filesRead: number; bytesRead: number } {
@@ -406,48 +451,131 @@ export class RequestSourceReader {
     return pending;
   }
 
+  async prefetch(relativePaths: readonly string[], concurrency = DISCOVERY_READ_CONCURRENCY): Promise<void> {
+    const pending = this.collectUncached(relativePaths);
+    if (pending.length === 0) return;
+    const stats = new Array<PrefetchStat | undefined>(pending.length);
+    await runBoundedPool(pending, concurrency, async (item, index) => {
+      if (this.expired()) {
+        stats[index] = { kind: "deadline" };
+        return;
+      }
+      try {
+        stats[index] = { kind: "ok", size: (await this.statFn(item.absolute)).size };
+      } catch {
+        stats[index] = { kind: "missing" };
+      }
+    });
+    const admitted: Array<{ item: PendingPrefetch; size: number }> = [];
+    for (let i = 0; i < pending.length; i += 1) {
+      const item = pending[i];
+      const entry = stats[i];
+      if (!item) continue;
+      if (!entry || entry.kind === "deadline") {
+        item.resolve({ state: "deadline" });
+      } else if (entry.kind === "missing") {
+        item.resolve({ state: "missing" });
+      } else if (this.expired()) {
+        item.resolve({ state: "deadline" });
+      } else if (this.bytesRead + this.reservedBytes + entry.size > DISCOVERY_REQUEST_READ_MAX_BYTES) {
+        item.resolve({ state: entry.size > DISCOVERY_FILE_READ_MAX_BYTES ? "file_too_large" : "read_budget" });
+      } else {
+        this.reservedBytes += entry.size;
+        admitted.push({ item, size: entry.size });
+      }
+    }
+    await runBoundedPool(admitted, concurrency, async ({ item, size }) => {
+      item.resolve(await this.readReserved(item.absolute, size));
+    });
+  }
+
+  private expired(): boolean {
+    return this.remainingMs !== undefined && this.remainingMs() <= 0;
+  }
+
+  private resolveInside(relativePath: string): string | undefined {
+    const absolute = path.resolve(this.root, relativePath);
+    const inside = path.relative(this.root, absolute);
+    if (inside === "" || inside.startsWith("..") || path.isAbsolute(inside)) return undefined;
+    return absolute;
+  }
+
+  private collectUncached(relativePaths: readonly string[]): PendingPrefetch[] {
+    const pending: PendingPrefetch[] = [];
+    const seen = new Set<string>();
+    for (const relativePath of relativePaths) {
+      if (seen.has(relativePath) || this.cache.has(relativePath)) continue;
+      seen.add(relativePath);
+      const absolute = this.resolveInside(relativePath);
+      if (!absolute) {
+        this.cache.set(relativePath, Promise.resolve({ state: "missing" }));
+        continue;
+      }
+      if (this.expired()) {
+        this.cache.set(relativePath, Promise.resolve({ state: "deadline" }));
+        continue;
+      }
+      let resolveResult: ((result: SourceRead) => void) | undefined;
+      const promise = new Promise<SourceRead>(resolve => {
+        resolveResult = resolve;
+      });
+      this.cache.set(relativePath, promise);
+      if (resolveResult) pending.push({ relativePath, absolute, resolve: resolveResult });
+    }
+    return pending;
+  }
+
   private async load(relativePath: string): Promise<SourceRead> {
-    const root = path.resolve(this.repoRoot);
-    const absolute = path.resolve(root, relativePath);
-    const inside = path.relative(root, absolute);
-    if (inside === "" || inside.startsWith("..") || path.isAbsolute(inside)) return { state: "missing" };
-    if (this.remainingMs && this.remainingMs() <= 0) return { state: "deadline" };
+    const absolute = this.resolveInside(relativePath);
+    if (!absolute) return { state: "missing" };
+    if (this.expired()) return { state: "deadline" };
     let size: number;
     try {
-      size = (await stat(absolute)).size;
+      size = (await this.statFn(absolute)).size;
     } catch {
       return { state: "missing" };
     }
-    if (this.bytesRead + size > DISCOVERY_REQUEST_READ_MAX_BYTES) {
+    if (this.expired()) return { state: "deadline" };
+    if (this.bytesRead + this.reservedBytes + size > DISCOVERY_REQUEST_READ_MAX_BYTES) {
       return { state: size > DISCOVERY_FILE_READ_MAX_BYTES ? "file_too_large" : "read_budget" };
     }
-    if (size > DISCOVERY_FILE_READ_MAX_BYTES) {
-      // Large (often generated) file: verify freshness without holding it.
+    this.reservedBytes += size;
+    return this.readReserved(absolute, size);
+  }
+
+  private async readReserved(absolute: string, reservedSize: number): Promise<SourceRead> {
+    try {
+      if (this.expired()) return { state: "deadline" };
+      if (reservedSize > DISCOVERY_FILE_READ_MAX_BYTES) {
+        // Large (often generated) file: verify freshness without holding it.
+        this.reads += 1;
+        try {
+          const streamed = await streamContentHash(absolute);
+          this.bytesRead += streamed.bytes;
+          return { state: "hashed_only", contentHash: streamed.hash };
+        } catch {
+          return { state: "missing" };
+        }
+      }
+      let bytes: Buffer;
       this.reads += 1;
       try {
-        const streamed = await streamContentHash(absolute);
-        this.bytesRead += streamed.bytes;
-        return { state: "hashed_only", contentHash: streamed.hash };
+        bytes = await this.readFileFn(absolute);
       } catch {
         return { state: "missing" };
       }
+      if (bytes.length > DISCOVERY_FILE_READ_MAX_BYTES) return { state: "file_too_large" };
+      this.bytesRead += bytes.length;
+      // Hash the actual bytes, including malformed UTF-8, just like capture.
+      const content = bytes.toString("utf8");
+      return {
+        state: "ok",
+        contentHash: createHash("sha256").update(bytes).digest("hex"),
+        lines: splitSourceLines(content)
+      };
+    } finally {
+      this.reservedBytes -= reservedSize;
     }
-    let bytes: Buffer;
-    this.reads += 1;
-    try {
-      bytes = await readFile(absolute);
-    } catch {
-      return { state: "missing" };
-    }
-    if (bytes.length > DISCOVERY_FILE_READ_MAX_BYTES) return { state: "file_too_large" };
-    this.bytesRead += bytes.length;
-    // Hash the actual bytes, including malformed UTF-8, just like capture.
-    const content = bytes.toString("utf8");
-    return {
-      state: "ok",
-      contentHash: createHash("sha256").update(bytes).digest("hex"),
-      lines: splitSourceLines(content)
-    };
   }
 }
 
@@ -508,6 +636,29 @@ const DOCUMENT_MATCH: Record<string, DiscoveryCandidate["matchedBy"][number]> = 
   "mybatis-table": "framework",
   signature: "identifier"
 };
+
+async function prefetchHitSources(
+  reader: RequestSourceReader,
+  hits: readonly EntityHit[],
+  hasPreview: boolean
+): Promise<void> {
+  const locatable = hits.filter(hit => Boolean(hit.line && hit.column && hit.contentHash));
+  if (locatable.length === 0) return;
+  await reader.prefetch(locatable.map(hit => hit.relativePath));
+  if (!hasPreview) return;
+  const evidencePaths: string[] = [];
+  for (const hit of locatable) {
+    const evidencePath = hit.evidence?.relativePath;
+    if (!evidencePath || evidencePath === hit.relativePath) continue;
+    const declarationRead = await reader.read(hit.relativePath);
+    if (declarationRead.state === "ok" && declarationRead.contentHash === hit.contentHash) {
+      evidencePaths.push(evidencePath);
+    }
+  }
+  if (evidencePaths.length > 0) {
+    await reader.prefetch(evidencePaths);
+  }
+}
 
 export async function runStaticDiscovery(client: JavaIndexClientApi, args: StaticDiscoveryArgs): Promise<DiscoveryResult> {
   const { task, limit, intent } = validateArgs(args);
@@ -581,6 +732,7 @@ export async function runStaticDiscovery(client: JavaIndexClientApi, args: Stati
   const previewMode = args.preview ?? DISCOVERY_DEFAULT_PREVIEW_MODE;
   const previewProfile = previewMode === "none" ? undefined : PREVIEW_PROFILES[previewMode];
   let previewBudget = previewProfile?.requestBytes ?? 0;
+  await prefetchHitSources(reader, result.hits, previewProfile !== undefined);
   for (const hit of result.hits) {
     if (!hit.line || !hit.column || !hit.contentHash) {
       droppedUnlocatable += 1;

@@ -5,7 +5,7 @@
 //         secret redaction, one read per file, snapshot generation check.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -13,6 +13,7 @@ import {
   DISCOVERY_FILE_READ_MAX_BYTES,
   DISCOVERY_PREVIEW_LINES,
   DISCOVERY_PREVIEW_MAX_BYTES,
+  DISCOVERY_READ_CONCURRENCY,
   DISCOVERY_REQUEST_PREVIEW_MAX_BYTES,
   DISCOVERY_REQUEST_READ_MAX_BYTES,
   RequestSourceReader,
@@ -266,5 +267,216 @@ test("P01/R08: a document hit previews its own evidence source (XML), verified a
     assert.equal(staleXml.candidates[0]!.preview, undefined);
     assert.equal(staleXml.scopeState, "PARTIAL");
     assert.equal(staleXml.stopReason, "source_changed");
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+test("prefetch enforces deterministic hit-order read_budget even when later stats resolve first", async () => {
+  const chunk = `class N {}\n${"/".repeat(DISCOVERY_FILE_READ_MAX_BYTES - 100)}\n`;
+  const files: Record<string, string> = {};
+  const paths: string[] = [];
+  for (let i = 0; i < 5; i += 1) {
+    const rel = `N${i}.java`;
+    files[rel] = chunk;
+    paths.push(rel);
+  }
+  await withRepo(files, async root => {
+    // Hold N0's stat until N4's stat has already resolved.
+    const gateN0 = deferred<void>();
+    const n4Resolved = deferred<void>();
+    const readPaths: string[] = [];
+    const reader = new RequestSourceReader(root, undefined, {
+      stat: async filePath => {
+        if (filePath.endsWith("N0.java")) await gateN0.promise;
+        const info = await stat(filePath);
+        if (filePath.endsWith("N4.java")) n4Resolved.resolve();
+        return info;
+      },
+      readFile: async filePath => {
+        readPaths.push(path.basename(filePath));
+        return readFile(filePath);
+      }
+    });
+    const prefetching = reader.prefetch(paths, DISCOVERY_READ_CONCURRENCY);
+    await n4Resolved.promise;
+    gateN0.resolve();
+    await prefetching;
+
+    const states = await Promise.all(paths.map(async p => (await reader.read(p)).state));
+    assert.deepEqual(states, ["ok", "ok", "ok", "ok", "read_budget"]);
+    assert.equal(readPaths.includes("N4.java"), false, "rejected path is never read");
+    assert.equal(reader.work().filesRead, 4);
+    assert.ok(reader.work().bytesRead <= DISCOVERY_REQUEST_READ_MAX_BYTES);
+
+    // Empty prefetch is a no-op; direct concurrent reads also obey the 8 MiB cap.
+    await reader.prefetch([]);
+    const direct = new RequestSourceReader(root);
+    const directResults = await Promise.all(paths.map(p => direct.read(p)));
+    assert.equal(directResults.filter(r => r.state === "ok").length, 4);
+    assert.equal(directResults.filter(r => r.state === "read_budget").length, 1);
+    assert.ok(direct.work().bytesRead <= DISCOVERY_REQUEST_READ_MAX_BYTES);
+  });
+});
+
+test("prefetch bounds in-flight concurrency and overlaps multi-hit file reads across waves", async () => {
+  const files: Record<string, string> = {};
+  const paths: string[] = [];
+  for (let i = 0; i < 20; i += 1) {
+    const rel = i === 19 ? `文件_${i}.java` : `F${String(i).padStart(2, "0")}.java`;
+    files[rel] = `package demo;\nclass F${i} {}\n`;
+    paths.push(rel);
+  }
+  await withRepo(files, async root => {
+    let inFlightStat = 0;
+    let maxInFlightStat = 0;
+    let inFlightRead = 0;
+    let maxInFlightRead = 0;
+    let readWaves = 0;
+    let activeResolvers: Array<() => void> = [];
+
+    const flushWave = () => {
+      const batch = activeResolvers;
+      activeResolvers = [];
+      readWaves += 1;
+      for (const release of batch) release();
+    };
+
+    const reader = new RequestSourceReader(root, undefined, {
+      stat: async filePath => {
+        inFlightStat += 1;
+        maxInFlightStat = Math.max(maxInFlightStat, inFlightStat);
+        const info = await stat(filePath);
+        inFlightStat -= 1;
+        return info;
+      },
+      readFile: async filePath => {
+        inFlightRead += 1;
+        maxInFlightRead = Math.max(maxInFlightRead, inFlightRead);
+        const gate = deferred<void>();
+        activeResolvers.push(() => gate.resolve());
+        // Release as soon as a full concurrency wave (or final remainder) is in flight.
+        const remainingExpected = Math.min(DISCOVERY_READ_CONCURRENCY, paths.length - readWaves * DISCOVERY_READ_CONCURRENCY);
+        if (activeResolvers.length >= remainingExpected) {
+          queueMicrotask(flushWave);
+        }
+        await gate.promise;
+        const buf = await readFile(filePath);
+        inFlightRead -= 1;
+        return buf;
+      }
+    });
+
+    await reader.prefetch(paths, DISCOVERY_READ_CONCURRENCY);
+    assert.ok(maxInFlightStat >= 1 && maxInFlightStat <= DISCOVERY_READ_CONCURRENCY, `maxInFlightStat=${maxInFlightStat}`);
+    assert.equal(maxInFlightRead, DISCOVERY_READ_CONCURRENCY, "read pool fills up to concurrency limit");
+    assert.equal(readWaves, Math.ceil(paths.length / DISCOVERY_READ_CONCURRENCY), "20 files complete in 3 concurrent waves instead of 20 serial reads");
+    assert.equal(reader.work().filesRead, 20);
+    const nonAscii = await reader.read("文件_19.java");
+    assert.equal(nonAscii.state, "ok");
+
+    // End-to-end 20-hit discovery preserves order and READY status.
+    const hits = paths.map(rel => hit(rel, files[rel] ?? "", 2));
+    const discovered = await discover(root, hits, { preview: "head" });
+    assert.equal(discovered.scopeState, "READY");
+    assert.deepEqual(discovered.candidates.map(c => c.declaration.relativePath), paths);
+  });
+});
+
+test("prefetch handles stat-to-read growth, deletion, and mid-batch deadline expiry cleanly", async () => {
+  const small = "class Small {}\n";
+  const nearCap = `class N {}\n${"/".repeat(DISCOVERY_FILE_READ_MAX_BYTES - 100)}\n`;
+  await withRepo({ "Grow.java": small, "Vanish.java": small, "After.java": nearCap, "D0.java": small, "D1.java": small, "D2.java": small }, async root => {
+    // 1. File grows past 2 MiB between stat and readFile, and another vanishes: both release reservedBytes.
+    const raceReader = new RequestSourceReader(root, undefined, {
+      stat: async filePath => {
+        if (filePath.endsWith("Grow.java") || filePath.endsWith("Vanish.java")) {
+          return { size: DISCOVERY_FILE_READ_MAX_BYTES };
+        }
+        return stat(filePath);
+      },
+      readFile: async filePath => {
+        if (filePath.endsWith("Grow.java")) {
+          return Buffer.alloc(DISCOVERY_FILE_READ_MAX_BYTES + 1, 0x61);
+        }
+        if (filePath.endsWith("Vanish.java")) {
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        }
+        return readFile(filePath);
+      }
+    });
+    await raceReader.prefetch(["Grow.java", "Vanish.java", "After.java"], 2);
+    const grow = await raceReader.read("Grow.java");
+    const vanish = await raceReader.read("Vanish.java");
+    const after = await raceReader.read("After.java");
+    assert.equal(grow.state, "file_too_large");
+    assert.equal(vanish.state, "missing");
+    assert.equal(after.state, "ok");
+    assert.equal(raceReader.work().bytesRead, Buffer.byteLength(nearCap), "grown and vanished files do not bill bytesRead");
+
+    // 2. Mid-batch deadline expiry stops unstarted reads without extra filesystem calls.
+    let expired = false;
+    let readsIssued = 0;
+    const deadlineReader = new RequestSourceReader(root, () => (expired ? 0 : 1000), {
+      readFile: async filePath => {
+        readsIssued += 1;
+        expired = true;
+        return readFile(filePath);
+      }
+    });
+    await deadlineReader.prefetch(["D0.java", "D1.java", "D2.java"], 1);
+    assert.equal(readsIssued, 1, "unstarted paths issue no readFile after deadline expires");
+    assert.equal((await deadlineReader.read("D0.java")).state, "ok");
+    assert.equal((await deadlineReader.read("D1.java")).state, "deadline");
+    assert.equal((await deadlineReader.read("D2.java")).state, "deadline");
+  });
+});
+
+test("cross-file XML prefetch skips stale declarations and preview=none skips evidence reads", async () => {
+  const freshJava = "package demo;\npublic interface FreshMapper {\n    int ok();\n}\n";
+  const staleJava = "package demo;\npublic interface StaleMapper {\n    int changed();\n}\n";
+  const freshXml = "<mapper>\n  <select id=\"ok\">SELECT 1</select>\n</mapper>\n";
+  // Give the stale declaration a huge evidence file (> 8 MiB) so if it were prefetched it would exhaust read_budget.
+  const hugeXml = `<mapper>\n${" ".repeat(DISCOVERY_REQUEST_READ_MAX_BYTES)}\n</mapper>\n`;
+  await withRepo({
+    "FreshMapper.java": freshJava,
+    "StaleMapper.java": staleJava,
+    "FreshMapper.xml": freshXml,
+    "StaleMapper.xml": hugeXml
+  }, async root => {
+    const staleHit: EntityHit = {
+      ...hit("StaleMapper.java", "package demo;\n// old hash\n", 3),
+      kind: "method",
+      layer: "DOCUMENT",
+      evidence: { relativePath: "StaleMapper.xml", contentHash: sha(hugeXml), startLine: 1, endLine: 2, sourceKind: "framework-key" }
+    };
+    const freshHit: EntityHit = {
+      ...hit("FreshMapper.java", freshJava, 3),
+      kind: "method",
+      layer: "DOCUMENT",
+      evidence: { relativePath: "FreshMapper.xml", contentHash: sha(freshXml), startLine: 2, endLine: 2, sourceKind: "framework-key" }
+    };
+
+    const r = await discover(root, [staleHit, freshHit], { preview: "head" });
+    assert.equal(r.droppedStale, 1);
+    assert.equal(r.candidates.length, 1);
+    assert.equal(r.candidates[0]?.declaration.relativePath, "FreshMapper.java");
+    assert.equal(r.candidates[0]?.preview, "  <select id=\"ok\">SELECT 1</select>\n");
+    assert.equal(r.stopReason, "source_changed");
+
+    // With preview="none", cross-file XML is not read at all (even when declaration is fresh).
+    const hugeEvidenceHit: EntityHit = {
+      ...hit("FreshMapper.java", freshJava, 3),
+      kind: "method",
+      layer: "DOCUMENT",
+      evidence: { relativePath: "StaleMapper.xml", contentHash: sha(hugeXml), startLine: 1, endLine: 2, sourceKind: "framework-key" }
+    };
+    const noPreview = await discover(root, [hugeEvidenceHit], { preview: "none" });
+    assert.equal(noPreview.scopeState, "READY");
+    assert.equal(noPreview.candidates[0]?.previewOmitted, "not_requested");
   });
 });
