@@ -1278,11 +1278,6 @@
       "count": 4
     }
   },
-  "src/worktree-cache-cleanup.ts": {
-    "complexity": {
-      "count": 1
-    }
-  },
   "src/worktree-identity.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1

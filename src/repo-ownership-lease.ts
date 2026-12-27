@@ -2,7 +2,7 @@
 // output: Cross-process exclusive ownership leases for JDT workspace and SourceIndex state.
 // pos: Fail-closed safety boundary shared by stdio compatibility and HTTP daemon runtimes.
 import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -12,11 +12,15 @@ import {
   rmSync,
   writeFileSync
 } from "node:fs";
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import { writeFileAtomicSync } from "./atomic-file.js";
 import { readRuntimeBuild } from "./build-info.js";
 import { canonicalPath } from "./path-utils.js";
 import { repoCacheBase, repoCacheRoot, resolveConfiguredBase } from "./repo-layout.js";
+
+const execFileAsync = promisify(execFile);
 
 const OWNER_FILE = "owner.json";
 
@@ -55,6 +59,7 @@ export type RepoOwnershipLease = {
 
 export type RepoOwnershipProvider = {
   acquire(repoRoot: string): RepoOwnershipLease;
+  acquireAsync?(repoRoot: string): Promise<RepoOwnershipLease>;
 };
 
 export type RepoOwnerLiveness = "alive" | "dead" | "unknown";
@@ -96,8 +101,11 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
   private readonly processStartIdentity: string;
   private readonly now: () => Date;
   private readonly ownerLiveness: (metadata: RepoOwnershipMetadata) => RepoOwnerLiveness;
+  private readonly ownerLivenessAsync: (metadata: RepoOwnershipMetadata) => Promise<RepoOwnerLiveness>;
   private readonly orphanJdtlsLiveness: (repoRoot: string) => RepoOwnerLiveness;
+  private readonly orphanJdtlsLivenessAsync: (repoRoot: string) => Promise<RepoOwnerLiveness>;
   private readonly orphanJdtlsRecovery: (repoRoot: string, jdtls: Extract<RepoOwnershipJdtlsState, { state: "running" }>) => RepoOwnerLiveness;
+  private readonly orphanJdtlsRecoveryAsync: (repoRoot: string, jdtls: Extract<RepoOwnershipJdtlsState, { state: "running" }>) => Promise<RepoOwnerLiveness>;
 
   constructor(options: RepoOwnershipManagerOptions) {
     this.baseDir = repoOwnershipBase(options.baseDir);
@@ -107,14 +115,26 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
     this.pid = options.pid ?? process.pid;
     this.processStartIdentity = options.processStartIdentity ?? processIdentity(this.pid);
     this.now = options.now ?? (() => new Date());
-    this.ownerLiveness = options.ownerLiveness ?? ownerProcessLiveness;
+    const customOwnerLiveness = options.ownerLiveness;
+    this.ownerLiveness = customOwnerLiveness ?? ownerProcessLiveness;
+    this.ownerLivenessAsync = customOwnerLiveness
+      ? async metadata => customOwnerLiveness(metadata)
+      : ownerProcessLivenessAsync;
     const cacheBase = options.cacheBase
       ? resolveConfiguredBase(options.cacheBase, "RepoOwnershipManager.cacheBase")
       : repoCacheBase();
-    this.orphanJdtlsLiveness = options.orphanJdtlsLiveness
+    const customOrphanLiveness = options.orphanJdtlsLiveness;
+    this.orphanJdtlsLiveness = customOrphanLiveness
       ?? (repoRoot => recordedJdtlsLiveness(repoRoot, cacheBase));
-    this.orphanJdtlsRecovery = options.orphanJdtlsRecovery
+    this.orphanJdtlsLivenessAsync = customOrphanLiveness
+      ? async repoRoot => customOrphanLiveness(repoRoot)
+      : (repoRoot => recordedJdtlsLivenessAsync(repoRoot, cacheBase));
+    const customOrphanRecovery = options.orphanJdtlsRecovery;
+    this.orphanJdtlsRecovery = customOrphanRecovery
       ?? ((repoRoot, jdtls) => recoverRecordedJdtls(repoRoot, jdtls));
+    this.orphanJdtlsRecoveryAsync = customOrphanRecovery
+      ? async (repoRoot, jdtls) => customOrphanRecovery(repoRoot, jdtls)
+      : ((repoRoot, jdtls) => recoverRecordedJdtlsAsync(repoRoot, jdtls));
   }
 
   lockPath(repoRoot: string): string {
@@ -189,6 +209,71 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
     throw new Error(`Unable to acquire repository ownership after concurrent retries: ${root}`);
   }
 
+  async acquireAsync(repoRoot: string): Promise<RepoOwnershipLease> {
+    const root = canonicalPath(repoRoot);
+    await mkdir(this.baseDir, { recursive: true, mode: 0o700 });
+    const lockPath = this.lockPath(root);
+    const metadata: RepoOwnershipMetadata = {
+      schemaVersion: 1,
+      repoRoot: root,
+      ownerToken: this.ownerToken,
+      pid: this.pid,
+      processStartIdentity: this.processStartIdentity,
+      transport: this.transport,
+      buildSha: this.buildSha,
+      acquiredAt: this.now().toISOString()
+    };
+
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const candidate = await mkdtemp(path.join(this.baseDir, `.${path.basename(lockPath)}.candidate-`));
+      try {
+        await writeFile(path.join(candidate, OWNER_FILE), `${JSON.stringify(metadata, null, 2)}\n`, {
+          encoding: "utf8",
+          mode: 0o600,
+          flag: "wx"
+        });
+        try {
+          await rename(candidate, lockPath);
+          return new FileRepoOwnershipLease(lockPath, metadata, this.now);
+        } catch (error) {
+          if (!isExistingDestination(error)) {
+            throw error;
+          }
+        }
+      } finally {
+        await rm(candidate, { recursive: true, force: true }).catch(() => undefined);
+      }
+
+      const current = await readOwnerAsync(lockPath);
+      if (!current) {
+        if (!(await pathExistsAsync(lockPath))) {
+          continue;
+        }
+        throw new Error(`Repository ownership is unreadable; refusing to steal unknown owner: ${lockPath}`);
+      }
+      if (current.repoRoot !== root) {
+        throw new Error(`Repository ownership key collision; refusing unsafe reuse: ${lockPath}`);
+      }
+      if (current.ownerToken === metadata.ownerToken
+        && current.pid === metadata.pid
+        && current.processStartIdentity === metadata.processStartIdentity) {
+        return new FileRepoOwnershipLease(lockPath, current, this.now);
+      }
+      const liveness = await this.ownerLivenessAsync(current);
+      if (liveness !== "dead") {
+        throw new RepoOwnershipConflictError(root, current, liveness);
+      }
+      const jdtlsLiveness = await this.recoverOrInspectJdtlsAsync(root, current);
+      if (jdtlsLiveness !== "dead") {
+        throw new RepoOwnershipOrphanJdtlsError(root, jdtlsLiveness);
+      }
+      if (!(await quarantineStaleLockAsync(lockPath))) {
+        continue;
+      }
+    }
+    throw new Error(`Unable to acquire repository ownership after concurrent retries: ${root}`);
+  }
+
   private recoverOrInspectJdtls(repoRoot: string, owner: RepoOwnershipMetadata): RepoOwnerLiveness {
     const jdtls = owner.jdtls;
     if (!jdtls) {
@@ -200,6 +285,17 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
       return "unknown";
     }
     return this.orphanJdtlsRecovery(repoRoot, jdtls);
+  }
+
+  private async recoverOrInspectJdtlsAsync(repoRoot: string, owner: RepoOwnershipMetadata): Promise<RepoOwnerLiveness> {
+    const jdtls = owner.jdtls;
+    if (!jdtls) {
+      return this.orphanJdtlsLivenessAsync(repoRoot);
+    }
+    if (jdtls.state === "starting") {
+      return "unknown";
+    }
+    return this.orphanJdtlsRecoveryAsync(repoRoot, jdtls);
   }
 }
 
@@ -307,24 +403,36 @@ class FileRepoOwnershipLease implements RepoOwnershipLease {
 
 function readOwner(lockPath: string): RepoOwnershipMetadata | undefined {
   try {
-    const value = JSON.parse(readFileSync(path.join(lockPath, OWNER_FILE), "utf8")) as Partial<RepoOwnershipMetadata>;
-    if (value.schemaVersion !== 1
-      || typeof value.repoRoot !== "string"
-      || typeof value.ownerToken !== "string"
-      || typeof value.pid !== "number"
-      || typeof value.processStartIdentity !== "string"
-      || (value.transport !== "stdio" && value.transport !== "streamable_http")
-      || typeof value.buildSha !== "string"
-      || typeof value.acquiredAt !== "string") {
-      return undefined;
-    }
-    if (value.jdtls !== undefined && !isJdtlsState(value.jdtls)) {
-      return undefined;
-    }
-    return value as RepoOwnershipMetadata;
+    return parseOwnerJson(readFileSync(path.join(lockPath, OWNER_FILE), "utf8"));
   } catch {
     return undefined;
   }
+}
+
+async function readOwnerAsync(lockPath: string): Promise<RepoOwnershipMetadata | undefined> {
+  try {
+    return parseOwnerJson(await readFile(path.join(lockPath, OWNER_FILE), "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+function parseOwnerJson(raw: string): RepoOwnershipMetadata | undefined {
+  const value = JSON.parse(raw) as Partial<RepoOwnershipMetadata>;
+  if (value.schemaVersion !== 1
+    || typeof value.repoRoot !== "string"
+    || typeof value.ownerToken !== "string"
+    || typeof value.pid !== "number"
+    || typeof value.processStartIdentity !== "string"
+    || (value.transport !== "stdio" && value.transport !== "streamable_http")
+    || typeof value.buildSha !== "string"
+    || typeof value.acquiredAt !== "string") {
+    return undefined;
+  }
+  if (value.jdtls !== undefined && !isJdtlsState(value.jdtls)) {
+    return undefined;
+  }
+  return value as RepoOwnershipMetadata;
 }
 
 function isJdtlsState(value: unknown): value is RepoOwnershipJdtlsState {
@@ -361,6 +469,29 @@ function quarantineStaleLock(lockPath: string): boolean {
   return true;
 }
 
+async function quarantineStaleLockAsync(lockPath: string): Promise<boolean> {
+  const stalePath = `${lockPath}.stale-${randomUUID()}`;
+  try {
+    await rename(lockPath, stalePath);
+  } catch (error) {
+    if (isMissingPath(error)) {
+      return false;
+    }
+    throw error;
+  }
+  await rm(stalePath, { recursive: true, force: true });
+  return true;
+}
+
+async function pathExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function ownershipLockPath(baseDir: string, repoRoot: string): string {
   const key = createHash("sha256").update(repoRoot).digest("hex");
   return path.join(baseDir, `${key}.lock`);
@@ -370,42 +501,115 @@ function processIdentity(pid: number): string {
   return readProcessStartIdentity(pid) ?? `pid-only:${pid}`;
 }
 
-function readProcessStartIdentity(pid: number): string | undefined {
+export type ParsedProcessStatus = {
+  stat: string;
+  startIdentity: string;
+};
+
+export function parsePsStatAndLstart(output: string): ParsedProcessStatus | undefined {
+  const trimmed = output.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const match = /^(\S+)\s+(.+)$/.exec(trimmed);
+  if (!match) {
+    return undefined;
+  }
+  const stat = match[1];
+  const lstart = match[2].trim();
+  if (!stat || !lstart) {
+    return undefined;
+  }
+  return { stat, startIdentity: `ps:${lstart}` };
+}
+
+function readProcessStatusSync(pid: number): ParsedProcessStatus | undefined {
   try {
-    const startedAt = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+    const output = execFileSync("ps", ["-o", "stat=,lstart=", "-p", String(pid)], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"]
-    }).trim();
-    if (startedAt) {
-      return `ps:${startedAt}`;
-    }
+    });
+    return parsePsStatAndLstart(output);
   } catch {
     return undefined;
   }
-  return undefined;
+}
+
+async function readProcessStatusAsync(pid: number): Promise<ParsedProcessStatus | undefined> {
+  try {
+    const { stdout } = await execFileAsync("ps", ["-o", "stat=,lstart=", "-p", String(pid)], {
+      encoding: "utf8"
+    });
+    return parsePsStatAndLstart(stdout);
+  } catch {
+    return undefined;
+  }
+}
+
+function readProcessStartIdentity(pid: number): string | undefined {
+  return readProcessStatusSync(pid)?.startIdentity;
+}
+
+function probePidExistence(pid: number): "present" | "dead" | "unknown" {
+  try {
+    process.kill(pid, 0);
+    return "present";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
+  }
+}
+
+function classifyOwnerLiveness(
+  pid: number,
+  expectedIdentity: string,
+  status: ParsedProcessStatus | undefined
+): RepoOwnerLiveness {
+  if (status?.stat.startsWith("Z")) {
+    return "dead";
+  }
+  if (!status && probePidExistence(pid) === "dead") {
+    return "dead";
+  }
+  if (!expectedIdentity.startsWith("ps:")) {
+    return "alive";
+  }
+  if (!status) {
+    return "unknown";
+  }
+  return status.startIdentity === expectedIdentity ? "alive" : "dead";
+}
+
+function classifyProcessLiveness(
+  pid: number,
+  expectedIdentity: string | undefined,
+  status: ParsedProcessStatus | undefined
+): RepoOwnerLiveness {
+  if (status?.stat.startsWith("Z")) {
+    return "dead";
+  }
+  if (!status && probePidExistence(pid) === "dead") {
+    return "dead";
+  }
+  if (!expectedIdentity || !status) {
+    return "unknown";
+  }
+  return status.startIdentity === expectedIdentity ? "alive" : "dead";
 }
 
 function ownerProcessLiveness(metadata: RepoOwnershipMetadata): RepoOwnerLiveness {
-  if (isZombieProcess(metadata.pid)) {
-    return "dead";
+  const probe = probePidExistence(metadata.pid);
+  if (probe !== "present") {
+    return probe;
   }
-  try {
-    process.kill(metadata.pid, 0);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ESRCH") {
-      return "dead";
-    }
-    return "unknown";
+  return classifyOwnerLiveness(metadata.pid, metadata.processStartIdentity, readProcessStatusSync(metadata.pid));
+}
+
+async function ownerProcessLivenessAsync(metadata: RepoOwnershipMetadata): Promise<RepoOwnerLiveness> {
+  const probe = probePidExistence(metadata.pid);
+  if (probe !== "present") {
+    return probe;
   }
-  if (!metadata.processStartIdentity.startsWith("ps:")) {
-    return "alive";
-  }
-  const currentIdentity = readProcessStartIdentity(metadata.pid);
-  if (!currentIdentity) {
-    return "unknown";
-  }
-  return currentIdentity === metadata.processStartIdentity ? "alive" : "dead";
+  return classifyOwnerLiveness(metadata.pid, metadata.processStartIdentity, await readProcessStatusAsync(metadata.pid));
 }
 
 function recordedJdtlsLiveness(repoRoot: string, cacheBase: string): RepoOwnerLiveness {
@@ -420,54 +624,63 @@ function recordedJdtlsLiveness(repoRoot: string, cacheBase: string): RepoOwnerLi
   return existsSync(path.join(cacheRoot, "workspace", ".metadata", ".lock")) ? "unknown" : "dead";
 }
 
+async function recordedJdtlsLivenessAsync(repoRoot: string, cacheBase: string): Promise<RepoOwnerLiveness> {
+  const cacheRoot = repoCacheRoot(repoRoot, cacheBase);
+  const metadata = await readRecordedJdtlsMetadataAsync(cacheRoot);
+  if (metadata) {
+    return processLivenessAsync(metadata.pid, metadata.processStartIdentity);
+  }
+  return (await pathExistsAsync(path.join(cacheRoot, "workspace", ".metadata", ".lock"))) ? "unknown" : "dead";
+}
+
 function readRecordedJdtlsMetadata(cacheRoot: string): { pid: number; processStartIdentity?: string } | undefined {
   try {
-    const parsed = JSON.parse(readFileSync(path.join(cacheRoot, "repo-meta.json"), "utf8")) as {
-      jdtlsPid?: unknown;
-      jdtlsProcessStartIdentity?: unknown;
-    };
-    if (!Number.isInteger(parsed.jdtlsPid) || (parsed.jdtlsPid as number) <= 0) {
-      return undefined;
-    }
-    return {
-      pid: parsed.jdtlsPid as number,
-      ...(typeof parsed.jdtlsProcessStartIdentity === "string"
-        ? { processStartIdentity: parsed.jdtlsProcessStartIdentity }
-        : {})
-    };
+    return parseRecordedJdtlsMetadata(readFileSync(path.join(cacheRoot, "repo-meta.json"), "utf8"));
   } catch {
     return undefined;
   }
 }
 
-function processLiveness(pid: number, expectedIdentity?: string): RepoOwnerLiveness {
-  if (isZombieProcess(pid)) {
-    return "dead";
-  }
+async function readRecordedJdtlsMetadataAsync(
+  cacheRoot: string
+): Promise<{ pid: number; processStartIdentity?: string } | undefined> {
   try {
-    process.kill(pid, 0);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
+    return parseRecordedJdtlsMetadata(await readFile(path.join(cacheRoot, "repo-meta.json"), "utf8"));
+  } catch {
+    return undefined;
   }
-  if (!expectedIdentity) {
-    return "unknown";
-  }
-  const currentIdentity = readProcessStartIdentity(pid);
-  if (!currentIdentity) {
-    return "unknown";
-  }
-  return currentIdentity === expectedIdentity ? "alive" : "dead";
 }
 
-function isZombieProcess(pid: number): boolean {
-  try {
-    return execFileSync("ps", ["-o", "stat=", "-p", String(pid)], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"]
-    }).trim().startsWith("Z");
-  } catch {
-    return false;
+function parseRecordedJdtlsMetadata(raw: string): { pid: number; processStartIdentity?: string } | undefined {
+  const parsed = JSON.parse(raw) as {
+    jdtlsPid?: unknown;
+    jdtlsProcessStartIdentity?: unknown;
+  };
+  if (!Number.isInteger(parsed.jdtlsPid) || (parsed.jdtlsPid as number) <= 0) {
+    return undefined;
   }
+  return {
+    pid: parsed.jdtlsPid as number,
+    ...(typeof parsed.jdtlsProcessStartIdentity === "string"
+      ? { processStartIdentity: parsed.jdtlsProcessStartIdentity }
+      : {})
+  };
+}
+
+function processLiveness(pid: number, expectedIdentity?: string): RepoOwnerLiveness {
+  const probe = probePidExistence(pid);
+  if (probe !== "present") {
+    return probe;
+  }
+  return classifyProcessLiveness(pid, expectedIdentity, readProcessStatusSync(pid));
+}
+
+export async function processLivenessAsync(pid: number, expectedIdentity?: string): Promise<RepoOwnerLiveness> {
+  const probe = probePidExistence(pid);
+  if (probe !== "present") {
+    return probe;
+  }
+  return classifyProcessLiveness(pid, expectedIdentity, await readProcessStatusAsync(pid));
 }
 
 function recoverRecordedJdtls(
@@ -495,6 +708,31 @@ function recoverRecordedJdtls(
   return waitForExactProcessExit(jdtls.pid, jdtls.processStartIdentity, 1500);
 }
 
+async function recoverRecordedJdtlsAsync(
+  _repoRoot: string,
+  jdtls: Extract<RepoOwnershipJdtlsState, { state: "running" }>
+): Promise<RepoOwnerLiveness> {
+  let liveness = await processLivenessAsync(jdtls.pid, jdtls.processStartIdentity);
+  if (liveness !== "alive") {
+    return liveness;
+  }
+  try {
+    process.kill(jdtls.pid, "SIGTERM");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
+  }
+  liveness = await waitForExactProcessExitAsync(jdtls.pid, jdtls.processStartIdentity, 1500);
+  if (liveness !== "alive") {
+    return liveness;
+  }
+  try {
+    process.kill(jdtls.pid, "SIGKILL");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
+  }
+  return waitForExactProcessExitAsync(jdtls.pid, jdtls.processStartIdentity, 1500);
+}
+
 function waitForExactProcessExit(pid: number, identity: string, deadlineMs: number): RepoOwnerLiveness {
   const deadline = Date.now() + deadlineMs;
   let liveness = processLiveness(pid, identity);
@@ -503,6 +741,26 @@ function waitForExactProcessExit(pid: number, identity: string, deadlineMs: numb
     liveness = processLiveness(pid, identity);
   }
   return liveness;
+}
+
+async function waitForExactProcessExitAsync(pid: number, identity: string, deadlineMs: number): Promise<RepoOwnerLiveness> {
+  const deadline = Date.now() + deadlineMs;
+  let liveness = await processLivenessAsync(pid, identity);
+  while (liveness === "alive" && Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      break;
+    }
+    await delayAsync(Math.min(25, remaining));
+    liveness = await processLivenessAsync(pid, identity);
+  }
+  return liveness;
+}
+
+function delayAsync(ms: number): Promise<void> {
+  return new Promise(resolve => {
+    setTimeout(resolve, ms);
+  });
 }
 
 function sleepSynchronously(ms: number): void {

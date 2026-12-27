@@ -388,3 +388,61 @@ test("JavaLspApplication bounds janitor intervals to the Node timer range", asyn
   assert.equal(cleanupCalls, 1, "an overflowing interval must not become a 1ms timer");
   await application.close();
 });
+
+test("JavaLspApplication awaits async cleanup and prevents overlapping periodic janitor runs", async () => {
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let totalCalls = 0;
+  let releaseSecond!: () => void;
+  const secondGate = new Promise<void>(resolve => { releaseSecond = resolve; });
+
+  const application = new JavaLspApplication({
+    runtimes: { shutdownAll: async () => undefined } as never,
+    cacheJanitorIntervalMs: 10,
+    cleanup: async () => {
+      totalCalls += 1;
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      try {
+        if (totalCalls === 2) {
+          await secondGate;
+        }
+        return { scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] };
+      } finally {
+        inFlight -= 1;
+      }
+    }
+  });
+
+  await application.initialize();
+  assert.equal(totalCalls, 1);
+  await new Promise(resolve => setTimeout(resolve, 55)); // hygiene: allow-timer
+  assert.equal(totalCalls, 2, "periodic timer must not start a third run while the second run is in flight");
+  assert.equal(maxConcurrent, 1, "janitor cleanup runs must never overlap");
+  releaseSecond();
+  await application.close();
+});
+
+test("JavaLspApplication does not transition to ready when closed during async initialize cleanup", async () => {
+  let releaseInitCleanup!: () => void;
+  const initGate = new Promise<void>(resolve => { releaseInitCleanup = resolve; });
+  let cleanupStarted!: () => void;
+  const cleanupStartedPromise = new Promise<void>(resolve => { cleanupStarted = resolve; });
+
+  const application = new JavaLspApplication({
+    runtimes: { shutdownAll: async () => undefined } as never,
+    cacheJanitorIntervalMs: 10,
+    cleanup: async () => {
+      cleanupStarted();
+      await initGate;
+      return { scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] };
+    }
+  });
+
+  const initPromise = application.initialize();
+  await cleanupStartedPromise;
+  const closePromise = application.close();
+  releaseInitCleanup();
+  await Promise.all([initPromise, closePromise]);
+  assert.equal(application.state().state, "closed");
+});

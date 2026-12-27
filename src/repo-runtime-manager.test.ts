@@ -1072,6 +1072,64 @@ test("a failed runtime creation keeps an ownership lock that a live runtime shar
   assert.deepEqual(ownership.released, ["/shared.lock"]);
 });
 
+test("runtime creation awaits acquireAsync with singleflight and releases late-acquired ownership on timeout", async () => {
+  const sessions = new Map<string, FakeSession>();
+  const released: string[] = [];
+  let syncAcquireCalls = 0;
+  let asyncAcquireCalls = 0;
+  let releaseGate!: () => void;
+  const gate = new Promise<void>(resolve => { releaseGate = resolve; });
+  const provider: RepoOwnershipProvider = {
+    acquire() {
+      syncAcquireCalls += 1;
+      throw new Error("sync acquire should not be called when acquireAsync exists");
+    },
+    async acquireAsync(repoRoot) {
+      asyncAcquireCalls += 1;
+      await gate;
+      const lockPath = `${repoRoot}.async.lock`;
+      return { lockPath, metadata: {} as RepoOwnershipLease["metadata"], release() { released.push(lockPath); } };
+    }
+  };
+
+  const singleflightManager = new RepoRuntimeManager(fakeResolver(),
+    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    resolved => fakeContext(resolved, sessions),
+    provider, new NoopCrossProcessLeaseStore());
+  const first = singleflightManager.contextFor({ repoRoot: "/repo-async" });
+  const second = singleflightManager.contextFor({ repoRoot: "/repo-async" });
+  releaseGate();
+  const [ctxA, ctxB] = await Promise.all([first, second]);
+  assert.equal(ctxA, ctxB);
+  assert.equal(syncAcquireCalls, 0);
+  assert.equal(asyncAcquireCalls, 1, "concurrent callers must share one acquireAsync call");
+  await singleflightManager.shutdownAll();
+  assert.deepEqual(released, ["/repo-async.async.lock"]);
+
+  // Timeout during acquireAsync: late-settling lease must still be released.
+  let resolveLateLease!: (lease: RepoOwnershipLease) => void;
+  const lateReleased: string[] = [];
+  const slowProvider: RepoOwnershipProvider = {
+    acquire() { throw new Error("unexpected sync acquire"); },
+    acquireAsync() {
+      return new Promise<RepoOwnershipLease>(resolve => { resolveLateLease = resolve; });
+    }
+  };
+  const timeoutManager = new RepoRuntimeManager(fakeResolver(),
+    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 25 },
+    resolved => fakeContext(resolved, sessions),
+    slowProvider, new NoopCrossProcessLeaseStore());
+  await assert.rejects(timeoutManager.contextFor({ repoRoot: "/repo-timeout" }), /Deadline exceeded during runtime\.ownership/);
+  resolveLateLease({
+    lockPath: "/repo-timeout.lock",
+    metadata: {} as RepoOwnershipLease["metadata"],
+    release() { lateReleased.push("/repo-timeout.lock"); }
+  });
+  await Promise.resolve();
+  assert.deepEqual(lateReleased, ["/repo-timeout.lock"]);
+  await timeoutManager.shutdownAll();
+});
+
 async function waitFor(condition: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 200 && !condition(); attempt += 1) {
     await delay(5);

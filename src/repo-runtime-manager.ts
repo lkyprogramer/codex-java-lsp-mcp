@@ -788,7 +788,12 @@ export class RepoRuntimeManager {
   }
 
   private async createEntry(resolved: ResolvedRepo, budget?: DeadlineBudget): Promise<RuntimeEntry> {
-    const ownership = this.ownership?.acquire(resolved.repoRoot);
+    const ownershipOp = this.ownership?.acquireAsync
+      ? this.ownership.acquireAsync(resolved.repoRoot)
+      : (this.ownership ? Promise.resolve(this.ownership.acquire(resolved.repoRoot)) : undefined);
+    let ownershipTimedOut = false;
+    void ownershipOp?.then(lease => { if (ownershipTimedOut) this.releaseUnregisteredOwnership(lease); }, () => undefined);
+    const ownership = ownershipOp && budget ? await budget.race("runtime.ownership", ownershipOp, undefined, () => { ownershipTimedOut = true; }) : await ownershipOp;
     let runtimeLease: LeaseHandle | undefined;
     let entry: RuntimeEntry;
     try {

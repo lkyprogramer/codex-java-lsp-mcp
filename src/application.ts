@@ -7,7 +7,7 @@ import { RepoRuntimeManager, type IndexOwnerSource } from "./repo-runtime-manage
 import { RepoOwnershipManager, type RepoOwnershipProvider, type RepoOwnerTransport } from "./repo-ownership-lease.js";
 import { canonicalPath, repoHash } from "./path-utils.js";
 import {
-  cleanupStaleWorktreeCaches,
+  cleanupStaleWorktreeCachesAsync,
   reapAbandonedWorkspaceJdtls,
   type WorktreeCacheCleanupOptions,
   type WorktreeCacheCleanupResult
@@ -30,7 +30,7 @@ export type JavaLspApplicationOptions = {
   projectsConfigPath?: string;
   resolverOptions?: RepoResolverOptions;
   ownership?: RepoOwnershipProvider;
-  cleanup?: (options: WorktreeCacheCleanupOptions) => WorktreeCacheCleanupResult;
+  cleanup?: (options: WorktreeCacheCleanupOptions) => WorktreeCacheCleanupResult | Promise<WorktreeCacheCleanupResult>;
   cacheJanitorIntervalMs?: number;
   /** The index owner source for the default runtime manager (false: no index, for JDT-only tests). */
   index?: IndexOwnerSource;
@@ -42,7 +42,7 @@ export class JavaLspApplication {
   readonly resolver: RepoResolver;
   readonly runtimes: RepoRuntimeManager;
 
-  private readonly cleanup: (options: WorktreeCacheCleanupOptions) => WorktreeCacheCleanupResult;
+  private readonly cleanup: (options: WorktreeCacheCleanupOptions) => WorktreeCacheCleanupResult | Promise<WorktreeCacheCleanupResult>;
   private readonly cacheJanitorIntervalMs: number;
   private readonly createdAt = Date.now();
   private readonly idleWaiters = new Set<() => void>();
@@ -50,6 +50,8 @@ export class JavaLspApplication {
   private closePromise?: Promise<void>;
   private forceClosePromise?: Promise<void>;
   private prewarmPromise?: Promise<void>;
+  private cacheJanitorInFlight?: Promise<WorktreeCacheCleanupResult>;
+  private cacheJanitorTickInFlight = false;
   private prewarmStopped = false;
   private activeRequests = 0;
   private currentState: JavaLspApplicationState = "created";
@@ -75,7 +77,7 @@ export class JavaLspApplication {
       undefined,
       options.ownership ?? new RepoOwnershipManager({ transport: this.transportMode })
     );
-    this.cleanup = options.cleanup ?? (cleanupOptions => cleanupStaleWorktreeCaches(cleanupOptions));
+    this.cleanup = options.cleanup ?? (cleanupOptions => cleanupStaleWorktreeCachesAsync(cleanupOptions));
     this.cacheJanitorIntervalMs = normalizeCacheJanitorIntervalMs(
       options.cacheJanitorIntervalMs ?? cacheJanitorIntervalMs()
     );
@@ -103,9 +105,11 @@ export class JavaLspApplication {
         } catch (error) {
           console.error("[codex-java-lsp] abandoned JDT reap failed", error);
         }
-        const result = this.runCacheJanitor();
-        this.currentState = "ready";
-        this.startCacheJanitor();
+        const result = await this.runCacheJanitor();
+        if (this.currentState === "created" && !this.closePromise && !this.forceClosePromise) {
+          this.currentState = "ready";
+          this.startCacheJanitor();
+        }
         return result;
       });
     }
@@ -210,6 +214,7 @@ export class JavaLspApplication {
       this.closePromise = (async () => {
         try {
           await this.prewarmPromise?.catch(() => undefined);
+          await this.cacheJanitorInFlight?.catch(() => undefined);
           await this.runtimes.shutdownAll({ releaseOwnership, terminal: true });
           if (requestedOwnershipRelease && !releaseOwnership) {
             throw new Error(`Refusing to release repository ownership while ${activeAtClose} MCP request(s) are active.`);
@@ -285,18 +290,30 @@ export class JavaLspApplication {
     }
   }
 
-  private runCacheJanitor(): WorktreeCacheCleanupResult {
-    try {
-      const retained = this.retainedRepoRoots();
-      return this.cleanup({
-        protectedRepoRoots: this.lspEnabledPinRoots(),
-        protectedCacheDirNames: this.activeCacheDirNames(retained),
-        transport: this.transportMode
-      });
-    } catch (error) {
-      console.error("[codex-java-lsp] cache janitor failed", error);
-      return { scanned: 0, removed: 0, skipped: 0, failures: 1, removedDirs: [], reclaimedFiles: 0 };
+  private runCacheJanitor(): Promise<WorktreeCacheCleanupResult> {
+    if (this.cacheJanitorInFlight) {
+      return this.cacheJanitorInFlight;
     }
+    const run = (async () => {
+      try {
+        const retained = this.retainedRepoRoots();
+        return await this.cleanup({
+          protectedRepoRoots: this.lspEnabledPinRoots(),
+          protectedCacheDirNames: this.activeCacheDirNames(retained),
+          transport: this.transportMode
+        });
+      } catch (error) {
+        console.error("[codex-java-lsp] cache janitor failed", error);
+        return { scanned: 0, removed: 0, skipped: 0, failures: 1, removedDirs: [], reclaimedFiles: 0 };
+      }
+    })();
+    this.cacheJanitorInFlight = run;
+    void run.finally(() => {
+      if (this.cacheJanitorInFlight === run) {
+        this.cacheJanitorInFlight = undefined;
+      }
+    });
+    return run;
   }
 
   private retainedRepoRoots(): Set<string> {
@@ -323,13 +340,16 @@ export class JavaLspApplication {
       return;
     }
     this.cacheJanitorTimer = setInterval(() => {
-      if (this.currentState === "ready") {
-        void this.registry.reloadIfChanged().then(() => {
-          if (this.currentState === "ready") {
-            this.runCacheJanitor();
-          }
-        }).catch(() => undefined);
+      if (this.currentState !== "ready" || this.cacheJanitorInFlight || this.cacheJanitorTickInFlight) {
+        return;
       }
+      this.cacheJanitorTickInFlight = true;
+      void this.registry.reloadIfChanged()
+        .then(() => (this.currentState === "ready" ? this.runCacheJanitor() : undefined))
+        .catch(() => undefined)
+        .finally(() => {
+          this.cacheJanitorTickInFlight = false;
+        });
     }, this.cacheJanitorIntervalMs);
     this.cacheJanitorTimer.unref?.();
   }

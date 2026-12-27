@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,6 +9,7 @@ import {
   RepoOwnershipConflictError,
   RepoOwnershipOrphanJdtlsError,
   RepoOwnershipManager,
+  parsePsStatAndLstart,
   processStartIdentityForPid,
   type RepoOwnerLiveness
 } from "./repo-ownership-lease.js";
@@ -267,6 +268,106 @@ test("a reused PID with a different readable start identity is reclaimable", asy
     ownerToken: "pid-reuse-successor"
   }).acquire(root);
   successor.release();
+});
+
+test("parsePsStatAndLstart parses stat and spaced lstart values without truncation", () => {
+  assert.deepEqual(
+    parsePsStatAndLstart("  Ss   Sat Dec 26 18:15:13 2026\n"),
+    { stat: "Ss", startIdentity: "ps:Sat Dec 26 18:15:13 2026" }
+  );
+  assert.deepEqual(
+    parsePsStatAndLstart("Z+   Sat Dec  6 09:05:01 2026"),
+    { stat: "Z+", startIdentity: "ps:Sat Dec  6 09:05:01 2026" }
+  );
+  assert.equal(parsePsStatAndLstart(""), undefined);
+  assert.equal(parsePsStatAndLstart("   "), undefined);
+  assert.equal(parsePsStatAndLstart("Ss"), undefined);
+});
+
+test("acquireAsync enforces exclusivity, fail-closed starting markers, unreadable locks, and dead-owner reclaim", async t => {
+  const baseDir = await mkdtemp(path.join(tmpdir(), "java-lsp-ownership-async-"));
+  const rootA = await mkdtemp(path.join(tmpdir(), "java-lsp-owner-async-a-"));
+  const rootB = await mkdtemp(path.join(tmpdir(), "java-lsp-owner-async-b-"));
+  t.after(async () => {
+    await Promise.all([baseDir, rootA, rootB].map(dir => rm(dir, { recursive: true, force: true })));
+  });
+
+  const first = manager(baseDir, "first-async", 1101, () => "alive");
+  const second = manager(baseDir, "second-async", 1202, () => "alive");
+
+  const leaseA = await first.acquireAsync(rootA);
+  await assert.rejects(() => second.acquireAsync(rootA), RepoOwnershipConflictError);
+
+  leaseA.markJdtlsStarting?.();
+  const deadChecker = new RepoOwnershipManager({
+    baseDir,
+    transport: "streamable_http",
+    buildSha: "test-build",
+    ownerToken: "async-successor",
+    ownerLiveness: () => "dead",
+    orphanJdtlsLiveness: () => "dead"
+  });
+  await assert.rejects(() => deadChecker.acquireAsync(rootA), RepoOwnershipOrphanJdtlsError);
+
+  leaseA.clearJdtlsState?.();
+  const reclaimed = await deadChecker.acquireAsync(rootA);
+  assert.throws(() => leaseA.release(), /refusing to release another owner/);
+  reclaimed.release();
+
+  const corruptLockPath = deadChecker.lockPath(rootB);
+  await mkdir(corruptLockPath, { recursive: true });
+  await writeFile(path.join(corruptLockPath, "owner.json"), "corrupt-json\n");
+  await assert.rejects(() => deadChecker.acquireAsync(rootB), /refusing to steal unknown owner/);
+});
+
+test("acquireAsync keeps the event loop responsive while waiting on a slow-exiting orphan child", { timeout: 10000 }, async t => {
+  const baseDir = await mkdtemp(path.join(tmpdir(), "java-lsp-ownership-async-recover-"));
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-owner-async-recover-root-"));
+  // Child traps SIGTERM and delays exit by 250 ms so acquireAsync must poll asynchronously.
+  const child = spawn(
+    process.execPath,
+    ["-e", "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 250)); setInterval(() => undefined, 1000);"], // hygiene: allow-timer
+    { stdio: "ignore" }
+  );
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await Promise.all([baseDir, root].map(dir => rm(dir, { recursive: true, force: true })));
+  });
+  assert.ok(child.pid);
+  const childPid = child.pid;
+  const identity = await waitForProcessIdentity(childPid);
+  const stale = manager(baseDir, "crashed-async-owner", 2001, () => "alive").acquire(root);
+  stale.markJdtlsRunning?.(childPid, identity);
+  const childExit = once(child, "exit");
+
+  const successor = new RepoOwnershipManager({
+    baseDir,
+    transport: "streamable_http",
+    buildSha: "test-build",
+    ownerToken: "async-recovered-owner",
+    ownerLiveness: () => "dead"
+  });
+
+  let recoverySettled = false;
+  let timerFiredBeforeRecovery = false;
+  let timerElapsedMs = 0;
+  const timerStart = performance.now();
+  const timerPromise = new Promise<void>(resolve => {
+    setTimeout(() => { // hygiene: allow-timer
+      timerElapsedMs = performance.now() - timerStart;
+      timerFiredBeforeRecovery = !recoverySettled;
+      resolve();
+    }, 10);
+  });
+
+  const lease = await successor.acquireAsync(root);
+  recoverySettled = true;
+  await Promise.all([timerPromise, childExit]);
+  lease.release();
+
+  assert.equal(timerFiredBeforeRecovery, true, "10 ms timer must fire before 250 ms orphan recovery finishes");
+  assert.ok(timerElapsedMs < 150, `expected 10 ms timer to fire promptly during async recovery, took ${timerElapsedMs.toFixed(1)} ms`);
+  assert.throws(() => process.kill(childPid, 0), (error: NodeJS.ErrnoException) => error.code === "ESRCH");
 });
 
 function manager(
