@@ -21,14 +21,17 @@ import { forgetPrepared, prepareCached, type IndexDatabase } from "./driver.js";
 // kg_edge.file_sym and kg_summary (no product reader, derivable from kg_edge)
 // are gone; search_doc identity no longer names the source hash, which
 // evidence reads from the source row.
-export const SCHEMA_VERSION = 13;
+// v14: promote file.source_set to a column and add covering location indexes on
+// edge so SqlFactsStore.references() bounds top-K without full sym joins or
+// file.facts blob inflation.
+export const SCHEMA_VERSION = 14;
 
 export const INDEX_SCHEMA_SQL = `
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE sym(id INTEGER PRIMARY KEY, hash BLOB NOT NULL CHECK(length(hash)=16), text TEXT NOT NULL);
 CREATE INDEX sym_hash ON sym(hash);
 CREATE TABLE file(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, content_hash TEXT NOT NULL, size INTEGER,
-  source_root TEXT, module TEXT, package TEXT, parse_state TEXT, generation INTEGER NOT NULL, facts BLOB NOT NULL);
+  source_root TEXT, module TEXT, source_set TEXT NOT NULL DEFAULT 'unknown', package TEXT, parse_state TEXT, generation INTEGER NOT NULL, facts BLOB NOT NULL);
 CREATE INDEX file_content_hash ON file(content_hash);
 CREATE INDEX file_source_root ON file(source_root);
 CREATE TABLE type(sym INTEGER PRIMARY KEY REFERENCES sym(id), file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
@@ -50,8 +53,9 @@ CREATE TABLE edge(id INTEGER PRIMARY KEY, kind_sym INTEGER NOT NULL, from_sym IN
   sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL,
   confidence REAL NOT NULL, res_kind_sym INTEGER NOT NULL, res_strategy_sym INTEGER, generation INTEGER NOT NULL,
   UNIQUE(kind_sym, from_sym, to_sym, sl, sc, el, ec));
-CREATE INDEX edge_from_kind ON edge(from_sym, kind_sym);
+CREATE INDEX edge_from_kind ON edge(from_sym, kind_sym, file_id, sl, sc);
 CREATE INDEX edge_to_kind ON edge(to_sym, kind_sym);
+CREATE INDEX edge_to_kind_loc ON edge(to_sym, kind_sym, file_id, sl, sc);
 CREATE INDEX edge_file ON edge(file_id);
 -- Every identifier a file uses in a type position (type refs, imports, call
 -- receivers, annotations), case-sensitive and interned: a superset of the names

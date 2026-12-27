@@ -5,6 +5,7 @@ import type {
   JavaFileBundle,
   JavaFileFacts,
   JavaMethodFacts,
+  JavaSourceSet,
   JavaTypeFacts,
   SourceRange,
   StaticEdge,
@@ -24,6 +25,7 @@ export type FileRow = {
   size: number | null;
   sourceRoot: string | null;
   module: string | null;
+  sourceSet: JavaSourceSet;
   packageName: string | null;
   parseState: string | null;
   generation: number;
@@ -169,6 +171,7 @@ export function fileRow(bundle: JavaFileBundle): FileRow {
     size: file.size,
     sourceRoot: file.sourceRoot,
     module: file.module,
+    sourceSet: file.sourceSet,
     packageName: file.packageName,
     parseState: file.parseState,
     generation: file.generation,
@@ -234,25 +237,26 @@ export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: 
     const row = fileRow(bundle);
     const existing = prepareCached(db, "SELECT id FROM file WHERE path=?").get(row.path) as { id: number | bigint } | undefined;
     let id: number;
+    const encodedFacts = encodeFacts(row.facts);
     if (existing) {
       id = asRowId(existing.id);
       prepareCached(
         db,
-        `UPDATE file SET content_hash=?, size=?, source_root=?, module=?, package=?, parse_state=?, generation=?, facts=?
-         WHERE id=? AND (content_hash IS NOT ? OR size IS NOT ? OR source_root IS NOT ? OR module IS NOT ? OR package IS NOT ?
+        `UPDATE file SET content_hash=?, size=?, source_root=?, module=?, source_set=?, package=?, parse_state=?, generation=?, facts=?
+         WHERE id=? AND (content_hash IS NOT ? OR size IS NOT ? OR source_root IS NOT ? OR module IS NOT ? OR source_set IS NOT ? OR package IS NOT ?
            OR parse_state IS NOT ? OR facts IS NOT ?)`
       ).run(
-        row.contentHash, row.size, row.sourceRoot, row.module, row.packageName, row.parseState, row.generation, encodeFacts(row.facts),
-        id, row.contentHash, row.size, row.sourceRoot, row.module, row.packageName, row.parseState, encodeFacts(row.facts)
+        row.contentHash, row.size, row.sourceRoot, row.module, row.sourceSet, row.packageName, row.parseState, row.generation, encodedFacts,
+        id, row.contentHash, row.size, row.sourceRoot, row.module, row.sourceSet, row.packageName, row.parseState, encodedFacts
       );
     } else {
       id = asRowId(prepareCached(
         db,
-        `INSERT INTO file(path, content_hash, size, source_root, module, package, parse_state, generation, facts)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO file(path, content_hash, size, source_root, module, source_set, package, parse_state, generation, facts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         row.path, row.contentHash, row.size, row.sourceRoot,
-        row.module, row.packageName, row.parseState, row.generation, encodeFacts(row.facts)
+        row.module, row.sourceSet, row.packageName, row.parseState, row.generation, encodedFacts
       ).lastInsertRowid);
     }
     if (existing) {
@@ -488,12 +492,14 @@ export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): bo
     const facts = encodeFacts(row.facts);
     let changes = 0;
     const count = (result: { changes: number | bigint }) => { changes += Number(result.changes); };
-    count(prepareCached(db, "UPDATE file SET facts=?, parse_state=?, generation=? WHERE id=? AND (facts IS NOT ? OR parse_state IS NOT ?)").run(
+    count(prepareCached(db, "UPDATE file SET facts=?, source_set=?, parse_state=?, generation=? WHERE id=? AND (facts IS NOT ? OR source_set IS NOT ? OR parse_state IS NOT ?)").run(
       facts,
+      row.sourceSet,
       row.parseState,
       row.generation,
       id,
       facts,
+      row.sourceSet,
       row.parseState
     ));
     const updateType = prepareCached(db, "UPDATE type SET facts=?, fqn=? WHERE sym=? AND (facts IS NOT ? OR fqn IS NOT ?)");

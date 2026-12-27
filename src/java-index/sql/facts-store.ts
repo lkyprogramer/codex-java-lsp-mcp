@@ -7,6 +7,7 @@ import type {
   JavaFileBundle,
   JavaFileFacts,
   JavaMethodFacts,
+  JavaSourceSet,
   JavaTypeFacts,
   JavaTypeLookupResult,
   JavaTypeRef,
@@ -70,6 +71,38 @@ function compareReferences(a: IndexedReference, b: IndexedReference): number {
   const rangeA = a.range ?? { start: { line: 0, column: 0 }, end: { line: 0, column: 0 } };
   const rangeB = b.range ?? { start: { line: 0, column: 0 }, end: { line: 0, column: 0 } };
   return compareByLocation(javaFileId(a.sourceFile), rangeA, a.sourceId, javaFileId(b.sourceFile), rangeB, b.sourceId);
+}
+
+function asSourceSet(value: unknown): JavaSourceSet {
+  return value === "main" || value === "test" || value === "generated" || value === "unknown"
+    ? value
+    : "unknown";
+}
+
+function indexedReferenceFromRow(
+  row: Record<string, SQLOutputValue>,
+  column: "from" | "to",
+  nodeId: string
+): IndexedReference {
+  const sl = toSafeInt(row.sl);
+  const sc = toSafeInt(row.sc);
+  const el = toSafeInt(row.el);
+  const ec = toSafeInt(row.ec);
+  const range = sl === -1 && sc === -1 && el === -1 && ec === -1
+    ? undefined
+    : { start: { line: sl, column: sc }, end: { line: el, column: ec } };
+  const otherId = String(row.otherId);
+  return {
+    sourceId: column === "from" ? nodeId : otherId,
+    targetId: column === "to" ? nodeId : otherId,
+    sourceFile: String(row.path),
+    sourceModule: typeof row.module === "string" ? row.module : "",
+    sourceSet: asSourceSet(row.sourceSet),
+    kind: String(row.kind) as StaticEdgeKind,
+    confidence: Number(row.confidence),
+    ...(range ? { range } : {}),
+    generation: toSafeInt(row.generation)
+  };
 }
 
 function resolvedRepoTypeIds(ref: JavaTypeRef | undefined): string[] {
@@ -672,48 +705,72 @@ export class SqlFactsStore {
   }
 
   private references(column: "from" | "to", nodeId: string, kinds: readonly string[], limit: number): IndexedReference[] {
-    if (kinds.length === 0) return [];
+    if (limit <= 0 || kinds.length === 0) return [];
     const node = symId(this.db, nodeId);
     const kindIds = this.existingSymIds(kinds);
     if (node === undefined || kindIds.length === 0) return [];
     const side = column === "from" ? "e.from_sym" : "e.to_sym";
-    const sql = `${STATIC_EDGE_SELECT} WHERE ${side}=? AND e.kind_sym IN ${inClause(kindIds.length)} ORDER BY f.path`;
-    const collected: Array<{ edge: StaticEdge; path: string; module: string }> = [];
-    let boundPath: string | undefined;
-    let extraPath: string | undefined;
-    // Keep cached: edge-kind sets are strictly bounded and STATIC_EDGE_SELECT is a 6-table JOIN.
-    for (const row of prepareCached(this.db, sql).iterate(node, ...kindIds)) {
-      const path = typeof row.path === "string" ? row.path : "";
-      if (limit > 0 && boundPath !== undefined && path !== boundPath) {
-        if (extraPath === undefined) extraPath = path;
-        else if (path !== extraPath) break;
-      }
-      collected.push({
-        edge: staticEdgeFromSqlRow(row),
-        path,
-        module: typeof row.module === "string" ? row.module : ""
-      });
-      if (limit > 0 && boundPath === undefined && collected.length >= limit) boundPath = path;
-    }
+    const otherSym = column === "from" ? "e.to_sym" : "e.from_sym";
+    const kindsIn = inClause(kindIds.length);
+    // Keep cached: edge-kind sets are strictly bounded. The MATERIALIZED CTE scans the covering
+    // edge location index and bounds the sort to limit + 1 before joining sym/file metadata.
+    const sql = `WITH top_edges AS MATERIALIZED (
+        SELECT e.id AS id, e.file_id AS file_id, f.path AS path, MAX(e.sl, 0) AS sort_sl, MAX(e.sc, 0) AS sort_sc
+        FROM edge e
+        JOIN file f ON f.id=e.file_id
+        WHERE ${side}=? AND e.kind_sym IN ${kindsIn}
+        ORDER BY f.path, MAX(e.sl, 0), MAX(e.sc, 0)
+        LIMIT ?
+      )
+      SELECT e.id AS id, e.file_id AS file_id, te.sort_sl AS sort_sl, te.sort_sc AS sort_sc,
+        e.sl AS sl, e.sc AS sc, e.el AS el, e.ec AS ec, e.confidence AS confidence, e.generation AS generation,
+        ks.text AS kind, os.text AS otherId, f.path AS path, f.module AS module, f.source_set AS sourceSet
+      FROM top_edges te
+      CROSS JOIN edge e ON e.id=te.id
+      JOIN file f ON f.id=e.file_id
+      JOIN sym ks ON ks.id=e.kind_sym
+      JOIN sym os ON os.id=${otherSym}`;
+    const rows = prepareCached(this.db, sql).all(node, ...kindIds, limit + 1);
     const results: IndexedReference[] = [];
-    for (const row of collected) {
-      results.push({
-        sourceId: row.edge.fromId,
-        targetId: row.edge.toId,
-        sourceFile: row.edge.sourceFile,
-        sourceModule: row.module,
-        sourceSet: "unknown",
-        kind: row.edge.kind,
-        confidence: row.edge.confidence,
-        ...(row.edge.range ? { range: row.edge.range } : {}),
-        generation: row.edge.generation
-      });
+    const seenIds = new Set<number>();
+    for (const row of rows) {
+      seenIds.add(toSafeInt(row.id));
+      results.push(indexedReferenceFromRow(row, column, nodeId));
+    }
+    const boundary = rows[limit - 1];
+    const overflow = rows[limit];
+    if (
+      rows.length === limit + 1 &&
+      boundary !== undefined &&
+      overflow !== undefined &&
+      toSafeInt(boundary.file_id) === toSafeInt(overflow.file_id) &&
+      toSafeInt(boundary.sort_sl) === toSafeInt(overflow.sort_sl) &&
+      toSafeInt(boundary.sort_sc) === toSafeInt(overflow.sort_sc)
+    ) {
+      const tieSql = `SELECT e.id AS id, e.sl AS sl, e.sc AS sc, e.el AS el, e.ec AS ec,
+          e.confidence AS confidence, e.generation AS generation,
+          ks.text AS kind, os.text AS otherId, f.path AS path, f.module AS module, f.source_set AS sourceSet
+        FROM edge e
+        JOIN file f ON f.id=e.file_id
+        JOIN sym ks ON ks.id=e.kind_sym
+        JOIN sym os ON os.id=${otherSym}
+        WHERE ${side}=? AND e.kind_sym IN ${kindsIn} AND e.file_id=? AND MAX(e.sl, 0)=? AND MAX(e.sc, 0)=?`;
+      const tieRows = prepareCached(this.db, tieSql).all(
+        node,
+        ...kindIds,
+        toSafeInt(boundary.file_id),
+        toSafeInt(boundary.sort_sl),
+        toSafeInt(boundary.sort_sc)
+      );
+      for (const row of tieRows) {
+        const edgeRowId = toSafeInt(row.id);
+        if (seenIds.has(edgeRowId)) continue;
+        seenIds.add(edgeRowId);
+        results.push(indexedReferenceFromRow(row, column, nodeId));
+      }
     }
     results.sort(compareReferences);
     const sliced = results.slice(0, limit);
-    for (const item of sliced) {
-      item.sourceSet = this.filesByPath.get(item.sourceFile)?.sourceSet ?? "unknown";
-    }
     this.clearIfMutable();
     return sliced;
   }

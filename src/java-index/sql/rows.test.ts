@@ -302,7 +302,7 @@ const NO_FACTS_TABLES = ["edge", "kg_node", "kg_edge", "entity"] as const;
 const TEXT_BLOB_ALLOW = new Set([
   "meta.key", "meta.value",
   "sym.hash", "sym.text",
-  "file.path", "file.content_hash", "file.source_root", "file.module", "file.package", "file.parse_state", "file.facts",
+  "file.path", "file.content_hash", "file.source_root", "file.module", "file.source_set", "file.package", "file.parse_state", "file.facts",
   "type.fqn", "type.simple_name", "type.kind", "type.facts",
   "field.name", "field.facts",
   "method.name", "method.facts",

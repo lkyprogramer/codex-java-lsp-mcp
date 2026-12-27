@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { buildStaticEdges, resolveFileRefs } from "../edge-builder.js";
 import type { FactsIter, FactsReader } from "../facts-reader.js";
 
-import type { JavaFileBundle, JavaTypeFacts, JavaTypeRef, StaticEdgeKind } from "../index-types.js";
+import type { IndexedReference, JavaFileBundle, JavaSourceSet, JavaTypeFacts, JavaTypeRef, StaticEdgeKind } from "../index-types.js";
 import { parseJavaSourceFile } from "../java-index-file-parse.js";
 import { createJavaParserBackend } from "../java-parser-backend.js";
 import { myBatisQualifiedId, type MyBatisMapperResourceFacts } from "../mybatis-types.js";
@@ -853,6 +853,182 @@ test("loadOwnerMemberRows returns batched field and method rows for requested ow
     for (const id of first.methodIds) assert.ok(single.has(id), `single owner query missing ${id}`);
     for (const type of types.slice(0, 2)) {
       for (const id of type.methodIds) assert.ok(multi.has(id), `multi owner query missing ${id}`);
+    }
+  } finally {
+    close(db);
+  }
+});
+
+test("references() matches full-scan compareReferences across ties, undefined ranges, all sourceSets, and zero file.facts reads", async () => {
+  const [sample] = await loadResolvedBundles();
+  assert.ok(sample);
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const targetId = "method:demo.Target#run()";
+    const calleeSourceId = "method:demo.Caller#dispatch()";
+    const files: Array<{ path: string; module: string; sourceSet: JavaSourceSet }> = [
+      { path: "src/main/java/demo/Alpha.java", module: "mod-a", sourceSet: "main" },
+      { path: "src/test/java/demo/Beta.java", module: "mod-b", sourceSet: "test" },
+      { path: "build/generated/demo/Gamma.java", module: "mod-c", sourceSet: "generated" },
+      { path: "misc/Delta.java", module: "mod-d", sourceSet: "unknown" }
+    ];
+
+    const makeEdge = (
+      id: string,
+      fromId: string,
+      toId: string,
+      kind: StaticEdgeKind,
+      sourceFile: string,
+      line?: number,
+      column?: number
+    ) => ({
+      edgeId: id,
+      fromId,
+      toId,
+      kind,
+      confidence: 0.9,
+      generation: 1,
+      ...(line !== undefined && column !== undefined
+        ? { range: { start: { line, column }, end: { line, column: column + 4 } } }
+        : {}),
+      sourceFile,
+      resolution: { kind: "TYPE_REFERENCE" as const }
+    });
+
+    const bundlesByPath = new Map<string, JavaFileBundle>();
+    const perFileEdges: Record<string, ReturnType<typeof makeEdge>[]> = {
+      // Undefined ranges (sl = -1) tied with each other and with (0, 0) in Alpha.java, inserted in reverse sourceId order.
+      "src/main/java/demo/Alpha.java": [
+        makeEdge("a1", "method:demo.Alpha#z_undef()", targetId, "CALLS", "src/main/java/demo/Alpha.java"),
+        makeEdge("a2", "method:demo.Alpha#a_undef()", targetId, "METHOD_REFERENCE", "src/main/java/demo/Alpha.java"),
+        makeEdge("a3", "method:demo.Alpha#m_zero()", targetId, "CALLS", "src/main/java/demo/Alpha.java", 0, 0),
+        makeEdge("a4", "method:demo.Alpha#after()", targetId, "CALLS", "src/main/java/demo/Alpha.java", 5, 2)
+      ],
+      // Five edges sharing exact (path, sl=10, sc=4) inserted in reverse sourceId order to exercise tie-extension at limit.
+      "src/test/java/demo/Beta.java": [
+        makeEdge("b1", "method:demo.Beta#t5()", targetId, "CALLS", "src/test/java/demo/Beta.java", 10, 4),
+        makeEdge("b2", "method:demo.Beta#t4()", targetId, "METHOD_REFERENCE", "src/test/java/demo/Beta.java", 10, 4),
+        makeEdge("b3", "method:demo.Beta#t3()", targetId, "CALLS", "src/test/java/demo/Beta.java", 10, 4),
+        makeEdge("b4", "method:demo.Beta#t2()", targetId, "CALLS", "src/test/java/demo/Beta.java", 10, 4),
+        makeEdge("b5", "method:demo.Beta#t1()", targetId, "METHOD_REFERENCE", "src/test/java/demo/Beta.java", 10, 4),
+        makeEdge("b6", "method:demo.Beta#later()", targetId, "CALLS", "src/test/java/demo/Beta.java", 20, 1)
+      ],
+      "build/generated/demo/Gamma.java": [
+        makeEdge("g1", "method:demo.Gamma#gen()", targetId, "CALLS", "build/generated/demo/Gamma.java", 3, 7),
+        makeEdge("g2", calleeSourceId, "method:demo.Callee#c2()", "CALLS", "build/generated/demo/Gamma.java", 12, 8),
+        makeEdge("g3", calleeSourceId, "method:demo.Callee#c1()", "CONSTRUCTS", "build/generated/demo/Gamma.java")
+      ],
+      "misc/Delta.java": [
+        makeEdge("d1", "method:demo.Delta#unk()", targetId, "PARAM_TYPE", "misc/Delta.java", 2, 1),
+        makeEdge("d2", "method:demo.Delta#call()", targetId, "CALLS", "misc/Delta.java", 8, 3),
+        makeEdge("d3", calleeSourceId, "method:demo.Callee#c3()", "METHOD_REFERENCE", "misc/Delta.java", 1, 1)
+      ]
+    };
+
+    for (const meta of files) {
+      const bundle: JavaFileBundle = {
+        file: {
+          ...sample.file,
+          fileId: javaFileId(meta.path),
+          relativePath: meta.path,
+          module: meta.module,
+          sourceSet: meta.sourceSet,
+          allTypeIds: [],
+          topLevelTypeIds: []
+        },
+        types: [],
+        fields: [],
+        methods: [],
+        edges: perFileEdges[meta.path] ?? []
+      };
+      bundlesByPath.set(meta.path, bundle);
+      writeBundle(db, bundle);
+    }
+
+    // Verify updateBundleFacts propagates source_set changes to the file column.
+    const deltaBundle = bundlesByPath.get("misc/Delta.java");
+    assert.ok(deltaBundle);
+    updateBundleFacts(db, {
+      ...deltaBundle,
+      file: { ...deltaBundle.file, sourceSet: "test", generation: 2 }
+    });
+    updateBundleFacts(db, {
+      ...deltaBundle,
+      file: { ...deltaBundle.file, sourceSet: "unknown", generation: 3 }
+    });
+
+    const sourceSetByPath = new Map(files.map(file => [file.path, file.sourceSet] as const));
+    const moduleByPath = new Map(files.map(file => [file.path, file.module] as const));
+    const fullScanSort = (
+      direction: "from" | "to",
+      nodeId: string,
+      kinds: ReadonlySet<StaticEdgeKind>
+    ): IndexedReference[] => {
+      const all: IndexedReference[] = [];
+      for (const bundle of bundlesByPath.values()) {
+        for (const edge of bundle.edges) {
+          if ((direction === "to" ? edge.toId : edge.fromId) !== nodeId) continue;
+          if (!kinds.has(edge.kind)) continue;
+          all.push({
+            sourceId: edge.fromId,
+            targetId: edge.toId,
+            sourceFile: edge.sourceFile,
+            sourceModule: moduleByPath.get(edge.sourceFile) ?? "",
+            sourceSet: sourceSetByPath.get(edge.sourceFile) ?? "unknown",
+            kind: edge.kind,
+            confidence: edge.confidence,
+            ...(edge.range ? { range: edge.range } : {}),
+            generation: edge.generation
+          });
+        }
+      }
+      all.sort((a, b) => {
+        if (a.sourceFile !== b.sourceFile) return a.sourceFile < b.sourceFile ? -1 : 1;
+        const slA = a.range?.start.line ?? 0;
+        const slB = b.range?.start.line ?? 0;
+        if (slA !== slB) return slA - slB;
+        const scA = a.range?.start.column ?? 0;
+        const scB = b.range?.start.column ?? 0;
+        if (scA !== scB) return scA - scB;
+        return a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0;
+      });
+      return all;
+    };
+
+    // Corrupt every file.facts blob to prove references() reads file.source_set directly without inflating blobs.
+    db.exec("UPDATE file SET facts=x'00'");
+
+    const store = new SqlFactsStore(db);
+    const callerKinds = new Set<StaticEdgeKind>(["CALLS", "METHOD_REFERENCE"]);
+    const expectedCallers = fullScanSort("to", targetId, callerKinds);
+    assert.equal(expectedCallers.length, 12);
+
+    // Edge cases: limit <= 0, empty kinds, missing node.
+    assert.deepEqual(store.callers(targetId, 0), []);
+    assert.deepEqual(store.callers(targetId, -5), []);
+    assert.deepEqual(store.typeReferencers(targetId, new Set()), []);
+    assert.deepEqual(store.callers("method:missing#none()", 10), []);
+
+    // Every prefix length 1..(N+2) must match full-scan compareReferences exactly, including ties at limit.
+    for (let limit = 1; limit <= expectedCallers.length + 2; limit += 1) {
+      assert.deepEqual(store.callers(targetId, limit), expectedCallers.slice(0, limit), `callers limit=${limit}`);
+    }
+
+    // All four JavaSourceSet values are preserved without reading file.facts.
+    const allKinds = new Set<StaticEdgeKind>(["CALLS", "METHOD_REFERENCE", "PARAM_TYPE"]);
+    const allRefs = store.typeReferencers(targetId, allKinds, 50);
+    assert.deepEqual(allRefs, fullScanSort("to", targetId, allKinds));
+    assert.deepEqual(
+      new Set(allRefs.map(ref => ref.sourceSet)),
+      new Set<JavaSourceSet>(["main", "test", "generated", "unknown"])
+    );
+
+    // Direction "from" (callees) also matches full-scan order and preserves sourceSet without reading file.facts.
+    const calleeKinds = new Set<StaticEdgeKind>(["CALLS", "CONSTRUCTS", "METHOD_REFERENCE"]);
+    const expectedCallees = fullScanSort("from", calleeSourceId, calleeKinds);
+    for (let limit = 1; limit <= expectedCallees.length + 1; limit += 1) {
+      assert.deepEqual(store.callees(calleeSourceId, limit), expectedCallees.slice(0, limit), `callees limit=${limit}`);
     }
   } finally {
     close(db);
