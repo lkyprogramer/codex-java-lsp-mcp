@@ -1008,40 +1008,52 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
           assert.deepEqual(toolJson(shutdownAll), { stoppedRepos: [] });
         }
 
-        for (const name of ["java_status", "java_diagnostics", "java_runtime", "java_symbol"] as const) {
+        for (const name of ["java_status", "java_impact", "java_diagnostics", "java_runtime", "java_symbol"] as const) {
           const tool = byName.get(name);
           assert.ok(tool, `${name} must be registered`);
-          const props = tool.inputSchema.properties as Record<string, { description?: string }>;
+          const props = tool.inputSchema.properties as Record<string, { description?: string; enum?: string[] }>;
           assert.ok(props.detail?.description && props.detail.description.length > 0, `${name}.detail must be described`);
+          for (const value of ["compact", "summary", "diagnostic"]) {
+            assert.ok(props.detail.enum?.includes(value), `${name}.detail enum must include ${value}`);
+          }
         }
 
         const symbol = byName.get("java_symbol");
         assert.ok(symbol, "java_symbol must be registered");
-        const symbolProps = symbol.inputSchema.properties as Record<string, { description?: string }>;
+        const symbolProps = symbol.inputSchema.properties as Record<string, { description?: string; enum?: string[] }>;
         assert.match(symbolProps.limit?.description ?? "", /1\.\.20[\s\S]*1\.\.300/);
+        assert.ok(symbolProps.detail?.enum?.includes("locate"), "java_symbol.detail must still expose locate");
 
         const impact = byName.get("java_impact");
         assert.ok(impact, "java_impact must be registered");
         const impactProps = impact.inputSchema.properties as Record<string, Record<string, unknown>>;
         assert.equal(Object.hasOwn(impactProps, "action"), false);
         assert.equal(Object.hasOwn(impactProps, "anchorRole"), false);
+        assert.equal(Object.hasOwn(impactProps, "verbosity"), false, "java_impact must omit legacy verbosity from tools/list");
         const anchorProps = (impactProps.anchors?.items as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
         assert.equal(Object.hasOwn(anchorProps, "role"), true);
         assert.equal(Object.hasOwn(anchorProps, "anchorRole"), false);
-        assert.match(String(impactProps.verbosity?.description ?? ""), /detail/i);
+        const impactDetailDescription = String(impactProps.detail?.description ?? "");
+        for (const token of ["s:startLine", "e:endLine", "b:estimatedBytes", "TGT", "COL", "IMP", "REF", "CFG", "FW", "REL"]) {
+          assert.ok(impactDetailDescription.includes(token), `java_impact.detail must document ${token}`);
+        }
         assert.doesNotMatch(JSON.stringify(impact), /\b(40|50|80|60000|120000)\b/);
 
-        // Invalid detail=compact|locate on JDT operations must fail fast with INVALID_INPUT without routing through static admission.
+        const statusCompact = await client.callTool({ name: "java_status", arguments: { repoRoot: root, start: false, detail: "compact" } });
+        assert.equal(statusCompact.isError, undefined, toolText(statusCompact));
+        const statusCompactJson = toolJson(statusCompact) as Record<string, unknown>;
+        assert.equal(statusCompactJson.version, 2);
+        assert.equal(Object.hasOwn(statusCompactJson, "resource"), false, "java_status(start=false, detail=compact) must omit resource");
+
+        // Invalid detail=locate on JDT operations must fail fast with INVALID_INPUT and a recovery hint.
         for (const args of [
-          { repoRoot: root, operation: "position", file: "A.java", line: 1, column: 1, detail: "compact" },
           { repoRoot: root, operation: "position", file: "A.java", line: 1, column: 1, detail: "locate" },
-          { repoRoot: root, operation: "query", backend: "jdt", query: "Demo", detail: "compact" },
           { repoRoot: root, operation: "query", backend: "jdt", query: "Demo", detail: "locate" }
         ]) {
           const failed = await client.callTool({ name: "java_symbol", arguments: args });
           assert.equal(failed.isError, true, JSON.stringify(args));
           assert.deepEqual(failed._meta, { errorCode: "INVALID_INPUT" }, JSON.stringify(args));
-          assert.match(toolText(failed), /detail=compact\|locate requires a static query/);
+          assert.match(toolText(failed), /detail=locate is only supported for static operation=query/);
         }
       } finally {
         await client.close();

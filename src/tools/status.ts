@@ -60,7 +60,7 @@ export const statusSchema = {
   repoRoot: z.string().min(1).optional(),
   file: z.string().min(1).optional(),
   start: z.boolean().default(false),
-  detail: detailSchema.describe("Omit for v2 compact when start=false (summary when start=true), summary for v1, diagnostic for full internals.")
+  detail: detailSchema.describe("compact (v2, start=false default), summary (v1, start=true default), diagnostic.")
 };
 
 export async function javaStatus(
@@ -198,7 +198,7 @@ export function javaStatusFromMemory(
   const { resolved, context } = state;
   const sessionStatus = context?.session.status();
   const indexPreparation = state.indexPreparation && indexPreparationStatus(resolved.repoRoot, state.indexPreparation);
-  if (args.detail === undefined) {
+  if (args.detail === undefined || args.detail === "compact") {
     const { labels, javaIndex } = state;
     const backoff = sessionStatus?.restartBackoff;
     return compact({

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { z } from "zod";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
-import { javaStatus, javaStatusFromMemory } from "./status.js";
+import { javaStatus, javaStatusFromMemory, statusSchema } from "./status.js";
 import type { ResolvedRepo } from "../repo-resolver.js";
 import type { ToolContext } from "./context.js";
 
@@ -43,6 +44,18 @@ test("status summary and diagnostics expose cold-index preparation without probi
   }
   const ready = javaStatusFromMemory({ resolved, labels: { state: "FRESH", snapshotId: "snapshot-held" } }, { start: false });
   assert.equal(Object.hasOwn(ready, "indexPreparation"), false);
+  const explicitCompact = javaStatusFromMemory(
+    { resolved, labels: { state: "FRESH", snapshotId: "snapshot-held" } },
+    z.object(statusSchema).parse({ start: false, detail: "compact" })
+  );
+  assert.deepEqual(explicitCompact, ready);
+  assert.equal(explicitCompact.version, 2);
+  const explicitSummary = javaStatusFromMemory(
+    { resolved, labels: { state: "FRESH", snapshotId: "snapshot-held" } },
+    z.object(statusSchema).parse({ start: false, detail: "summary" })
+  );
+  assert.equal(Object.hasOwn(explicitSummary, "version"), false);
+  assert.equal(explicitSummary.rootSource, "explicit");
 });
 
 test("java_status exposes runtime build and root source metadata", async () => {
@@ -90,6 +103,9 @@ test("java_status returns summary by default and keeps diagnostics explicit", as
       effectiveRepoRoot: "/tmp/demo"
     },
     session: {
+      async ensureStarted() {
+        return undefined;
+      },
       status() {
         return {
           repoRoot: "/tmp/demo",
@@ -154,9 +170,13 @@ test("java_status returns summary by default and keeps diagnostics explicit", as
   } as unknown as ToolContext;
 
   const summary = await javaStatus(context, { start: false });
+  const compactResult = await javaStatus(context, { start: true, detail: "compact" });
   const diagnostic = await javaStatus(context, { start: false, detail: "diagnostic" });
 
   assert.equal(summary.started, true);
+  assert.equal(compactResult.started, true);
+  assert.equal(Object.hasOwn(compactResult, "dataDir"), false);
+  assert.equal(Object.hasOwn(compactResult, "rgCache"), false);
   assert.equal(Object.hasOwn(summary, "dataDir"), false);
   assert.equal(Object.hasOwn(summary, "logFile"), false);
   assert.equal(Object.hasOwn(summary, "rgCache"), false);

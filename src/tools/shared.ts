@@ -6,9 +6,11 @@ import { classifyPath, publicModule, sourcePreview } from "../repo-layout.js";
 import { normalizeRepoLocation } from "../semantic-location.js";
 import type { LspLocation, LspLocationLink, LspRange } from "../jdtls-session.js";
 
-export const detailSchema = z.enum(["summary", "diagnostic"]).optional()
-  .describe("summary (default) or diagnostic (full internals).");
-export type ResponseDetail = "summary" | "diagnostic" | "compact" | "locate";
+export const CANONICAL_DETAIL_VALUES = ["compact", "summary", "diagnostic"] as const;
+export const detailSchema = z.enum(CANONICAL_DETAIL_VALUES).optional()
+  .describe("compact, summary (default), or diagnostic (full internals).");
+export type CanonicalDetail = (typeof CANONICAL_DETAIL_VALUES)[number];
+export type ResponseDetail = CanonicalDetail | "locate";
 
 type LocationFormatOptions = {
   readonly detail?: ResponseDetail;

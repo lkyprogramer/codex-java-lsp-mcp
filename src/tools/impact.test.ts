@@ -3,6 +3,7 @@ import test from "node:test";
 import { z } from "zod";
 import {
   IMPACT_DEADLINE_MS_ERROR,
+  IMPACT_DETAIL_DESCRIPTION,
   IMPACT_READ_PLAN_MAX_ITEMS_ERROR,
   IMPACT_SEMANTIC_POLICY_DESCRIPTION,
   JAVA_IMPACT_TOOL_DESCRIPTION,
@@ -13,12 +14,47 @@ import type { ToolContext } from "./context.js";
 import type { ImpactOptions, ImpactResult } from "../agent-types.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 
-test("public impact prefers bounded compact output with explicit standard and diagnostic still available", () => {
+test("public impact exposes canonical detail enum and omits legacy verbosity from schema", () => {
   const schema = z.object(impactSchema);
-  assert.equal(schema.parse({ symbol: "Example" }).verbosity, "compact");
-  for (const verbosity of ["standard", "diagnostic"]) {
-    assert.equal(schema.parse({ symbol: "Example", verbosity }).verbosity, verbosity);
+  assert.equal(Object.hasOwn(impactSchema, "detail"), true);
+  assert.equal(Object.hasOwn(impactSchema, "verbosity"), false);
+  assert.equal(schema.parse({ symbol: "Example" }).detail, undefined);
+  for (const detail of ["compact", "summary", "diagnostic"] as const) {
+    assert.equal(schema.parse({ symbol: "Example", detail }).detail, detail);
   }
+  assert.equal(schema.safeParse({ symbol: "Example", detail: "standard" }).success, false);
+});
+
+test("impact accepts canonical detail and legacy verbosity with identical internal mapping and rejects conflicts", async () => {
+  const seen: ImpactOptions[] = [];
+  const context = capturingContext(seen);
+  const baseArgs = {
+    anchors: [{ file: "src/main/java/demo/Demo.java", line: 1, column: 1 }],
+    semanticPolicy: "fast" as const
+  };
+
+  await javaImpact(context, baseArgs);
+  await javaImpact(context, { ...baseArgs, detail: "compact" });
+  await javaImpact(context, { ...baseArgs, detail: "summary" });
+  await javaImpact(context, { ...baseArgs, detail: "diagnostic" });
+  await javaImpact(context, { ...baseArgs, verbosity: "compact" });
+  await javaImpact(context, { ...baseArgs, verbosity: "standard" });
+  await javaImpact(context, { ...baseArgs, verbosity: "diagnostic" });
+  await javaImpact(context, { ...baseArgs, detail: "summary", verbosity: "standard" });
+
+  assert.deepEqual(
+    seen.map(item => item.verbosity),
+    ["compact", "compact", "standard", "diagnostic", "compact", "standard", "diagnostic", "standard"]
+  );
+
+  await assert.rejects(
+    () => javaImpact(context, { ...baseArgs, detail: "compact", verbosity: "standard" }),
+    error => error instanceof JavaIntelligenceError && error.code === "INVALID_INPUT" && /Conflicting detail and legacy verbosity/.test(error.message)
+  );
+  await assert.rejects(
+    () => javaImpact(context, { ...baseArgs, verbosity: "verbose" as never }),
+    error => error instanceof JavaIntelligenceError && error.code === "INVALID_INPUT" && /Invalid verbosity/.test(error.message)
+  );
 });
 
 test("impact accepts one absolute deadline and rejects values above 15 seconds", () => {
@@ -96,10 +132,13 @@ test("impact schema omits dead action, duplicate anchorRole, and legacy memory w
     IMPACT_READ_PLAN_MAX_ITEMS_ERROR,
     impactSchema.deadlineMs.description ?? "",
     impactSchema.readPlanMaxItems.description ?? "",
-    impactSchema.verbosity.description ?? ""
+    impactSchema.detail.description ?? ""
   ].join("\n");
   assert.doesNotMatch(descriptions, /\b(40|50|80|60000|120000)\b/);
-  assert.match(impactSchema.verbosity.description ?? "", /detail/i);
+  assert.equal(impactSchema.detail.description, IMPACT_DETAIL_DESCRIPTION);
+  for (const token of ["s:startLine", "e:endLine", "b:estimatedBytes", "TGT", "COL", "IMP", "REF", "CFG", "FW", "REL"]) {
+    assert.ok(IMPACT_DETAIL_DESCRIPTION.includes(token), `impact detail description must document ${token}`);
+  }
 });
 
 test("impact keeps internal legacy anchorRole fallback normalization", async () => {

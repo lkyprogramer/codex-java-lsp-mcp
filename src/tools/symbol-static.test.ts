@@ -464,12 +464,14 @@ test("K26: position/references keep the explicit JDT requirement", async () => {
   assert.equal(symbolNeedsJdt({ operation: "query", detail: "compact" }), false, "static query accepts compact");
   assert.equal(symbolNeedsJdt({ operation: "query", detail: "locate" }), false, "static query accepts locate");
   assert.equal(symbolNeedsJdt({ operation: "query", backend: "jdt" }), true);
+  assert.equal(symbolNeedsJdt({ operation: "query", backend: "jdt", detail: "compact" }), true);
   assert.equal(symbolNeedsJdt({ operation: "position" }), true);
+  assert.equal(symbolNeedsJdt({ operation: "position", detail: "compact" }), true);
   assert.equal(symbolNeedsJdt({ operation: "references" }), true);
+  assert.equal(symbolNeedsJdt({ operation: "references", detail: "compact" }), true);
   for (const invalid of [
     { operation: "references", detail: "locate" },
-    { operation: "position", detail: "compact" },
-    { operation: "query", backend: "jdt", detail: "compact" },
+    { operation: "position", detail: "locate" },
     { operation: "query", backend: "jdt", detail: "locate" }
   ] as const) {
     assert.throws(

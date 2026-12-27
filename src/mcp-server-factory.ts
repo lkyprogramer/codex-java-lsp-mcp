@@ -96,8 +96,8 @@ export function createMcpServer(
   register(track("java_impact"), {
     title: "Java Impact",
     description: JAVA_IMPACT_TOOL_DESCRIPTION,
-    // Omit legacy `anchorRole` from tools/list properties while allowing it through to
-    // readLegacyProfile / readLegacyAnchorRoles in javaImpact.
+    // Omit legacy `anchorRole` and `verbosity` from tools/list properties while allowing them
+    // through to readLegacyProfile / readLegacyAnchorRoles / readLegacyVerbosity in javaImpact.
     inputSchema: z.looseObject(impactSchema)
   }, (args, signal) => withContext(args, (context, request) => javaImpact(context, args, request), {
     observeStaticRead: true,
@@ -185,7 +185,7 @@ export function createMcpServer(
       // Contract §2.6: status without start reads memory only. It creates no runtime entry, starts no
       // workspace tracker, scans nothing and starts neither JDT nor a build.
       return application.runtimes.statusOnly(args, async state => ({ ...javaStatusFromMemory(state, args),
-        ...(args.detail ? { resource: statusResources() } : {}),
+        ...(args.detail && args.detail !== "compact" ? { resource: statusResources() } : {}),
         ...semanticAdmission(application) }), { signal });
     }
     function statusResources() {

@@ -145,7 +145,7 @@ export function buildImpactDetail(input: {
     ...(resultKind ? { resultKind } : {}),
     repoHash: resolveRepoHash(args, value),
     mode: str(args.mode),
-    verbosity: str(args.verbosity),
+    verbosity: str(args.detail) ?? str(args.verbosity),
     anchorsCount: targetCount(args),
     ...allowedPhaseCosts(phaseMs),
     readPlanItems: readPlanItemCount(value),

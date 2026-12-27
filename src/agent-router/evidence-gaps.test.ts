@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ImpactOptions, ResolvedAnchor } from "../agent-types.js";
-import { evidenceGaps } from "./evidence-gaps.js";
+import { EVIDENCE_GAP_DEFINITIONS, evidenceGaps, shortEvidenceGap } from "./evidence-gaps.js";
 
 function anchor(overrides: Partial<ResolvedAnchor> = {}): ResolvedAnchor {
   return {
@@ -42,4 +42,22 @@ test("explicit compact omits generic advice and keeps request-specific evidence 
   for (const evidence of ["JDT_NOT_READY", "timeout", "degraded fallback", "Lombok"]) {
     assert.ok(compact.some(gap => gap.includes(evidence)), evidence);
   }
+});
+
+test("every evidenceGaps entry is shortened by shortEvidenceGap and contains no Nacos wording", () => {
+  const allGaps = evidenceGaps(
+    [anchor({ profile: "port", factSource: "fallback" })],
+    { ...baseOptions, testReadMode: "defer" as const, verbosity: "standard" },
+    { skipped: true, timeout: true, lombokIncomplete: true, errorCode: "JDT_NOT_READY" }
+  );
+  const definitions = Object.values(EVIDENCE_GAP_DEFINITIONS);
+  assert.equal(allGaps.length, definitions.length, "test fixture must exercise 100% of EVIDENCE_GAP_DEFINITIONS");
+  for (const definition of definitions) {
+    assert.ok(allGaps.includes(definition.full), `missing emitted gap for ${definition.id}`);
+    assert.equal(shortEvidenceGap(definition.full), definition.short);
+    assert.notEqual(definition.short, definition.full, `${definition.id} must shorten in standard/compact mode`);
+    assert.equal(definition.full.includes("Nacos"), false, `${definition.id} full text must not contain Nacos`);
+    assert.equal(definition.short.includes("Nacos"), false, `${definition.id} short text must not contain Nacos`);
+  }
+  assert.equal(shortEvidenceGap("Unregistered custom gap"), "Unregistered custom gap");
 });
