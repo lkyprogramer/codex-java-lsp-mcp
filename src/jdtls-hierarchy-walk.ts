@@ -2,7 +2,7 @@
 // output: Hierarchy roots/edges with COMPLETE or classified partial completion.
 // pos: Extracted BFS traversal from JdtlsSession. Containment is applied before
 //      an edge is stored or queued, so out-of-repo types never enter the walk.
-import type { Completion } from "./runtime/completion.js";
+import { completionForError, type Completion } from "./runtime/completion.js";
 import type { DeadlineBudget } from "./runtime/deadline-budget.js";
 import { classifySemanticError, type JavaIntelligenceErrorCode } from "./runtime/intelligence-error.js";
 import { normalizeRepoLocation } from "./semantic-location.js";
@@ -192,10 +192,4 @@ function isLspPosition(value: unknown): value is LspPosition {
   if (!value || typeof value !== "object") return false;
   const record = value as { line?: unknown; character?: unknown };
   return typeof record.line === "number" && typeof record.character === "number";
-}
-
-export function completionForError(code: JavaIntelligenceErrorCode): Completion {
-  if (code === "DEADLINE_EXCEEDED") return "PARTIAL_TIMEOUT";
-  if (code === "CANCELLED") return "CANCELLED";
-  return "FAILED";
 }
