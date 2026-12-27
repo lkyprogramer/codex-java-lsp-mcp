@@ -84,6 +84,31 @@ export function frameworkSeedFiles(context: FrameworkAdapterContext): Set<string
   return seeds;
 }
 
+export const FRAMEWORK_BUILD_MARKER_NAMES = ["pom.xml", "build.gradle", "build.gradle.kts"] as const;
+
+export type FrameworkAdapterActivationOptions = {
+  dependencyPattern: RegExp;
+  hasFrameworkFacts: (context: FrameworkAdapterContext) => Promise<boolean>;
+  buildMarkerNames?: readonly string[];
+};
+
+export async function isFrameworkAdapterActive(
+  context: FrameworkAdapterContext,
+  options: FrameworkAdapterActivationOptions
+): Promise<boolean> {
+  if (context.budget.expired()) return false;
+  const markerNames = options.buildMarkerNames ?? FRAMEWORK_BUILD_MARKER_NAMES;
+  const buildMarkers = await frameworkRepositoryMarkers(context, frameworkBuildMarkerPaths(context, markerNames));
+  if ([...buildMarkers.values()].some(content => options.dependencyPattern.test(content))) return true;
+  if (context.budget.expired()) return false;
+  if (await options.hasFrameworkFacts(context)) return true;
+  if (context.budget.expired()) return false;
+  // A partial index cannot prove that a framework is absent. Running a bounded
+  // pack is safe; treating the absence as definitive would not be.
+  const status = await frameworkStatus(context);
+  return status.coverage !== "complete";
+}
+
 export function frameworkBuildMarkerPaths(
   context: FrameworkAdapterContext,
   markerNames: readonly string[]

@@ -3,7 +3,11 @@ import test from "node:test";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import type { FrameworkIndexView } from "../framework-index-view.js";
 import { frameworkEvidenceOriginIds, type FrameworkAdapterContext } from "./adapter.js";
-import { createFrameworkPreflight } from "./shared.js";
+import {
+  createFrameworkPreflight,
+  FRAMEWORK_BUILD_MARKER_NAMES,
+  isFrameworkAdapterActive
+} from "./shared.js";
 
 test("score-only direct contexts conservatively retain every multi-anchor origin", () => {
   const sourceFile = "/repo/src/main/java/demo/Seed.java";
@@ -94,4 +98,194 @@ test("unavailable status is cached conservatively and diagnosed", async () => {
   assert.equal(calls, 1);
   assert.equal(preflight.statusUnavailable(), true);
   assert.deepEqual(preflight.diagnostics(), ["framework preflight status unavailable: worker unavailable"]);
+});
+
+function activationContext(overrides: {
+  markers?: (paths: readonly string[]) => Promise<Map<string, string>>;
+  status?: () => Promise<{ coverage: "complete" | "partial" | "degraded" }>;
+  budget?: DeadlineBudget;
+}): FrameworkAdapterContext {
+  const index: Pick<FrameworkIndexView, "repositoryMarkers" | "frameworkStatus"> = {
+    repositoryMarkers: overrides.markers ?? (async () => new Map()),
+    frameworkStatus: overrides.status ?? (async () => ({ coverage: "complete" }))
+  };
+  return {
+    repoRoot: "/repo",
+    anchors: [{ id: "A1", absolutePath: "/repo/mod-a/src/main/java/demo/A.java", line: 1, column: 1, profile: "service", symbolName: "A", kind: "class" }],
+    candidateFiles: [],
+    staticEvidence: [],
+    frameworkIndex: index as FrameworkIndexView,
+    generation: 1,
+    budget: overrides.budget ?? DeadlineBudget.fromTimeout(5_000)
+  };
+}
+
+test("isFrameworkAdapterActive returns false immediately when budget is already expired", async () => {
+  let now = 0;
+  const budget = DeadlineBudget.fromTimeout(10, () => now);
+  now = 10;
+  let markerCalls = 0;
+  let factCalls = 0;
+  let statusCalls = 0;
+  const context = activationContext({
+    budget,
+    markers: async () => {
+      markerCalls += 1;
+      return new Map([["pom.xml", "org.example"]]);
+    },
+    status: async () => {
+      statusCalls += 1;
+      return { coverage: "partial" };
+    }
+  });
+
+  const active = await isFrameworkAdapterActive(context, {
+    dependencyPattern: /org\.example/,
+    hasFrameworkFacts: async () => {
+      factCalls += 1;
+      return true;
+    }
+  });
+
+  assert.equal(active, false);
+  assert.equal(markerCalls, 0);
+  assert.equal(factCalls, 0);
+  assert.equal(statusCalls, 0);
+});
+
+test("isFrameworkAdapterActive short-circuits on matching build markers", async () => {
+  assert.deepEqual(FRAMEWORK_BUILD_MARKER_NAMES, ["pom.xml", "build.gradle", "build.gradle.kts"]);
+  let queriedPaths: readonly string[] = [];
+  let factCalls = 0;
+  let statusCalls = 0;
+  const context = activationContext({
+    markers: async paths => {
+      queriedPaths = paths;
+      return new Map([["mod-a/build.gradle.kts", "implementation(\"org.example:demo\")"]]);
+    },
+    status: async () => {
+      statusCalls += 1;
+      return { coverage: "complete" };
+    }
+  });
+
+  const active = await isFrameworkAdapterActive(context, {
+    dependencyPattern: /org\.example/,
+    hasFrameworkFacts: async () => {
+      factCalls += 1;
+      return false;
+    }
+  });
+
+  assert.equal(active, true);
+  assert.deepEqual(queriedPaths, [
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "mod-a/pom.xml",
+    "mod-a/build.gradle",
+    "mod-a/build.gradle.kts"
+  ]);
+  assert.equal(factCalls, 0);
+  assert.equal(statusCalls, 0);
+});
+
+test("isFrameworkAdapterActive stops when budget expires after build-marker check", async () => {
+  let now = 0;
+  const budget = DeadlineBudget.fromTimeout(10, () => now);
+  let factCalls = 0;
+  let statusCalls = 0;
+  const context = activationContext({
+    budget,
+    markers: async () => {
+      now = 10;
+      return new Map();
+    },
+    status: async () => {
+      statusCalls += 1;
+      return { coverage: "partial" };
+    }
+  });
+
+  const active = await isFrameworkAdapterActive(context, {
+    dependencyPattern: /org\.example/,
+    hasFrameworkFacts: async () => {
+      factCalls += 1;
+      return true;
+    }
+  });
+
+  assert.equal(active, false);
+  assert.equal(factCalls, 0);
+  assert.equal(statusCalls, 0);
+});
+
+test("isFrameworkAdapterActive short-circuits when hasFrameworkFacts matches", async () => {
+  let factCalls = 0;
+  let statusCalls = 0;
+  const context = activationContext({
+    markers: async () => new Map([["pom.xml", "unrelated"]]),
+    status: async () => {
+      statusCalls += 1;
+      return { coverage: "complete" };
+    }
+  });
+
+  const active = await isFrameworkAdapterActive(context, {
+    dependencyPattern: /org\.example/,
+    hasFrameworkFacts: async () => {
+      factCalls += 1;
+      return true;
+    }
+  });
+
+  assert.equal(active, true);
+  assert.equal(factCalls, 1);
+  assert.equal(statusCalls, 0);
+});
+
+test("isFrameworkAdapterActive stops when budget expires after fact check", async () => {
+  let now = 0;
+  const budget = DeadlineBudget.fromTimeout(10, () => now);
+  let statusCalls = 0;
+  const context = activationContext({
+    budget,
+    markers: async () => new Map(),
+    status: async () => {
+      statusCalls += 1;
+      return { coverage: "partial" };
+    }
+  });
+
+  const active = await isFrameworkAdapterActive(context, {
+    dependencyPattern: /org\.example/,
+    hasFrameworkFacts: async () => {
+      now = 10;
+      return false;
+    }
+  });
+
+  assert.equal(active, false);
+  assert.equal(statusCalls, 0);
+});
+
+test("isFrameworkAdapterActive falls back to partial-coverage index status", async () => {
+  const completeContext = activationContext({
+    status: async () => ({ coverage: "complete" })
+  });
+  const partialContext = activationContext({
+    status: async () => ({ coverage: "partial" })
+  });
+  const degradedContext = activationContext({
+    status: async () => ({ coverage: "degraded" })
+  });
+
+  const options = {
+    dependencyPattern: /org\.example/,
+    hasFrameworkFacts: async () => false
+  };
+
+  assert.equal(await isFrameworkAdapterActive(completeContext, options), false);
+  assert.equal(await isFrameworkAdapterActive(partialContext, options), true);
+  assert.equal(await isFrameworkAdapterActive(degradedContext, options), true);
 });

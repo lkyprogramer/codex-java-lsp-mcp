@@ -4,7 +4,7 @@
 //         to read without touching JavaFileBundle/JavaTypeRef/StaticEdge directly.
 // pos: Task 27 Slice B - deliberately has no framework-specific vocabulary
 //      (no "spring" anywhere): that belongs to the adapter packs this feeds.
-import type { SourceRange } from "../runtime/source-range.js";
+import { sourceRangesEqual, type SourceRange } from "../runtime/source-range.js";
 import type {
   IndexedReference,
   JavaAnnotationFact,
@@ -282,14 +282,6 @@ function resolvedFqnOfAnnotatedWithTarget(toId: string): string | undefined {
   return fqnOfTypeId(toId);
 }
 
-function rangesEqual(left: SourceRange | undefined, right: SourceRange): boolean {
-  return left !== undefined
-    && left.start.line === right.start.line
-    && left.start.column === right.start.column
-    && left.end.line === right.end.line
-    && left.end.column === right.end.column;
-}
-
 function toFrameworkAnnotations(
   ownerId: string,
   annotations: readonly JavaAnnotationFact[],
@@ -302,7 +294,7 @@ function toFrameworkAnnotations(
   // positional index into `edges` would misalign after the first skip. Match
   // by range instead: both sides retain the same annotation AST node's range.
   return annotations.map(annotation => {
-    const edge = edges.find(e => rangesEqual(e.range, annotation.range));
+    const edge = edges.find(e => sourceRangesEqual(e.range, annotation.range));
     return {
       name: annotation.name,
       ...(edge ? { resolvedFqn: resolvedFqnOfAnnotatedWithTarget(edge.toId) } : {}),
