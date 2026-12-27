@@ -95,11 +95,6 @@ export async function collectLexicalEvidence(input: ProviderInput): Promise<Lexi
   };
 }
 
-function lexicalCategories(categories: readonly string[]): string[] {
-  const selected = categories.filter(category => LEXICAL_CATEGORY_WEIGHTS[category] !== undefined);
-  return selected.length > 0 ? [...new Set(selected)] : ["java"];
-}
-
 function lexicalCategory(category: string): string {
   return LEXICAL_CATEGORY_WEIGHTS[category] !== undefined ? category : "java";
 }

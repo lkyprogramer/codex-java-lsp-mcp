@@ -2,12 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { createJavaParserBackend, type JavaSyntaxNode } from "./java-parser-backend.js";
 import { extractJavaFile, type ExtractJavaInput } from "./ast-extractor.js";
 import { javaMethodId } from "./stable-id.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "fixtures", "java-index-v2");
 
 function baseInput(overrides: Partial<ExtractJavaInput> & { content: string; relativePath: string }): ExtractJavaInput {

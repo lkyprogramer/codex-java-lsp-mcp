@@ -32,7 +32,6 @@ import {constants as fsConstants} from 'node:fs';
 import {copyFile,mkdtemp,mkdir,readdir,readFile,realpath,rm,rmdir,stat,unlink,writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
 import {TIMING_LOAD1_LIMIT,timingWindowIdle,cliOptions,execute,isMain,relevantInput,requireUnprotectedRoot,runCli,sha256,writeJson} from './ilv2-mac-contracts.mjs';
 import {cloneSealedDatabase} from '../dist/mac-platform/clonefile.js';
 import {createHash} from 'node:crypto';
@@ -160,7 +159,7 @@ async function materializeCopy(history,repo){
 
 /** Builder runtime under dist/: exclude tests, maps, declarations and the broker-only generated build stamp. */
 async function distDigest(){
- const dist=fileURLToPath(new URL('../dist/',import.meta.url));const hash=createHash('sha256');
+ const dist=path.resolve(import.meta.dirname,'../dist');const hash=createHash('sha256');
  const runtime=name=>name!=='build-stamp.json' && !/\.test\.[cm]?js$/.test(name) && !name.endsWith('.map') && !name.endsWith('.d.ts');
  for(const file of await listFiles(dist,runtime)) hash.update(`${file}\0${sha256(await readFile(path.join(dist,file)))}\n`);
  return hash.digest('hex');

@@ -6,12 +6,11 @@ import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { selectedSubtests } from "./task36-tap-evidence.mjs";
 import { verifyRuntime } from "./ilv2-mac-contracts.mjs";
 import { assertInterleavedIsolation, assertIsolationOracle, assertReferenceOracle, assertSharedOracle, fixtureDigest } from "./release-jdt-contracts.mjs";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = path.resolve(import.meta.dirname, "..");
 const sha = value => createHash("sha256").update(value).digest("hex");
 const MATRIX_PATH = "docs/java-specialist-release-audit-v1.1/contracts/runtime-matrix.json";
 const CURRENT_PATH = "scripts/release-k-contract-matrix.json";
@@ -257,4 +256,4 @@ async function main(argv) {
   writeFileSync(path.join(output, "k-contract-results.json"), JSON.stringify(result, null, 2) + "\n");
   process.exitCode = outcome.exitCode;
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 2; });
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 2; });

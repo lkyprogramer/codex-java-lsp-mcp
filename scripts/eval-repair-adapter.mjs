@@ -11,7 +11,6 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 /** docs/03: 子进程总输出上限 128KiB；超过即杀进程树并记 OUTPUT_LIMIT。 */
 export const MAX_OUTPUT_BYTES = 128 * 1024;
@@ -461,7 +460,7 @@ export async function main(argv = process.argv.slice(2)) {
   if ([REPAIR_STATE.BLOCKED_ENV, REPAIR_STATE.BLOCKED_SETUP, REPAIR_STATE.JUDGE_ERROR].includes(result.state)) return 2;
   return 1;}
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().then(code => {
     process.exitCode = code;
   }).catch(error => {

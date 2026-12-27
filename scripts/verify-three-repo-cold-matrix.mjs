@@ -2,10 +2,9 @@
 // input: A three-repository AB/BA/AB cold-nolsp impact matrix.
 // output: Reproducible paired quality/latency gate summary with a failing exit code on any hard-gate regression.
 // pos: Shared verifier for Task 30 and later ranking/framework changes.
-import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { sha256 } from "./isolation-utils.mjs";
 
 export const MATRIX_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
 export const MATRIX_ROUNDS = [1, 2, 3];
@@ -828,10 +827,6 @@ function sha256Value(value) {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
-}
-
 export function parseEnvAssignment(raw, flag) {
   if (typeof raw !== "string") throw new Error(`${flag} must be KEY=VAL`);
   const eq = raw.indexOf("=");
@@ -921,7 +916,7 @@ function printUsage() {
   console.log(`usage: node scripts/verify-three-repo-cold-matrix.mjs --matrix-dir <dir> [--manifest <run-manifest.json>] [--expected-runs 5] [--p95-limit 1.25] [--summary-file <file>] [--require-p95-contract ${P95_CONTRACT_STRICT}]`);
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename;
 if (isMain) {
   try {
     const cli = parseCli(process.argv.slice(2));

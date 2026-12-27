@@ -105,6 +105,7 @@ export class SqlKnowledgeGraph implements KnowledgeGraphStore {
   private outByNode: Map<string, GraphEdge[]> | undefined;
   private inByNode: Map<string, GraphEdge[]> | undefined;
   private nodeMap: Map<string, GraphNode> | undefined;
+  private nodesByPathMap: Map<string, GraphNode[]> | undefined;
 
   constructor(private readonly db: IndexDatabase) {
     this.nodeXor = xorFromMeta(db, "graphNodeXor");
@@ -135,6 +136,7 @@ export class SqlKnowledgeGraph implements KnowledgeGraphStore {
     this.outByNode = undefined;
     this.inByNode = undefined;
     this.nodeMap = undefined;
+    this.nodesByPathMap = undefined;
   }
 
   private writeTx<T>(fn: () => T): T {
@@ -233,6 +235,7 @@ export class SqlKnowledgeGraph implements KnowledgeGraphStore {
   }
 
   nodesByPath(path: string): GraphNode[] {
+    if (this.nodesByPathMap) return [...(this.nodesByPathMap.get(path) ?? [])];
     const pathSym = symId(this.db, path);
     if (pathSym === undefined) return [];
     return prepareCached(this.db, `${KG_NODE_SELECT} WHERE n.path_sym=? ORDER BY ns.text`)
@@ -349,9 +352,15 @@ export class SqlKnowledgeGraph implements KnowledgeGraphStore {
   private ensureAdj(): void {
     if (this.outByNode) return;
     const nodes = new Map<string, GraphNode>();
-    for (const row of prepareCached(this.db, KG_NODE_SELECT).iterate()) {
-      const node = graphNodeFromRow(row);
-      nodes.set(node.id, node);
+    const byPath = new Map<string, GraphNode[]>();
+    // nodeEntries uses the same SQLite BINARY order as an uncached nodesByPath lookup.
+    for (const [id, node] of this.nodeEntries()) {
+      nodes.set(id, node);
+      if (node.relativePath !== undefined) {
+        const bucket = byPath.get(node.relativePath);
+        if (bucket) bucket.push(node);
+        else byPath.set(node.relativePath, [node]);
+      }
     }
     const out = new Map<string, GraphEdge[]>();
     const inn = new Map<string, GraphEdge[]>();
@@ -365,6 +374,7 @@ export class SqlKnowledgeGraph implements KnowledgeGraphStore {
       else inn.set(edge.toId, [edge]);
     }
     this.nodeMap = nodes;
+    this.nodesByPathMap = byPath;
     this.outByNode = out;
     this.inByNode = inn;
   }

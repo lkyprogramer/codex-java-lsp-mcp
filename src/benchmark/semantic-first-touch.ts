@@ -26,7 +26,7 @@ import { canonicalPotentialPath, isPotentiallyWithin } from "../path-utils.js";
 import { fromFileUri } from "../repo-layout.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { startBenchmarkProcessResourceObserverFromEnvironment } from "./process-resource-observer.js";
-import type { Completion } from "../runtime/completion.js";
+import { completionForError, type Completion } from "../runtime/completion.js";
 import { classifySemanticError, type JavaIntelligenceErrorCode } from "../runtime/intelligence-error.js";
 
 export type WorkspaceState = "fresh" | "reused";
@@ -147,12 +147,6 @@ function positiveInt(value: string, flag: string): number {
     throw new Error(`${flag} must be a positive integer (got "${value}")`);
   }
   return parsed;
-}
-
-function completionForError(code: JavaIntelligenceErrorCode): Completion {
-  if (code === "DEADLINE_EXCEEDED") return "PARTIAL_TIMEOUT";
-  if (code === "CANCELLED") return "CANCELLED";
-  return "FAILED";
 }
 
 export type FirstTouchAnchor = { file: string; line: number; column: number; scenarioId: string };

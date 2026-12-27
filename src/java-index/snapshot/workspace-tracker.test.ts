@@ -5,7 +5,6 @@ import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { runSqlColdBuild } from "../../index-builder/cold-build.js";
 import { readMeta } from "../../index-builder/progress.js";
 import { close, openIndexDb } from "../sql/driver.js";
@@ -16,7 +15,7 @@ import { readSnapshotContent } from "./seal.js";
 import { BindRejected, SnapshotStore } from "./snapshot-store.js";
 import { FSEVENT_FLAGS, TrackerRootInvalid, WorkspaceTracker, workspaceIdFor, type TrackerRound, type TrackerSourceFactory, type TrackerVerification, type WorkspaceTrackerOptions } from "./workspace-tracker.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 const serviceRel = "src/main/java/demospring/OrderService.java";
 const orderRel = "src/main/java/demospring/Order.java";

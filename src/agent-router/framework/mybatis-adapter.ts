@@ -22,11 +22,10 @@ import {
 import type { MyBatisMapperResourceFacts, MyBatisStatementFact } from "../../java-index/mybatis-types.js";
 import { frameworkEvidenceOriginIds, frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";
 import {
-  frameworkBuildMarkerPaths,
   frameworkRepositoryFactMarkers,
-  frameworkRepositoryMarkers,
   frameworkSeedFiles,
   frameworkStatus,
+  isFrameworkAdapterActive,
   resolveFrameworkTargets,
   type FrameworkTarget
 } from "./shared.js";
@@ -34,7 +33,6 @@ import {
 export const MYBATIS_ADAPTER_ID = "mybatis";
 export const MYBATIS_ADAPTER_VERSION = "1";
 
-const BUILD_MARKER_NAMES = ["pom.xml", "build.gradle", "build.gradle.kts"];
 const MYBATIS_DEPENDENCY_PATTERN = /org\.mybatis|mybatis-spring/;
 
 const MYBATIS_NAMESPACE_WEIGHT = 100;
@@ -82,20 +80,17 @@ type TypeContext = {
   methods: FrameworkMethodDeclaration[];
 };
 
-async function isActive(context: FrameworkAdapterContext): Promise<boolean> {
-  if (context.budget.expired()) return false;
-  const buildMarkers = await frameworkRepositoryMarkers(context, frameworkBuildMarkerPaths(context, BUILD_MARKER_NAMES));
-  if ([...buildMarkers.values()].some(content => MYBATIS_DEPENDENCY_PATTERN.test(content))) return true;
-  if (context.budget.expired()) return false;
-  const factMarkers = await frameworkRepositoryFactMarkers(context, {
-    importPrefixes: ["org.apache.ibatis.", "org.mybatis."],
-    annotationPrefixes: ["org.apache.ibatis.", "org.mybatis."]
+function isActive(context: FrameworkAdapterContext): Promise<boolean> {
+  return isFrameworkAdapterActive(context, {
+    dependencyPattern: MYBATIS_DEPENDENCY_PATTERN,
+    hasFrameworkFacts: async ctx => {
+      const factMarkers = await frameworkRepositoryFactMarkers(ctx, {
+        importPrefixes: ["org.apache.ibatis.", "org.mybatis."],
+        annotationPrefixes: ["org.apache.ibatis.", "org.mybatis."]
+      });
+      return factMarkers.importPrefixFound || factMarkers.annotationPrefixFound;
+    }
   });
-  if (factMarkers.importPrefixFound || factMarkers.annotationPrefixFound) return true;
-  // A partial index cannot prove that MyBatis is absent. Running a bounded pack
-  // is safe; treating the absence as definitive would not be.
-  const status = await frameworkStatus(context);
-  return status.coverage !== "complete";
 }
 
 /** A dot-qualified name is the only shape MyBatis XML parameterType/resultType/resultMap-type text can safely be treated as a fully-qualified Java type - built-in aliases ("string", "long", "map") and bare simple names are never guessed at. XML has no Java scope: the name resolves repo-wide, and a duplicated FQN answers nothing. */

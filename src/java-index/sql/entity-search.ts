@@ -2,12 +2,7 @@ import type { SQLOutputValue, StatementSync } from "node:sqlite";
 import { classifyQuery } from "../../discovery/query-intent.js";
 import { QueryTrace, QueryWorkBudget } from "../../discovery/query-budget.js";
 import { qualifiedSqlTable } from "../../discovery/search-document.js";
-import {
-  bm25Score,
-  extractFqnCandidates,
-  identifierLexemes,
-  tokenize
-} from "../entity-scoring.js";
+import { bm25Score, compareEntityIds, extractFqnCandidates, identifierLexemes, tokenize } from "../entity-scoring.js";
 import {
   DEFAULT_QUERY_MAX_POSTINGS,
   ENTITY_SEARCH_DEFAULT_LIMIT,
@@ -241,7 +236,7 @@ function selectTop<T extends { sym: number; score: number }>(
   scored.sort((left, right) => right.score - left.score);
   const out: Array<T & { entityId: string }> = [];
   const compare = (left: T & { entityId: string }, right: T & { entityId: string }): number =>
-    right.score - left.score || left.entityId.localeCompare(right.entityId);
+    right.score - left.score || compareEntityIds(left.entityId, right.entityId);
   let index = 0;
   while (index < scored.length && out.length < cap) {
     const last = Math.min(scored.length, index + cap - out.length) - 1;
@@ -293,9 +288,8 @@ function entityIds(db: IndexDatabase, syms: number[], context: RouteContext): Ma
   // statement shape bounded while resolving every tied candidate.
   for (let offset = 0; offset < missing.length; offset += 512) {
     const chunk = missing.slice(offset, offset + 512);
-    for (const row of db.prepare(
-      `SELECT e.sym AS sym, s.text AS entityId FROM entity e JOIN sym s ON s.id=e.sym WHERE e.sym IN ${inClause(chunk.length)}`
-    ).all(...chunk) as Array<Record<string, SQLOutputValue>>) {
+    const sql = `SELECT e.sym AS sym, s.text AS entityId FROM entity e JOIN sym s ON s.id=e.sym WHERE e.sym IN ${inClause(chunk.length)}`;
+    for (const row of (chunk.length === 512 ? prepareCached(db, sql) : db.prepare(sql)).all(...chunk) as Array<Record<string, SQLOutputValue>>) {
       cache.set(toSafeInt(row.sym), String(row.entityId));
     }
   }
@@ -589,13 +583,19 @@ function docHits(
       const score = bm25Score(queryTokens, bucket.tf, bucket.docLen, avgdl, dfByToken, stats.docCount);
       if (score <= 0) continue;
       const current = bestByDeclaration.get(bucket.declarationSym);
-      // Allocation order changes on incremental replacement. Only a tie needs
-      // these two point lookups; compare original identity values, not sym IDs.
-      if (!current || score > current.score || (score === current.score && earlierDocumentIdentity(db, docId, current.docId))) {
+      if (!current || score > current.score) {
         bestByDeclaration.set(bucket.declarationSym, { sym: bucket.declarationSym, score, docId, sourcePathSym: bucket.sourcePathSym });
+      } else if (score === current.score) {
+        (current.tiedDocIds ??= [current.docId]).push(docId);
+        if (bucket.sourcePathSym !== current.sourcePathSym) current.mixedSourcePaths = true;
       }
     }
     const scored = [...bestByDeclaration.values()];
+    if (diversifyTable) {
+      for (const item of scored) if (item.tiedDocIds && item.mixedSourcePaths) {
+        Object.assign(item, earliestDocument(db, item.tiedDocIds), { tiedDocIds: undefined });
+      }
+    }
     // Declarations without an entity row never resolve, as before.
     const resolveIds = (syms: number[]) => entityIds(db, syms, context);
     const top = diversifyTable ? selectTableTop(scored, cap, resolveIds) : selectTop(scored, cap, resolveIds);
@@ -604,14 +604,14 @@ function docHits(
     for (const item of top) {
       const entity = rows.get(item.sym);
       if (!entity) continue;
-      const evidence = documentEvidence(db, item.docId);
+      const evidence = documentEvidence(db, item.tiedDocIds ? earliestDocument(db, item.tiedDocIds).docId : item.docId);
       out.push({ ...toHit(entity, "DOCUMENT", item.score), ...(evidence ? { evidence } : {}) });
     }
     return { value: out, visited: scored.length };
   });
 }
 
-type ScoredDocument = { sym: number; score: number; docId: number; sourcePathSym: number };
+type ScoredDocument = { sym: number; score: number; docId: number; sourcePathSym: number; tiedDocIds?: number[]; mixedSourcePaths?: boolean };
 
 /** One best declaration per Mapper source file, then refill by the original
  * score/ID order. Only the scanned candidates compete; evidence and locators
@@ -628,7 +628,7 @@ function selectTableTop(
     if (entityId === undefined) continue;
     const best = bestByPath.get(item.sourcePathSym);
     if (!best || item.score > best.score ||
-      (item.score === best.score && entityId.localeCompare(best.entityId) < 0)) {
+      (item.score === best.score && compareEntityIds(entityId, best.entityId) < 0)) {
       bestByPath.set(item.sourcePathSym, { ...item, entityId });
     }
   }
@@ -639,16 +639,17 @@ function selectTableTop(
   return representatives.concat(selectTop(remaining, cap - representatives.length, () => ids));
 }
 
-function earlierDocumentIdentity(db: IndexDatabase, candidate: number, current: number): boolean {
+function earliestDocument(db: IndexDatabase, docIds: number[]): { docId: number; sourcePathSym: number } {
   // Within one declaration these columns are the unique document identity.
   // BINARY ordering is independent of host locale; ranges stay numeric.
-  const row = prepareCached(db, `
-    SELECT d.id FROM search_doc d JOIN sym p ON p.id=d.source_path_sym
-    WHERE d.id IN (?, ?)
-    ORDER BY d.kind COLLATE BINARY, p.text COLLATE BINARY,
-      d.start_line, d.end_line LIMIT 1
-  `).get(candidate, current) as { id: SQLOutputValue };
-  return toSafeInt(row.id) === candidate;
+  let winner: { docId: number; sourcePathSym: number } | undefined;
+  for (const chunk of bindChunks(docIds, 1)) {
+    const ids = winner ? [winner.docId, ...chunk] : chunk;
+    const sql = `SELECT d.id AS id, d.source_path_sym AS sourcePathSym FROM search_doc d JOIN sym p ON p.id=d.source_path_sym WHERE d.id IN ${inClause(ids.length)} ORDER BY d.kind COLLATE BINARY, p.text COLLATE BINARY, d.start_line, d.end_line LIMIT 1`;
+    const row = (ids.length === 2 ? prepareCached(db, sql) : db.prepare(sql)).get(...ids) as { id: SQLOutputValue; sourcePathSym: SQLOutputValue };
+    winner = { docId: toSafeInt(row.id), sourcePathSym: toSafeInt(row.sourcePathSym) };
+  }
+  return winner ?? { docId: docIds[0] ?? 0, sourcePathSym: 0 };
 }
 
 /** The matched document's own source (XML for a MyBatis statement). Its

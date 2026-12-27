@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { JavaTypeRef } from "../java-index/index-types.js";
 import {
   knowledgeEdgeId,
+  knowledgeExternalTypeId,
   knowledgeFileId,
+  knowledgeIdForType,
   knowledgeMemberId,
   knowledgeParameterId,
   knowledgeTypeId,
+  resolveTypeRefKnowledgeId,
   signatureHash
 } from "./entity-id.js";
 
@@ -42,4 +46,71 @@ test("edge ids stay root-independent", () => {
     toId: "src/A.java#A"
   });
   assert.equal(id.includes("/Users/"), false);
+});
+
+test("resolveTypeRefKnowledgeId resolves RESOLVED_REPO, EXTERNAL, and unresolved fallback", () => {
+  const repoType = { fileId: "file:src/main/java/demo/Order.java", fqn: "demo.Order", typeId: "type:demo.Order" };
+  const store = { typesById: new Map([[repoType.typeId, repoType]]) };
+
+  const repoRef: JavaTypeRef = {
+    text: "Order",
+    simpleName: "Order",
+    qualifiedName: "demo.Order",
+    typeArguments: [],
+    arrayDepth: 0,
+    resolution: { state: "RESOLVED_REPO", typeId: repoType.typeId, strategy: "EXPLICIT_IMPORT" }
+  };
+  assert.equal(resolveTypeRefKnowledgeId(repoRef, store), knowledgeIdForType(repoType));
+
+  const externalRef: JavaTypeRef = {
+    text: "String",
+    simpleName: "String",
+    qualifiedName: "java.lang.String",
+    typeArguments: [],
+    arrayDepth: 0,
+    resolution: { state: "EXTERNAL", qualifiedName: "java.lang.String", strategy: "JAVA_LANG" }
+  };
+  assert.equal(resolveTypeRefKnowledgeId(externalRef, store), knowledgeExternalTypeId("java.lang.String"));
+
+  const unresolvedRef: JavaTypeRef = {
+    text: "Missing",
+    simpleName: "Missing",
+    typeArguments: [],
+    arrayDepth: 0,
+    resolution: { state: "UNRESOLVED" }
+  };
+  assert.equal(resolveTypeRefKnowledgeId(unresolvedRef, store), undefined);
+  assert.equal(
+    resolveTypeRefKnowledgeId(unresolvedRef, store, ref => `fallback:${ref.simpleName}`),
+    "fallback:Missing"
+  );
+
+  let calledForUndefined = false;
+  assert.equal(
+    resolveTypeRefKnowledgeId(undefined, store, () => {
+      calledForUndefined = true;
+      return "unexpected";
+    }),
+    undefined
+  );
+  assert.equal(calledForUndefined, false);
+});
+
+test("resolveTypeRefKnowledgeId returns undefined without calling onUnresolved when RESOLVED_REPO entry is missing", () => {
+  const store = { typesById: new Map<string, { fileId: string; fqn?: string; typeId: string }>() };
+  const missingRepoRef: JavaTypeRef = {
+    text: "Ghost",
+    simpleName: "Ghost",
+    qualifiedName: "demo.Ghost",
+    typeArguments: [],
+    arrayDepth: 0,
+    resolution: { state: "RESOLVED_REPO", typeId: "type:demo.Ghost", strategy: "EXPLICIT_IMPORT" }
+  };
+  let fallbackCalled = false;
+  const resolved = resolveTypeRefKnowledgeId(missingRepoRef, store, () => {
+    fallbackCalled = true;
+    return "ext:demo.Ghost";
+  });
+  assert.equal(resolved, undefined);
+  assert.equal(fallbackCalled, false);
 });

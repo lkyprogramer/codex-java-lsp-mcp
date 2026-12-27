@@ -6,12 +6,11 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { ownerFixture } from "../../test-support/owner-fixture.js";
 import { IndexOwner, type IndexOwnerOptions, type OwnerEvent } from "./index-owner.js";
 import { FSEVENT_FLAGS, type TrackerSourceFactory } from "./workspace-tracker.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 const serviceRel = "src/main/java/demospring/OrderService.java";
 const FILE_MODIFIED = 0x1000 | FSEVENT_FLAGS.ItemIsFile;

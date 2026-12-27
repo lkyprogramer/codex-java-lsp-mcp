@@ -12,7 +12,12 @@ import {
   processStartIdentityForPid,
   type RepoOwnershipLease
 } from "./repo-ownership-lease.js";
-import { cleanupStaleWorktreeCaches, touchRepoCache, unsafeCacheBase } from "./worktree-cache-cleanup.js";
+import {
+  cleanupStaleWorktreeCaches,
+  cleanupStaleWorktreeCachesAsync,
+  touchRepoCache,
+  unsafeCacheBase
+} from "./worktree-cache-cleanup.js";
 import { repoCacheRoot } from "./repo-layout.js";
 import type { WorktreeIdentity } from "./worktree-identity.js";
 
@@ -867,6 +872,77 @@ test("cleanupStaleWorktreeCaches removes dead runtime lease directories", async 
   } finally {
     await rm(cacheBase, { recursive: true, force: true });
   }
+});
+
+test("cleanupStaleWorktreeCachesAsync uses acquireAsync and async rm while preserving ownership safety", async t => {
+  const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-async-cleanup-cache-"));
+  const ownershipBase = await mkdtemp(path.join(tmpdir(), "java-lsp-async-cleanup-own-"));
+  const liveRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-async-cleanup-live-"));
+  const staleRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-async-cleanup-stale-"));
+  const corruptRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-async-cleanup-corrupt-"));
+  t.after(async () => {
+    await Promise.all([cacheBase, ownershipBase, liveRoot, staleRoot, corruptRoot].map(dir => rm(dir, { recursive: true, force: true })));
+  });
+
+  const now = Date.parse("2026-04-15T00:00:00Z");
+  const expired = "2026-04-01T00:00:00Z";
+  await writeMeta(cacheBase, "live-owned", { repoRoot: liveRoot, lastRequestAt: expired });
+  await writeMeta(cacheBase, "stale-reclaimable", { repoRoot: staleRoot, lastRequestAt: expired });
+  await writeMeta(cacheBase, "corrupt-lock", { repoRoot: corruptRoot, lastRequestAt: expired });
+
+  const liveOwner = new RepoOwnershipManager({
+    baseDir: ownershipBase,
+    cacheBase,
+    transport: "streamable_http",
+    buildSha: "live-build",
+    ownerToken: "live-owner",
+    pid: process.pid,
+    processStartIdentity: processStartIdentityForPid(process.pid) || `pid-only:${process.pid}`
+  });
+  const liveLease = await liveOwner.acquireAsync(liveRoot);
+  t.after(() => liveLease.release());
+
+  const corruptLockPath = liveOwner.lockPath(corruptRoot);
+  await mkdir(corruptLockPath, { recursive: true });
+  await writeFile(path.join(corruptLockPath, "owner.json"), "not-json\n");
+
+  const result = await cleanupStaleWorktreeCachesAsync({ cacheBase, ownershipBase, now });
+  assert.equal(result.removed, 1);
+  assert.equal(existsSync(path.join(cacheBase, "stale-reclaimable")), false);
+  assert.equal(existsSync(path.join(cacheBase, "live-owned")), true);
+  assert.equal(existsSync(path.join(cacheBase, "corrupt-lock")), true);
+
+  const janitorOwner = new RepoOwnershipManager({
+    baseDir: ownershipBase,
+    cacheBase,
+    transport: "streamable_http",
+    buildSha: "janitor-build",
+    ownerToken: "janitor-owner"
+  });
+  let asyncAcquireCalls = 0;
+  let asyncRemoveCalls = 0;
+  await writeMeta(cacheBase, "custom-async", { repoRoot: staleRoot, lastRequestAt: expired });
+  const customResult = await cleanupStaleWorktreeCachesAsync({
+    cacheBase,
+    ownershipBase,
+    now,
+    ownership: {
+      acquire() { throw new Error("sync acquire must not be used by cleanupStaleWorktreeCachesAsync"); },
+      async acquireAsync(repoRoot) {
+        asyncAcquireCalls += 1;
+        return janitorOwner.acquireAsync(repoRoot);
+      }
+    },
+    removeCacheRoot: async dir => {
+      asyncRemoveCalls += 1;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  assert.equal(asyncAcquireCalls, 3);
+  assert.equal(asyncRemoveCalls, 1);
+  assert.equal(customResult.removed, 1);
+  assert.equal(existsSync(path.join(cacheBase, "live-owned")), true);
+  assert.equal(existsSync(path.join(cacheBase, "corrupt-lock")), true);
 });
 
 async function writeMeta(cacheBase: string, name: string, meta: Record<string, unknown>): Promise<void> {

@@ -4,7 +4,7 @@
 
 | 脚本 | 用途 | 入口 |
 |---|---|---|
-| `ilv2-mac-release.mjs` | 正式候选一次验收、复核和原地升级 | [发布流程](../README.md#mac-17-安装合同) |
+| `ilv2-mac-release.mjs` | 正式候选一次验收、复核和原地升级 | [发布流程](../docs/operations/mac-17-release.md) |
 | `check-repo-hygiene.mjs` | 仓库卫生门禁（基线模式） | `gate:pr`、AGENTS.md |
 | `ci-runtime-manifest.mjs` | CI 上为 runner 的 Node 生成 runtime manifest | `.github/workflows/gates.yml` |
 | `ilv2-mac-fixture-exec.mjs` | 隔离安装候选准入与受管进程组执行 | `install-runtime.sh` |
@@ -16,7 +16,7 @@
 | `eval-pilot-compare.mjs` | MAC-10 frozen kit 试点对照组结果对比与证据汇总 | [MAC-10 验收卡](../docs/deep/ilv2-mac-manual/cards/MAC-10.md) |
 | `generate-commit-tasks.mjs` | MAC-10 从 Java Git 提交历史生成冻结任务与 gold 范围 | [MAC-10 验收卡](../docs/deep/ilv2-mac-manual/cards/MAC-10.md) |
 | `ilv2-mac-dev.mjs` | Tier-0 增量开发循环（持久化补丁树与隔离状态根） | [Mac 验证规范](../docs/deep/ilv2-mac-manual/verification.md) |
-| `task36-fault-suite.mjs` | Task 36 故障注入验收套件（SHA256 绑定用例清单与门禁结果） | `package.json` (`test:task36-fault`)、[README](../README.md) |
+| `task36-fault-suite.mjs` | Task 36 故障注入验收套件（SHA256 绑定用例清单与门禁结果） | `package.json` (`test:task36-fault`)、[基准与验证](../docs/reference/benchmarks.md) |
 | `check-facts-revision.mjs` | 检查 fact 写入代码变更是否同步递增修订号（F2 守卫） | [post-ilv2 acceptance](../docs/post-ilv2/acceptance.md) |
 
 存量中未被引用的脚本记录在 `repo-hygiene-baseline.json` 的 `unreferencedScripts`，删除或登记后用 `--write-baseline` 收紧。

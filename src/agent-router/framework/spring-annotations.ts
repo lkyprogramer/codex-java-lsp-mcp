@@ -92,8 +92,3 @@ export function isStereotype(annotations: readonly FrameworkAnnotation[]): boole
 export function isController(annotations: readonly FrameworkAnnotation[]): boolean {
   return annotations.some(annotation => annotation.resolvedFqn !== undefined && SPRING_CONTROLLER_ANNOTATIONS.has(annotation.resolvedFqn));
 }
-
-/** Any resolved annotation FQN under org.springframework - used by isActive()'s per-anchor check, not restricted to SPRING_ANNOTATIONS' initial recognized set. */
-export function hasAnySpringAnnotation(annotations: readonly FrameworkAnnotation[]): boolean {
-  return annotations.some(a => a.resolvedFqn?.startsWith("org.springframework.") ?? false);
-}

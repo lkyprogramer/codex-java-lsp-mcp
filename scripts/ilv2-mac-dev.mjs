@@ -7,7 +7,6 @@ import { spawn } from "node:child_process";
 import { lstat, mkdir, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { MAC_WORK_ROOT, execute, isMain, readJson, requireUnprotectedRoot, requireValue, runCli, sha256, verifyRuntime, writeJson } from "./ilv2-mac-contracts.mjs";
 import { captureCandidatePatch } from "./run-three-repo-cold-matrix.mjs";
 import { bindCandidateNodeCommand, copyIsolatedNodeModules } from "./isolation-utils.mjs";
@@ -17,7 +16,7 @@ import { collectOwnedResources } from "./ilv2-mac-task-result.mjs";
 import { fixtureQuotaFile } from "./ilv2-mac-fixture-quota.mjs";
 import { nativeSourceFiles } from "./build-macos-native.mjs";
 
-const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sourceRoot = path.resolve(import.meta.dirname, "..");
 const STATE_DIRS = ["home", "cache", "xdg-cache", "xdg-config", "xdg-data", "xdg-state", "maven-home", "tmp", "raw"];
 
 async function exists(file) {

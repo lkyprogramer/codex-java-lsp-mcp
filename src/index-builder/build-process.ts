@@ -5,7 +5,7 @@
 //      "report") so the full waits for the scheduler's full slot.
 import { fork } from "node:child_process";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { ownerChildStdio } from "../mac-platform/owner-lock.js";
 import type { BuildAttempt, BuildGrant, BuildHint, BuildOutcome } from "./build-scheduler.js";
 import type { BuilderJob, BuilderJobResult } from "./incremental.js";
@@ -14,7 +14,7 @@ export type BuildProcessRequest = { repoRoot: string; dbPath: string; job: Build
 type BuildProcessMessage = { type: "job"; request: BuildProcessRequest };
 type BuildProcessReply = { type: "result"; result: BuilderJobResult } | { type: "failed"; error: string };
 
-const workerPath = fileURLToPath(import.meta.url);
+const workerPath = import.meta.filename;
 
 /** The builder job for an admitted hint: a full, a reconcile for a rescan, otherwise a refresh. */
 export function builderJobFor(hint: Readonly<BuildHint>, kind = hint.kind): BuilderJob {

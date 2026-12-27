@@ -1,13 +1,12 @@
 import { createHash } from "node:crypto";
 import { lstat, open, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { MAC_NATIVE_PROTOCOL } from "./native-protocol.js";
 import { executeMacNativeProcess } from "./native-exec.js";
 
 export { MAC_NATIVE_PROTOCOL } from "./native-protocol.js";
 const execute = executeMacNativeProcess;
-const nativeDirectory = fileURLToPath(new URL("../native/", import.meta.url));
+const nativeDirectory = path.resolve(import.meta.dirname, "../native");
 export type MacNativeIdentity = {
   schema: "ilv2-mac-native-build/v1";
   protocol: string;

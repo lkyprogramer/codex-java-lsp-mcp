@@ -2,7 +2,6 @@
 import { spawn } from "node:child_process";
 import { lstat, readFile, readlink, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { execute, isMain, managedPath, readJson, requireUnprotectedRoot, requireValue, runCli, sha256, verifyRuntime } from "./ilv2-mac-contracts.mjs";
 import { formalTarget } from "./ilv2-mac-formal-target.mjs";
@@ -10,7 +9,7 @@ import { verifySealedRelease } from "./ilv2-mac-sealed-release.mjs";
 import { tapCounts } from "./run-isolated-validation.mjs";
 import { expandCandidateTestGlobs } from "./isolation-utils.mjs";
 
-const source = fileURLToPath(new URL("../", import.meta.url));
+const source = path.resolve(import.meta.dirname, "..");
 const git = async (cwd, ...args) => (await execute("git", args, { cwd })).stdout.trim();
 
 export function releaseAction(mode, hasReceipt, live, sha) {

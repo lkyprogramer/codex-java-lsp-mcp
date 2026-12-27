@@ -5,11 +5,10 @@ import { realpath, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { buildStaticEdges, resolveFileRefs } from "../edge-builder.js";
 import type { FactsIter, FactsReader } from "../facts-reader.js";
 
-import type { JavaFileBundle, JavaTypeFacts, JavaTypeRef, StaticEdgeKind } from "../index-types.js";
+import type { IndexedReference, JavaFileBundle, JavaSourceSet, JavaTypeFacts, JavaTypeRef, StaticEdgeKind } from "../index-types.js";
 import { parseJavaSourceFile } from "../java-index-file-parse.js";
 import { createJavaParserBackend } from "../java-parser-backend.js";
 import { myBatisQualifiedId, type MyBatisMapperResourceFacts } from "../mybatis-types.js";
@@ -22,10 +21,10 @@ import { dependentPaths, dispatchDependents, resolveHierarchyDependencies } from
 import { loadOwnerMemberRows } from "./anchor-loader.js";
 import { BoundedCache } from "./bounded-cache.js";
 import { SqlFactsStore } from "./facts-store.js";
-import { ensureSchema } from "./schema.js";
-import { updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
+import { ensureSchema, SCHEMA_VERSION } from "./schema.js";
+import { replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 
 function listFiles(root: string, suffix: string): string[] {
@@ -855,6 +854,483 @@ test("loadOwnerMemberRows returns batched field and method rows for requested ow
       for (const id of type.methodIds) assert.ok(multi.has(id), `multi owner query missing ${id}`);
     }
   } finally {
+    close(db);
+  }
+});
+
+test("references() matches full-scan compareReferences across ties, undefined ranges, all sourceSets, and zero file.facts reads", async () => {
+  const [sample] = await loadResolvedBundles();
+  assert.ok(sample);
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const targetId = "method:demo.Target#run()";
+    const calleeSourceId = "method:demo.Caller#dispatch()";
+    const files: Array<{ path: string; module: string; sourceSet: JavaSourceSet }> = [
+      { path: "src/main/java/demo/Alpha.java", module: "mod-a", sourceSet: "main" },
+      { path: "src/test/java/demo/Beta.java", module: "mod-b", sourceSet: "test" },
+      { path: "build/generated/demo/Gamma.java", module: "mod-c", sourceSet: "generated" },
+      { path: "misc/Delta.java", module: "mod-d", sourceSet: "unknown" },
+      // SQLite UTF-8 puts Ａ first, JS UTF-16 puts 𠀀 first. The limit can split this pair.
+      { path: "unicode/Ａ.java", module: "mod-e", sourceSet: "main" },
+      { path: "unicode/𠀀.java", module: "mod-f", sourceSet: "main" },
+      { path: "unicode/Ｂ.java", module: "mod-g", sourceSet: "main" }
+    ];
+
+    const makeEdge = (
+      id: string,
+      fromId: string,
+      toId: string,
+      kind: StaticEdgeKind,
+      sourceFile: string,
+      line?: number,
+      column?: number
+    ) => ({
+      edgeId: id,
+      fromId,
+      toId,
+      kind,
+      confidence: 0.9,
+      generation: 1,
+      ...(line !== undefined && column !== undefined
+        ? { range: { start: { line, column }, end: { line, column: column + 4 } } }
+        : {}),
+      sourceFile,
+      resolution: { kind: "TYPE_REFERENCE" as const }
+    });
+
+    const bundlesByPath = new Map<string, JavaFileBundle>();
+    const perFileEdges: Record<string, ReturnType<typeof makeEdge>[]> = {
+      "unicode/Ａ.java": [makeEdge("u1", "method:demo.Foo#a()", targetId, "CALLS", "unicode/Ａ.java")],
+      "unicode/𠀀.java": [makeEdge("u2", "method:demo.Foo#b()", targetId, "CALLS", "unicode/𠀀.java")],
+      "unicode/Ｂ.java": [makeEdge("u3", "method:demo.Foo#c()", targetId, "CALLS", "unicode/Ｂ.java")],
+      // Undefined ranges (sl = -1) tied with each other and with (0, 0) in Alpha.java, inserted in reverse sourceId order.
+      "src/main/java/demo/Alpha.java": [
+        makeEdge("a1", "method:demo.Alpha#z_undef()", targetId, "CALLS", "src/main/java/demo/Alpha.java"),
+        makeEdge("a2", "method:demo.Alpha#a_undef()", targetId, "METHOD_REFERENCE", "src/main/java/demo/Alpha.java"),
+        makeEdge("a3", "method:demo.Alpha#m_zero()", targetId, "CALLS", "src/main/java/demo/Alpha.java", 0, 0),
+        makeEdge("a4", "method:demo.Alpha#after()", targetId, "CALLS", "src/main/java/demo/Alpha.java", 5, 2)
+      ],
+      // Five edges sharing exact (path, sl=10, sc=4) inserted in reverse sourceId order to exercise tie-extension at limit.
+      "src/test/java/demo/Beta.java": [
+        makeEdge("b1", "method:demo.Beta#t5()", targetId, "CALLS", "src/test/java/demo/Beta.java", 10, 4),
+        makeEdge("b2", "method:demo.Beta#t4()", targetId, "METHOD_REFERENCE", "src/test/java/demo/Beta.java", 10, 4),
+        makeEdge("b3", "method:demo.Beta#t3()", targetId, "CALLS", "src/test/java/demo/Beta.java", 10, 4),
+        makeEdge("b4", "method:demo.Beta#t2()", targetId, "CALLS", "src/test/java/demo/Beta.java", 10, 4),
+        makeEdge("b5", "method:demo.Beta#t1()", targetId, "METHOD_REFERENCE", "src/test/java/demo/Beta.java", 10, 4),
+        makeEdge("b6", "method:demo.Beta#later()", targetId, "CALLS", "src/test/java/demo/Beta.java", 20, 1)
+      ],
+      "build/generated/demo/Gamma.java": [
+        makeEdge("g1", "method:demo.Gamma#gen()", targetId, "CALLS", "build/generated/demo/Gamma.java", 3, 7),
+        makeEdge("g2", calleeSourceId, "method:demo.Callee#c2()", "CALLS", "build/generated/demo/Gamma.java", 12, 8),
+        makeEdge("g3", calleeSourceId, "method:demo.Callee#c1()", "CONSTRUCTS", "build/generated/demo/Gamma.java")
+      ],
+      "misc/Delta.java": [
+        makeEdge("d1", "method:demo.Delta#unk()", targetId, "PARAM_TYPE", "misc/Delta.java", 2, 1),
+        makeEdge("d2", "method:demo.Delta#call()", targetId, "CALLS", "misc/Delta.java", 8, 3),
+        makeEdge("d3", calleeSourceId, "method:demo.Callee#c3()", "METHOD_REFERENCE", "misc/Delta.java", 1, 1)
+      ]
+    };
+
+    for (const meta of files) {
+      const bundle: JavaFileBundle = {
+        file: {
+          ...sample.file,
+          fileId: javaFileId(meta.path),
+          relativePath: meta.path,
+          module: meta.module,
+          sourceSet: meta.sourceSet,
+          allTypeIds: [],
+          topLevelTypeIds: []
+        },
+        types: [],
+        fields: [],
+        methods: [],
+        edges: perFileEdges[meta.path] ?? []
+      };
+      bundlesByPath.set(meta.path, bundle);
+      writeBundle(db, bundle);
+    }
+
+    // Verify updateBundleFacts propagates source_set changes to the file column.
+    const deltaBundle = bundlesByPath.get("misc/Delta.java");
+    assert.ok(deltaBundle);
+    updateBundleFacts(db, {
+      ...deltaBundle,
+      file: { ...deltaBundle.file, sourceSet: "test", generation: 2 }
+    });
+    updateBundleFacts(db, {
+      ...deltaBundle,
+      file: { ...deltaBundle.file, sourceSet: "unknown", generation: 3 }
+    });
+
+    const sourceSetByPath = new Map(files.map(file => [file.path, file.sourceSet] as const));
+    const moduleByPath = new Map(files.map(file => [file.path, file.module] as const));
+    const fullScanSort = (
+      direction: "from" | "to",
+      nodeId: string,
+      kinds: ReadonlySet<StaticEdgeKind>
+    ): IndexedReference[] => {
+      const all: IndexedReference[] = [];
+      for (const bundle of bundlesByPath.values()) {
+        for (const edge of bundle.edges) {
+          if ((direction === "to" ? edge.toId : edge.fromId) !== nodeId) continue;
+          if (!kinds.has(edge.kind)) continue;
+          all.push({
+            sourceId: edge.fromId,
+            targetId: edge.toId,
+            sourceFile: edge.sourceFile,
+            sourceModule: moduleByPath.get(edge.sourceFile) ?? "",
+            sourceSet: sourceSetByPath.get(edge.sourceFile) ?? "unknown",
+            kind: edge.kind,
+            confidence: edge.confidence,
+            ...(edge.range ? { range: edge.range } : {}),
+            generation: edge.generation
+          });
+        }
+      }
+      all.sort((a, b) => {
+        if (a.sourceFile !== b.sourceFile) return a.sourceFile < b.sourceFile ? -1 : 1;
+        const slA = a.range?.start.line ?? 0;
+        const slB = b.range?.start.line ?? 0;
+        if (slA !== slB) return slA - slB;
+        const scA = a.range?.start.column ?? 0;
+        const scB = b.range?.start.column ?? 0;
+        if (scA !== scB) return scA - scB;
+        return a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0;
+      });
+      return all;
+    };
+
+    // Corrupt every file.facts blob to prove references() reads file.source_set directly without inflating blobs.
+    db.exec("UPDATE file SET facts=x'00'");
+
+    const store = new SqlFactsStore(db);
+    const callerKinds = new Set<StaticEdgeKind>(["CALLS", "METHOD_REFERENCE"]);
+    const expectedCallers = fullScanSort("to", targetId, callerKinds);
+    assert.equal(expectedCallers.length, 15);
+
+    // Edge cases: limit <= 0, empty kinds, missing node.
+    assert.deepEqual(store.callers(targetId, 0), []);
+    assert.deepEqual(store.callers(targetId, -5), []);
+    assert.deepEqual(store.typeReferencers(targetId, new Set()), []);
+    assert.deepEqual(store.callers("method:missing#none()", 10), []);
+
+    // Every prefix length 1..(N+2) must match full-scan compareReferences exactly, including ties at limit.
+    for (let limit = 1; limit <= expectedCallers.length + 2; limit += 1) {
+      assert.deepEqual(store.callers(targetId, limit), expectedCallers.slice(0, limit), `callers limit=${limit}`);
+    }
+
+    // All four JavaSourceSet values are preserved without reading file.facts.
+    const allKinds = new Set<StaticEdgeKind>(["CALLS", "METHOD_REFERENCE", "PARAM_TYPE"]);
+    const allRefs = store.typeReferencers(targetId, allKinds, 50);
+    assert.deepEqual(allRefs, fullScanSort("to", targetId, allKinds));
+    assert.deepEqual(
+      new Set(allRefs.map(ref => ref.sourceSet)),
+      new Set<JavaSourceSet>(["main", "test", "generated", "unknown"])
+    );
+
+    // Direction "from" (callees) also matches full-scan order and preserves sourceSet without reading file.facts.
+    const calleeKinds = new Set<StaticEdgeKind>(["CALLS", "CONSTRUCTS", "METHOD_REFERENCE"]);
+    const expectedCallees = fullScanSort("from", calleeSourceId, calleeKinds);
+    for (let limit = 1; limit <= expectedCallees.length + 1; limit += 1) {
+      assert.deepEqual(store.callees(calleeSourceId, limit), expectedCallees.slice(0, limit), `callees limit=${limit}`);
+    }
+  } finally {
+    close(db);
+  }
+});
+
+function fullScanFactMarkersOracle(
+  store: SqlFactsStore,
+  importPrefixes: readonly string[],
+  annotationPrefixes: readonly string[]
+): { importPrefixFound: boolean; annotationPrefixFound: boolean } {
+  if (importPrefixes.length === 0 && annotationPrefixes.length === 0) {
+    return { importPrefixFound: false, annotationPrefixFound: false };
+  }
+  const hasPrefix = (value: string | undefined, prefixes: readonly string[]): boolean =>
+    value !== undefined && prefixes.some(prefix => value.startsWith(prefix));
+  let importPrefixFound = false;
+  if (importPrefixes.length > 0) {
+    for (const file of store.iterFiles()) {
+      if (file.imports.some(item => hasPrefix(item.qualifiedName, importPrefixes))) {
+        importPrefixFound = true;
+        break;
+      }
+    }
+  }
+  let annotationPrefixFound = false;
+  if (annotationPrefixes.length > 0) {
+    for (const type of store.iterTypes()) {
+      if (type.annotations.some(item => hasPrefix(item.qualifiedName, annotationPrefixes))) {
+        annotationPrefixFound = true;
+        break;
+      }
+    }
+    if (!annotationPrefixFound) {
+      for (const field of store.iterFields()) {
+        if (field.annotations.some(item => hasPrefix(item.qualifiedName, annotationPrefixes))) {
+          annotationPrefixFound = true;
+          break;
+        }
+      }
+    }
+    if (!annotationPrefixFound) {
+      for (const method of store.iterMethods()) {
+        const direct = method.annotations.some(item => hasPrefix(item.qualifiedName, annotationPrefixes));
+        const param = method.parameters.some(p => p.annotations.some(item => hasPrefix(item.qualifiedName, annotationPrefixes)));
+        if (direct || param) {
+          annotationPrefixFound = true;
+          break;
+        }
+      }
+    }
+    if (!annotationPrefixFound) {
+      for (const edge of store.iterEdges()) {
+        if (edge.kind !== "ANNOTATED_WITH" || !edge.toId.startsWith("external:")) continue;
+        if (hasPrefix(edge.toId.slice("external:".length), annotationPrefixes)) {
+          annotationPrefixFound = true;
+          break;
+        }
+      }
+    }
+  }
+  return { importPrefixFound, annotationPrefixFound };
+}
+
+test("repositoryFactMarkers stays in parity across incremental edits, updates, edge replacements, and deletions", async t => {
+  assert.equal(SCHEMA_VERSION, 15);
+  const bundles = await loadResolvedBundles();
+  const base = bundles.find(bundle => bundle.types.length > 0 && bundle.methods.length > 0);
+  assert.ok(base);
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    // Simulate a partial v14 branch schema and confirm ensureSchema rebuilds with fact_marker.
+    db.exec("DROP TABLE fact_marker; UPDATE meta SET value='14' WHERE key='schemaVersion'");
+    ensureSchema(db);
+    assert.equal(
+      (db.prepare("SELECT value FROM meta WHERE key='schemaVersion'").get() as { value?: string } | undefined)?.value,
+      "15"
+    );
+
+    const store = new SqlFactsStore(db);
+    const range = base.types[0]?.range ?? { start: { line: 1, column: 1 }, end: { line: 1, column: 10 } };
+    const typeId = "type:v2:test:Demo";
+    const fieldId = "field:v2:test:Demo#x";
+    const methodId = "method:v3:type:v2:test:Demo#run(String)";
+    const filePath = "src/main/java/demo/Demo.java";
+    const makeBundle = (input: {
+      imports: string[];
+      typeAnnotations?: string[];
+      fieldAnnotations?: string[];
+      methodAnnotations?: string[];
+      paramAnnotations?: string[];
+      edgeTargets?: string[];
+    }): JavaFileBundle => ({
+      file: {
+        fileId: javaFileId(filePath),
+        relativePath: filePath,
+        sourceRoot: "src/main/java",
+        module: "root",
+        sourceSet: "main",
+        packageName: "demo",
+        imports: input.imports.map(qualifiedName => ({ qualifiedName, wildcard: false, static: false, range })),
+        topLevelTypeIds: [typeId],
+        allTypeIds: [typeId],
+        contentHash: `hash-${input.imports.join(",")}`,
+        size: 100,
+        parseState: "COMPLETE",
+        parseErrorCount: 0,
+        generation: 1
+      },
+      types: [{
+        typeId,
+        fqn: "demo.Demo",
+        simpleName: "Demo",
+        kind: "class",
+        fileId: javaFileId(filePath),
+        range,
+        modifiers: ["public"],
+        annotations: (input.typeAnnotations ?? []).map(qualifiedName => ({ name: qualifiedName.split(".").pop() ?? qualifiedName, qualifiedName, range })),
+        typeParameters: [],
+        extends: [],
+        implements: [],
+        permits: [],
+        fieldIds: [fieldId],
+        methodIds: [methodId],
+        confidence: 1
+      }],
+      fields: [{
+        fieldId,
+        ownerTypeId: typeId,
+        name: "x",
+        type: { text: "String", simpleName: "String", typeArguments: [], arrayDepth: 0, resolution: { state: "UNRESOLVED" } },
+        modifiers: ["private"],
+        annotations: (input.fieldAnnotations ?? []).map(qualifiedName => ({ name: qualifiedName.split(".").pop() ?? qualifiedName, qualifiedName, range })),
+        range
+      }],
+      methods: [{
+        methodId,
+        ownerTypeId: typeId,
+        name: "run",
+        constructor: false,
+        signatureKey: "run(String)",
+        range,
+        modifiers: ["public"],
+        annotations: (input.methodAnnotations ?? []).map(qualifiedName => ({ name: qualifiedName.split(".").pop() ?? qualifiedName, qualifiedName, range })),
+        typeParameters: [],
+        parameters: [{
+          name: "arg",
+          type: { text: "String", simpleName: "String", typeArguments: [], arrayDepth: 0, resolution: { state: "UNRESOLVED" } },
+          varargs: false,
+          annotations: (input.paramAnnotations ?? []).map(qualifiedName => ({ name: qualifiedName.split(".").pop() ?? qualifiedName, qualifiedName, range })),
+          range
+        }],
+        throws: [],
+        callSites: [],
+        localTypes: []
+      }],
+      edges: (input.edgeTargets ?? []).map((toId, index) => ({
+        edgeId: `edge:${index}`,
+        fromId: typeId,
+        toId,
+        kind: "ANNOTATED_WITH" as const,
+        confidence: 1,
+        range: { start: { line: index + 1, column: 1 }, end: { line: index + 1, column: 10 } },
+        sourceFile: filePath,
+        generation: 1,
+        resolution: { kind: "AST_EXPLICIT" as const }
+      }))
+    });
+
+    const queries: Array<[readonly string[], readonly string[]]> = [
+      [[], []],
+      [[""], [""]],
+      [["org.springframework."], ["org.springframework."]],
+      [["org.apache.ibatis.", "org.mybatis."], ["org.apache.ibatis.", "org.mybatis."]],
+      [["com.测试."], ["com.测试"]],
+      [["com.\uD7FF"], ["com.\uD7FF"]],
+      [["org.absent."], ["org.absent."]],
+      [["org.edgeonly."], ["org.edgeonly."]],
+      [["org.param."], ["org.param."]],
+      [["org.field."], ["org.field."]],
+      [["org.method."], ["org.method."]]
+    ];
+    const assertParity = (label: string) => {
+      for (const [imports, annotations] of queries) {
+        assert.deepEqual(
+          store.repositoryFactMarkers(imports, annotations),
+          fullScanFactMarkersOracle(store, imports, annotations),
+          `${label}: imports=${JSON.stringify(imports)} annotations=${JSON.stringify(annotations)}`
+        );
+      }
+      const orphans = db.prepare(
+        "SELECT count(*) AS n FROM fact_marker m WHERE NOT EXISTS (SELECT 1 FROM file f WHERE f.id=m.file_id)"
+      ).get() as { n: number };
+      assert.equal(orphans.n, 0, `${label}: zero orphaned fact_marker rows`);
+    };
+
+    // Empty database parity.
+    assertParity("empty");
+
+    // Initial writeBundle with imports, type/field/method/param annotations, non-ASCII, and external ANNOTATED_WITH edge.
+    const initial = makeBundle({
+      imports: ["org.springframework.stereotype.Service", "com.测试.Alpha"],
+      typeAnnotations: ["org.springframework.stereotype.Service"],
+      fieldAnnotations: ["org.field.Inject"],
+      methodAnnotations: ["org.method.Timed"],
+      paramAnnotations: ["org.param.Valid"],
+      edgeTargets: ["external:org.edgeonly.ExternalAnno", "type:v2:internal:NotExternal"]
+    });
+    writeBundle(db, initial);
+    assertParity("after-initial-write");
+
+    // Verify EXPLAIN QUERY PLAN uses the PRIMARY KEY index for prefix range lookups.
+    const planRows = db.prepare(
+      "EXPLAIN QUERY PLAN SELECT 1 FROM fact_marker WHERE kind=? AND qualified_name>=? AND qualified_name<? LIMIT 1"
+    ).all(0, "org.springframework.", "org.springframework/") as Array<{ detail?: string }>;
+    assert.ok(
+      planRows.some(row => typeof row.detail === "string" && row.detail.includes("SEARCH fact_marker USING PRIMARY KEY")),
+      `expected PRIMARY KEY range search, got ${JSON.stringify(planRows)}`
+    );
+
+    // writeBundle with { edges: "keep" } updates imports/fact annotations while preserving EDGE_ANNOTATION rows.
+    const keepEdgesEdit = makeBundle({
+      imports: ["org.mybatis.spring.SqlSessionTemplate", "com.\uD7FF.Boundary"],
+      typeAnnotations: ["com.测试.Marker"],
+      fieldAnnotations: [],
+      methodAnnotations: [],
+      paramAnnotations: [],
+      edgeTargets: []
+    });
+    writeBundle(db, keepEdgesEdit, { edges: "keep" });
+    assertParity("after-writeBundle-keep-edges");
+    assert.equal(store.repositoryFactMarkers([], ["org.edgeonly."]).annotationPrefixFound, true);
+
+    // updateBundleFacts updates fact annotations in place without clobbering EDGE_ANNOTATION rows.
+    const factsUpdated = makeBundle({
+      imports: ["org.mybatis.spring.SqlSessionTemplate"],
+      typeAnnotations: ["org.apache.ibatis.annotations.Mapper"],
+      fieldAnnotations: [],
+      methodAnnotations: [],
+      paramAnnotations: [],
+      edgeTargets: []
+    });
+    updateBundleFacts(db, factsUpdated);
+    assertParity("after-updateBundleFacts");
+    assert.equal(store.repositoryFactMarkers([], ["org.edgeonly."]).annotationPrefixFound, true);
+    assert.equal(store.repositoryFactMarkers([], ["org.apache.ibatis."]).annotationPrefixFound, true);
+
+    // replaceBundleEdges replaces EDGE_ANNOTATION markers without clobbering fact annotations.
+    replaceBundleEdges(db, filePath, [
+      {
+        edgeId: "edge:new",
+        fromId: typeId,
+        toId: "external:org.param.EdgeNow",
+        kind: "ANNOTATED_WITH",
+        confidence: 1,
+        range,
+        sourceFile: filePath,
+        generation: 2,
+        resolution: { kind: "AST_EXPLICIT" }
+      }
+    ]);
+    assertParity("after-replaceBundleEdges");
+    assert.equal(store.repositoryFactMarkers([], ["org.edgeonly."]).annotationPrefixFound, false);
+    assert.equal(store.repositoryFactMarkers([], ["org.param."]).annotationPrefixFound, true);
+    assert.equal(store.repositoryFactMarkers([], ["org.apache.ibatis."]).annotationPrefixFound, true);
+
+    // Verify repositoryFactMarkers never invokes iterFiles/iterTypes/iterFields/iterMethods or decodes BLOBs.
+    const iterFilesSpy = t.mock.method(store, "iterFiles");
+    const iterTypesSpy = t.mock.method(store, "iterTypes");
+    const iterFieldsSpy = t.mock.method(store, "iterFields");
+    const iterMethodsSpy = t.mock.method(store, "iterMethods");
+    db.exec("UPDATE file SET facts=x'00'; UPDATE type SET facts=x'00'; UPDATE field SET facts=x'00'; UPDATE method SET facts=x'00'");
+    assert.deepEqual(
+      store.repositoryFactMarkers(["org.mybatis."], ["org.apache.ibatis.", "org.param."]),
+      { importPrefixFound: true, annotationPrefixFound: true }
+    );
+    assert.deepEqual(
+      store.repositoryFactMarkers(["org.springframework."], ["org.springframework."]),
+      { importPrefixFound: false, annotationPrefixFound: false }
+    );
+    assert.equal(iterFilesSpy.mock.callCount(), 0);
+    assert.equal(iterTypesSpy.mock.callCount(), 0);
+    assert.equal(iterFieldsSpy.mock.callCount(), 0);
+    assert.equal(iterMethodsSpy.mock.callCount(), 0);
+
+    // Deleting the last file removes all marker rows via ON DELETE CASCADE with zero orphans.
+    db.prepare("DELETE FROM file WHERE path=?").run(filePath);
+    const remaining = db.prepare("SELECT count(*) AS n FROM fact_marker").get() as { n: number };
+    assert.equal(remaining.n, 0);
+    assert.deepEqual(
+      store.repositoryFactMarkers(["org.mybatis."], ["org.apache.ibatis.", "org.param."]),
+      { importPrefixFound: false, annotationPrefixFound: false }
+    );
+  } finally {
+    t.mock.restoreAll();
     close(db);
   }
 });

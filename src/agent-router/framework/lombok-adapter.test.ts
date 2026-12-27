@@ -7,7 +7,6 @@ import test from "node:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { GeneratedCodeStatus } from "../../generated-code.js";
 import type { FrameworkIndexView } from "../framework-index-view.js";
 import { RouterJavaIndex } from "../java-index-router.js";
@@ -15,7 +14,7 @@ import { localRouterIndex } from "../../java-index/local-index.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { lombokCompleteness } from "./lombok-adapter.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const repoRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "framework-lombok");
 
 function unreachableFrameworkIndex(): FrameworkIndexView {

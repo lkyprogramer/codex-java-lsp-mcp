@@ -2,16 +2,15 @@
 // input: Six source-locked local task traces plus an exact MCP tools/list payload.
 // output: A replayable, hash-bound MCP request/tool/read trace matrix with deterministic TTFUC evidence.
 // pos: V3.2-07a local-only trace contract; it never calls a model or claims TaskSuccess.
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { sha256 } from "./isolation-utils.mjs";
 
 const exec = promisify(execFile);
-const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const scriptRoot = path.resolve(import.meta.dirname, "..");
 export const TRACE_MATRIX_SCHEMA_VERSION = "java-intelligence-v32-mcp-trace-matrix/v2";
 export const TRACE_EVENT_SCHEMA_VERSION = "java-intelligence-v32-mcp-trace-events/v2";
 const PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
@@ -493,10 +492,6 @@ function sha256Value(value) {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
-function sha256(value) {
-  return createHash("sha256").update(value).digest("hex");
-}
-
 async function writeExclusive(file, value) {
   const target = path.resolve(file);
   await mkdir(path.dirname(target), { recursive: true });
@@ -579,7 +574,7 @@ async function main() {
   console.log(JSON.stringify(receipt));
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename;
 if (isMain) {
   main().catch(error => {
     console.error(error instanceof Error ? error.message : String(error));

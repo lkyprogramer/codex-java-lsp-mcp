@@ -17,7 +17,6 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 const digest = file => createHash("sha256").update(readFileSync(file)).digest("hex");
 
@@ -152,4 +151,4 @@ function main() {
   process.stdout.write(`${JSON.stringify(evidence, null, 1)}\n`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) main();

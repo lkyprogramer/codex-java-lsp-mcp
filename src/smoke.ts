@@ -5,14 +5,14 @@
 import { mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 type OwnerDaemon = { relayEnv: Record<string, string>; stop(): Promise<void> };
 type OwnerDaemonModule = { startOwnerDaemon(options: { serverJs: string; cacheRoot: string; env: NodeJS.ProcessEnv; ephemeralCache: boolean }): Promise<OwnerDaemon> };
 
-const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const scriptDir = import.meta.dirname;
 const projectDir = path.resolve(scriptDir, "..");
 const repoRoot = process.env.LISHUEDU_ROOT || process.cwd();
 const expectedTools = ["java_status", "java_impact", "java_symbol", "java_diagnostics", "java_runtime"];

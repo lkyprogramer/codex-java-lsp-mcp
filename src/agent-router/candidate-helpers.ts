@@ -188,11 +188,6 @@ export function breakdown(id: string, source: ScoreBreakdownItem["source"], delt
   return { id, source, delta, reason };
 }
 
-export function addScoreDelta(items: ScoreBreakdownItem[], id: string, delta: number, reason: string): number {
-  items.push(breakdown(id, "finalize", delta, reason));
-  return delta;
-}
-
 export function scoreBase(policy: RoutingPolicy, category: string, context: PathContext, anchor: ResolvedAnchor, options: ImpactOptions): number {
   void policy;
   void context;

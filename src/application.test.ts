@@ -3,6 +3,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { deferred } from "./test-support/fake-jdtls.test.js";
 import { JavaLspApplication } from "./application.js";
 import { repoHash } from "./path-utils.js";
 import { warmupInstalledJdks } from "./project-jdk.js";
@@ -387,4 +388,65 @@ test("JavaLspApplication bounds janitor intervals to the Node timer range", asyn
   await new Promise(resolve => setTimeout(resolve, 25));
   assert.equal(cleanupCalls, 1, "an overflowing interval must not become a 1ms timer");
   await application.close();
+});
+
+test("JavaLspApplication awaits async cleanup and prevents overlapping periodic janitor runs", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let totalCalls = 0;
+  const secondGate = deferred<void>();
+  const secondStarted = deferred<void>();
+
+  const application = new JavaLspApplication({
+    runtimes: { shutdownAll: async () => undefined } as never,
+    cacheJanitorIntervalMs: 10,
+    cleanup: async () => {
+      totalCalls += 1;
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      try {
+        if (totalCalls === 2) {
+          secondStarted.resolve();
+          await secondGate.promise;
+        }
+        return { scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] };
+      } finally {
+        inFlight -= 1;
+      }
+    }
+  });
+
+  await application.initialize();
+  assert.equal(totalCalls, 1);
+  t.mock.timers.tick(10);
+  await secondStarted.promise;
+  t.mock.timers.tick(50);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(totalCalls, 2, "periodic timer must not start a third run while the second run is in flight");
+  assert.equal(maxConcurrent, 1, "janitor cleanup runs must never overlap");
+  secondGate.resolve();
+  await application.close();
+});
+
+test("JavaLspApplication does not transition to ready when closed during async initialize cleanup", async () => {
+  const initGate = deferred<void>();
+  const cleanupStarted = deferred<void>();
+
+  const application = new JavaLspApplication({
+    runtimes: { shutdownAll: async () => undefined } as never,
+    cacheJanitorIntervalMs: 10,
+    cleanup: async () => {
+      cleanupStarted.resolve();
+      await initGate.promise;
+      return { scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] };
+    }
+  });
+
+  const initPromise = application.initialize();
+  await cleanupStarted.promise;
+  const closePromise = application.close();
+  initGate.resolve();
+  await Promise.all([initPromise, closePromise]);
+  assert.equal(application.state().state, "closed");
 });

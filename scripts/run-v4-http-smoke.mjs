@@ -5,12 +5,11 @@ import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { MAC_WORK_ROOT, isMain, managedPath, runCli, verifyRuntime } from "./ilv2-mac-contracts.mjs";
 import { acquireFixtureSlot } from "./ilv2-mac-fixture-quota.mjs";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = path.resolve(import.meta.dirname, "..");
 function runClient(args) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, { cwd: root, env: process.env, stdio: "inherit" });

@@ -96,12 +96,6 @@ export type QueryOps = {
 export type QueryOpName = keyof QueryOps;
 export type QueryRequest<K extends QueryOpName = QueryOpName> = { op: K; args: QueryOps[K]["args"] };
 
-export const QUERY_OP_NAMES: readonly QueryOpName[] = [
-  "status", "anchor", "type", "types", "implementers", "typeReferencers", "callers", "callees", "calleesBatch",
-  "methodsWithParameterTypes", "files", "readRanges", "myBatisResource", "myBatisResourcesByNamespace", "graphDigest",
-  "graphReachable", "contextGraph", "entitySearch", "search", "repositoryFactMarkers", "evidenceSources", "resolveSymbol", "resolveSymbols", "declarationIdentities", "symbolIdAt", "contentEntries", "buildInputs"
-];
-
 /** One open sealed snapshot. Its facts never change, so per-connection caches are safe. */
 export class SnapshotConnection {
   readonly db: IndexDatabase;

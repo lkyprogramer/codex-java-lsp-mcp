@@ -9,6 +9,8 @@ import { createJavaParserBackend } from "../java-parser-backend.js";
 import { resolveFileRefs } from "../edge-builder.js";
 import { buildTypeRegistryView, JavaNameResolver } from "../name-resolver.js";
 import { recordsFromBundle, type EntityRecord, type EntitySearchOptions } from "../entity-search.js";
+import { compareEntityIds } from "../entity-scoring.js";
+import { encodeFacts } from "./rows.js";
 import type { JavaFileBundle } from "../index-types.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
 import { searchEntitiesDetailed } from "../../test-support/entity-search-oracle.js";
@@ -818,5 +820,187 @@ test("dynamic scopeSql and inClause queries in SqlEntitySearch do not grow state
     );
   } finally {
     close(db);
+  }
+});
+
+test("compareEntityIds matches localeCompare on mixed-case ASCII, punctuation, prefixes, and non-ASCII", () => {
+  const samples = [
+    "ch", "h", "ci", "i", "ı",
+    "", "a", "A", "ab", "aB", "Ab", "AB", "abc", "aBc", "abD", "aB0", "ab1", "ac",
+    "id0", "id1", "id2", "id9", "id10",
+    "a-b", "a_b", "a.b", "a#b", "type:demo.A", "type:demo.a", "type:demo.B",
+    "É:0001", "e:0001", "a:0001", "a\u0301", "a\u0301b", "a\u0301c", "中文", "中文字"
+  ];
+  for (const left of samples) {
+    for (const right of samples) {
+      assert.equal(
+        Math.sign(compareEntityIds(left, right)),
+        Math.sign(left.localeCompare(right)),
+        `parity failed for ${JSON.stringify(left)} vs ${JSON.stringify(right)}`
+      );
+    }
+  }
+  const mixedIds = ["aB:01", "ab:01", "Ab:01", "AB:01", "É:01", "a:01", "a-1", "a_1", "a1", "a2", "a10"];
+  const db = r07Db(mixedIds.map(id => r07Record(id, `${id}/A.java`)));
+  try {
+    const result = new SqlEntitySearch(db).searchDetailed("refund", 20, "text");
+    assert.deepEqual(
+      result.hits.map(hit => hit.entityId),
+      mixedIds.slice().sort((a, b) => a.localeCompare(b))
+    );
+  } finally {
+    close(db);
+  }
+});
+
+test("entityIds caches full 512-item IN statements and leaves tail chunks uncached", () => {
+  const ids = Array.from({ length: 1025 }, (_, i) => `id:${String(1024 - i).padStart(4, "0")}`);
+  const db = r07Db(ids.map(id => r07Record(id, `${id}/A.java`)));
+  try {
+    let prepare512 = 0;
+    let prepareTail = 0;
+    const executedBatches: number[] = [];
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = sql => {
+      const stmt = origPrepare(sql);
+      if (sql.startsWith("SELECT e.sym AS sym, s.text AS entityId FROM entity e JOIN sym s")) {
+        const placeholders = (sql.match(/\?/g) ?? []).length;
+        if (placeholders === 512) prepare512 += 1;
+        else prepareTail += 1;
+        const origAll = stmt.all.bind(stmt);
+        stmt.all = (...params) => {
+          executedBatches.push(params.length);
+          return Reflect.apply(origAll, stmt, params) as ReturnType<typeof stmt.all>;
+        };
+      }
+      return stmt;
+    };
+    const search = new SqlEntitySearch(db);
+    search.searchDetailed("refund", 20, "text");
+    const afterFirstCacheSize = statementCacheSizeForTesting(db);
+    search.searchDetailed("refund", 20, "text");
+    assert.equal(prepare512, 1, "full 512-item ID lookup statement is prepared once and reused via prepareCached");
+    assert.equal(prepareTail, 2, "tail chunks (< 512) stay on uncached db.prepare");
+    assert.deepEqual(executedBatches, [512, 512, 1, 512, 512, 1]);
+    assert.equal(statementCacheSizeForTesting(db), afterFirstCacheSize, "repeated searches do not grow statementCache");
+  } finally {
+    close(db);
+  }
+});
+
+test("docHits defers tie joins to top-K winners and pre-resolves diversifyTable multi-path ties", () => {
+  const db = openIndexDb(":memory:");
+  ensureSchema(db);
+  try {
+    const records: EntityRecord[] = Array.from({ length: 100 }, (_, i) => {
+      const id = `type:demo.Svc${String(i).padStart(3, "0")}`;
+      const relPath = `src/Svc${String(i).padStart(3, "0")}.java`;
+      db.prepare("INSERT INTO file(path, content_hash, generation, facts) VALUES (?, ?, 1, ?)").run(relPath, `h-${i}`, encodeFacts({}));
+      return r07Record(id, relPath, { identifierTokens: ["demo", "svc"], chunkTokens: ["unrelated"] });
+    });
+    replaceAllEntities(db, records);
+    for (let i = 0; i < records.length; i += 1) {
+      const rec = records[i];
+      if (!rec) continue;
+      replaceSearchDocuments(db, rec.relativePath, [
+        {
+          documentId: `doc:${rec.entityId}:late`, declarationId: rec.entityId, path: rec.relativePath,
+          source: { relativePath: rec.relativePath, contentHash: `h-${i}`, startLine: 20, endLine: 25 },
+          contentHash: `h-${i}`, representationVersion: 2, sourceKind: "comment",
+          startLine: 20, endLine: 25, normalizedText: "deferredtie"
+        },
+        {
+          documentId: `doc:${rec.entityId}:early`, declarationId: rec.entityId, path: rec.relativePath,
+          source: { relativePath: rec.relativePath, contentHash: `h-${i}`, startLine: 3, endLine: 7 },
+          contentHash: `h-${i}`, representationVersion: 2, sourceKind: "comment",
+          startLine: 3, endLine: 7, normalizedText: "deferredtie"
+        },
+        ...(i < 3 ? [{
+          documentId: `doc:${rec.entityId}:mid`, declarationId: rec.entityId, path: rec.relativePath,
+          source: { relativePath: rec.relativePath, contentHash: `h-${i}`, startLine: 10, endLine: 12 },
+          contentHash: `h-${i}`, representationVersion: 2 as const, sourceKind: "comment" as const,
+          startLine: 10, endLine: 12, normalizedText: "deferredtie"
+        }] : [])
+      ]);
+    }
+    rebuildSearchDocDf(db);
+    commitSearchDocStats(db);
+
+    let tieJoinExecs = 0;
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = sql => {
+      const stmt = origPrepare(sql);
+      if (sql.includes("ORDER BY d.kind COLLATE BINARY")) {
+        const origGet = stmt.get.bind(stmt);
+        stmt.get = (...args) => {
+          tieJoinExecs += 1;
+          return Reflect.apply(origGet, stmt, args);
+        };
+      }
+      return stmt;
+    };
+
+    const result = new SqlEntitySearch(db).searchDetailed("deferredtie", 5, "text");
+    assert.equal(result.hits.length, 5);
+    assert.ok(tieJoinExecs <= 6, `expected deferred tie joins bounded by cap+1 (<= 6), got ${tieJoinExecs}`);
+    for (const hit of result.hits) {
+      assert.equal(hit.evidence?.startLine, 3, "winning document still follows COLLATE BINARY identity order");
+    }
+  } finally {
+    close(db);
+  }
+
+  // diversifyTable pre-resolution when a declaration has tied documents across different source paths.
+  const tableDb = openIndexDb(":memory:");
+  ensureSchema(tableDb);
+  try {
+    for (const p of ["mappers/A.xml", "mappers/Z.xml"]) {
+      tableDb.prepare("INSERT INTO mybatis_resource(path, namespace, content_hash, facts) VALUES (?, 'ns', ?, ?)").run(p, "mh", encodeFacts({}));
+    }
+    replaceAllEntities(tableDb, [
+      r07Record("type:demo.D1", "D1.java", { identifierTokens: ["d1"], chunkTokens: ["d1"] }),
+      r07Record("type:demo.D2", "D2.java", { identifierTokens: ["d2"], chunkTokens: ["d2"] }),
+      r07Record("type:demo.D3", "D3.java", { identifierTokens: ["d3"], chunkTokens: ["d3"] })
+    ]);
+    // D1 has two tied docs in Z.xml (inserted first) and A.xml (earlier by COLLATE BINARY).
+    // D2 is in Z.xml with a slightly lower score; D3 is in A.xml with a higher score than D2.
+    // Because D1 resolves to A.xml before selectTableTop, D1 represents A.xml and D2 represents Z.xml.
+    replaceSearchDocuments(tableDb, "mappers/Z.xml", [
+      {
+        documentId: "doc:d1:z", declarationId: "type:demo.D1", path: "mappers/Z.xml",
+        source: { relativePath: "mappers/Z.xml", contentHash: "mh", startLine: 1, endLine: 2 },
+        contentHash: "mh", representationVersion: 2, sourceKind: "mybatis-table",
+        startLine: 1, endLine: 2, normalizedText: "billing.orders"
+      },
+      {
+        documentId: "doc:d2:z", declarationId: "type:demo.D2", path: "mappers/Z.xml",
+        source: { relativePath: "mappers/Z.xml", contentHash: "mh", startLine: 5, endLine: 6 },
+        contentHash: "mh", representationVersion: 2, sourceKind: "mybatis-table",
+        startLine: 5, endLine: 6, normalizedText: "billing.orders pad1 pad2 pad3"
+      }
+    ]);
+    replaceSearchDocuments(tableDb, "mappers/A.xml", [
+      {
+        documentId: "doc:d1:a", declarationId: "type:demo.D1", path: "mappers/A.xml",
+        source: { relativePath: "mappers/A.xml", contentHash: "mh", startLine: 1, endLine: 2 },
+        contentHash: "mh", representationVersion: 2, sourceKind: "mybatis-table",
+        startLine: 1, endLine: 2, normalizedText: "billing.orders"
+      },
+      {
+        documentId: "doc:d3:a", declarationId: "type:demo.D3", path: "mappers/A.xml",
+        source: { relativePath: "mappers/A.xml", contentHash: "mh", startLine: 5, endLine: 6 },
+        contentHash: "mh", representationVersion: 2, sourceKind: "mybatis-table",
+        startLine: 5, endLine: 6, normalizedText: "billing.orders pad1"
+      }
+    ]);
+    rebuildSearchDocDf(tableDb);
+    commitSearchDocStats(tableDb);
+
+    const tableRes = new SqlEntitySearch(tableDb).searchDetailed("billing.orders", 2, "auto");
+    assert.deepEqual(tableRes.hits.map(hit => hit.entityId), ["type:demo.D1", "type:demo.D2"]);
+    assert.equal(tableRes.hits[0]?.evidence?.relativePath, "mappers/A.xml");
+    assert.equal(tableRes.hits[1]?.evidence?.relativePath, "mappers/Z.xml");
+  } finally {
+    close(tableDb);
   }
 });

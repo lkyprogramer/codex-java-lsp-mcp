@@ -3,10 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { startOwnerDaemon } from "./owner-daemon.mjs";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = path.resolve(import.meta.dirname, "..");
 const serverJs = path.join(root, "dist/server.js");
 
 test("a driver's owner daemon is isolated, advertised on loopback and fully reaped on stop", { timeout: 60_000 }, async t => {

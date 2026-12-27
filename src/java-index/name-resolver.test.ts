@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { createJavaParserBackend, type JavaParserBackend } from "./java-parser-backend.js";
 import { extractJavaFile, type ExtractedJavaFile, type ExtractJavaInput } from "./ast-extractor.js";
 import type { JavaTypeFacts, JavaTypeRef } from "./index-types.js";
@@ -24,7 +23,7 @@ import { buildSqlRegistryView } from "./sql/registry-view.js";
 import { writeBundle } from "./sql/rows.js";
 import { ensureSchema } from "./sql/schema.js";
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "fixtures", "java-index-v2");
 
 function baseInput(overrides: Partial<ExtractJavaInput> & { content: string; relativePath: string }): ExtractJavaInput {

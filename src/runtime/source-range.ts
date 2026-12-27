@@ -11,3 +11,11 @@ export function sourceRangeContainsPosition(range: SourceRange, position: Source
     || ((position.line !== start.line || position.column >= start.column)
       && (position.line !== end.line || position.column < end.column)));
 }
+
+export function sourceRangesEqual(left: SourceRange | undefined, right: SourceRange): boolean {
+  return left !== undefined
+    && left.start.line === right.start.line
+    && left.start.column === right.start.column
+    && left.end.line === right.end.line
+    && left.end.column === right.end.column;
+}

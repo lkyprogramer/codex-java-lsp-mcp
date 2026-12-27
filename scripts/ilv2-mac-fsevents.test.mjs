@@ -5,13 +5,12 @@ import { createInterface } from "node:readline";
 import { mkdtemp, mkdir, realpath, writeFile, rename, stat } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { fileURLToPath } from "node:url";
 import { acquireFixtureSlot } from "./ilv2-mac-fixture-quota.mjs";
 import { MAC_WORK_ROOT, verifyRuntime, execute, writeJson } from "./ilv2-mac-contracts.mjs";
 import { eventually, processAlive } from "./ilv2-mac-owner-fixture.mjs";
 import { ownerLaunchArguments } from "../dist/mac-platform/owner-lock.js";
 
-const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sourceRoot = path.resolve(import.meta.dirname, "..");
 test("real-fsevents-ready-fence-root-restart-and-owner-inheritance", { timeout: 65000 }, async () => {
   await verifyRuntime();
   assert.ok(process.env.ILV2_RUN_ROOT, "registered run root required");

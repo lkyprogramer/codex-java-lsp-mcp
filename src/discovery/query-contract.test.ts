@@ -75,13 +75,18 @@ test("R07: one limit contract - default 8, 1..20, never silently clamped", async
 
 test("R07: query and term lengths are UTF-16 code units, with exact boundaries", async () => {
   const calls: Call[] = [];
+  const isInvalidInput = (pattern: RegExp) => (error: unknown) =>
+    error instanceof JavaIntelligenceError && error.code === "INVALID_INPUT" && pattern.test(error.message);
   const emoji = "🧪"; // 2 UTF-16 code units
   await run(calls, { query: emoji.repeat(256) });
-  await assert.rejects(() => run(calls, { query: emoji.repeat(256) + "a" }), /exceeds 512 code units/);
+  await assert.rejects(() => run(calls, { query: "" }), isInvalidInput(/1\.\.512 code units/));
+  await assert.rejects(() => run(calls, { query: "   \t\n  " }), isInvalidInput(/1\.\.512 code units/));
+  await assert.rejects(() => run(calls, { query: emoji.repeat(256) + "a" }), isInvalidInput(/exceeds 512 code units/));
   await run(calls, { terms: [emoji.repeat(32)] });
-  await assert.rejects(() => run(calls, { terms: [emoji.repeat(32) + "a"] }), /64 code units/);
-  await assert.rejects(() => run(calls, { terms: ["   "] }), /non-empty/);
-  await assert.rejects(() => run(calls, { terms: ["a", "b", "c", "d", "e", "f", "g"] }), /limited to 6/);
+  await assert.rejects(() => run(calls, { terms: [emoji.repeat(32) + "a"] }), isInvalidInput(/64 code units/));
+  await assert.rejects(() => run(calls, { terms: ["   "] }), isInvalidInput(/non-empty/));
+  await assert.rejects(() => run(calls, { terms: ["a", "b", "c", "d", "e", "f", "g"] }), isInvalidInput(/limited to 6/));
+  await assert.rejects(() => run(calls, { preview: "bogus" }), isInvalidInput(/none, head or window/));
   await run(calls, { terms: ["a", "b", "c", "d", "e", "f"] });
   assert.equal(calls.length, 3);
 });
@@ -95,5 +100,8 @@ test("R07: exact outcome and selectionLimited are reported, never hidden", async
   const text = await run(calls, { query: "refund ledger" }, { selectionLimited: true });
   assert.equal(text.selectionLimited, true);
   assert.equal(text.exact, undefined, "text searches carry no exact outcome");
-  await assert.rejects(() => run(calls, { query: "Map<String, V>", searchMode: "exact" }), DiscoveryUnsupportedError);
+  await assert.rejects(
+    () => run(calls, { query: "Map<String, V>", searchMode: "exact" }),
+    error => error instanceof DiscoveryUnsupportedError && error instanceof JavaIntelligenceError && error.code === "DISCOVERY_UNSUPPORTED"
+  );
 });

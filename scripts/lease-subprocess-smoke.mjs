@@ -7,9 +7,8 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
+const here = import.meta.dirname;
 const worker = path.join(here, "lease-subprocess-smoke-worker.mjs");
 
 function runWorker(leaseBase, holdMs, extraEnv = {}) {

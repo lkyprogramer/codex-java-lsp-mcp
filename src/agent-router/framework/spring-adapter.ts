@@ -8,15 +8,14 @@ import {
   type FrameworkTypeDeclaration,
   type FrameworkTypeRef
 } from "../framework-index-view.js";
-import type { SourceRange } from "../../runtime/source-range.js";
+import { sourceRangesEqual, type SourceRange } from "../../runtime/source-range.js";
 import type { TypeResolutionStrategy } from "../../java-index/index-types.js";
 import { frameworkEvidenceOriginIds, frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";
 import {
-  frameworkBuildMarkerPaths,
   frameworkRepositoryFactMarkers,
-  frameworkRepositoryMarkers,
   frameworkSeedFiles,
   frameworkStatus,
+  isFrameworkAdapterActive,
   rankableFrameworkMethods,
   resolveFrameworkTargets,
   type FrameworkTarget
@@ -38,7 +37,6 @@ import { composeEndpointFact, mappingOf, type SpringEndpointFact } from "./sprin
 export const SPRING_ADAPTER_ID = "spring";
 export const SPRING_ADAPTER_VERSION = "3";
 
-const BUILD_MARKER_NAMES = ["pom.xml", "build.gradle", "build.gradle.kts"];
 const SPRING_DEPENDENCY_PATTERN = /org\.springframework|spring-boot/;
 const SPRING_INJECTION_WEIGHT = 90;
 const SPRING_CALL_PATH_WEIGHT = 100;
@@ -109,20 +107,17 @@ function typeRefConfidence(type: FrameworkTypeRef, resolvedBaseConfidence: numbe
   return fallback !== undefined ? fallback * 0.95 : resolvedBaseConfidence;
 }
 
-async function isActive(context: FrameworkAdapterContext): Promise<boolean> {
-  if (context.budget.expired()) return false;
-  const buildMarkers = await frameworkRepositoryMarkers(context, frameworkBuildMarkerPaths(context, BUILD_MARKER_NAMES));
-  if ([...buildMarkers.values()].some(content => SPRING_DEPENDENCY_PATTERN.test(content))) return true;
-  if (context.budget.expired()) return false;
-  const factMarkers = await frameworkRepositoryFactMarkers(context, {
-    importPrefixes: ["org.springframework."],
-    annotationPrefixes: ["org.springframework."]
+function isActive(context: FrameworkAdapterContext): Promise<boolean> {
+  return isFrameworkAdapterActive(context, {
+    dependencyPattern: SPRING_DEPENDENCY_PATTERN,
+    hasFrameworkFacts: async ctx => {
+      const factMarkers = await frameworkRepositoryFactMarkers(ctx, {
+        importPrefixes: ["org.springframework."],
+        annotationPrefixes: ["org.springframework."]
+      });
+      return factMarkers.importPrefixFound || factMarkers.annotationPrefixFound;
+    }
   });
-  if (factMarkers.importPrefixFound || factMarkers.annotationPrefixFound) return true;
-  // A partial index cannot prove that Spring is absent. Running a bounded pack
-  // is safe; treating the absence as definitive would not be.
-  const status = await frameworkStatus(context);
-  return status.coverage !== "complete";
 }
 
 function annotationsOf(facts: FrameworkFileFacts, annotations: Parameters<typeof normalizeSpringAnnotations>[0]) {
@@ -157,14 +152,6 @@ function receiverName(receiverText: string | undefined): string | undefined {
   const parts = receiverText.split(".");
   const last = parts[parts.length - 1];
   return last && /^[A-Za-z_$][\w$]*$/.test(last) ? last : undefined;
-}
-
-function sameRange(left: SourceRange | undefined, right: SourceRange): boolean {
-  return left !== undefined
-    && left.start.line === right.start.line
-    && left.start.column === right.start.column
-    && left.end.line === right.end.line
-    && left.end.column === right.end.column;
 }
 
 function candidateType(type: FrameworkTypeRef | undefined): FrameworkTypeRef | undefined {
@@ -295,7 +282,7 @@ async function collect(context: FrameworkAdapterContext): Promise<FrameworkColle
         if (callSite.kind !== "METHOD_INVOCATION") continue;
         const receiver = receivers.get(receiverName(callSite.receiverText) ?? "");
         if (!receiver?.resolvedFqn || callSite.receiverDeclaredType?.resolvedFqn !== receiver.resolvedFqn) continue;
-        const matchingCalls = calleeResult.callees.filter(edge => edge.kind === "CALLS" && sameRange(edge.range, callSite.range));
+        const matchingCalls = calleeResult.callees.filter(edge => edge.kind === "CALLS" && sourceRangesEqual(edge.range, callSite.range));
         if (matchingCalls.length === 1 && !calleeResult.truncated) {
           pending.push({ kind: "SPRING_CALL_PATH", sourceFile: absolutePath, sourceRange: method.range, target: { declarationId: matchingCalls[0]!.targetId }, weight: SPRING_CALL_PATH_WEIGHT, confidence: matchingCalls[0]!.confidence, detail: `${type.simpleName}.${method.name}() injected call path` });
         }

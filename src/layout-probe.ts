@@ -340,41 +340,6 @@ function broadRoots(repoRoot: string, sourceRoots: SourceRootInfo[]): string[] {
   return compactBroadRoots([...modules]);
 }
 
-const LAYOUT_MARKER_NAMES = [
-  "pom.xml",
-  "settings.gradle",
-  "settings.gradle.kts",
-  "build.gradle",
-  "build.gradle.kts",
-  "gradle.properties"
-];
-
-const LAYOUT_MARKER_RELATIVE = ["gradle/libs.versions.toml"];
-
-/**
- * A cheap size/mtime fingerprint over the root and every one-level-deep module
- * candidate's build markers. Recomputed from disk each call (not from cached
- * layout state) so a brand-new module directory is picked up as soon as it
- * exists, without waiting for a prior probe to have known about it.
- */
-export function layoutBuildFingerprint(repoRoot: string): string {
-  const parts: string[] = [];
-  for (const root of markerRootCandidates(repoRoot)) {
-    for (const name of LAYOUT_MARKER_NAMES) {
-      parts.push(fileFingerprint(path.join(root, name)));
-    }
-  }
-  for (const relative of LAYOUT_MARKER_RELATIVE) {
-    parts.push(fileFingerprint(path.join(repoRoot, relative)));
-  }
-  return parts.join("|");
-}
-
-function markerRootCandidates(repoRoot: string): string[] {
-  const roots = new Set(moduleBaseRelatives(repoRoot).map(relative => path.join(repoRoot, relative)));
-  return [...roots].sort();
-}
-
 const MODULE_DISCOVERY_MAX_DEPTH = 4;
 const MODULE_DISCOVERY_IGNORED = new Set([
   ".git", ".gradle", ".idea", ".mvn", ".cache", ".worktrees", "build", "dist", "node_modules", "out", "target"
@@ -421,16 +386,6 @@ function compactBroadRoots(roots: string[]): string[] {
   const sorted = [...new Set(roots.filter(Boolean))].sort((left, right) => left.length - right.length || left.localeCompare(right));
   const compact = sorted.filter(root => !sorted.some(parent => parent !== root && (parent === "." || root.startsWith(`${parent}${path.sep}`))));
   return compact.length > 0 ? compact.sort() : ["."];
-}
-
-function fileFingerprint(filePath: string): string {
-  try {
-    const stat = statSync(filePath);
-    return `${filePath}:${stat.size}:${stat.mtimeMs}`;
-  } catch (error) {
-    if (!isMissing(error)) throw error;
-    return `${filePath}:absent`;
-  }
 }
 
 function mavenModules(repoRoot: string): string[] {

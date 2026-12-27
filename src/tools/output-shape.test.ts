@@ -8,8 +8,8 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { diagnosticsSchema, javaDiagnostics } from "./diagnostics.js";
 import { javaImpact } from "./impact.js";
-import { javaRuntime } from "./runtime.js";
-import { javaSymbol } from "./symbol.js";
+import { javaRuntime, runtimeSchema } from "./runtime.js";
+import { javaSymbol, symbolNeedsJdt, symbolSchema } from "./symbol.js";
 import type { ToolContext } from "./context.js";
 import { AgentRouter } from "../agent-router/index.js";
 
@@ -51,16 +51,22 @@ test("action tools return summaries by default and diagnostic status on request"
   } as unknown as ToolContext;
 
   const restartSummary = record(await javaRuntime(restartContext, { action: "restart", clearCache: false, all: false }));
+  const restartCompact = record(await javaRuntime(restartContext, z.object(runtimeSchema).parse({ action: "restart", detail: "compact" })));
   const restartDiagnostic = record(await javaRuntime(restartContext, { action: "restart", clearCache: false, all: false, detail: "diagnostic" }));
   const shutdownSummary = record(await javaRuntime(shutdownContext, { action: "shutdown", clearCache: false, all: false }));
+  const shutdownCompact = record(await javaRuntime(shutdownContext, z.object(runtimeSchema).parse({ action: "shutdown", detail: "compact" })));
 
   assert.equal(restartSummary.restarted, true);
+  assert.deepEqual(restartCompact, restartSummary);
   assert.equal(Object.hasOwn(restartSummary, "dataDir"), false);
   assert.equal(Object.hasOwn(restartSummary, "fileWatcher"), false);
   assert.equal(restartDiagnostic.dataDir, "/tmp/demo/.jdtls");
   assert.equal(shutdownSummary.stopped, true);
   assert.equal(shutdownSummary.started, false);
   assert.equal(shutdownSummary.rgCacheCleared, true);
+  assert.equal(shutdownCompact.started, false);
+  assert.equal(shutdownCompact.rgCacheCleared, true);
+  assert.equal(Object.hasOwn(shutdownCompact, "status"), false);
   assert.equal(rgCacheCleared, true);
   assert.equal(Object.hasOwn(shutdownSummary, "status"), false);
 });
@@ -153,10 +159,20 @@ test("java_symbol (query/position/references operations) omits raw uri ranges un
 
   const request = { budget: requestBudget } as never;
   const symbolSummary = record(await javaSymbol(context, { operation: "query", backend: "jdt", query: "DemoService", semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 }, request));
+  const symbolCompact = record(await javaSymbol(context, z.object(symbolSchema).parse({ operation: "query", backend: "jdt", query: "DemoService", detail: "compact" }), request));
   const symbolDiagnostic = record(await javaSymbol(context, { operation: "query", backend: "jdt", query: "DemoService", semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3, detail: "diagnostic" }, request));
   const positionSummary = record(await javaSymbol(context, { operation: "position", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 }, request));
+  const positionCompact = record(await javaSymbol(context, z.object(symbolSchema).parse({ operation: "position", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, detail: "compact" }), request));
   const referencesSummary = record(await javaSymbol(context, { operation: "references", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 }, request));
+  const referencesCompact = record(await javaSymbol(context, z.object(symbolSchema).parse({ operation: "references", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, detail: "compact" }), request));
   const referencesDiagnostic = record(await javaSymbol(context, { operation: "references", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3, detail: "diagnostic" }, request));
+
+  assert.equal(symbolNeedsJdt({ operation: "query", backend: "jdt", query: "DemoService", detail: "compact" }), true);
+  assert.equal(symbolNeedsJdt({ operation: "position", detail: "compact" }), true);
+  assert.equal(symbolNeedsJdt({ operation: "references", detail: "compact" }), true);
+  assert.deepEqual(symbolCompact, symbolSummary);
+  assert.deepEqual(positionCompact, positionSummary);
+  assert.deepEqual(referencesCompact, referencesSummary);
 
   const symbolLocation = ((symbolSummary.items as Array<Record<string, unknown>>)[0]?.location) as Record<string, unknown>;
   const diagnosticLocation = ((symbolDiagnostic.items as Array<Record<string, unknown>>)[0]?.location) as Record<string, unknown>;
@@ -173,7 +189,7 @@ test("java_symbol (query/position/references operations) omits raw uri ranges un
   assert.equal(referencesSummary.returnedReferences, 2);
   assert.equal(Object.hasOwn(firstPosition, "range"), false);
   assert.equal(Object.hasOwn(firstDiagnosticPosition, "range"), true);
-  assert.equal(observedBudgets.length, 5);
+  assert.equal(observedBudgets.length, 8);
   assert.equal(observedBudgets.every(budget => budget === requestBudget), true, "every java_symbol operation must consume one immutable request budget");
 });
 
@@ -330,8 +346,20 @@ test("java_impact standard output matches the ImpactResultV6 contract - present/
     };
 
     const standard = record(await javaImpact(context, { ...impactArgs, verbosity: "standard" }));
+    const summaryDetail = record(await javaImpact(context, { ...impactArgs, detail: "summary" }));
     const compact = record(await javaImpact(context, { ...impactArgs, verbosity: "compact" }));
+    const compactDetail = record(await javaImpact(context, { ...impactArgs, detail: "compact" }));
     const diagnostic = record(await javaImpact(context, { ...impactArgs, verbosity: "diagnostic" }));
+    const diagnosticDetail = record(await javaImpact(context, { ...impactArgs, detail: "diagnostic" }));
+
+    assert.deepEqual(summaryDetail.contexts, standard.contexts);
+    assert.deepEqual(summaryDetail.unresolved, standard.unresolved);
+    assert.deepEqual(compactDetail.contexts, compact.contexts);
+    assert.equal(compactDetail.omittedContexts, compact.omittedContexts);
+    assert.deepEqual(diagnosticDetail.files, diagnostic.files);
+    assert.equal(JSON.stringify(standard).includes("Nacos"), false, "standard output must never leak Nacos text");
+    assert.equal(JSON.stringify(summaryDetail).includes("Nacos"), false, "summary output must never leak Nacos text");
+    assert.ok((summaryDetail.unresolved as string[]).includes("Check rg/runtime evidence for wiring and DB/config."));
 
     for (const key of ["version", "target", "contexts", "unresolved", "cost"]) {
       assert.equal(Object.hasOwn(standard, key), true, `standard output must carry top-level "${key}"`);

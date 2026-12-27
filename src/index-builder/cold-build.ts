@@ -6,13 +6,13 @@ import { realpath } from "node:fs/promises";
 import { cpus } from "node:os";
 import { setImmediate } from "node:timers/promises";
 import path from "node:path";
-import { probeLayout } from "../layout-probe.js";
+import { probeLayout, type LayoutContext } from "../layout-probe.js";
 import { buildStaticEdges, resolveFileRefs } from "../java-index/edge-builder.js";
 import { recordsFromBundle } from "../java-index/entity-search.js";
 import type { JavaFileBundle } from "../java-index/index-types.js";
 import { parseJavaSourceFile } from "../java-index/java-index-file-parse.js";
-import { createJavaParserBackend } from "../java-index/java-parser-backend.js";
-import { discoverJavaFiles, discoverMyBatisResourceFiles } from "../java-index/manifest.js";
+import { createJavaParserBackend, type JavaParserBackend } from "../java-index/java-parser-backend.js";
+import { discoverJavaFiles, discoverMyBatisResourceFiles, type DiscoveredResourceFile } from "../java-index/manifest.js";
 import { extractMyBatisMapperFacts } from "../java-index/mybatis-xml-extractor.js";
 import type { MyBatisMapperResourceFacts } from "../java-index/mybatis-types.js";
 import { JavaNameResolver } from "../java-index/name-resolver.js";
@@ -30,7 +30,7 @@ import { buildSearchDocuments } from "../discovery/search-document.js";
 import { SqlFactsStore } from "../java-index/sql/facts-store.js";
 import { SqlKnowledgeGraph } from "../java-index/sql/knowledge-graph.js";
 import { buildSqlRegistryView } from "../java-index/sql/registry-view.js";
-import { readBundle, readMyBatisResource, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
+import { beginBundleMemo, endBundleMemo, readBundle, readMyBatisResource, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
 import { attachWorkspaceStat, clearStats, observedStats, recordStats, type StatRow } from "../java-index/sql/workspace-stat.js";
 import {
   clearIndexData,
@@ -44,6 +44,13 @@ import {
   type BuildProgress,
   type IndexCounts
 } from "./progress.js";
+import {
+  createParseWorkerPool,
+  PARSE_OFF_THREAD_MIN,
+  PARSE_OFF_THREAD_MIN_BYTES,
+  type ParseArgs,
+  type ParseWorkerPool
+} from "./parse-pool.js";
 
 export const COLD_BUILD_BATCH_SIZE = 200;
 
@@ -53,6 +60,7 @@ export type SqlColdBuildOptions = {
   generation?: number;
   parallelism?: number;
   batchSize?: number;
+  parseOffThreadMinBytes?: number;
   onProgress?: (progress: BuildProgress) => void;
   onStage?: (name:string)=>Promise<void>;
   shouldAbort?: (progress: BuildProgress) => boolean;
@@ -113,7 +121,251 @@ async function afterCommit(progress: BuildProgress, options: SqlColdBuildOptions
   await setImmediate();
 }
 
+function resolveParseOffThreadMinBytes(override?: number): number {
+  if (typeof override === "number" && Number.isFinite(override) && override >= 0) {
+    return Math.floor(override);
+  }
+  return PARSE_OFF_THREAD_MIN_BYTES;
+}
+
+function capturedJavaBytes(
+  files: readonly { relativePath: string }[],
+  captures: ReadonlyMap<string, SourceCapture>
+): number {
+  let totalBytes = 0;
+  for (const file of files) {
+    const captured = captures.get(file.relativePath);
+    if (captured) totalBytes += captured.bytes.byteLength;
+  }
+  return totalBytes;
+}
+
+async function captureAndParseMyBatisXml(args: {
+  xmlFiles: readonly DiscoveredResourceFile[];
+  resolvedRepoRoot: string;
+  generation: number;
+  parallelism: number;
+}): Promise<{
+  resources: MyBatisMapperResourceFacts[];
+  scans: StatRow[];
+  resourceHashes: Array<{ path: string; contentHash: string }>;
+  xmlParseMs: number;
+}> {
+  const xmlStart = performance.now();
+  const xmlResults = await mapPool(args.xmlFiles, args.parallelism, async file => {
+    const capture = await captureSource(args.resolvedRepoRoot, file.absolutePath);
+    const content = capture.bytes.toString("utf8");
+    const contentHash = capture.contentHash;
+    const xmlParseStart = performance.now();
+    const resource = extractMyBatisMapperFacts({
+      relativePath: file.relativePath,
+      content,
+      contentHash,
+      generation: args.generation
+    });
+    const parseMs = performance.now() - xmlParseStart;
+    return {
+      resource,
+      resourceHash: { path: file.relativePath, contentHash },
+      scan: capture.observed ? { path: file.relativePath, contentHash, ...capture.observed } : undefined,
+      parseMs
+    };
+  });
+  const xmlWallMs = performance.now() - xmlStart;
+
+  const resources: MyBatisMapperResourceFacts[] = [];
+  const scans: StatRow[] = [];
+  const resourceHashes: Array<{ path: string; contentHash: string }> = [];
+  let rawXmlParseMs = 0;
+  for (const item of xmlResults) {
+    resourceHashes.push(item.resourceHash);
+    if (item.scan) scans.push(item.scan);
+    if (item.resource) resources.push(item.resource);
+    rawXmlParseMs += item.parseMs;
+  }
+  // Clamp XML parse time to wall time so overlapped async capture and main-thread XML parsing
+  // are never double-counted across stages.capture and stages.parse.
+  const xmlParseMs = Math.min(rawXmlParseMs, xmlWallMs);
+  return { resources, scans, resourceHashes, xmlParseMs };
+}
+
+type DeclareFile = { absolutePath: string; relativePath: string };
+
+type DeclareChunkContext = {
+  resolvedRepoRoot: string;
+  generation: number;
+  layout: LayoutContext;
+  parallelism: number;
+  captures: Map<string, SourceCapture>;
+  captureErrors: ReadonlyMap<string, unknown>;
+  parseFailures: Array<{ relativePath: string; message: string }>;
+};
+
+async function parseChunkOffThread(
+  chunk: readonly DeclareFile[],
+  pool: ParseWorkerPool,
+  ctx: DeclareChunkContext
+): Promise<Array<JavaFileBundle | undefined>> {
+  const workerInputs: ParseArgs[] = [];
+  for (const file of chunk) {
+    if (ctx.captureErrors.has(file.relativePath)) continue;
+    workerInputs.push({
+      capture: ctx.captures.get(file.relativePath),
+      repoRoot: ctx.resolvedRepoRoot,
+      resolvedRepoRoot: ctx.resolvedRepoRoot,
+      inputPath: file.absolutePath,
+      generation: ctx.generation,
+      layout: ctx.layout
+    });
+  }
+
+  let outcomes;
+  try {
+    outcomes = await pool.parseBatch(workerInputs);
+  } finally {
+    for (const file of chunk) ctx.captures.delete(file.relativePath);
+  }
+
+  const parsed: Array<JavaFileBundle | undefined> = [];
+  let outcomeIndex = 0;
+  for (const file of chunk) {
+    if (ctx.captureErrors.has(file.relativePath)) {
+      const err = ctx.captureErrors.get(file.relativePath);
+      if (isFatalIndexIoError(err)) throw err;
+      ctx.parseFailures.push({
+        relativePath: file.relativePath,
+        message: err instanceof Error ? err.message : String(err)
+      });
+      parsed.push(undefined);
+      continue;
+    }
+    const outcome = outcomes[outcomeIndex++];
+    if (!outcome) {
+      ctx.parseFailures.push({ relativePath: file.relativePath, message: "Missing parse worker outcome" });
+      parsed.push(undefined);
+      continue;
+    }
+    if ("error" in outcome) {
+      if (isFatalIndexIoError(outcome.error)) throw outcome.error;
+      ctx.parseFailures.push({ relativePath: file.relativePath, message: outcome.error.message });
+      parsed.push(undefined);
+      continue;
+    }
+    const { bundle } = outcome;
+    if (bundle.file.parseState === "FAILED") {
+      ctx.parseFailures.push({
+        relativePath: file.relativePath,
+        message: bundle.parseFailure ?? `Java parse failed (${bundle.file.parseErrorCount} errors)`
+      });
+    }
+    parsed.push(bundle);
+  }
+  return parsed;
+}
+
+async function parseChunkOnMainThread(
+  chunk: readonly DeclareFile[],
+  backend: JavaParserBackend,
+  caches: readonly ParseTreeCache[],
+  ctx: DeclareChunkContext
+): Promise<Array<JavaFileBundle | undefined>> {
+  return mapPool(chunk, ctx.parallelism, async (file, workerId) => {
+    const cache = caches[workerId] ?? caches[0];
+    try {
+      if (ctx.captureErrors.has(file.relativePath)) throw ctx.captureErrors.get(file.relativePath);
+      const bundle = await parseJavaSourceFile({
+        capture: ctx.captures.get(file.relativePath),
+        repoRoot: ctx.resolvedRepoRoot,
+        resolvedRepoRoot: ctx.resolvedRepoRoot,
+        inputPath: file.absolutePath,
+        generation: ctx.generation,
+        backend,
+        cache,
+        layout: ctx.layout
+      });
+      ctx.captures.delete(file.relativePath);
+      cache?.delete(bundle.file.relativePath);
+      if (bundle.file.parseState === "FAILED") {
+        ctx.parseFailures.push({
+          relativePath: file.relativePath,
+          message: bundle.parseFailure ?? `Java parse failed (${bundle.file.parseErrorCount} errors)`
+        });
+      }
+      return bundle;
+    } catch (err) {
+      ctx.captures.delete(file.relativePath);
+      if (isFatalIndexIoError(err)) throw err;
+      ctx.parseFailures.push({
+        relativePath: file.relativePath,
+        message: err instanceof Error ? err.message : String(err)
+      });
+      return undefined;
+    }
+  });
+}
+
+async function runDeclarePhase(args: {
+  db: IndexDatabase;
+  remaining: readonly DeclareFile[];
+  total: number;
+  batchSize: number;
+  stages: PipelineMetrics;
+  options: SqlColdBuildOptions;
+  ctx: DeclareChunkContext;
+}): Promise<number> {
+  const { db, remaining, total, batchSize, stages, options, ctx } = args;
+  const minOffThreadBytes = resolveParseOffThreadMinBytes(options.parseOffThreadMinBytes);
+  const useOffThreadPool =
+    ctx.parallelism > 1 &&
+    remaining.length >= PARSE_OFF_THREAD_MIN &&
+    capturedJavaBytes(remaining, ctx.captures) >= minOffThreadBytes;
+
+  let parseFailed = 0;
+  let pool: ParseWorkerPool | undefined;
+  let backend: JavaParserBackend | undefined;
+  let caches: ParseTreeCache[] = [];
+
+  if (useOffThreadPool) {
+    pool = await createParseWorkerPool(Math.min(ctx.parallelism, remaining.length));
+  } else {
+    backend = await createJavaParserBackend();
+    caches = Array.from({ length: ctx.parallelism }, () => new ParseTreeCache({
+      ...DEFAULT_PARSE_TREE_CACHE_OPTIONS,
+      maxEntries: 8
+    }));
+  }
+
+  try {
+    for (let offset = 0; offset < remaining.length; offset += batchSize) {
+      const chunk = remaining.slice(offset, offset + batchSize);
+      const parsed = pool
+        ? await parseChunkOffThread(chunk, pool, ctx)
+        : await parseChunkOnMainThread(chunk, backend as JavaParserBackend, caches, ctx);
+      const bundles = parsed.filter((bundle): bundle is JavaFileBundle => bundle !== undefined);
+      parseFailed += parsed.length - bundles.length + bundles.filter(bundle => bundle.file.parseState === "FAILED").length;
+      const next = sqlStage(db, stages, () => {
+        for (const bundle of bundles) writeBundle(db, bundle);
+        recordStats(db, "java", observedStats(bundles));
+        return commitProgress(db, { phase: "declare", done: existingPaths(db).size, total });
+      });
+      await afterCommit({ phase: "declare", done: next.files, total }, options);
+    }
+  } finally {
+    await pool?.close();
+  }
+  return parseFailed;
+}
+
 export async function runSqlColdBuild(options: SqlColdBuildOptions): Promise<SqlColdBuildResult> {
+  beginBundleMemo(options.db);
+  try {
+    return await runSqlColdBuildBody(options);
+  } finally {
+    endBundleMemo(options.db);
+  }
+}
+
+async function runSqlColdBuildBody(options: SqlColdBuildOptions): Promise<SqlColdBuildResult> {
   const stages=pipelineMetrics("full","explicit full or incompatible base");
   stages.onStage=options.onStage;
   const start=performance.now();
@@ -147,27 +399,12 @@ export async function runSqlColdBuild(options: SqlColdBuildOptions): Promise<Sql
     catch(error) {if(isFatalIndexIoError(error)) throw error;captureErrors.set(file.relativePath,error);}
   });
   const xmlFiles = await discoverMyBatisResourceFiles(resolvedRepoRoot, layout);
-  const resources: MyBatisMapperResourceFacts[] = [];
-  let xmlParseMs=0;
-  const scans: StatRow[] = [];
-  const resourceHashes: Array<{path:string;contentHash:string}> = [];
-  for (const file of xmlFiles) {
-    const capture = await captureSource(resolvedRepoRoot, file.absolutePath);
-    const bytes = capture.bytes;
-    const content = bytes.toString("utf8");
-    const contentHash = capture.contentHash;
-    resourceHashes.push({path:file.relativePath,contentHash});
-    if(capture.observed) scans.push({ path: file.relativePath, contentHash, ...capture.observed });
-    const xmlParseStart=performance.now();
-    const resource = extractMyBatisMapperFacts({
-      relativePath: file.relativePath,
-      content,
-      contentHash,
-      generation
-    });
-    xmlParseMs+=performance.now()-xmlParseStart;
-    if (resource) resources.push(resource);
-  }
+  const { resources, scans, resourceHashes, xmlParseMs } = await captureAndParseMyBatisXml({
+    xmlFiles,
+    resolvedRepoRoot,
+    generation,
+    parallelism
+  });
   await stages.onStage?.("capture");
   // An interrupted build may resume after the worktree changed. Invalidate
   // stale declarations before reusing the durable cursor; all resolution then
@@ -195,58 +432,29 @@ export async function runSqlColdBuild(options: SqlColdBuildOptions): Promise<Sql
   const parseFailures: Array<{ relativePath: string; message: string }> = [];
 
   stages.capture.files=discovered.length+xmlFiles.length;stages.capture.javaFiles=discovered.length;stages.capture.xmlFiles=xmlFiles.length;
-  stages.capture.elapsedMs=performance.now()-start-xmlParseMs;
+  stages.capture.elapsedMs=Math.max(0,performance.now()-start-xmlParseMs);
   const parseStart=performance.now();
   if (progress.phase === "declare") {
     const skip = existingPaths(db);
     const remaining = discovered.filter(file => !skip.has(file.relativePath));
     stages.parse.files=remaining.length+xmlFiles.length;stages.parse.javaFiles=remaining.length;stages.parse.xmlFiles=xmlFiles.length;
-    const backend = await createJavaParserBackend();
-    const caches = Array.from({ length: parallelism }, () => new ParseTreeCache({
-      ...DEFAULT_PARSE_TREE_CACHE_OPTIONS,
-      maxEntries: 8
-    }));
-    for (let offset = 0; offset < remaining.length; offset += batchSize) {
-      const chunk = remaining.slice(offset, offset + batchSize);
-      const parsed = await mapPool(chunk, parallelism, async (file, workerId) => {
-        const cache = caches[workerId]!;
-        try {
-          if(captureErrors.has(file.relativePath)) throw captureErrors.get(file.relativePath);
-          const bundle = await parseJavaSourceFile({
-            capture: captures.get(file.relativePath),
-            repoRoot: resolvedRepoRoot,
-            resolvedRepoRoot,
-            inputPath: file.absolutePath,
-            generation,
-            backend,
-            cache,
-            layout
-          });
-          captures.delete(file.relativePath);
-          cache.delete(bundle.file.relativePath);
-          if (bundle.file.parseState === "FAILED") {
-            parseFailures.push({ relativePath: file.relativePath,
-              message: bundle.parseFailure ?? `Java parse failed (${bundle.file.parseErrorCount} errors)` });
-          }
-          return bundle;
-        } catch (err) {
-          if (isFatalIndexIoError(err)) throw err;
-          parseFailures.push({
-            relativePath: file.relativePath,
-            message: err instanceof Error ? err.message : String(err)
-          });
-          return undefined;
-        }
-      });
-      const bundles = parsed.filter((bundle): bundle is JavaFileBundle => bundle !== undefined);
-      parseFailed += parsed.length - bundles.length + bundles.filter(bundle => bundle.file.parseState === "FAILED").length;
-      const next = sqlStage(db, stages, () => {
-        for (const bundle of bundles) writeBundle(db, bundle);
-        recordStats(db, "java", observedStats(bundles));
-        return commitProgress(db, { phase: "declare", done: existingPaths(db).size, total });
-      });
-      await afterCommit({ phase: "declare", done: next.files, total }, options);
-    }
+    parseFailed = await runDeclarePhase({
+      db,
+      remaining,
+      total,
+      batchSize,
+      stages,
+      options,
+      ctx: {
+        resolvedRepoRoot,
+        generation,
+        layout,
+        parallelism,
+        captures,
+        captureErrors,
+        parseFailures
+      }
+    });
   }
 
   stages.parse.elapsedMs=performance.now()-parseStart+xmlParseMs;

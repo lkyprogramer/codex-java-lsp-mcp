@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
-import { fileURLToPath } from "node:url";
 import { buildStaticEdges, resolveFileRefs } from "../edge-builder.js";
 import { writeBundle, writeMyBatisResource } from "../sql/rows.js";
 import { SqlFactsStore } from "../sql/facts-store.js";
@@ -32,7 +31,7 @@ function sqlGraph() {
   return new SqlKnowledgeGraph(db);
 }
 
-const dirname = path.dirname(fileURLToPath(import.meta.url));
+const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
 
 async function memoryStoreFromFixtures(): Promise<SqlFactsStore> {
@@ -223,4 +222,48 @@ test("sql cold build survives foreign commits during the entity phase", async ()
     close(db);
   }
   assert.ok(foreignCommits > 0, "the foreign writer must have committed during the build");
+});
+
+test("runSqlColdBuild avoids uncached readBundle SQLite passes and unconditional forgetEdgeHolder queries", async () => {
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    let readBundleFileRows = 0;
+    let forgetEdgeHolderQueries = 0;
+    const originalPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      const stmt = originalPrepare(sql);
+      if (sql === "SELECT id, facts FROM file WHERE path=?") {
+        const originalGet = stmt.get.bind(stmt);
+        stmt.get = ((...args: Parameters<typeof originalGet>) => {
+          readBundleFileRows += 1;
+          return originalGet(...args);
+        }) as typeof stmt.get;
+      } else if (sql.startsWith("SELECT f.path AS path FROM edge e JOIN file f")) {
+        const originalGet = stmt.get.bind(stmt);
+        stmt.get = ((...args: Parameters<typeof originalGet>) => {
+          forgetEdgeHolderQueries += 1;
+          return originalGet(...args);
+        }) as typeof stmt.get;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    const result = await runSqlColdBuild({ repoRoot: fixturesRoot, db, generation: 1 });
+    assert.equal(result.ok, true);
+    assert.ok(result.files > 0);
+    assert.ok(result.edges > 0);
+    assert.equal(
+      readBundleFileRows,
+      0,
+      `expected write-through bundle memo to eliminate uncached readBundle passes, saw ${readBundleFileRows} file-row reads`
+    );
+    assert.equal(
+      forgetEdgeHolderQueries,
+      0,
+      `expected conflict-only edge checks to skip forgetEdgeHolder on conflict-free cold build, saw ${forgetEdgeHolderQueries} queries`
+    );
+  } finally {
+    close(db);
+  }
 });

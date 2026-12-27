@@ -3,10 +3,9 @@
 // status is derived from its children and never stored, so it cannot drift.
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { cliOptions, isMain, readJson, requireValue, runCli } from "./ilv2-mac-contracts.mjs";
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repoRoot = path.resolve(import.meta.dirname, "..");
 export const STATUS_FILE = path.join(repoRoot, "docs/index-lifecycle-v2/mac/status.json");
 export const MANUAL_FILE = path.join(repoRoot, "docs/deep/codex-java-lsp-mcp-index-lifecycle-v2-ai-execution-manual-2026-10-13.md");
 // The manual file is an index; rules, contract, cards and verification live here.

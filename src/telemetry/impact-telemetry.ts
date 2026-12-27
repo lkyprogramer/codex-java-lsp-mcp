@@ -116,6 +116,15 @@ function targetCount(args: Record<string, unknown>): number {
   return typeof args.symbol === "string" || (typeof args.file === "string" && args.line != null) ? 1 : 0;
 }
 
+// Failed requests can still carry raw legacy values through the loose MCP schema.
+function impactVerbosity({ detail, verbosity }: Record<string, unknown>): string | undefined {
+  if (detail !== undefined && detail !== "compact" && detail !== "summary" && detail !== "diagnostic") return undefined;
+  if (verbosity !== undefined && verbosity !== "compact" && verbosity !== "standard" && verbosity !== "diagnostic") return undefined;
+  const mapped = detail === "summary" ? "standard" : detail;
+  if (mapped !== undefined && verbosity !== undefined && mapped !== verbosity) return undefined;
+  return mapped ?? verbosity ?? "compact";
+}
+
 export function buildImpactDetail(input: {
   args: unknown; value: unknown; elapsedMs: number; error: boolean; now?: Date; errorCode?: string;
 }): ImpactDetailRecord {
@@ -145,7 +154,7 @@ export function buildImpactDetail(input: {
     ...(resultKind ? { resultKind } : {}),
     repoHash: resolveRepoHash(args, value),
     mode: str(args.mode),
-    verbosity: str(args.verbosity),
+    verbosity: impactVerbosity(args),
     anchorsCount: targetCount(args),
     ...allowedPhaseCosts(phaseMs),
     readPlanItems: readPlanItemCount(value),

@@ -9,7 +9,6 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { JavaLspApplication } from "./application.js";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import type { ImpactOptions, ImpactResult } from "./agent-types.js";
 import { JAVA_IMPACT_TOOL_DESCRIPTION } from "./tools/impact.js";
 import { createMcpServer, javaRuntimeDescription, javaSymbolDescription, PUBLIC_JAVA_TOOLS, type McpTransportMode } from "./mcp-server-factory.js";
@@ -36,7 +35,7 @@ test("PUBLIC_JAVA_TOOLS drops java_context after L1 kill and keeps java_impact",
 });
 
 test("production MCP factory, java_impact, and java_context do not read JAVA_LSP_ENGINE", () => {
-  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
+  const root = path.resolve(import.meta.dirname, "..", "src");
   for (const relative of ["mcp-server-factory.ts", "tools/impact.ts", "application.ts"]) {
     const source = readFileSync(path.join(root, relative), "utf8");
     assert.equal(source.includes("JAVA_LSP_ENGINE"), false, relative);
@@ -44,14 +43,14 @@ test("production MCP factory, java_impact, and java_context do not read JAVA_LSP
 });
 
 test("withContext notes repoHash for telemetry without putting it on the wire", () => {
-  const source = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp-server-factory.ts"), "utf8");
+  const source = readFileSync(path.resolve(import.meta.dirname, "..", "src", "mcp-server-factory.ts"), "utf8");
   assert.match(source, /withTelemetryRequestScope/);
-  const manager = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "repo-runtime-manager.ts"), "utf8");
+  const manager = readFileSync(path.resolve(import.meta.dirname, "..", "src", "repo-runtime-manager.ts"), "utf8");
   assert.match(manager, /noteTelemetryRepoHash\(resolved\.repoHash\)/);
 });
 
 test("repo-scoped java_status reads memory only without start and keeps the 15s budget with start", () => {
-  const source = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp-server-factory.ts"), "utf8");
+  const source = readFileSync(path.resolve(import.meta.dirname, "..", "src", "mcp-server-factory.ts"), "utf8");
   // Contract §2.6 (MAC-08B): start=false never enters withContext; the behavior is covered by
   // repo-runtime-manager statusOnly tests and the MCP status-only-does-not-bootstrap contract.
   assert.match(source, /if \(!args\.start\) \{[\s\S]*?application\.runtimes\.statusOnly\(args,/);
@@ -118,7 +117,22 @@ test("java_impact preserves legacy anchorRole over the MCP wire without advertis
     cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] }) });
   const seen: Array<{ anchors: Array<{ role?: string }>; profile?: string }> = [];
   await application.initialize();
-  await runtimes.withContext({ repoRoot }, async ({ router }) => {
+  await runtimes.withContext({ repoRoot }, async ({ router, javaIndexClient }) => {
+    if (javaIndexClient) {
+      t.mock.method(javaIndexClient, "status", async () => ({
+        state: "READY" as const,
+        indexedGeneration: 1,
+        files: 1,
+        types: 1,
+        methods: 1,
+        edges: 0,
+        snapshotBytes: 0,
+        pendingForeground: 0,
+        pendingBackground: 0,
+        coverage: [],
+        resourceCoverage: []
+      }));
+    }
     t.mock.method(router, "impact", async (options: ImpactOptions): Promise<ImpactResult> => {
       seen.push({ anchors: options.anchors, profile: options.profile });
       return {
@@ -306,6 +320,26 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
     assert.deepEqual(JSON.parse(toolText(impact)), symbolRecovery);
     assert.deepEqual(impact._meta, { errorCode: "INDEX_PARTIAL" });
 
+    for (const target of [
+      { file: "src/main/java/demo/Sample.java", line: 1, column: 1 },
+      { anchors: [{ file: "src/main/java/demo/Sample.java", line: 1, column: 1 }] }
+    ]) {
+      const targetImpact = await client.callTool({ name: "java_impact", arguments: { projectId: "sample", ...target } });
+      assert.equal(targetImpact.isError, true, JSON.stringify(target));
+      assert.deepEqual(JSON.parse(toolText(targetImpact)), symbolRecovery, JSON.stringify(target));
+      assert.deepEqual(targetImpact._meta, { errorCode: "INDEX_PARTIAL" }, JSON.stringify(target));
+    }
+
+    for (const badSymbolArgs of [
+      { repoRoot, query: "   " },
+      { repoRoot, query: "Sample", terms: ["   "] },
+      { repoRoot, query: "Sample", preview: "invalid" }
+    ]) {
+      const badSymbol = await client.callTool({ name: "java_symbol", arguments: badSymbolArgs });
+      assert.equal(badSymbol.isError, true, JSON.stringify(badSymbolArgs));
+      assert.deepEqual(badSymbol._meta, { errorCode: "INVALID_INPUT" }, JSON.stringify(badSymbolArgs));
+    }
+
     const status = await client.callTool({ name: "java_status", arguments: { repoRoot, start: false } });
     assert.equal(status.isError, undefined);
     assert.equal(JSON.parse(toolText(status)).indexPreparation.state, "UNAVAILABLE");
@@ -341,6 +375,66 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
     assert.equal(uncoded.isError, true);
     assert.equal(toolText(uncoded), "unexpected internal failure");
     assert.equal(uncoded._meta, undefined);
+  } finally {
+    await client.close();
+    await application.close();
+  }
+});
+
+test("java_symbol static discovery returns DISCOVERY_UNSUPPORTED and java_impact cold build returns retryable INDEX_NOT_READY through MCP", { timeout: 20000 }, async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "java-lsp-factory-discovery-codes-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repoRoot = path.join(root, "repo");
+  await mkdir(repoRoot);
+  await writeFile(path.join(repoRoot, "pom.xml"), "<project></project>");
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "sample", root: repoRoot }] }));
+  const registry = new AliasRegistry(config);
+  const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
+  const runtimes = new RepoRuntimeManager(resolver, { index: false, gradleDomain: false, transportMode: "streamable_http" },
+    undefined, undefined, new NoopCrossProcessLeaseStore());
+  const application = new JavaLspApplication({ transportMode: "streamable_http", registry, resolver, runtimes,
+    cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] }) });
+  await application.initialize();
+
+  const readyStatus = { state: "READY" as const, indexedGeneration: 1, files: 1, types: 1, methods: 1, edges: 0, snapshotBytes: 0, pendingForeground: 0, pendingBackground: 0, coverage: [], resourceCoverage: [] };
+  const readyClient = { status: async () => readyStatus };
+  const originalWithContext = runtimes.withContext.bind(runtimes);
+  t.mock.method(runtimes, "withContext", async (selector: Parameters<typeof runtimes.withContext>[0], handler: Parameters<typeof runtimes.withContext>[1], options?: Parameters<typeof runtimes.withContext>[2]) =>
+    originalWithContext(selector, async (context, request) => {
+      if (options?.requestOptions?.semanticPolicy === "auto") {
+        return handler({ ...context, indexView: { state: "FRESH", workspaceId: "ws-1", snapshotId: "snap-1" }, indexPreparation: undefined, javaIndexClient: readyClient as never }, request);
+      }
+      return handler({ ...context, indexView: { state: "NOT_READY" }, indexPreparation: { state: "BUILDING", phase: "full" } }, request);
+    }, options)
+  );
+
+  const { client } = await connect(application, "discovery-codes");
+  try {
+    for (const unsupportedArgs of [
+      { repoRoot, query: "Map<String, V>", searchMode: "exact" },
+      { repoRoot, query: "OrderService", searchMode: "exact", terms: ["refund"] }
+    ]) {
+      const res = await client.callTool({ name: "java_symbol", arguments: unsupportedArgs });
+      assert.equal(res.isError, true, JSON.stringify(unsupportedArgs));
+      assert.deepEqual(res._meta, { errorCode: "DISCOVERY_UNSUPPORTED" }, JSON.stringify(unsupportedArgs));
+    }
+
+    for (const target of [
+      { file: "src/main/java/demo/Sample.java", line: 1, column: 1 },
+      { anchors: [{ file: "src/main/java/demo/Sample.java", line: 1, column: 1 }] }
+    ]) {
+      const res = await client.callTool({ name: "java_impact", arguments: { repoRoot, semanticPolicy: "fast", ...target } });
+      assert.equal(res.isError, true, JSON.stringify(target));
+      assert.deepEqual(res._meta, { errorCode: "INDEX_PARTIAL" }, JSON.stringify(target));
+      const recovery = JSON.parse(toolText(res));
+      assert.equal(recovery.status, "INDEX_NOT_READY");
+      assert.deepEqual(recovery.preparation, { state: "BUILDING", phase: "full" });
+      assert.equal(recovery.retryable, true);
+      assert.equal(recovery.retryAfterMs, 15000);
+      assert.deepEqual(recovery.nextAction, { tool: "java_status", arguments: { repoRoot, start: false } });
+      assert.match(recovery.instructions, /retryAfterMs/);
+    }
   } finally {
     await client.close();
     await application.close();
@@ -1006,42 +1100,62 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
           const shutdownAll = await client.callTool({ name: "java_runtime", arguments: { action: "shutdown", all: true } });
           assert.equal(shutdownAll.isError, undefined, toolText(shutdownAll));
           assert.deepEqual(toolJson(shutdownAll), { stoppedRepos: [] });
+          // A tool-level stop must leave this stdio server able to acquire and reuse a repo.
+          const afterStop = await client.callTool({ name: "java_runtime", arguments: { repoRoot: root, action: "shutdown" } });
+          assert.equal(afterStop.isError, undefined, toolText(afterStop));
+          const stopExisting = await client.callTool({ name: "java_runtime", arguments: { action: "shutdown", all: true } });
+          assert.equal(stopExisting.isError, undefined, toolText(stopExisting));
+          assert.equal(runtimes.activeRepos().length, 1);
+          const reuse = await client.callTool({ name: "java_runtime", arguments: { repoRoot: root, action: "shutdown" } });
+          assert.equal(reuse.isError, undefined, toolText(reuse));
         }
 
-        for (const name of ["java_status", "java_diagnostics", "java_runtime", "java_symbol"] as const) {
+        for (const name of ["java_status", "java_impact", "java_diagnostics", "java_runtime", "java_symbol"] as const) {
           const tool = byName.get(name);
           assert.ok(tool, `${name} must be registered`);
-          const props = tool.inputSchema.properties as Record<string, { description?: string }>;
+          const props = tool.inputSchema.properties as Record<string, { description?: string; enum?: string[] }>;
           assert.ok(props.detail?.description && props.detail.description.length > 0, `${name}.detail must be described`);
+          for (const value of ["compact", "summary", "diagnostic"]) {
+            assert.ok(props.detail.enum?.includes(value), `${name}.detail enum must include ${value}`);
+          }
         }
 
         const symbol = byName.get("java_symbol");
         assert.ok(symbol, "java_symbol must be registered");
-        const symbolProps = symbol.inputSchema.properties as Record<string, { description?: string }>;
+        const symbolProps = symbol.inputSchema.properties as Record<string, { description?: string; enum?: string[] }>;
         assert.match(symbolProps.limit?.description ?? "", /1\.\.20[\s\S]*1\.\.300/);
+        assert.ok(symbolProps.detail?.enum?.includes("locate"), "java_symbol.detail must still expose locate");
 
         const impact = byName.get("java_impact");
         assert.ok(impact, "java_impact must be registered");
         const impactProps = impact.inputSchema.properties as Record<string, Record<string, unknown>>;
         assert.equal(Object.hasOwn(impactProps, "action"), false);
         assert.equal(Object.hasOwn(impactProps, "anchorRole"), false);
+        assert.equal(Object.hasOwn(impactProps, "verbosity"), false, "java_impact must omit legacy verbosity from tools/list");
         const anchorProps = (impactProps.anchors?.items as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
         assert.equal(Object.hasOwn(anchorProps, "role"), true);
         assert.equal(Object.hasOwn(anchorProps, "anchorRole"), false);
-        assert.match(String(impactProps.verbosity?.description ?? ""), /detail/i);
+        const impactDetailDescription = String(impactProps.detail?.description ?? "");
+        for (const token of ["s:startLine", "e:endLine", "b:estimatedBytes", "TGT", "COL", "IMP", "REF", "CFG", "FW", "REL"]) {
+          assert.ok(impactDetailDescription.includes(token), `java_impact.detail must document ${token}`);
+        }
         assert.doesNotMatch(JSON.stringify(impact), /\b(40|50|80|60000|120000)\b/);
 
-        // Invalid detail=compact|locate on JDT operations must fail fast with INVALID_INPUT without routing through static admission.
+        const statusCompact = await client.callTool({ name: "java_status", arguments: { repoRoot: root, start: false, detail: "compact" } });
+        assert.equal(statusCompact.isError, undefined, toolText(statusCompact));
+        const statusCompactJson = toolJson(statusCompact) as Record<string, unknown>;
+        assert.equal(statusCompactJson.version, 2);
+        assert.equal(Object.hasOwn(statusCompactJson, "resource"), false, "java_status(start=false, detail=compact) must omit resource");
+
+        // Invalid detail=locate on JDT operations must fail fast with INVALID_INPUT and a recovery hint.
         for (const args of [
-          { repoRoot: root, operation: "position", file: "A.java", line: 1, column: 1, detail: "compact" },
           { repoRoot: root, operation: "position", file: "A.java", line: 1, column: 1, detail: "locate" },
-          { repoRoot: root, operation: "query", backend: "jdt", query: "Demo", detail: "compact" },
           { repoRoot: root, operation: "query", backend: "jdt", query: "Demo", detail: "locate" }
         ]) {
           const failed = await client.callTool({ name: "java_symbol", arguments: args });
           assert.equal(failed.isError, true, JSON.stringify(args));
           assert.deepEqual(failed._meta, { errorCode: "INVALID_INPUT" }, JSON.stringify(args));
-          assert.match(toolText(failed), /detail=compact\|locate requires a static query/);
+          assert.match(toolText(failed), /detail=locate is only supported for static operation=query/);
         }
       } finally {
         await client.close();

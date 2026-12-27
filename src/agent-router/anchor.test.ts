@@ -109,6 +109,25 @@ test("anchor foreground warmup prioritizes a referenced interface over an earlie
     t.mock.method(javaIndex, "findImplementers", async () => { throw terminal; });
     await assert.rejects(resolveAnchor(request), error => error === terminal);
   });
+  await t.test("cold NOT_READY index errors are rethrown instead of degrading to fallback facts", async t => {
+    const notReady = new JavaIntelligenceError("INDEX_PARTIAL", "NOT_READY: no verified snapshot for this workspace");
+    t.mock.method(javaIndex, "queryAnchor", async () => { throw notReady; });
+    await assert.rejects(resolveAnchor(request), error => error === notReady);
+
+    const buildingPartial = new JavaIntelligenceError("INDEX_PARTIAL", "snapshot build in progress");
+    t.mock.method(javaIndex, "queryAnchor", async () => { throw buildingPartial; });
+    await assert.rejects(resolveAnchor({ ...request, indexNotReady: true }), error => error === buildingPartial);
+  });
+  await t.test("per-file misses after a snapshot is ready still degrade to fallback facts", async () => {
+    const readyIndex = {
+      ...javaIndex,
+      localRouterStatus() { return { coverage: "complete", javaIndex: { state: "READY" } }; },
+      async queryAnchor() { throw new Error("file not in snapshot"); }
+    };
+    const degraded = await resolveAnchor({ ...request, javaIndex: readyIndex as never, indexNotReady: false });
+    assert.equal(degraded.factSource, "fallback");
+    assert.equal(degraded.symbolName, "Controller");
+  });
 });
 
 function interfaceFacts(repoRoot: string, qualifiedName: string): JavaSourceFacts {

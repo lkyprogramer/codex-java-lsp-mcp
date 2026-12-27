@@ -273,7 +273,7 @@ fi
 
 printf '\nREADY: codex-java-lsp checks passed with %s warning(s).\n' "$warnings"
 if [[ "$transport_type" == "streamable_http" ]]; then
-  printf 'Managed daemon control: %s/daemonctl.sh status\n' "$RUNTIME_DIR"
+  printf 'Managed daemon control: %s status\n' "$(shell_quote "$RUNTIME_DIR/daemonctl.sh")"
 else
   if [[ -n "$RUNTIME_DIR" ]]; then
     printf 'Enable a project with: %s --enable-lsp <id> <absolute-root>\n' "$(shell_quote "$RUNTIME_DIR/register-alias.sh")"

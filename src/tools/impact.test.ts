@@ -3,6 +3,7 @@ import test from "node:test";
 import { z } from "zod";
 import {
   IMPACT_DEADLINE_MS_ERROR,
+  IMPACT_DETAIL_DESCRIPTION,
   IMPACT_READ_PLAN_MAX_ITEMS_ERROR,
   IMPACT_SEMANTIC_POLICY_DESCRIPTION,
   JAVA_IMPACT_TOOL_DESCRIPTION,
@@ -12,13 +13,51 @@ import {
 import type { ToolContext } from "./context.js";
 import type { ImpactOptions, ImpactResult } from "../agent-types.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
+import { DeadlineBudget } from "../runtime/deadline-budget.js";
+import { createRequestContext } from "../runtime/request-context.js";
+import { NotReadyJavaIndexClient } from "../java-index/snapshot/request-view.js";
 
-test("public impact prefers bounded compact output with explicit standard and diagnostic still available", () => {
+test("public impact exposes canonical detail enum and omits legacy verbosity from schema", () => {
   const schema = z.object(impactSchema);
-  assert.equal(schema.parse({ symbol: "Example" }).verbosity, "compact");
-  for (const verbosity of ["standard", "diagnostic"]) {
-    assert.equal(schema.parse({ symbol: "Example", verbosity }).verbosity, verbosity);
+  assert.equal(Object.hasOwn(impactSchema, "detail"), true);
+  assert.equal(Object.hasOwn(impactSchema, "verbosity"), false);
+  assert.equal(schema.parse({ symbol: "Example" }).detail, undefined);
+  for (const detail of ["compact", "summary", "diagnostic"] as const) {
+    assert.equal(schema.parse({ symbol: "Example", detail }).detail, detail);
   }
+  assert.equal(schema.safeParse({ symbol: "Example", detail: "standard" }).success, false);
+});
+
+test("impact accepts canonical detail and legacy verbosity with identical internal mapping and rejects conflicts", async () => {
+  const seen: ImpactOptions[] = [];
+  const context = capturingContext(seen);
+  const baseArgs = {
+    anchors: [{ file: "src/main/java/demo/Demo.java", line: 1, column: 1 }],
+    semanticPolicy: "fast" as const
+  };
+
+  await javaImpact(context, baseArgs);
+  await javaImpact(context, { ...baseArgs, detail: "compact" });
+  await javaImpact(context, { ...baseArgs, detail: "summary" });
+  await javaImpact(context, { ...baseArgs, detail: "diagnostic" });
+  await javaImpact(context, { ...baseArgs, verbosity: "compact" });
+  await javaImpact(context, { ...baseArgs, verbosity: "standard" });
+  await javaImpact(context, { ...baseArgs, verbosity: "diagnostic" });
+  await javaImpact(context, { ...baseArgs, detail: "summary", verbosity: "standard" });
+
+  assert.deepEqual(
+    seen.map(item => item.verbosity),
+    ["compact", "compact", "standard", "diagnostic", "compact", "standard", "diagnostic", "standard"]
+  );
+
+  await assert.rejects(
+    () => javaImpact(context, { ...baseArgs, detail: "compact", verbosity: "standard" }),
+    error => error instanceof JavaIntelligenceError && error.code === "INVALID_INPUT" && /Conflicting detail and legacy verbosity/.test(error.message)
+  );
+  await assert.rejects(
+    () => javaImpact(context, { ...baseArgs, verbosity: "verbose" as never }),
+    error => error instanceof JavaIntelligenceError && error.code === "INVALID_INPUT" && /Invalid verbosity/.test(error.message)
+  );
 });
 
 test("impact accepts one absolute deadline and rejects values above 15 seconds", () => {
@@ -96,10 +135,13 @@ test("impact schema omits dead action, duplicate anchorRole, and legacy memory w
     IMPACT_READ_PLAN_MAX_ITEMS_ERROR,
     impactSchema.deadlineMs.description ?? "",
     impactSchema.readPlanMaxItems.description ?? "",
-    impactSchema.verbosity.description ?? ""
+    impactSchema.detail.description ?? ""
   ].join("\n");
   assert.doesNotMatch(descriptions, /\b(40|50|80|60000|120000)\b/);
-  assert.match(impactSchema.verbosity.description ?? "", /detail/i);
+  assert.equal(impactSchema.detail.description, IMPACT_DETAIL_DESCRIPTION);
+  for (const token of ["s:startLine", "e:endLine", "b:estimatedBytes", "TGT", "COL", "IMP", "REF", "CFG", "FW", "REL"]) {
+    assert.ok(IMPACT_DETAIL_DESCRIPTION.includes(token), `impact detail description must document ${token}`);
+  }
 });
 
 test("impact keeps internal legacy anchorRole fallback normalization", async () => {
@@ -165,6 +207,81 @@ test("java_impact semanticPolicy=required throws JDT_CONFIG_ERROR with both reas
       && error.message.includes(context.lsp?.reason ?? "")
       && error.message.includes(context.lsp?.enableHint ?? "")
   );
+});
+
+test("java_impact gates file/line/column and anchors[] targets on static index readiness before routing", async () => {
+  const seen: ImpactOptions[] = [];
+  const context: ToolContext = {
+    ...capturingContext(seen),
+    javaIndexClient: new NotReadyJavaIndexClient()
+  };
+  const request = createRequestContext({
+    repoRoot: "/tmp/demo",
+    repoHash: "demo",
+    generation: 0,
+    freshnessMode: "WATCHER_NOT_READY",
+    cacheReadAllowed: false,
+    cacheWriteAllowed: false,
+    negativeLookupAllowed: false,
+    mode: "balanced",
+    semanticPolicy: "fast",
+    budget: DeadlineBudget.fromTimeout(5000)
+  });
+  for (const target of [
+    { file: "src/main/java/demo/Demo.java", line: 1, column: 1 },
+    { anchors: [{ file: "src/main/java/demo/Demo.java", line: 1, column: 1 }] }
+  ]) {
+    await assert.rejects(
+      () => javaImpact(context, target, request),
+      error => error instanceof JavaIntelligenceError
+        && error.code === "INDEX_PARTIAL"
+        && error.cause instanceof JavaIntelligenceError
+        && error.cause.code === "INDEX_PARTIAL"
+    );
+  }
+  assert.equal(seen.length, 0, "cold NOT_READY index must fail before calling AgentRouter.impact");
+});
+
+test("java_impact forwards DeadlineBudget to waitStaticIndexReady and does not alter FRESH/STALE output", async () => {
+  const seenBudgets: Array<DeadlineBudget | undefined> = [];
+  class ExpiringBuildingClient extends NotReadyJavaIndexClient {
+    override async awaitPrewarmReady(options?: { budget?: DeadlineBudget }): Promise<never> {
+      seenBudgets.push(options?.budget);
+      throw new JavaIntelligenceError("DEADLINE_EXCEEDED", "budget expired");
+    }
+  }
+  const budget = DeadlineBudget.fromTimeout(250);
+  const request = createRequestContext({
+    repoRoot: "/tmp/demo",
+    repoHash: "demo",
+    generation: 0,
+    freshnessMode: "WATCHER_NOT_READY",
+    cacheReadAllowed: false,
+    cacheWriteAllowed: false,
+    negativeLookupAllowed: false,
+    mode: "balanced",
+    semanticPolicy: "fast",
+    budget
+  });
+  await assert.rejects(
+    () => javaImpact({ ...contextFor("compact"), javaIndexClient: new ExpiringBuildingClient() }, { file: "src/main/java/demo/Demo.java", line: 1, column: 1 }, request),
+    error => error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED"
+  );
+  assert.equal(seenBudgets[0], budget);
+
+  class ReadyStubClient extends NotReadyJavaIndexClient {
+    override async status() {
+      return { state: "READY" as const, indexedGeneration: 1, files: 1, types: 1, methods: 1, edges: 0, snapshotBytes: 0, pendingForeground: 0, pendingBackground: 0, coverage: [], resourceCoverage: [] };
+    }
+    override async awaitPrewarmReady(): Promise<never> {
+      assert.fail("READY index must not await prewarm");
+    }
+  }
+  const indexView = { state: "FRESH" as const, workspaceId: "w-demo", snapshotId: "s-1", contentManifestId: "a".repeat(64), bindingVersion: 1, coveredThroughSeq: 1 };
+  const withoutClient = await javaImpact({ ...contextFor("compact"), indexView }, args("compact")) as ImpactResult;
+  const withClient = await javaImpact({ ...contextFor("compact"), indexView, javaIndexClient: new ReadyStubClient() }, args("compact")) as ImpactResult;
+  assert.deepEqual(withClient, withoutClient);
+  assert.equal(withClient.cost.resultBytes, withoutClient.cost.resultBytes);
 });
 
 function capturingContext(seen: ImpactOptions[]): ToolContext {

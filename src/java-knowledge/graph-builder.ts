@@ -9,7 +9,6 @@ import { addFrameworkEdges } from "./framework-edge-builder.js";
 import { addPersistenceEdges } from "./persistence-edge-builder.js";
 import {
   KNOWLEDGE_REPOSITORY_ID,
-  knowledgeEdgeId,
   knowledgeExternalTypeId,
   knowledgeFileId,
   knowledgeIdForType,
@@ -17,9 +16,9 @@ import {
   knowledgeModuleId,
   knowledgeSourceRootId
 } from "./entity-id.js";
-import { GraphFragment } from "./graph-fragment.js";
+import { createGraphEdge, GraphFragment } from "./graph-fragment.js";
 import type { KnowledgeGraphStore } from "./graph-reader.js";
-import type { GraphEdge, GraphNode, NodeKind } from "./schema.js";
+import type { GraphNode, NodeKind } from "./schema.js";
 
 function relativePathOfFileId(fileId: string): string {
   return fileId.startsWith("file:") ? fileId.slice("file:".length) : fileId;
@@ -39,17 +38,6 @@ function node(
   extra: Partial<GraphNode> = {}
 ): GraphNode {
   return { id, kind, generation, ...extra };
-}
-
-function edge(kind: GraphEdge["kind"], fromId: string, toId: string, generation: number, sourceFile?: string, ordinal = 0): GraphEdge {
-  return {
-    edgeId: knowledgeEdgeId({ kind, fromId, toId, ordinal }),
-    kind,
-    fromId,
-    toId,
-    sourceFile,
-    generation
-  };
 }
 
 export class KnowledgeGraphBuilder {
@@ -110,9 +98,9 @@ export class KnowledgeGraphBuilder {
       simpleName: owner.split("/").pop(),
       javaIndexId: bundle.file.fileId
     }), owner);
-    graph.addEdge(edge("CONTAINS", KNOWLEDGE_REPOSITORY_ID, moduleId, generation), owner);
-    graph.addEdge(edge("CONTAINS", moduleId, rootId, generation), owner);
-    graph.addEdge(edge("CONTAINS", rootId, fileId, generation, owner), owner);
+    graph.addEdge(createGraphEdge("CONTAINS", KNOWLEDGE_REPOSITORY_ID, moduleId, generation), owner);
+    graph.addEdge(createGraphEdge("CONTAINS", moduleId, rootId, generation), owner);
+    graph.addEdge(createGraphEdge("CONTAINS", rootId, fileId, generation, owner), owner);
 
     const typeByJavaId = new Map(bundle.types.map(type => [type.typeId, type]));
     const knowledgeByJavaId = new Map<string, string>();
@@ -127,9 +115,9 @@ export class KnowledgeGraphBuilder {
         javaIndexId: type.typeId
       }), owner);
       if (type.enclosingTypeId && typeByJavaId.has(type.enclosingTypeId)) {
-        graph.addEdge(edge("CONTAINS", knowledgeIdForType(typeByJavaId.get(type.enclosingTypeId)!), typeId, generation, owner), owner);
+        graph.addEdge(createGraphEdge("CONTAINS", knowledgeIdForType(typeByJavaId.get(type.enclosingTypeId)!), typeId, generation, owner), owner);
       } else {
-        graph.addEdge(edge("CONTAINS", fileId, typeId, generation, owner), owner);
+        graph.addEdge(createGraphEdge("CONTAINS", fileId, typeId, generation, owner), owner);
       }
     }
 
@@ -143,7 +131,7 @@ export class KnowledgeGraphBuilder {
         simpleName: field.name,
         javaIndexId: field.fieldId
       }), owner);
-      graph.addEdge(edge("DECLARES", typeId, fieldId, generation, owner), owner);
+      graph.addEdge(createGraphEdge("DECLARES", typeId, fieldId, generation, owner), owner);
     }
 
     for (const method of bundle.methods) {
@@ -156,7 +144,7 @@ export class KnowledgeGraphBuilder {
         javaIndexId: method.methodId
       }), owner);
       if (ownerType) {
-        graph.addEdge(edge("DECLARES", knowledgeIdForType(ownerType), methodId, generation, owner), owner);
+        graph.addEdge(createGraphEdge("DECLARES", knowledgeIdForType(ownerType), methodId, generation, owner), owner);
       }
       // PARAMETER/LOCAL/STATEMENT stay reserved kinds. N1 does not materialize
       // them; N2b fills parameters that actually participate in data-flow.
@@ -171,14 +159,14 @@ export class KnowledgeGraphBuilder {
       const key = `${staticEdge.kind}:${fromId}->${toId}`;
       const ordinal = ordinals.get(key) ?? 0;
       ordinals.set(key, ordinal + 1);
-      graph.addEdge(edge(staticEdge.kind, fromId, toId, generation, owner, ordinal), owner);
+      graph.addEdge(createGraphEdge(staticEdge.kind, fromId, toId, generation, owner, ordinal), owner);
       if (staticEdge.kind === "IMPORTS") {
         const fromFile = bundle.file;
         const toType = store.typesById.get(staticEdge.toId);
         const toModule = toType ? store.filesByPath.get(relativePathOfFileId(toType.fileId))?.module : undefined;
         if (toModule && toModule !== fromFile.module) {
           graph.addEdge(
-            edge("MODULE_DEPENDS_ON", knowledgeModuleId(fromFile.module), knowledgeModuleId(toModule), generation, owner),
+            createGraphEdge("MODULE_DEPENDS_ON", knowledgeModuleId(fromFile.module), knowledgeModuleId(toModule), generation, owner),
             owner
           );
         }

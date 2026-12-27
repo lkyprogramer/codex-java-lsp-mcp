@@ -4,7 +4,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { LEDGER, productionReachable, removedPaths } from "./ilv2-mac-removed-paths.mjs";
 
 function repo(t, files) {
@@ -70,7 +69,7 @@ test("re-exports are production edges, in every export-from form", t => {
 });
 
 test("the candidate itself has every remaining historical name explained and no production caller", () => {
-  const report = removedPaths(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
+  const report = removedPaths(path.resolve(import.meta.dirname, ".."));
   assert.deepEqual(report.items.filter(entry => entry.status !== "PASS").map(entry => entry.id), []);
   assert.equal(report.summary.productionCallers, 0);
   assert.ok(report.productionFiles > 50, "the production graph was actually walked");
