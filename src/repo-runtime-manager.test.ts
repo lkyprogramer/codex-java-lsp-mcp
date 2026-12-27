@@ -163,6 +163,7 @@ test("RepoRuntimeManager fails fast when all active runtimes are in use", async 
   }, { mayStartLsp: true });
   await firstEntered.promise;
 
+  await manager.contextFor({ repoRoot: "/repo-b" });
   await assert.rejects(
     () => manager.withContext({ repoRoot: "/repo-b" }, async context => {
       await (context.session as unknown as FakeSession).ensureStarted();
@@ -197,6 +198,8 @@ test("RepoRuntimeManager uses the request deadline, not the manager timeout, whi
   }, { mayStartLsp: true });
   await entered.promise;
 
+  // Keep layout probing and the initial cache write outside the slot wait budget.
+  await manager.contextFor({ repoRoot: "/repo-b" });
   const startedAt = Date.now();
   await assert.rejects(
     () => manager.withContext(
@@ -313,13 +316,16 @@ test("a waiter that misses its deadline is removed and never granted later", asy
   }, { mayStartLsp: true });
   await entered.promise;
 
+  await manager.contextFor({ repoRoot: "/repo-b" });
   let bRan = false;
   await assert.rejects(
     () => manager.withContext({ repoRoot: "/repo-b" }, async () => { bRan = true; }, {
       mayStartLsp: true,
       requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 30 }
     }),
-    (error: unknown) => error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED"
+    (error: unknown) => error instanceof JavaIntelligenceError
+      && error.code === "DEADLINE_EXCEEDED"
+      && /runtime\.lsp-slot/.test(error.message)
   );
   assert.equal(bRan, false);
 
