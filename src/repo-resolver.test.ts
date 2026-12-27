@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { resolveAnchor } from "./agent-router/anchor.js";
 import { AliasRegistry } from "./alias-registry.js";
 import { canonicalPath, isWithin, repoHash } from "./path-utils.js";
 import { findRepoRoot, normalizeRepoFile } from "./repo-layout.js";
 import { lspDisabledError, RepoResolver, resolveRegisterAliasCommand } from "./repo-resolver.js";
 import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
+import { javaDiagnostics } from "./tools/diagnostics.js";
+import { javaSymbol } from "./tools/symbol.js";
 
 test("isWithin respects path segment boundaries", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-root-"));
@@ -310,6 +313,151 @@ test("findRepoRoot and normalizeRepoFile throw classified JavaIntelligenceError"
   }
   const repo = await javaRepo("java-lsp-normalize-");
   assert.throws(() => normalizeRepoFile(repo, "../outside.java"), error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/));
+});
+
+test("normalizeRepoFile enforces canonical symlink containment and returns canonical in-repo paths", async () => {
+  const repo = await javaRepo("java-lsp-normalize-symlink-");
+  const outside = await mkdtemp(path.join(tmpdir(), "java-lsp-normalize-outside-"));
+  try {
+    const outsideCanary = path.join(outside, "outside-canary.txt");
+    await writeFile(outsideCanary, "SECRET_CANARY_TOKEN\n");
+    const realFile = path.join(repo, "src", "main", "java", "Real.java");
+    await writeFile(realFile, "class Real {}\n");
+    await symlink(outsideCanary, path.join(repo, "src", "main", "java", "Link.java"));
+    await symlink(outside, path.join(repo, "escape"), "dir");
+    await symlink(realFile, path.join(repo, "src", "main", "java", "IntraLink.java"));
+
+    assert.throws(
+      () => normalizeRepoFile(repo, "src/main/java/Link.java"),
+      error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
+    );
+    assert.throws(
+      () => normalizeRepoFile(repo, "escape/Missing.java"),
+      error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
+    );
+    assert.equal(normalizeRepoFile(repo, "src/main/java/IntraLink.java"), canonicalPath(realFile));
+    assert.equal(
+      normalizeRepoFile(repo, "src/main/java/MissingInside.java"),
+      path.join(canonicalPath(repo), "src", "main", "java", "MissingInside.java")
+    );
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("stdio resolver enforces canonical selector containment across file, files, anchors, and inferred relative paths", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "java-lsp-stdio-symlink-"));
+  const outside = await mkdtemp(path.join(tmpdir(), "java-lsp-stdio-outside-"));
+  const previousCwd = process.cwd();
+  try {
+    const moduleDir = path.join(repo, "modules", "app");
+    const demoFile = path.join(moduleDir, "src", "main", "java", "Demo.java");
+    await mkdir(path.join(repo, "src", "main", "java"), { recursive: true });
+    await mkdir(path.dirname(demoFile), { recursive: true });
+    await writeFile(path.join(repo, "settings.gradle"), "rootProject.name = 'demo'\n");
+    await writeFile(demoFile, "class Demo {}\n");
+
+    const outsideCanary = path.join(outside, "outside-canary.txt");
+    await writeFile(outsideCanary, "SECRET_CANARY_TOKEN\n");
+    await symlink(outsideCanary, path.join(repo, "src", "main", "java", "Link.java"));
+    await symlink(outsideCanary, path.join(moduleDir, "src", "main", "java", "SubLink.java"));
+    await symlink(outside, path.join(repo, "escape"), "dir");
+    await symlink(demoFile, path.join(repo, "src", "main", "java", "IntraLink.java"));
+
+    const registry = await emptyRegistry(repo);
+    const stdioResolver = new RepoResolver(registry, { cwdFallback: "allow" });
+
+    await assert.rejects(
+      () => stdioResolver.resolve({ repoRoot: repo, file: "src/main/java/Link.java" }),
+      error => isCoded(error, "OUTSIDE_REPO", /Selector file is outside resolved repo root/)
+    );
+    await assert.rejects(
+      () => stdioResolver.resolve({ repoRoot: repo, files: ["modules/app/src/main/java/Demo.java", "src/main/java/Link.java"] }),
+      error => isCoded(error, "OUTSIDE_REPO", /Selector file is outside resolved repo root/)
+    );
+    await assert.rejects(
+      () => stdioResolver.resolve({ repoRoot: repo, anchors: [{ file: "src/main/java/Link.java" }] }),
+      error => isCoded(error, "OUTSIDE_REPO", /Selector file is outside resolved repo root/)
+    );
+    await assert.rejects(
+      () => stdioResolver.resolve({ repoRoot: repo, file: "escape/Missing.java" }),
+      error => isCoded(error, "OUTSIDE_REPO", /Selector file is outside resolved repo root/)
+    );
+
+    const intraResolved = await stdioResolver.resolve({ repoRoot: repo, file: "src/main/java/IntraLink.java" });
+    assert.equal(intraResolved.repoRoot, canonicalPath(repo));
+
+    process.chdir(moduleDir);
+    const inferred = await stdioResolver.resolve({ file: "src/main/java/Demo.java" });
+    assert.equal(inferred.rootSource, "inferred");
+    assert.equal(inferred.repoRoot, canonicalPath(repo));
+
+    await assert.rejects(
+      () => stdioResolver.resolve({ file: "src/main/java/SubLink.java" }),
+      error => isCoded(error, "OUTSIDE_REPO", /Selector file is outside resolved repo root/)
+    );
+    await assert.rejects(
+      () => stdioResolver.resolve({ files: ["src/main/java/Demo.java", "../../../outside-canary.txt"] }),
+      error => isCoded(error, "OUTSIDE_REPO", /Selector file is outside resolved repo root/)
+    );
+  } finally {
+    process.chdir(previousCwd);
+    await rm(repo, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("resolveAnchor, javaDiagnostics, and javaSymbol reject escaping symlinks before file reads or JDT calls", async () => {
+  const repo = await javaRepo("java-lsp-tools-symlink-");
+  const outside = await mkdtemp(path.join(tmpdir(), "java-lsp-tools-outside-"));
+  try {
+    const outsideCanary = path.join(outside, "outside-canary.txt");
+    await writeFile(outsideCanary, "SECRET_CANARY_TOKEN\n");
+    await symlink(outsideCanary, path.join(repo, "src", "main", "java", "Link.java"));
+
+    let indexTouched = false;
+    const javaIndex = {
+      async ensureFresh() { indexTouched = true; },
+      async queryAnchor() { indexTouched = true; return undefined; }
+    };
+    await assert.rejects(
+      () => resolveAnchor({
+        repoRoot: canonicalPath(repo),
+        javaIndex: javaIndex as never,
+        input: { file: "src/main/java/Link.java", line: 1, column: 1 },
+        requested: "auto",
+        id: "A1"
+      }),
+      error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
+    );
+    assert.equal(indexTouched, false);
+
+    let sessionTouched = false;
+    const session = {
+      async diagnosticsFor() { sessionTouched = true; return {}; },
+      async symbolContext() { sessionTouched = true; return { definitions: [], implementations: [] }; },
+      async references() { sessionTouched = true; return { items: [] }; }
+    };
+    const context = { repoRoot: canonicalPath(repo), session } as never;
+
+    await assert.rejects(
+      () => javaDiagnostics(context, { files: ["src/main/java/Link.java"], waitMs: 0 }),
+      error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
+    );
+    await assert.rejects(
+      () => javaSymbol(context, { file: "src/main/java/Link.java", line: 1, column: 1 } as never),
+      error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
+    );
+    await assert.rejects(
+      () => javaSymbol(context, { operation: "references", file: "src/main/java/Link.java", line: 1, column: 1 } as never),
+      error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
+    );
+    assert.equal(sessionTouched, false);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
 });
 
 test("resolver rejects spoofed .git files pointing to an enabled repo or its worktree metadata", { skip: !hasGit() }, async () => {

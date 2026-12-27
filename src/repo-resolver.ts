@@ -186,9 +186,10 @@ export class RepoResolver {
         resolved = { repoRoot: findRepoRoot(process.cwd()), source: "cwd" };
       }
     }
-    if (this.options.cwdFallback === "reject") {
-      assertSelectorFilesWithinRoot(resolved.repoRoot, selectorFiles(selector));
-    }
+    const relativeBase = resolved.source === "inferred" && this.options.cwdFallback === "allow"
+      ? process.cwd()
+      : resolved.repoRoot;
+    assertSelectorFilesWithinRoot(resolved.repoRoot, selectorFiles(selector), relativeBase);
     return resolved;
   }
 }
@@ -201,9 +202,9 @@ function selectorFiles(selector: RepoSelector): string[] {
   ];
 }
 
-function assertSelectorFilesWithinRoot(repoRoot: string, files: string[]): void {
+function assertSelectorFilesWithinRoot(repoRoot: string, files: string[], relativeBase = repoRoot): void {
   for (const file of files) {
-    const candidate = path.isAbsolute(file) ? file : path.resolve(repoRoot, file);
+    const candidate = path.isAbsolute(file) ? file : path.resolve(relativeBase, file);
     if (!isWithin(repoRoot, candidate)) {
       throw new JavaIntelligenceError("OUTSIDE_REPO", `Selector file is outside resolved repo root: ${file}`);
     }
