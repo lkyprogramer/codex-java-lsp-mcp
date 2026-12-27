@@ -134,3 +134,28 @@ export function bm25Score(
   }
   return score;
 }
+
+/**
+ * ASCII fast-path for entityId tie-breaks matching String.prototype.localeCompare.
+ * Compares the first differing ASCII digit pair or distinct case-folded ASCII
+ * letter pair directly; falls back to localeCompare for non-ASCII, punctuation,
+ * prefix endings, or case-only differences.
+ */
+export function compareEntityIds(left: string, right: string): number {
+  if (left === right) return 0;
+  const len = Math.min(left.length, right.length);
+  for (let i = 0; i < len; i += 1) {
+    const a = left.charCodeAt(i);
+    const b = right.charCodeAt(i);
+    if (a === b) {
+      if (a > 127) return left.localeCompare(right);
+      continue;
+    }
+    if (a >= 48 && a <= 57 && b >= 48 && b <= 57) return a - b;
+    const la = a | 32;
+    const lb = b | 32;
+    if (la >= 97 && la <= 122 && lb >= 97 && lb <= 122 && la !== lb) return la - lb;
+    return left.localeCompare(right);
+  }
+  return left.localeCompare(right);
+}
