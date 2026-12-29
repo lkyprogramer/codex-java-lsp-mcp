@@ -34,7 +34,11 @@ export async function lombokCompleteness(
   budget?: DeadlineBudget
 ): Promise<LombokCompleteness> {
   if (budget?.expired()) return { semantics: "NOT_DETECTED", taskGapDetected: false };
-  const facts = await frameworkIndex.frameworkFactsForFiles(scopedPaths, generation);
+  const facts = await frameworkIndex.frameworkFactsForFiles(scopedPaths, generation).catch((error: unknown) => {
+    // The router reports this stage's missing evidence. Do not hide an unrelated deadline.
+    if (!budget?.ownsExpiry(error)) throw error;
+    return [];
+  });
   if (budget?.expired()) return { semantics: "NOT_DETECTED", taskGapDetected: false };
   const taskGapDetected = facts.some(fileRequiresGeneratedMemberBinding);
   return { semantics: taskGapDetected ? "INCOMPLETE" : "NOT_DETECTED", taskGapDetected };

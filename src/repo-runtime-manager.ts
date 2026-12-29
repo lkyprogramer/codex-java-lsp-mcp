@@ -344,7 +344,7 @@ export class RepoRuntimeManager {
       noteTelemetryRequest({ stage: "runtime.index-owner" });
       const owner = await budget.race("runtime.index-owner", this.indexOwner());
       return await this.withView(entry, owner, budget, options.signal, resolved, async (context, view) => {
-        const request = this.requestContextFor(entry, view, requestOptions, budget);
+        const request = this.requestContextFor(entry, view, requestOptions, budget, options.signal);
         return handler(context, request);
       }, options.observeStaticRead);
     } finally {
@@ -494,7 +494,8 @@ export class RepoRuntimeManager {
     entry: RuntimeEntry,
     view: RequestView | undefined,
     requestOptions: RequestOptionsInput | undefined,
-    budget: DeadlineBudget
+    budget: DeadlineBudget,
+    signal?: AbortSignal
   ): RequestContext {
     const mode = requestOptions?.mode ?? "balanced";
     const semanticPolicy = requestOptions?.semanticPolicy ?? "auto";
@@ -514,6 +515,7 @@ export class RepoRuntimeManager {
       indexOpenSource: status ? "own-snapshot" : undefined,
       mode,
       semanticPolicy,
+      signal,
       budget
     });
   }

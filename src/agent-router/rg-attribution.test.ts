@@ -85,6 +85,7 @@ test("rg execution rejects an unknown anchor before running the section", async 
           elapsedMs: 0,
           files: [],
           cacheHit: false,
+          commandStarted: false,
           completion: "COMPLETE"
         };
       }
@@ -129,6 +130,7 @@ test("rg summary and execution reject a missing anchor instead of defaulting to 
           elapsedMs: 0,
           files: [],
           cacheHit: false,
+          commandStarted: false,
           completion: "COMPLETE"
         };
       }
@@ -141,16 +143,16 @@ test("rg summary and execution reject a missing anchor instead of defaulting to 
 test("rg telemetry counts missing-root skips separately from cached and attempted sections", async () => {
   const repoRoot = process.cwd();
   const attempted = new RgRunner();
-  attempted.run = async () => ({ files: [], completion: "PARTIAL_TIMEOUT", rawBytes: 0, totalMatches: 0, elapsedMs: 0 });
-  const budget = DeadlineBudget.fromTimeout(1, () => 0).forStage(1, 1);
+  attempted.run = async () => ({ files: [], commandStarted: true, completion: "PARTIAL_TIMEOUT", rawBytes: 0, totalMatches: 0, elapsedMs: 0 });
+  const budget = DeadlineBudget.fromTimeout(2, () => 0).forStage(2, 1);
   const section: RgPlanSection = { ...invalidSection, anchorId: anchor.id };
   const missing = { ...section, paths: ["src/agent-router/not-a-search-root-缺失"] };
   const cached = { ...missing, reason: "cached" };
   const run = (plan: readonly RgPlanSection[]) => executeRgPlan({
-    plan, options, anchors: [anchor], concurrency: 2,
+    plan, options, anchors: [anchor], concurrency: 2, budget,
     async loadSummary(item) {
       if (item === cached) {
-        return { files: [], completion: "COMPLETE", rawBytes: 0, totalMatches: 0, elapsedMs: 0, cacheHit: true };
+        return { files: [], completion: "COMPLETE", rawBytes: 0, totalMatches: 0, elapsedMs: 0, cacheHit: true, commandStarted: true };
       }
       const result = await runRgSection({ repoRoot, section: item, budget, runner: attempted });
       return summaryFromSearchResult({ policy: genericJavaPolicy, repoRoot, section: item, result, anchors: [anchor], options });
@@ -160,8 +162,10 @@ test("rg telemetry counts missing-root skips separately from cached and attempte
 
   await withTelemetryRequestScope(async () => {
     const result = await run([missing, missing, { ...section, paths: ["."] }, cached]);
-    assert.equal(result.commandCount, 4);
-    assert.equal(result.completion, "PARTIAL_TIMEOUT");
+    assert.equal(result.commandCount, 1);
+    assert.deepEqual(result.sections.map(item => item.commandCount), [0, 0, 1, 0]);
+    assert.deepEqual(result.sections.map(item => item.completion), ["FAILED", "FAILED", "PARTIAL_TIMEOUT", "COMPLETE"]);
+    assert.equal(result.completion, "FAILED");
     assert.equal(diagnostics().rgSectionsSkipped, 2);
   });
   await withTelemetryRequestScope(async () => {

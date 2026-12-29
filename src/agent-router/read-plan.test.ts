@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildReadPlan, protectedReadPlanPaths } from "./read-plan.js";
+import { queryReadPlanRanges } from "./read-plan-ranges.js";
 import type { CandidateFile } from "../agent-types.js";
 import type { IndexedReadRangeRequest } from "../java-index/index-types.js";
 import { callerPositionsByPath, locateReadPlanCandidates } from "./retrieval/candidate-positions.js";
@@ -2365,26 +2366,15 @@ test("V6 shortlist does not promote a repository filename without protected stru
   assert.equal(queried.includes(structuralNameOnly.absolutePath), false);
 });
 
-test("buildReadPlan fail-softs a DEADLINE_EXCEEDED range query into a file-only plan", async () => {
-  const anchor = candidate({
-    absolutePath: "/repo/src/main/java/demo/Anchor.java",
-    path: "src/main/java/demo/Anchor.java",
-    reasons: ["target"],
-    categories: ["target"],
-    score: 1_000
-  });
-  const result = await buildReadPlan({
-    files: [anchor],
-    ids: new Map([[anchor.absolutePath, "F1"]]),
-    options: optionsFor(anchor),
+test("S4 propagates an unscoped range deadline without a planner budget", async () => {
+  const anchor = candidate({});
+  const deadline = new JavaIntelligenceError("DEADLINE_EXCEEDED", "Deadline exceeded before java-index.query_read_ranges");
+  await assert.rejects(queryReadPlanRanges({
     javaIndex: {
-      async queryReadRanges() {
-        throw new JavaIntelligenceError("DEADLINE_EXCEEDED", "Deadline exceeded before java-index.query_read_ranges");
-      }
-    } as never
-  });
-  assert.ok(result.items.length >= 1);
-  assert.ok(result.evidenceGaps.some(gap => gap.includes("Read-range query exceeded")));
+      ...fixedRangeIndex(),
+      async queryReadRanges() { throw deadline; }
+    }
+  }, [{ file: anchor.absolutePath, positions: anchor.positions }]), error => error === deadline);
 });
 
 test("buildReadPlan still rejects INDEX_CORRUPT from the range query", async () => {
@@ -2414,20 +2404,20 @@ test("read-plan telemetry counts files sent in the range batch and leaves unobse
   const anchor = candidate({ reasons: ["target"], categories: ["target"] });
   const other = candidate({ absolutePath: "/repo/src/main/java/demo/调用方.java", path: "src/main/java/demo/调用方.java" });
   const options = optionsFor(anchor);
+  const deadline = new JavaIntelligenceError("DEADLINE_EXCEEDED", "range request deadline");
   const javaIndex = {
     ...fixedRangeIndex(),
     async queryReadRanges(requests: readonly IndexedReadRangeRequest[]) {
       assert.equal(requests.length, 2);
-      throw new JavaIntelligenceError("DEADLINE_EXCEEDED", "range request deadline");
+      throw deadline;
     }
   };
   const ids = new Map([[anchor.absolutePath, "F1"], [other.absolutePath, "F2"]]);
   const diagnostics = (error = false) => buildImpactDetail({ args: {}, value: undefined, elapsedMs: 0, error });
 
   await withTelemetryRequestScope(async () => {
-    const result = await buildReadPlan({ files: [anchor, other], ids, options, javaIndex });
-    assert.ok(result.evidenceGaps.some(gap => gap.includes("Read-range query exceeded")));
-    assert.equal(diagnostics().rangeRequests, 2);
+    await assert.rejects(buildReadPlan({ files: [anchor, other], ids, options, javaIndex }), error => error === deadline);
+    assert.equal(diagnostics(true).rangeRequests, 2);
   });
   await withTelemetryRequestScope(async () => {
     await buildReadPlan({ files: [], ids, options, javaIndex });

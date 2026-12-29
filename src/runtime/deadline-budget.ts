@@ -7,6 +7,19 @@ import { JavaIntelligenceError } from "./intelligence-error.js";
 export type MonotonicNow = () => number;
 
 export class DeadlineBudget {
+  private static readonly origins = new WeakMap<JavaIntelligenceError, DeadlineBudget>();
+
+  /** Only the stage that set this deadline may consume its expiry as a partial result. */
+  deadlineError(message: string): JavaIntelligenceError {
+    const error = new JavaIntelligenceError("DEADLINE_EXCEEDED", message);
+    DeadlineBudget.origins.set(error, this);
+    return error;
+  }
+
+  ownsExpiry(error: unknown): boolean {
+    return error instanceof JavaIntelligenceError && DeadlineBudget.origins.get(error) === this && this.expired();
+  }
+
   private constructor(
     readonly deadlineAtMs: number,
     private readonly now: MonotonicNow
@@ -54,10 +67,7 @@ export class DeadlineBudget {
 
   throwIfExpired(stage: string): void {
     if (this.expired()) {
-      throw new JavaIntelligenceError(
-        "DEADLINE_EXCEEDED",
-        `Deadline exceeded before ${stage}`
-      );
+      throw this.deadlineError(`Deadline exceeded before ${stage}`);
     }
   }
 
@@ -72,10 +82,7 @@ export class DeadlineBudget {
       // The operation has already started. Cleanup can reject it even though we cannot wait.
       void operation.catch(() => undefined);
       onTimeout?.();
-      throw new JavaIntelligenceError(
-        "DEADLINE_EXCEEDED",
-        `Deadline exceeded before ${stage}`
-      );
+      throw this.deadlineError(`Deadline exceeded before ${stage}`);
     }
     let timer: NodeJS.Timeout | undefined;
     // Keep the timer referenced so a pending in-process operation can deliver
@@ -83,10 +90,7 @@ export class DeadlineBudget {
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         onTimeout?.();
-        reject(new JavaIntelligenceError(
-          "DEADLINE_EXCEEDED",
-          `Deadline exceeded during ${stage} after ${timeoutMs}ms`
-        ));
+        reject(this.deadlineError(`Deadline exceeded during ${stage} after ${timeoutMs}ms`));
       }, timeoutMs);
     });
     try {

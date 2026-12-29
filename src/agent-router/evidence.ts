@@ -100,6 +100,8 @@ export type ProviderInput = {
   readonly layoutContext: LayoutContext;
   readonly generation: number;
   readonly budget: DeadlineBudget;
+  readonly parentBudget?: DeadlineBudget;
+  readonly signal?: AbortSignal;
   readonly existingCandidatePaths: readonly string[];
   readonly phaseMs: Record<string, number>;
   readonly concurrency: number;

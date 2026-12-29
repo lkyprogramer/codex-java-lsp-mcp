@@ -194,9 +194,6 @@
     "@typescript-eslint/no-unused-vars": {
       "count": 1
     },
-    "complexity": {
-      "count": 1
-    },
     "max-params": {
       "count": 1
     }
@@ -267,11 +264,6 @@
   "src/agent-router/retrieval/read-unit.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 7
-    }
-  },
-  "src/agent-router/rg-execution.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 2
     }
   },
   "src/agent-router/router-facts.ts": {
@@ -1175,11 +1167,6 @@
   },
   "src/runtime-lifecycle-gate.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
-  "src/search/rg-runner.ts": {
-    "max-lines-per-function": {
       "count": 1
     }
   },

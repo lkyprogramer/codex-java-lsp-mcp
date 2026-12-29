@@ -1,15 +1,14 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import type { CandidateFile, ImpactOptions, ResolvedAnchor, RgPlanSection, RgSectionSummary } from "../agent-types.js";
-import type { RoutingPolicy } from "../routing-policy.js";
 import type { Completion } from "../runtime/completion.js";
-import { DeadlineBudget } from "../runtime/deadline-budget.js";
+import type { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
-import { RgRunner } from "../search/rg-runner.js";
-import type { RgQuery, SearchResult } from "../search/search-types.js";
+import { throwIfRgCancelled, type RgRunner } from "../search/rg-runner.js";
+import { unstartedSearchResult, type RgQuery, type SearchResult } from "../search/search-types.js";
 import { addImpactCount } from "../telemetry/impact-telemetry.js";
 import { mergeCandidate } from "./candidate-helpers.js";
-import { summaryFromSearchResult, type RgCommandSummary } from "./rg-plan.js";
+import type { RgCommandSummary } from "./rg-plan.js";
 
 /** Upper bound on any single section; the request deadline is the real bound. */
 const RG_SECTION_CAP_MS = 15000;
@@ -37,6 +36,9 @@ type ExecuteRgPlanInput = {
   readonly options: ImpactOptions;
   readonly anchors: readonly ResolvedAnchor[];
   readonly concurrency: number;
+  readonly budget?: DeadlineBudget;
+  readonly parentBudget?: DeadlineBudget;
+  readonly signal?: AbortSignal;
   readonly loadSummary: (
     section: RgPlanSection,
     options: ImpactOptions,
@@ -49,6 +51,7 @@ type RunRgSectionInput = {
   readonly section: RgPlanSection;
   readonly budget: DeadlineBudget;
   readonly runner: RgRunner;
+  readonly signal?: AbortSignal;
 };
 
 export async function executeRgPlan(input: ExecuteRgPlanInput): Promise<RgExecutionResult> {
@@ -59,18 +62,27 @@ export async function executeRgPlan(input: ExecuteRgPlanInput): Promise<RgExecut
   let totalMatches = 0;
   let commandCount = 0;
   const completions: Completion[] = [];
+  checkRgRequest(input);
   const results = await mapConcurrent(input.plan, input.concurrency, async item => {
+    checkRgRequest(input);
     const anchorId = requireSectionAnchorId(item, input.anchors);
-    return {
-      item,
-      anchorId,
-      summary: await input.loadSummary(item, input.options, input.anchors)
-    };
+    if (input.budget?.expired()) {
+      addImpactCount("rgSectionsSkipped", 1);
+      const summary: RgCommandSummary = {
+        files: [], rawBytes: 0, totalMatches: 0, elapsedMs: 0,
+        cacheHit: false, commandStarted: false, completion: "PARTIAL_TIMEOUT"
+      };
+      return { item, anchorId, summary };
+    }
+    const summary = await input.loadSummary(item, input.options, input.anchors);
+    return { item, anchorId, summary };
   });
+  checkRgRequest(input);
   // A completed batch confirms zero skips if no section recorded one.
   addImpactCount("rgSectionsSkipped", 0);
   for (const { item, anchorId, summary } of results) {
-    commandCount += 1;
+    const sectionCommandCount = summary.commandStarted && !summary.cacheHit ? 1 : 0;
+    commandCount += sectionCommandCount;
     rawBytes += summary.rawBytes;
     totalMatches += summary.totalMatches;
     completions.push(summary.completion);
@@ -85,7 +97,7 @@ export async function executeRgPlan(input: ExecuteRgPlanInput): Promise<RgExecut
     sections.push({
       category: item.category,
       reason: item.reason,
-      commandCount: 1,
+      commandCount: sectionCommandCount,
       matchedFiles: summary.files.length,
       totalMatches: summary.totalMatches,
       rawBytes: summary.rawBytes,
@@ -104,6 +116,7 @@ export async function executeRgPlan(input: ExecuteRgPlanInput): Promise<RgExecut
         }))
     });
   }
+  checkRgRequest(input);
   return {
     files: [...fileMap.values()],
     evidenceMatches,
@@ -117,6 +130,11 @@ export async function executeRgPlan(input: ExecuteRgPlanInput): Promise<RgExecut
       note: "raw rg stdout is summarized inside MCP and not returned to the agent"
     }
   };
+}
+
+function checkRgRequest(input: ExecuteRgPlanInput): void {
+  throwIfRgCancelled(input.signal);
+  input.parentBudget?.throwIfExpired("rg plan");
 }
 
 function requireSectionAnchorId(
@@ -156,10 +174,15 @@ export function worstCompletion(values: readonly Completion[]): Completion {
  * the current anchors instead of replaying stale scores.
  */
 export async function runRgSection(input: RunRgSectionInput): Promise<SearchResult> {
+  throwIfRgCancelled(input.signal);
+  if (input.budget.expired()) {
+    addImpactCount("rgSectionsSkipped", 1);
+    return unstartedSearchResult("PARTIAL_TIMEOUT");
+  }
   const paths = input.section.paths.filter(item => existsSync(path.resolve(input.repoRoot, item)));
   if (paths.length === 0) {
     addImpactCount("rgSectionsSkipped", 1);
-    return { files: [], completion: "COMPLETE", rawBytes: 0, totalMatches: 0, elapsedMs: 0 };
+    return unstartedSearchResult(input.section.paths.length === 0 ? "COMPLETE" : "FAILED");
   }
   const query: RgQuery = {
     pattern: input.section.pattern,
@@ -167,13 +190,12 @@ export async function runRgSection(input: RunRgSectionInput): Promise<SearchResu
     globs: [...input.section.globs, ...DEFAULT_EXCLUDE_GLOBS],
     cwd: input.repoRoot
   };
-  // RgRunner reads `budget.remainingMs()`, so the per-section cap is applied by
-  // handing it a budget that is never longer than the cap or the request's
-  // remaining time, whichever is smaller.
-  const sectionBudget = DeadlineBudget.fromTimeout(
-    Math.max(1, input.budget.remainingMs(RG_SECTION_CAP_MS))
-  );
-  return input.runner.run(query, sectionBudget);
+  const sectionBudget = input.budget.forStage(RG_SECTION_CAP_MS);
+  const result = await input.runner.run(query, sectionBudget, input.signal);
+  if (result.completion === "PARTIAL_TIMEOUT" && result.commandStarted === false) {
+    addImpactCount("rgSectionsSkipped", 1);
+  }
+  return result;
 }
 
 async function mapConcurrent<T, R>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> {

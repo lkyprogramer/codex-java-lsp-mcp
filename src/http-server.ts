@@ -208,6 +208,7 @@ export class JavaLspHttpServer {
     }
 
     let active: ActiveProtocol | undefined;
+    let onClose: (() => void) | undefined;
     try {
       const protocol = this.protocolFactory(this.application);
       const transport = new StreamableHTTPServerTransport({
@@ -216,19 +217,22 @@ export class JavaLspHttpServer {
       });
       active = { protocol, transport };
       this.activeProtocols.add(active);
-      // A client that disconnects cancels its request: closing the protocol aborts the handler's signal.
-      const cancelled = active;
-      response.once("close", () => {
-        if (!response.writableFinished) void cancelled.protocol.close().catch(() => undefined);
-      });
       await protocol.connect(transport);
-      await transport.handleRequest(request, response, request.body);
+      if (response.destroyed) return;
+      // The SDK drops the pending JSON reply on disconnect without settling handleRequest.
+      // Enter finally to abort this protocol. The application still owns the tool operation.
+      const disconnected = new Promise<void>(resolve => {
+        onClose = () => { if (!response.writableFinished) resolve(); };
+        response.once("close", onClose);
+      });
+      await Promise.race([transport.handleRequest(request, response, request.body), disconnected]);
     } catch (error) {
       this.reportError("[codex-java-lsp] HTTP MCP request failed", error);
-      if (!response.headersSent) {
+      if (!response.destroyed && !response.headersSent) {
         jsonRpcError(response, 500, -32603, "Internal server error.");
       }
     } finally {
+      if (onClose) response.off("close", onClose);
       if (active) {
         this.activeProtocols.delete(active);
         await active.protocol.close().catch(error => {
@@ -269,11 +273,15 @@ export class JavaLspHttpServer {
     const remaining = () => Math.max(1, Math.floor(deadlineMs - (performance.now() - startedAt)));
     await this.withdrawEndpoint?.().catch(error => this.reportError("[codex-java-lsp] owner endpoint withdrawal failed", error));
     const drain = this.lifecycle.drain(remaining());
-    const serverClosed = closeServer(server);
+    const serverClosed = closeServer(server).catch(error => {
+      this.reportError("[codex-java-lsp] HTTP listener close failed", error);
+    });
     server.closeIdleConnections?.();
     let forced = false;
     try {
       await drain;
+      // A disconnected client can leave an operation unwinding after its HTTP request is gone.
+      await this.application.drain(remaining());
     } catch (error) {
       forced = true;
       this.reportError("[codex-java-lsp] HTTP drain deadline exceeded; aborting request transports", error);
@@ -287,16 +295,20 @@ export class JavaLspHttpServer {
         // Not what is left (about nothing here): the forced exit timer (grace + 1 s) leaves room for this.
         await this.application.forceClose(Math.min(1000, deadlineMs));
       } else {
-        await this.application.shutdown(remaining());
+        await this.application.close({ releaseOwnership: true });
       }
     } catch (error) {
       applicationFailure = error;
     }
 
-    if (forced) server.closeAllConnections?.();
-    await serverClosed.catch(error => {
-      this.reportError("[codex-java-lsp] HTTP listener close failed", error);
-    });
+    // A client may preconnect a replacement socket after aborting its POST.
+    // No request was parsed on it, so closeIdleConnections can leave it open.
+    const closeDeadline = setTimeout(() => server.closeAllConnections(), remaining());
+    try {
+      await serverClosed;
+    } finally {
+      clearTimeout(closeDeadline);
+    }
     this.lifecycle.close();
     this.nodeServer = undefined;
     if (applicationFailure !== undefined) throw applicationFailure;

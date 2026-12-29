@@ -16,6 +16,40 @@ test("priced caller fragments retain the call evidence in both compact projectio
   }
 });
 
+test("file-only plans retain every selected caller in both wire projections", () => {
+  const input = v6();
+  const template = input.files[1];
+  assert.ok(template);
+  const callers = Array.from({ length: 4 }, (_, index) => ({ ...template, id: `C${index}`, path: `src/Caller${index}.java` }));
+  const supplemental = Array.from({ length: 5 }, (_, index) => ({ ...template, id: `S${index}`, path: `src/Related${index}.java` }));
+  input.files = [...input.files.slice(0, 1), ...supplemental, ...callers];
+  input.readPlan = input.files.filter(file => !file.id.startsWith("S")).map(file => ({
+    fileId: file.id,
+    priority: "P1",
+    reason: "file-only candidate",
+    expectedEvidence: file.id.startsWith("C") ? ["CALLS"] : [],
+    ranges: [],
+    estimatedBytes: 0
+  }));
+  input.evidenceGaps = ["Optional read-range query exceeded its deadline; returning a file-only plan."];
+  input.cost.readBytes = 0;
+
+  const standard = toCompactImpact(input, "standard");
+  const compact = toCompactImpact(input, "compact");
+  for (const response of [standard, compact]) {
+    for (const caller of callers) {
+      const item = response.contexts.find(context => context.path === caller.path);
+      assert.deepEqual(item?.proof, ["CALLS", "IMPLEMENTS"]);
+      assert.deepEqual(item?.spans, []);
+    }
+    assert.equal(response.cost.readBytes, 0);
+    assert.equal(response.cost.resultBytes, Buffer.byteLength(JSON.stringify(response), "utf8"));
+  }
+  assert.equal(standard.contexts.length, input.files.length);
+  assert.equal(compact.omittedContexts, 2);
+  assert.ok(compact.cost.resultBytes < standard.cost.resultBytes);
+});
+
 function v6(): ImpactResultV6 {
   return {
     version: 6,

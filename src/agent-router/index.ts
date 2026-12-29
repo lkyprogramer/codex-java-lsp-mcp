@@ -39,7 +39,8 @@ import { GenerationRgCache } from "../search/rg-cache.js";
 import { RgRunner } from "../search/rg-runner.js";
 import type { SearchResult } from "../search/search-types.js";
 import { positiveInteger, timed } from "./runtime.js";
-import type { CandidateEvidence, ProviderInput } from "./evidence.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
+import type { CandidateEvidence, ProviderInput, ProviderOutcome } from "./evidence.js";
 import { EvidenceLedger } from "./evidence-ledger.js";
 import {
   collectStaticStructureEvidence,
@@ -163,12 +164,13 @@ export class AgentRouter {
     internalObserver?: ImpactInternalObserver
   ): Promise<ImpactResult | CompactImpact> {
     const budget = request?.budget ?? DeadlineBudget.fromTimeout(DEFAULT_ROUTER_DEADLINE_MS);
+    checkRequest(budget, request?.signal);
     const javaIndexTelemetry = options.verbosity === "diagnostic"
       ? new JavaIndexRpcTelemetryCollector()
       : undefined;
     const execute = () => this.impactWithinRequest(options, request, budget, javaIndexTelemetry, internalObserver);
     return this.javaIndex.withRequestOptions
-      ? this.javaIndex.withRequestOptions({ budget, telemetry: javaIndexTelemetry }, execute)
+      ? this.javaIndex.withRequestOptions({ budget, telemetry: javaIndexTelemetry, ...(request?.signal ? { signal: request.signal } : {}) }, execute)
       : execute();
   }
 
@@ -207,6 +209,8 @@ export class AgentRouter {
       indexNotReady: freshness.freshnessMode === "WATCHER_NOT_READY"
     }))));
 
+    const signal = request?.signal;
+    const enrichment = budget.forStage(Number.MAX_SAFE_INTEGER, FINALIZATION_RESERVE_MS);
     const providerInputBase: Omit<ProviderInput, "existingCandidatePaths"> = {
       repoRoot: this.repoRoot,
       anchors,
@@ -216,30 +220,27 @@ export class AgentRouter {
       routingPolicy: this.routingPolicy,
       layoutContext: this.layoutContext,
       generation,
-      budget,
+      budget: enrichment,
+      parentBudget: budget,
+      signal,
       phaseMs,
       concurrency: RG_CONCURRENCY,
-      loadRgSummary: (section, currentOptions, currentAnchors) => this.rgSummary(section, currentOptions, currentAnchors, budget, freshness),
+      loadRgSummary: (section, currentOptions, currentAnchors) => this.rgSummary(section, currentOptions, currentAnchors, enrichment, freshness, signal),
       metrics: { typeReference, importGraph }
     };
     const anchorPaths = anchors.map(anchor => anchor.absolutePath);
     const evidenceLedger = new EvidenceLedger(this.repoRoot, anchorPaths);
 
-    // Stop admitting optional work at the finalization boundary. In-flight
-    // reads still obey the original request's cancellation and hard deadline.
-    const enrichment = budget.forStage(Number.MAX_SAFE_INTEGER, FINALIZATION_RESERVE_MS);
-    const lexicalOutcome = await collectInitialEvidence(providerInputBase, evidenceLedger, enrichment);
+    const lexicalOutcome = await collectInitialEvidence(providerInputBase, evidenceLedger);
     const normalizedStaticEvidence = [...evidenceLedger.normalized().values()]
       .filter(candidate => candidate.signals.some(signal => signal.family === "STATIC_STRUCTURE"));
     noteImpactStage("impact.framework", budget);
-    const frameworkResult = await timed(phaseMs, "frameworkEvidence", async () => collectFrameworkEvidence({
-      ...providerInputBase,
-      budget: enrichment,
-      existingCandidatePaths: evidenceLedger.paths()
-    }, this.frameworkAdapters, normalizedStaticEvidence));
+    const frameworkResult = await timed(phaseMs, "frameworkEvidence", () =>
+      inStage(providerInputBase, () => collectFrameworkEvidence({
+        ...providerInputBase, existingCandidatePaths: evidenceLedger.paths()
+      }, this.frameworkAdapters, normalizedStaticEvidence)));
     const frameworkOutcome = frameworkResult.outcome;
     evidenceLedger.append(frameworkOutcome);
-    const timedOut = evidenceLedger.outcomes().filter(item => item.completion === "PARTIAL_TIMEOUT").map(item => item.providerId);
 
     const familyRankPolicy = resolveFamilyRankPolicy(this.routingPolicy);
     // Static CALLS and METHOD_RELATION evidence shape the protected plan.
@@ -251,13 +252,14 @@ export class AgentRouter {
       repoRoot: this.repoRoot,
       familyRankPolicy
     });
-    const relationshipOutcome = await timed(phaseMs, "relationshipEvidence", async () => collectRelationshipEvidence({
-      ...providerInputBase,
-      existingCandidatePaths: relationshipCandidates.map(candidate => candidate.absolutePath),
-      allCandidates: relationshipCandidates,
-      staticVerifiedCandidates: relationshipCandidates.filter(candidate =>
-        (candidate.verifiedBy || []).some(source => source === "typeGraph" || source === "typeReference"))
-    }));
+    const relationshipOutcome = await timed(phaseMs, "relationshipEvidence", () => optionalEvidence(
+      providerInputBase, "relationship", () => collectRelationshipEvidence({
+        ...providerInputBase,
+        existingCandidatePaths: relationshipCandidates.map(candidate => candidate.absolutePath),
+        allCandidates: relationshipCandidates,
+        staticVerifiedCandidates: relationshipCandidates.filter(candidate =>
+          (candidate.verifiedBy || []).some(source => source === "typeGraph" || source === "typeReference"))
+      })));
     evidenceLedger.append(relationshipOutcome);
     const protectedReadPlanPaths = await timed(phaseMs, "nonLspReadPlan", async () => familyReadPlanProtectedPaths(
       evidenceLedger.normalized(),
@@ -271,8 +273,9 @@ export class AgentRouter {
     ));
 
     noteImpactStage("impact.support", budget);
-    const supportOutcome = await collectSupportEvidence({ ...providerInputBase, existingCandidatePaths: evidenceLedger.paths() });
-    evidenceLedger.append(supportOutcome);
+    evidenceLedger.append(await optionalEvidence(providerInputBase, "support", () =>
+      collectSupportEvidence({ ...providerInputBase, existingCandidatePaths: evidenceLedger.paths() })));
+    const timedOut = evidenceLedger.outcomes().filter(item => item.completion === "PARTIAL_TIMEOUT").map(item => item.providerId);
 
     noteImpactStage("impact.rank", budget);
     const normalized = evidenceLedger.normalized();
@@ -300,6 +303,7 @@ export class AgentRouter {
     const readPlanBound = boundReadPlanMaxItems(options, rankedCandidateLimit(rankContext));
     const readPlanResult = await timed(phaseMs, "buildReadPlan", async () => buildReadPlan({
       files: rankedPool,
+      budget, signal,
       ids: poolIdByPath,
       options: readPlanBound.options,
       javaIndex: this.javaIndex,
@@ -325,10 +329,11 @@ export class AgentRouter {
       ...anchorPaths,
       ...readPlanResult.selectedPaths
     ])];
-    const lombok = await timed(phaseMs, "lombokCompleteness", async () =>
-      lombokCompleteness(lombokScopePaths, this.javaIndex, generation, budget));
+    const lombok = await timed(phaseMs, "lombokCompleteness", () =>
+      inStage(providerInputBase, () => lombokCompleteness(lombokScopePaths, this.javaIndex, generation, enrichment)));
+    if (enrichment.expired()) timedOut.push("lombok");
     noteTelemetryRequest({
-      planDegraded: readPlanResult.evidenceGapLedger.length > 0
+      planDegraded: timedOut.length > 0 || readPlanResult.evidenceGapLedger.length > 0
         || readPlanBound.gap !== undefined
         || evidenceLedger.outcomes().some(outcome => outcome.completion !== "COMPLETE" || outcome.degradation !== undefined)
         || anchors.some(anchor => anchor.factSource === "fallback")
@@ -339,8 +344,9 @@ export class AgentRouter {
     // Lombok completeness) so generation/coverage changes remain observable.
     const sourceAfter = await timed(phaseMs, "sourceStatusAfter", async () => this.javaIndex.routerStatus(true));
 
+    checkRequest(budget, signal);
     noteTelemetryHydratePhases(phaseMs);
-    return buildImpactResult({
+    const result = buildImpactResult({
       startedAt,
       phaseMs,
       anchors,
@@ -351,9 +357,11 @@ export class AgentRouter {
       suppressed,
       evidenceGaps: [
         ...(timedOut.length ? [`${[...new Set(timedOut)].join(", ")} evidence partial; time reserved for the read plan.`] : []),
-        ...evidenceGaps(anchors, options, lombok.taskGapDetected),
+        ...(lexicalOutcome.completion === "FAILED" || lexicalOutcome.completion === "PARTIAL_LIMIT"
+          ? [`lexical search incomplete (${lexicalOutcome.completion}). Verify matches in source.`] : []),
+        ...readPlanResult.evidenceGaps,
         ...(readPlanBound.gap ? [readPlanBound.gap] : []),
-        ...readPlanResult.evidenceGaps
+        ...evidenceGaps(anchors, options, lombok.taskGapDetected)
       ],
       compactPositionGaps,
       freshness: {
@@ -386,6 +394,8 @@ export class AgentRouter {
         }
       }
     });
+    checkRequest(budget, signal);
+    return result;
   }
 
   private async rgSummary(
@@ -393,7 +403,8 @@ export class AgentRouter {
     options: ImpactOptions,
     anchors: readonly ResolvedAnchor[],
     budget: DeadlineBudget,
-    freshness: RouterFreshness
+    freshness: RouterFreshness,
+    signal?: AbortSignal
   ): Promise<RgCommandSummary> {
     this.rgCache.evictExpired();
     const generation = freshness.generation;
@@ -417,6 +428,7 @@ export class AgentRouter {
       repoRoot: this.repoRoot,
       section,
       budget,
+      signal,
       runner: this.rgRunner
     });
     // GenerationRgCache drops anything that is not COMPLETE; a dirty/degraded
@@ -443,17 +455,51 @@ function coverageV6(coverage: "complete" | "partial" | "degraded"): "COMPLETE" |
 /** Type-reference reinforcement consumes the paths already nominated by the lexical phase. */
 async function collectInitialEvidence(
   input: Omit<ProviderInput, "existingCandidatePaths">,
-  ledger: EvidenceLedger,
-  enrichment: DeadlineBudget
+  ledger: EvidenceLedger
 ): ReturnType<typeof collectLexicalEvidence> {
-  noteImpactStage("impact.structure", input.budget);
-  ledger.append(await collectStaticStructureEvidence({ ...input, existingCandidatePaths: ledger.paths() }));
-  noteImpactStage("impact.lexical", input.budget);
+  noteImpactStage("impact.structure", input.parentBudget ?? input.budget);
+  ledger.append(await optionalEvidence(input, "static", () =>
+    collectStaticStructureEvidence({ ...input, existingCandidatePaths: ledger.paths() })));
+  noteImpactStage("impact.lexical", input.parentBudget ?? input.budget);
   const lexical = await collectLexicalEvidence({ ...input, existingCandidatePaths: ledger.paths() });
   ledger.append(lexical);
-  noteImpactStage("impact.type-reference", input.budget);
-  ledger.append(await collectTypeReferenceEvidence({ ...input, budget: enrichment, existingCandidatePaths: ledger.paths() }));
+  noteImpactStage("impact.type-reference", input.parentBudget ?? input.budget);
+  ledger.append(await optionalEvidence(input, "static", () =>
+    collectTypeReferenceEvidence({ ...input, existingCandidatePaths: ledger.paths() })));
   const { typeReference, importGraph } = input.metrics;
   updateCollectorElapsed(input.phaseMs, typeReference, importGraph);
   return lexical;
+}
+
+type StageInput = Omit<ProviderInput, "existingCandidatePaths">;
+
+function checkRequest(parent: DeadlineBudget, signal?: AbortSignal): void {
+  if (signal?.aborted) throw new JavaIntelligenceError("CANCELLED", "Impact request cancelled");
+  parent.throwIfExpired("impact");
+}
+
+async function inStage<T>(input: StageInput, operation: () => Promise<T>): Promise<T> {
+  const { javaIndex, budget, parentBudget = budget, signal } = input;
+  checkRequest(parentBudget, signal);
+  try {
+    return await (javaIndex.withRequestOptions
+      ? javaIndex.withRequestOptions({ budget, ...(signal ? { signal } : {}) }, operation)
+      : operation());
+  } finally {
+    checkRequest(parentBudget, signal);
+  }
+}
+
+async function optionalEvidence(input: StageInput, providerId: string, collect: () => Promise<ProviderOutcome>): Promise<ProviderOutcome> {
+  const started = performance.now();
+  checkRequest(input.parentBudget ?? input.budget, input.signal);
+  if (!input.budget.expired()) {
+    try {
+      return await inStage(input, collect);
+    } catch (error) {
+      // A local expiry can leave a usable anchor. The parent's errors retain their identity.
+      if (!input.budget.ownsExpiry(error)) throw error;
+    }
+  }
+  return { providerId, providerVersion: "1", evidence: [], completion: "PARTIAL_TIMEOUT", elapsedMs: performance.now() - started };
 }

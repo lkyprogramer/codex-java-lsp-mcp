@@ -6,9 +6,13 @@
 // pos: M2 T08 - key evidence and the final read plan must explain what was
 //      lost and why, without inflating file budgets to hide an absence.
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import test from "node:test";
 import { buildReadPlan } from "./read-plan.js";
 import type { CandidateFile } from "../agent-types.js";
+import type { JavaIndexRequestOptions } from "../java-index/java-index-client-api.js";
+import { DeadlineBudget } from "../runtime/deadline-budget.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 
 function candidate(overrides: Partial<CandidateFile>): CandidateFile {
   return {
@@ -250,4 +254,152 @@ test("T08: the same file reached through two providers occupies one plan slot wi
   const items = result.items.filter(item => item.fileId === "F2");
   assert.equal(items.length, 1, "two providers over one file must not double-book a plan slot");
   assert.ok(items[0]!.expectedEvidence.some(evidence => evidence.includes("MYBATIS_STATEMENT_METHOD")), "the merged candidate keeps both provider facts");
+});
+
+type S4RangeHook = (budget: DeadlineBudget, tick: (timeMs: number) => void, controller: AbortController) => void;
+
+function s4Fixture(initialTimeMs: number, beforeRangeReturn?: S4RangeHook) {
+  const anchor = candidate({ reasons: ["target"], categories: ["target"], score: 1_000 });
+  const caller = candidate({
+    path: "src/main/java/demo/调用方.java",
+    absolutePath: "/repo/src/main/java/demo/调用方.java",
+    sourceSet: "main"
+  });
+  const methodId = "method:demo.GatewayImpl#send()";
+  const call = { start: { line: 12, column: 9 }, end: { line: 12, column: 15 } };
+  const requestOptions = new AsyncLocalStorage<JavaIndexRequestOptions>();
+  const controller = new AbortController();
+  let timeMs = 0;
+  const tick = (nextMs: number) => { timeMs = nextMs; };
+  const budget = DeadlineBudget.fromTimeout(2_000, () => timeMs);
+  tick(initialTimeMs);
+  const observedRangeBudgets: number[] = [];
+  let callerQueries = 0;
+
+  const javaIndex: Parameters<typeof buildReadPlan>[0]["javaIndex"] = {
+    ...rangeIndex(() => []),
+    withRequestOptions(options, action) {
+      return requestOptions.run({ ...requestOptions.getStore(), ...options }, action);
+    },
+    async queryCallers() {
+      callerQueries++;
+      return [{
+        sourceId: "method:demo.Caller#run()",
+        targetId: methodId,
+        sourceFile: caller.path ?? "",
+        sourceModule: "",
+        sourceSet: "main",
+        kind: "CALLS",
+        confidence: 1,
+        range: call,
+        generation: 1
+      }];
+    },
+    async queryReadRanges(requests) {
+      const scope = requestOptions.getStore();
+      assert.ok(scope?.budget, "range query receives its own budget");
+      assert.equal(scope.signal, controller.signal);
+      observedRangeBudgets.push(scope.budget.remainingMs());
+      beforeRangeReturn?.(scope.budget, tick, controller);
+      const callerRequest = requests.find(request => request.file === caller.absolutePath);
+      assert.deepEqual(callerRequest?.callerRanges, [call]);
+      return requests.map(({ file }) => ({
+        file,
+        ranges: [{
+          kind: "method",
+          startLine: 1,
+          endLine: 20,
+          range: { start: { line: 1, column: 1 }, end: { line: 21, column: 1 } },
+          estimatedBytes: 256
+        }]
+      }));
+    }
+  };
+  const input = {
+    files: [anchor, caller],
+    ids: new Map([[anchor.absolutePath, "F1"], [caller.absolutePath, "F2"]]),
+    options: optionsFor(anchor, { readPlanMaxItems: 2 }),
+    callerMethodIds: [methodId],
+    javaIndex,
+    budget,
+    signal: controller.signal
+  };
+  return { input, controller, observedRangeBudgets, callerQueries: () => callerQueries };
+}
+
+function assertS4FileOnlyPlan(result: Awaited<ReturnType<typeof buildReadPlan>>) {
+  assert.deepEqual(result.items.map(item => item.fileId), ["F1", "F2"]);
+  assert.ok(result.items.every(item => item.ranges.length === 0));
+  const rangeBudgetGap = result.evidenceGapLedger.find(gap =>
+    gap.kind === "RANGE_MISS"
+    && /range/i.test(gap.message)
+    && /budget|deadline|reserve|time/i.test(gap.message)
+  );
+  assert.ok(rangeBudgetGap, "explain why optional range evidence is missing");
+  assert.ok(result.evidenceGaps.includes(rangeBudgetGap.message));
+  assert.ok(!result.evidenceGapLedger.some(gap => gap.kind === "ENTRY_ABSENT"), "an uncompleted query cannot establish absence");
+}
+
+for (const [remainingMs, launches] of [[101, true], [100, false], [99, false]] as const) {
+  test(`S4 range admission with ${remainingMs} ms remaining`, async () => {
+    const fixture = s4Fixture(2_000 - remainingMs);
+    const result = await buildReadPlan(fixture.input);
+    assert.equal(fixture.callerQueries(), 1, "direct caller lookup precedes optional range work");
+    assert.deepEqual(fixture.observedRangeBudgets, launches ? [1] : []);
+    if (launches) {
+      assert.deepEqual(result.items.map(item => item.fileId), ["F1", "F2"]);
+      assert.ok(result.items.every(item => item.ranges.length > 0));
+      assert.deepEqual(result.evidenceGaps, []);
+    } else {
+      assertS4FileOnlyPlan(result);
+    }
+  });
+}
+
+test("S4 a scoped range deadline returns an explicit partial plan while the parent is valid", async () => {
+  const fixture = s4Fixture(1_899, (budget, tick) => {
+    tick(1_900);
+    budget.throwIfExpired("read ranges");
+  });
+
+  assertS4FileOnlyPlan(await buildReadPlan(fixture.input));
+  assert.deepEqual(fixture.observedRangeBudgets, [1]);
+  assert.equal(fixture.input.budget.remainingMs(), 100);
+});
+
+test("S4 an unknown range deadline propagates even if the range budget has elapsed", async () => {
+  const unknownDeadline = new JavaIntelligenceError("DEADLINE_EXCEEDED", "read ranges");
+  const fixture = s4Fixture(1_899, (budget, tick) => {
+    tick(1_900);
+    assert.equal(budget.remainingMs(), 0);
+    throw unknownDeadline;
+  });
+
+  await assert.rejects(buildReadPlan(fixture.input), error => error === unknownDeadline);
+  assert.deepEqual(fixture.observedRangeBudgets, [1]);
+  assert.equal(fixture.input.budget.remainingMs(), 100);
+});
+
+test("S4 an expired parent deadline propagates when a range query reaches it", async () => {
+  const fixture = s4Fixture(1_899, (budget, tick) => {
+    tick(2_000);
+    budget.throwIfExpired("read ranges");
+  });
+
+  await assert.rejects(buildReadPlan(fixture.input),
+    (error: unknown) => error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED");
+  assert.deepEqual(fixture.observedRangeBudgets, [1]);
+});
+
+test("S4 cancellation propagates when the optional range deadline has also elapsed", async () => {
+  const fixture = s4Fixture(1_899, (budget, tick, controller) => {
+    tick(1_900);
+    controller.abort();
+    budget.throwIfExpired("read ranges");
+  });
+
+  await assert.rejects(buildReadPlan(fixture.input),
+    (error: unknown) => error instanceof JavaIntelligenceError && error.code === "CANCELLED");
+  assert.deepEqual(fixture.observedRangeBudgets, [1]);
+  assert.equal(fixture.input.budget.remainingMs(), 100);
 });

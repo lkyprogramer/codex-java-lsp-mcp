@@ -196,6 +196,23 @@ test("java_impact carries the request's held view labels, counted in resultBytes
   assert.equal(Object.hasOwn(bare, "indexView"), false, "no view, no labels");
 });
 
+test("S4 rechecks the parent deadline after adding the held view to the response", async () => {
+  let now = 0;
+  const request = createRequestContext({
+    repoRoot: "/tmp/demo", repoHash: "demo", generation: 0, freshnessMode: "NORMAL",
+    cacheReadAllowed: true, cacheWriteAllowed: true, negativeLookupAllowed: false,
+    mode: "balanced", semanticPolicy: "fast", budget: DeadlineBudget.fromTimeout(100, () => now)
+  });
+  const context: ToolContext = {
+    ...contextFor("standard"),
+    get indexView() {
+      now = 100;
+      return undefined;
+    }
+  };
+  await assert.rejects(javaImpact(context, args("standard"), request), { code: "DEADLINE_EXCEEDED" });
+});
+
 test("java_impact semanticPolicy=required fails permanently and offers the static migration", async () => {
   const seen: ImpactOptions[] = [];
   await assert.rejects(

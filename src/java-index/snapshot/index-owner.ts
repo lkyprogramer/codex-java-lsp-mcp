@@ -174,8 +174,8 @@ async function freeBytes(directory: string): Promise<number | undefined> {
 /** Query errors only a damaged database file explains (SQLITE_CORRUPT, SQLITE_NOTADB and their messages). */
 const SQLITE_DAMAGE = /SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database/i;
 
-function queryError(completion: Exclude<QueryCompletion<unknown>, { status: "ok" }>, op: string): JavaIntelligenceError {
-  if (completion.status === "deadline") return new JavaIntelligenceError("DEADLINE_EXCEEDED", `Deadline exceeded during ${op}`);
+function queryError(completion: Exclude<QueryCompletion<unknown>, { status: "ok" }>, op: string, budget: DeadlineBudget): JavaIntelligenceError {
+  if (completion.status === "deadline") return budget.deadlineError(`Deadline exceeded during ${op}`);
   if (completion.status === "cancelled") return new JavaIntelligenceError("CANCELLED", `Cancelled during ${op}`);
   return new JavaIntelligenceError("INDEX_PARTIAL", `${op} ${completion.status}${completion.error ? `: ${completion.error}` : ""}`);
 }
@@ -432,7 +432,7 @@ export class IndexOwner {
       if (completion.status === "error" && SQLITE_DAMAGE.test(completion.error ?? "") && this.store.doubtVerified(snapshotId)) {
         this.verifier.enqueue(snapshotId);
       }
-      throw queryError(completion, request.op);
+      throw queryError(completion, request.op, budget);
     }
     return completion.value;
   }

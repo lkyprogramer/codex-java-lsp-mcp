@@ -8,6 +8,7 @@ import {
   type JavaMethodFact,
   type JavaSourceFacts
 } from "../router-facts.js";
+import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
 import type { ProviderInput } from "../evidence.js";
 import { collectRelationshipEvidence, prioritizedImplementationContinuationPaths, type RelationshipProviderInput } from "./relationship-provider.js";
@@ -305,6 +306,33 @@ test("an indexed direct call nominates an unlisted declaration at its exact over
       [[`/repo/${parent}`, [selected.range.start], 0, "anchor"]]);
   });
 
+  await t.test("S4 a signature lookup cutoff preserves the indexed direct call from the same anchor", async () => {
+    let now = 0;
+    const parentBudget = DeadlineBudget.fromTimeout(2000, () => now);
+    const budget = parentBudget.forStage(2000, 500);
+    const input = providerInput([caller], [], [], {
+      ...base,
+      frameworkFactsFor: async () => frameworkFacts({
+        methods: [{
+          ...run,
+          returnType: { text: "Result", resolvedFqn: "demo.Result", strategy: "SAME_PACKAGE", typeArguments: [], arrayDepth: 0 }
+        }]
+      }),
+      resolvedCallees: resolvedCallees(false),
+      declarationsById: async () => ({ types: [], methods: [selected], fields: [], missingIds: [], truncated: false }),
+      findTypeDefinitions: async (names: string[]) => {
+        assert.deepEqual(names, ["demo.Result"]);
+        now = 1500;
+        throw budget.deadlineError("signature lookup stage expired");
+      }
+    });
+    const result = await collectRelationshipEvidence({ ...input, budget, parentBudget });
+
+    assert.equal(result.completion, "PARTIAL_TIMEOUT");
+    assert.deepEqual(callSignals(result).map(signal => [signal.candidateFile, signal.positions, signal.callDepth, signal.callOrigin]),
+      [[`/repo/${parent}`, [selected.range.start], 0, "anchor"]]);
+  });
+
   await t.test("truncated calls cannot introduce a candidate", async () => {
     let calls = 0;
     const result = await collectRelationshipEvidence(providerInput(
@@ -325,7 +353,7 @@ test("an indexed direct call nominates an unlisted declaration at its exact over
   });
 });
 
-test("cold re-evaluation nominates one uniquely resolved wildcard-import receiver target without a pre-existing CALLS edge", async () => {
+test("cold re-evaluation nominates one uniquely resolved wildcard-import receiver target without a pre-existing CALLS edge", async t => {
   const service = anchor({ kind: "method", methodName: "check", line: 10 });
   const targetPath = "/repo/src/main/java/demo/ResponseAssembler.java";
   const targetRelativePath = "src/main/java/demo/ResponseAssembler.java";
@@ -392,21 +420,46 @@ test("cold re-evaluation nominates one uniquely resolved wildcard-import receive
       callSites: []
     }]
   });
-  const result = await collectRelationshipEvidence(providerInput(
-    [service],
-    [],
-    [],
-    noopJavaIndex({
-      findTypeDefinitions: async () => [target],
-      frameworkFactsFor: async () => anchorFrameworkFacts,
-      frameworkFactsForFiles: async () => [targetFrameworkFacts]
-    })
-  ));
+  const index = noopJavaIndex({
+    findTypeDefinitions: async () => [target],
+    frameworkFactsFor: async () => anchorFrameworkFacts,
+    frameworkFactsForFiles: async () => [targetFrameworkFacts]
+  });
+  const result = await collectRelationshipEvidence(providerInput([service], [], [], index));
 
   assert.deepEqual([...new Set(result.evidence.map(item => item.candidateFile))], [targetPath]);
   const call = result.evidence.find(item => item.candidateFile === targetPath && item.kind === "CALLS");
   assert.ok(call);
   assert.deepEqual(call!.positions, [{ line: 3, column: 3 }]);
+
+  await t.test("S4 a signature lookup cutoff preserves an exact direct call reconstructed from facts", async () => {
+    let now = 0;
+    const parentBudget = DeadlineBudget.fromTimeout(2000, () => now);
+    const budget = parentBudget.forStage(2000, 500);
+    const input = providerInput([service], [], [], {
+      ...index,
+      frameworkFactsFor: async () => ({
+        ...anchorFrameworkFacts,
+        methods: anchorFrameworkFacts.methods.map(method => ({
+          ...method,
+          returnType: { text: "Result", resolvedFqn: "demo.Result", strategy: "SAME_PACKAGE", typeArguments: [], arrayDepth: 0 }
+        }))
+      }),
+      findTypeDefinitions: async (names: string[]) => {
+        if (names.length === 1 && names[0] === "demo.ResponseAssembler") return [target];
+        assert.deepEqual(names, ["demo.Result"]);
+        now = 1500;
+        throw budget.deadlineError("signature lookup stage expired");
+      }
+    });
+    const partial = await collectRelationshipEvidence({ ...input, budget, parentBudget });
+
+    assert.equal(partial.completion, "PARTIAL_TIMEOUT");
+    assert.deepEqual(
+      partial.evidence.map(signal => ({ ...signal, signalId: "" })),
+      result.evidence.map(signal => ({ ...signal, signalId: "" }))
+    );
+  });
 });
 
 test("cold direct-call cap retains an exact declared field receiver after earlier value calls", async () => {
@@ -1304,6 +1357,72 @@ test("relationship typed batch preserves deadline and cancellation completions",
     assert.match(result.degradation ?? "", new RegExp(code));
     assert.equal(postTerminalCalls, 0, "deadline/cancellation must stop all later JavaIndex work");
   }
+});
+
+test("S4 relationship can report a stage-owned deadline while the parent is live", async () => {
+  let now = 0;
+  const parentBudget = DeadlineBudget.fromTimeout(2000, () => now);
+  const budget = parentBudget.forStage(2000, 500);
+  const input = providerInput([anchor()], [], [], noopJavaIndex({
+    factsForFiles: async () => {
+      now = 1500;
+      throw budget.deadlineError("relationship facts stage expired");
+    }
+  }));
+  const result = await collectRelationshipEvidence({ ...input, budget, parentBudget });
+
+  assert.equal(result.completion, "PARTIAL_TIMEOUT");
+  assert.match(result.degradation ?? "", /relationship facts DEADLINE_EXCEEDED/);
+  assert.equal(parentBudget.remainingMs(), 500);
+});
+
+test("S4 relationship propagates request termination through a stage cutoff", async () => {
+  for (const scenario of ["unknown", "cancelled", "parent", "signal"] as const) {
+    let now = 0;
+    const parentBudget = DeadlineBudget.fromTimeout(2000, () => now);
+    const budget = parentBudget.forStage(2000, 500);
+    const controller = new AbortController();
+    const code = scenario === "cancelled" || scenario === "signal" ? "CANCELLED" : "DEADLINE_EXCEEDED";
+    const error = new JavaIntelligenceError(code, scenario);
+    const input = providerInput([anchor()], [], [], noopJavaIndex({
+      factsFor: async () => {
+        now = scenario === "parent" ? 2000 : 1500;
+        if (scenario === "signal") controller.abort();
+        if (scenario === "unknown" || scenario === "cancelled") throw error;
+        throw budget.deadlineError("relationship facts stage expired");
+      }
+    }));
+    await assert.rejects(
+      collectRelationshipEvidence({ ...input, budget, parentBudget, signal: controller.signal }),
+      (failure: unknown) => {
+        if (scenario === "unknown" || scenario === "cancelled") return failure === error;
+        return failure instanceof JavaIntelligenceError && failure.code === code;
+      },
+      scenario
+    );
+  }
+});
+
+test("S4 relationship propagates a deadline code without ownership in batch facts", async () => {
+  let now = 0;
+  const parentBudget = DeadlineBudget.fromTimeout(2000, () => now);
+  const budget = parentBudget.forStage(2000, 500);
+  const input = providerInput([anchor()], [], [], noopJavaIndex({
+    factsForFiles: async ([inputFile]: string[]) => {
+      now = 1500;
+      return {
+        generation: 0,
+        completion: "PARTIAL",
+        truncated: false,
+        items: [{ inputFile, state: "DEGRADED", reason: "DEADLINE_EXCEEDED", detail: "batch deadline" }]
+      };
+    }
+  }));
+
+  await assert.rejects(
+    collectRelationshipEvidence({ ...input, budget, parentBudget }),
+    { code: "DEADLINE_EXCEEDED", message: "batch deadline" }
+  );
 });
 
 function evidenceIdentity(result: { evidence: Array<{ kind: string; candidateFile: string; anchorId: string; weight: number }> }): string {

@@ -73,11 +73,13 @@ export function readRangesFor(
   const positions = requested.length > 0 ? requested : [{ line: 1, column: 1 }];
   const java = bundle ? javaReadRanges(bundle, positions) : { ranges: [] as UnlocatedReadRange[], extremeMethod: false, anchorLines: [] as number[] };
   const starts = lineStartOffsets(content);
+  // A trailing newline adds an exclusive EOF position, with no additional readable line.
+  const lastLine = starts.length - Number(starts.at(-1) === content.length);
   const xmlRanges = !bundle && resource ? xmlReadRanges(resource, positions, content, starts) : [];
   const unmerged = java.ranges.length > 0 || xmlRanges.length > 0
     ? [...java.ranges, ...xmlRanges]
     : positions.map(position => fallbackReadRange(position));
-  const ranges = mergeWorkerReadRanges(unmerged).map(range => ({
+  const ranges = mergeWorkerReadRanges(unmerged, lastLine).map(range => ({
     ...range,
     range: sourceRangeForLines(content, starts, range.startLine, range.endLine),
     estimatedBytes: utf8BytesForLines(content, starts, range.startLine, range.endLine)
@@ -88,7 +90,7 @@ export function readRangesFor(
     .sort((a, b) => a - b);
   return {
     ranges,
-    ...(indexedCalls?.length ? { callerRanges: projectCallerRanges(content, starts, indexedCalls) } : {}),
+    ...(indexedCalls?.length ? { callerRanges: projectCallerRanges(content, starts, lastLine, indexedCalls) } : {}),
     ...(java.extremeMethod ? { extremeMethod: true } : {}),
     ...(uncoveredAnchorLines.length > 0 ? { uncoveredAnchorLines } : {})
   };
@@ -97,13 +99,14 @@ export function readRangesFor(
 function projectCallerRanges(
   content: string,
   starts: readonly number[],
+  lastLine: number,
   indexedCalls: readonly SourceRange[]
 ): IndexedCallerReadRange[] {
   return indexedCalls.flatMap(({ start, end }) => {
     const startLine = start.line;
     // Stored calls are end-exclusive; column 1 belongs to the next line.
     const endLine = end.line - Number(end.column === 1);
-    if (startLine < 1 || endLine < startLine || endLine > starts.length) return [];
+    if (startLine < 1 || endLine < startLine || endLine > lastLine) return [];
     const estimatedBytes = utf8BytesForLines(content, starts, startLine, endLine);
     return estimatedBytes > 0
       ? [{ startLine, endLine, estimatedBytes, range: sourceRangeForLines(content, starts, startLine, endLine) }]
@@ -302,9 +305,13 @@ function fallbackReadRange(position: SourcePosition): UnlocatedReadRange {
   };
 }
 
-function mergeWorkerReadRanges(ranges: UnlocatedReadRange[]): UnlocatedReadRange[] {
+function mergeWorkerReadRanges(ranges: UnlocatedReadRange[], lastLine: number): UnlocatedReadRange[] {
   const merged: UnlocatedReadRange[] = [];
-  for (const current of [...ranges].sort((left, right) => left.startLine - right.startLine || left.endLine - right.endLine)) {
+  for (const range of [...ranges].sort((left, right) => left.startLine - right.startLine || left.endLine - right.endLine)) {
+    const startLine = Math.max(1, range.startLine);
+    const endLine = Math.min(lastLine, range.endLine);
+    if (startLine > endLine) continue;
+    const current = { ...range, startLine, endLine };
     const previous = merged.at(-1);
     if (previous && current.startLine <= previous.endLine + READ_RANGE_MERGE_GAP_LINES + 1) {
       previous.endLine = Math.max(previous.endLine, current.endLine);

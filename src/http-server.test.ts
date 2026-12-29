@@ -19,6 +19,7 @@ import {
   listenLoopback,
   type JavaLspHttpServerAddress
 } from "./http-server.js";
+import { deferred } from "./test-support/deferred.test.js";
 
 const EXPECTED_TOOLS = [
   "java_diagnostics",
@@ -152,6 +153,95 @@ test("HTTP drain returns 503 for new MCP calls and lets entered calls finish", a
   await daemon.shutdown();
   assert.equal(daemon.state().state, "closed");
 });
+
+test("a disconnected HTTP POST leaves the transport drain while its tool unwinds", { timeout: 2000 }, t =>
+  exerciseDisconnectedRequest(t, "graceful"));
+
+test("forced shutdown preserves runtime leases while a disconnected HTTP tool remains active", { timeout: 2000 }, t =>
+  exerciseDisconnectedRequest(t, "forced"));
+
+async function exerciseDisconnectedRequest(t: test.TestContext, shutdownMode: "graceful" | "forced"): Promise<void> {
+  const { application } = await createApplicationFixture(t);
+  const stopIndexOwner = t.mock.method(application.runtimes, "stopIndexOwner");
+  const shutdownAll = t.mock.method(application.runtimes, "shutdownAll");
+  const entered = deferred<void>();
+  const cancelled = deferred<void>();
+  const release = deferred<void>();
+  const exited = deferred<void>();
+  const disconnected = new AbortController();
+  const errors: string[] = [];
+  const daemon = new JavaLspHttpServer({
+    application,
+    port: 0,
+    shutdownGraceMs: 500,
+    reportError: message => { errors.push(message); },
+    protocolFactory: () => {
+      const protocol = new McpServer({ name: "disconnect-test", version: "0.1.0" });
+      protocol.registerTool("hold", { description: "Hold one request", inputSchema: {} }, async (_args, { signal }) => {
+        const result = await application.runRequest(async () => {
+          entered.resolve();
+          await once(signal, "abort", { signal: t.signal });
+          cancelled.resolve();
+          await release.promise;
+          return { content: [{ type: "text" as const, text: "released" }] };
+        });
+        exited.resolve();
+        return result;
+      });
+      return protocol;
+    }
+  });
+  const address = await daemon.start();
+  t.after(async () => {
+    disconnected.abort();
+    release.resolve();
+    await daemon.shutdown().catch(() => undefined);
+  });
+
+  const call = fetch(address.url, {
+    method: "POST",
+    headers: {
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "hold", arguments: {} } }),
+    signal: AbortSignal.any([disconnected.signal, t.signal])
+  });
+  await Promise.race([
+    entered.promise,
+    call.then(response => { throw new Error(`MCP POST returned ${response.status} before the tool entered`); })
+  ]);
+  assert.equal(daemon.state().activeRequests, 1);
+  assert.equal(application.state().activeRequests, 1);
+
+  disconnected.abort();
+  await assert.rejects(call, { name: "AbortError" });
+  await cancelled.promise;
+  const ready = await fetch(`${origin(address)}/readyz`, { signal: t.signal });
+  assert.equal(ready.status, 200);
+  assert.equal((await ready.json() as { activeRequests?: number }).activeRequests, 0);
+  assert.equal(application.state().activeRequests, 1);
+
+  if (shutdownMode === "forced") {
+    const startedAt = performance.now();
+    await daemon.shutdown(20);
+    assert.ok(performance.now() - startedAt < 1000, "forced daemon shutdown must not await a non-cooperative tool");
+    assert.equal(application.state().activeRequests, 1);
+    assert.equal(stopIndexOwner.mock.callCount(), 1);
+    assert.equal(shutdownAll.mock.callCount(), 0, "forced shutdown must keep the tool's runtime leases");
+    assert.deepEqual(errors, ["[codex-java-lsp] HTTP drain deadline exceeded; aborting request transports"]);
+  }
+
+  release.resolve();
+  await exited.promise;
+  assert.equal(application.state().activeRequests, 0);
+  if (shutdownMode === "graceful") {
+    await daemon.shutdown();
+    assert.deepEqual(errors, []);
+  }
+  assert.equal(daemon.state().state, "closed");
+  assert.equal(application.state().state, "closed");
+}
 
 test("a startup failure after listen closes the listener so the failed daemon can exit (L13)", async t => {
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-http-start-fail-"));

@@ -125,7 +125,10 @@ export function prepareJavaImpact(args: ImpactArgs): (context: ToolContext, requ
       verbosity
     };
     const result = await context.router.impact(options, request);
-    return withIndexView(result, verbosity, context.indexView);
+    const response = withIndexView(result, verbosity, context.indexView);
+    if (request.signal?.aborted) throw new JavaIntelligenceError("CANCELLED", "Impact request cancelled");
+    request.budget.throwIfExpired("impact.finalize");
+    return response;
   };
 }
 
