@@ -216,11 +216,11 @@ export async function diagnoseTask({ task, call, limit = DIAGNOSIS_LIMIT }) {
 }
 
 export async function openProductSession({ serverJs, corpusRoot, workDir, readyTimeoutMs, extraEnv = {} }) {
-  const { startOwnerDaemon } = await import("./owner-daemon.mjs");
+  const { pinnedCorpus, startOwnerDaemon } = await import("./owner-daemon.mjs");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
   const env = { PATH: `/opt/homebrew/bin:${process.env.PATH ?? "/usr/bin:/bin"}`, TMPDIR: workDir, ...extraEnv };
-  const owner = await startOwnerDaemon({ serverJs, cacheRoot: path.join(workDir, "cache"), env, ephemeralCache: false });
+  const owner = await startOwnerDaemon({ serverJs, cacheRoot: path.join(workDir, "cache"), env, projects: pinnedCorpus(corpusRoot), ephemeralCache: false });
   const client = new Client({ name: "ilv2-ranking-diagnosis", version: "1.0.0" });
   try {
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [serverJs], cwd: corpusRoot, env: owner.relayEnv, stderr: "ignore" }));
@@ -233,7 +233,6 @@ export async function openProductSession({ serverJs, corpusRoot, workDir, readyT
     };
     const call = async (name, args) => (await callRaw(name, args)).value;
     const started = performance.now();
-    await call("java_status", { start: true });
     for (;;) {
       const status = await call("java_status", {});
       if (status.indexView?.state === "FRESH") break;

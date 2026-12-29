@@ -22,7 +22,7 @@ MAC-02A已将native builder和runtime manifest校验接入普通构建、隔离/
 
 Tier-0不产生证据，不得写入task-result。Tier-1是下文的broker：每张卡的最终候选只构建一次，只有它上面的运行计入门。`node --test`遇到不存在的文件参数时会静默不选；broker和Tier-0因此拒绝候选中不存在的测试文件参数，包括zsh未分词的数组。卡开始时先在Tier-1候选里运行环境探针：`--name env-probe -- "$ILV2_NODE_BIN" scripts/ilv2-mac-env-probe.mjs`，未到READY就停止。之后的命令用`--reuse`在同一候选上执行。`--read <保护目录内文件>`会让系统弹出真实的TCC对话框，所以只在用户事先同意时运行，并按“不允许”作答，记为`BLOCKED_ENV_TCC`。
 
-**静态工具链。** 验收使用冻结 Node 和 native launcher。需要证明退役的场景使用无可执行 `jdtls`、未准备私有 Gradle 的隔离环境，记录安装、启动、静态调用和停止全过程。旧工具链清单是旧版证据。
+**静态工具链。** 验收使用冻结 Node 和 native launcher。需要证明退役的场景使用无可执行 `jdtls`、未准备私有 Gradle 的隔离环境，记录安装、启动、静态调用和停止全过程。MAC-17 full 的 MAC-10 修复测试通过 `ILV2_TOOLCHAINS` 读取冻结 JDK 路径。设置 `JAVA_HOME` 为同一清单的 `javaHome`。测试不需要启动 JDT 或准备 Gradle。
 
 以下为完整子shell模板，在源码checkout执行，替换freeze/task/run ID及测试路径。也可保存为任务脚本后用`/bin/sh`执行，禁止source到持久shell。每次新建并登记运行根；环境在子shell退出后恢复。MAC-00尚无manifest时直接固定并记录runtime；后续指向持久冻结文件。`TMPDIR`必须在broker启动前设置，子进程的`--env TMPDIR=...`不能约束broker自身mkdtemp。
 

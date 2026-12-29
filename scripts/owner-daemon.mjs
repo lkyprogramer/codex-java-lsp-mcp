@@ -41,6 +41,11 @@ function removeTree(dir) {
   rmSync(dir, { recursive: true, force: true });
 }
 
+// Warm only the isolated corpus. A synthetic query would affect the measured query counters.
+export function pinnedCorpus(root) {
+  return { aliases: [{ id: "corpus", root, pinned: true }], defaults: {} };
+}
+
 /**
  * Starts the owner for `cacheRoot` (created if missing). `env` is the driver's child env; the
  * daemon gets it with every state root (HOME, ownership, service state, projects)

@@ -228,12 +228,12 @@ export function productMcpDriver(config) {
       return { kind: "product-mcp/v1", serverJs: config.serverJs, buildStampSha256: sha256(stamp), gitSha: JSON.parse(stamp).gitSha, dist: await distDigest(dist), limit, impactPerTerm, window };
     },
     async open(corpusRoot, { workDir, signal }) {
-      const { startOwnerDaemon } = await import("./owner-daemon.mjs");
+      const { pinnedCorpus, startOwnerDaemon } = await import("./owner-daemon.mjs");
       const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
       const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
       const env = { PATH: `/opt/homebrew/bin:${process.env.PATH ?? "/usr/bin:/bin"}`, TMPDIR: workDir,
         ...(config.kind === PAIRED_DRIVER ? { JAVA_LSP_TELEMETRY: "0" } : {}) };
-      const owner = await startOwnerDaemon({ serverJs: config.serverJs, cacheRoot: path.join(workDir, "cache"), env, ephemeralCache: false });
+      const owner = await startOwnerDaemon({ serverJs: config.serverJs, cacheRoot: path.join(workDir, "cache"), env, projects: pinnedCorpus(corpusRoot), ephemeralCache: false });
       let client;
       try {
         client = new Client({ name: "ilv2-mac10-retrieval", version: "1.0.0" });
@@ -248,7 +248,6 @@ export function productMcpDriver(config) {
         };
         // The index must be FRESH for this corpus before any slot is timed.
         const started = performance.now();
-        await call("java_status", { repoRoot: corpusRoot, start: true }, 60000);
         for (;;) {
           signal?.throwIfAborted();
           const status = (await call("java_status", { repoRoot: corpusRoot }, 60000)).value;

@@ -10,6 +10,8 @@
 
 使用冻结的 `ILV2_NODE_BIN` 和 `ILV2_RUNTIME_MANIFEST`，不设 `JAVA_LSP_ISOLATED_VALIDATION`。同一完整 SHA 优先恢复已登记的 `ILV2_RUN_ROOT`，首次验收可用 `$ILV2_WORK_ROOT/runs/upgrade/$SHA`。见[运行根登记](../deep/ilv2-mac-manual/verification.md)和[封存复用、失败定位和耗时基线](../index-lifecycle-v2/mac/mac-17/release-latency.md)。
 
+完整测试中的 MAC-10 修复验证需要冻结 JDK。将 `ILV2_TOOLCHAINS` 指向已登记的工具链清单，按清单中的 `javaHome` 设置 `JAVA_HOME`。该依赖仅供验收脚本编译测试样例。安装和运行静态服务无需 JDK 或 JDT。
+
 1. 正式验收时设好 `ILV2_CODESIGN_IDENTITY`、`ILV2_CODESIGN_KEYCHAIN`，指定 `TMPDIR="$ILV2_RUN_ROOT/tmp"` 和 `ILV2_EVIDENCE_ROOT="$ILV2_RUN_ROOT/raw"`。传入完整提交，执行一次：
 
    ```sh

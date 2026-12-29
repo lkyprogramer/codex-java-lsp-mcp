@@ -889,7 +889,7 @@ export async function runLiveEvalRun({
         let agentStarted = false;
         const cacheFor = generation => path.join(outputDir, "mcp-cache", createHash("sha256").update(attemptKey).digest("hex").slice(0, 16), `w${generation}`);
         const openSession = async () => {
-          const opened = await openSessionImpl({ repoRoot: candidateRoot, serverJs, cacheRoot: cacheFor(sessionGeneration), env });
+          const opened = await openSessionImpl({ repoRoot: candidateRoot, serverJs, cacheRoot: cacheFor(sessionGeneration), env, prewarm: Boolean(indexReadyTimeoutMs) });
           sessions.push(opened);
           if (indexReadyTimeoutMs) {
             if (typeof opened.waitIndexFresh !== "function") throw new Error("product session cannot report index readiness");
