@@ -18,7 +18,7 @@ import type { RequestContext } from "../runtime/request-context.js";
 import { declarationStability, formatSymbolId, type DeclarationIdentity } from "../java-index/symbol-identity.js";
 import type { ToolContext } from "./context.js";
 import { isSymbolIdLike, locateSymbol } from "./symbol-target.js";
-import { CANONICAL_DETAIL_VALUES, compact, describeFile, describeLocation, isDiagnosticDetail, normalizeHover, symbolKindName, type ResponseDetail } from "./shared.js";
+import { CANONICAL_DETAIL_VALUES, compact, describeFile, describeLocation, isDiagnosticDetail, normalizeHover, runWithJdtReadiness, symbolKindName, type ResponseDetail } from "./shared.js";
 
 // R07: the static query limit contract comes from the one discovery/SQL
 // constant. The schema field is shared with references/jdt (clamped at
@@ -184,8 +184,11 @@ export async function javaSymbol(
         budget: request ? { remainingMs: () => request.budget.remainingMs() } : undefined
       }), context, request, args.detail === "locate"), context, request, args.detail);
     }
+    const query = args.query;
     const limit = clampLimit(args.limit);
-    const result = await context.session.workspaceSymbols(args.query, limit, request?.budget ?? args.semanticTimeoutMs);
+    const result = await runWithJdtReadiness(context, () =>
+      context.session.workspaceSymbols(query, limit, request?.budget ?? args.semanticTimeoutMs)
+    );
     return {
       mode: "query",
       query: args.query,
@@ -214,10 +217,15 @@ export async function javaSymbol(
       `java_symbol requires a target: query, file/line/column, or symbolId. ${SYMBOL_TARGET_EXAMPLE}`);
   }
   const file = normalizeRepoFile(context.repoRoot, args.file);
+  const line = args.line;
+  const column = args.column;
   // symbolContext() degrades every failure to an absent field: a closed semantic domain is reported, not hidden.
   context.session.assertSemanticAdmission?.();
-  const result = await context.session.symbolContext(file, args.line, args.column, request?.budget ?? args.semanticTimeoutMs);
-  throwIfJdtImporting(context);
+  const result = await runWithJdtReadiness(
+    context,
+    () => context.session.symbolContext(file, line, column, request?.budget ?? args.semanticTimeoutMs),
+    { checkAfterSuccess: true }
+  );
   return {
     mode: "position",
     file: isDiagnosticDetail(args.detail) ? file : describeFile(context.repoRoot, file).path,
@@ -405,13 +413,6 @@ async function javaSymbolOutline(context: ToolContext, args: SymbolArgs, request
   return fitted;
 }
 
-function throwIfJdtImporting(context: ToolContext, cause?: unknown): void {
-  if (context.session.status().state === "STARTING") {
-    throw new JavaIntelligenceError("JDT_NOT_READY",
-      "JDT startup/project import is in progress. Poll java_status(start=false) until state=READY, then retry this semantic request; import continues in the background.", cause);
-  }
-}
-
 export async function waitStaticIndexReady(
   client: JavaIndexClientApi,
   budget?: DeadlineBudget,
@@ -443,22 +444,18 @@ async function javaSymbolReferences(
       `java_symbol operation=references requires file/line/column or symbolId. ${SYMBOL_REFERENCES_EXAMPLE}`);
   }
   const file = normalizeRepoFile(context.repoRoot, args.file);
+  const line = args.line;
+  const column = args.column;
   const limit = clampLimit(args.limit);
-  let result;
-  try {
-    result = await context.session.references(
+  const result = await runWithJdtReadiness(context, () =>
+    context.session.references(
       file,
-      args.line,
-      args.column,
+      line,
+      column,
       args.includeDeclaration,
       request?.budget ?? args.semanticTimeoutMs
-    );
-  } catch (error) {
-    if (error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED") {
-      throwIfJdtImporting(context, error);
-    }
-    throw error;
-  }
+    )
+  );
   const described = await Promise.all(result.items.map(location => describeLocation(context.repoRoot, location, { detail: args.detail })));
   // describeLocation returns undefined for hits outside this repo (jars, JDK
   // sources); they are counted, not rendered.

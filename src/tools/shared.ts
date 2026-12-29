@@ -1,10 +1,12 @@
-// input: Raw LSP locations, hovers, ranges, and symbols.
-// output: Compact JSON-safe descriptions for MCP tools.
-// pos: Shared response formatting helpers for V6 tools.
+// input: Raw LSP locations, hovers, ranges, symbols, and JDT tool calls.
+// output: Compact JSON-safe descriptions and JDT readiness guards for MCP tools.
+// pos: Shared response formatting and JDT readiness helpers for V6 tools.
 import { z } from "zod";
 import { classifyPath, publicModule, sourcePreview } from "../repo-layout.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { normalizeRepoLocation } from "../semantic-location.js";
 import type { LspLocation, LspLocationLink } from "../jdtls-session.js";
+import type { ToolContext } from "./context.js";
 
 export const CANONICAL_DETAIL_VALUES = ["compact", "summary", "diagnostic"] as const;
 export const detailSchema = z.enum(CANONICAL_DETAIL_VALUES).optional()
@@ -127,6 +129,35 @@ export function symbolKindName(kind: number): string {
 
 export function compact(value: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
+}
+
+function throwIfJdtImporting(context: ToolContext, cause?: unknown): void {
+  if (context.session.status().state === "STARTING") {
+    throw new JavaIntelligenceError(
+      "JDT_NOT_READY",
+      "JDT startup/project import is in progress. Poll java_status(start=false) until state=READY, then retry this semantic request; import continues in the background.",
+      cause
+    );
+  }
+}
+
+export async function runWithJdtReadiness<T>(
+  context: ToolContext,
+  operation: () => Promise<T>,
+  options?: { checkAfterSuccess?: boolean }
+): Promise<T> {
+  try {
+    const result = await operation();
+    if (options?.checkAfterSuccess) {
+      throwIfJdtImporting(context);
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED") {
+      throwIfJdtImporting(context, error);
+    }
+    throw error;
+  }
 }
 
 function normalizeHoverContent(value: unknown): unknown {

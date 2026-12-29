@@ -6,7 +6,7 @@ import { normalizeRepoFile } from "../repo-layout.js";
 import type { LspDiagnostic } from "../jdtls-session.js";
 import type { RequestContext } from "../runtime/request-context.js";
 import type { ToolContext } from "./context.js";
-import { compact, describeFile, detailSchema, isDiagnosticDetail } from "./shared.js";
+import { compact, describeFile, detailSchema, isDiagnosticDetail, runWithJdtReadiness } from "./shared.js";
 
 export const diagnosticsSchema = {
   projectId: z.string().min(1).optional(),
@@ -22,7 +22,9 @@ export async function javaDiagnostics(
   request?: Pick<RequestContext, "budget">
 ): Promise<unknown> {
   const files = args.files.map(file => normalizeRepoFile(context.repoRoot, file));
-  const diagnostics = await context.session.diagnosticsFor(files, args.waitMs, request?.budget);
+  const diagnostics = await runWithJdtReadiness(context, () =>
+    context.session.diagnosticsFor(files, args.waitMs, request?.budget)
+  );
   if (isDiagnosticDetail(args.detail)) {
     return {
       files,

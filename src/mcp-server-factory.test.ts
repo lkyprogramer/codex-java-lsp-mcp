@@ -21,6 +21,7 @@ import { IndexOwner } from "./java-index/snapshot/index-owner.js";
 import { parseEvidenceHandle } from "./java-index/symbol-identity.js";
 import { FSEVENT_FLAGS } from "./java-index/snapshot/workspace-tracker.js";
 import { RepoRuntimeManager } from "./repo-runtime-manager.js";
+import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
 import { NoopCrossProcessLeaseStore } from "./cross-process-lease.js";
 import { deferred } from "./test-support/fake-jdtls.test.js";
 
@@ -1164,6 +1165,60 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
       }
     }
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP errorResult emits _meta.errorCode=JDT_NOT_READY for java_diagnostics and java_symbol(query, jdt) during cold import", async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "java-lsp-factory-jdt-not-ready-")));
+  const repoRoot = path.join(root, "repo");
+  await mkdir(path.join(repoRoot, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(repoRoot, "pom.xml"), "<project></project>");
+  await writeFile(path.join(repoRoot, "src", "main", "java", "Demo.java"), "class Demo {}\n");
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "sample", root: repoRoot, lspEnabled: true }] }));
+  const registry = new AliasRegistry(config);
+  const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
+  const runtimes = new RepoRuntimeManager(resolver, { index: false, gradleDomain: false, transportMode: "streamable_http" },
+    undefined, undefined, new NoopCrossProcessLeaseStore());
+  const application = new JavaLspApplication({
+    transportMode: "streamable_http",
+    registry,
+    resolver,
+    runtimes,
+    cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] })
+  });
+  await application.initialize();
+  await runtimes.withContext({ repoRoot }, async ({ session }) => {
+    const baseStatus = session.status();
+    t.mock.method(session, "status", () => ({ ...baseStatus, state: "STARTING" as const }));
+    t.mock.method(session, "diagnosticsFor", async () => {
+      throw new JavaIntelligenceError("DEADLINE_EXCEEDED", "ensureStarted timed out");
+    });
+    t.mock.method(session, "workspaceSymbols", async () => {
+      throw new JavaIntelligenceError("DEADLINE_EXCEEDED", "workspace/symbol startup timed out");
+    });
+  });
+  const { client } = await connect(application, "cold-import-jdt-not-ready");
+  try {
+    const diagnostics = await client.callTool({
+      name: "java_diagnostics",
+      arguments: { repoRoot, files: ["src/main/java/Demo.java"], waitMs: 0 }
+    });
+    assert.equal(diagnostics.isError, true);
+    assert.deepEqual(diagnostics._meta, { errorCode: "JDT_NOT_READY" });
+    assert.match(toolText(diagnostics), /java_status\(start=false\)/);
+
+    const query = await client.callTool({
+      name: "java_symbol",
+      arguments: { repoRoot, operation: "query", backend: "jdt", query: "Demo" }
+    });
+    assert.equal(query.isError, true);
+    assert.deepEqual(query._meta, { errorCode: "JDT_NOT_READY" });
+    assert.match(toolText(query), /java_status\(start=false\)/);
+  } finally {
+    await client.close();
+    await application.close();
     await rm(root, { recursive: true, force: true });
   }
 });

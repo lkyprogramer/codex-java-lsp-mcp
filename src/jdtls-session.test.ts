@@ -24,6 +24,8 @@ import {
 } from "./test-support/fake-jdtls.test.js";
 import type { GeneratedCodeStatus } from "./generated-code.js";
 import type { LspDiagnostic } from "./jdtls-session.js";
+import { javaDiagnostics } from "./tools/diagnostics.js";
+import { runWithJdtReadiness } from "./tools/shared.js";
 import { javaSymbol } from "./tools/symbol.js";
 import type { ToolContext } from "./tools/context.js";
 import { GenerationClock, type RepoChange, type RepoChangeBatch } from "./repo-generation.js";
@@ -2044,4 +2046,104 @@ test("public position and references report an incomplete import instead of succ
     assert.deepEqual(position.implementations, []);
     assert.equal(factory.connections[0]!.count("textDocument/implementation"), 1);
   } finally { await session.stop(); await ready.catch(() => undefined); }
+});
+
+test("java_diagnostics and java_symbol(operation=query, backend=jdt) translate startup DEADLINE_EXCEEDED into JDT_NOT_READY alongside position and references", async () => {
+  const { session, factory, repoRoot } = harness(fakeTransportFactory({
+    initializeResult: { capabilities: {} },
+    autoServiceReady: false,
+    responses: {
+      "workspace/symbol": [],
+      "textDocument/hover": null,
+      "textDocument/definition": [],
+      "textDocument/implementation": [],
+      "textDocument/references": []
+    }
+  }));
+  writeFileSync(path.join(repoRoot, "Probe.java"), "class Probe {}\n");
+  const context = { repoRoot, session } as ToolContext;
+  const symbolArgs = { file: "Probe.java", line: 1, column: 7, semanticTimeoutMs: 50, includeDeclaration: false, positionsPerFile: 3 };
+  const ready = session.ensureStarted(DeadlineBudget.fromTimeout(5000));
+  const isJdtNotReady = (error: unknown, expectDeadlineCause: boolean): boolean =>
+    error instanceof JavaIntelligenceError
+    && error.code === "JDT_NOT_READY"
+    && /java_status\(start=false\)/.test(error.message)
+    && (!expectDeadlineCause || (error.cause instanceof JavaIntelligenceError && error.cause.code === "DEADLINE_EXCEEDED"));
+  try {
+    await waitForInitialized(factory);
+    await assert.rejects(
+      javaDiagnostics(context, { files: ["Probe.java"], waitMs: 0 }, { budget: DeadlineBudget.fromTimeout(50) }),
+      error => isJdtNotReady(error, true)
+    );
+    await assert.rejects(
+      javaSymbol(context, { ...symbolArgs, operation: "query", backend: "jdt", query: "Probe" }),
+      error => isJdtNotReady(error, true)
+    );
+    await assert.rejects(
+      javaSymbol(context, { ...symbolArgs, operation: "position" }),
+      error => isJdtNotReady(error, false)
+    );
+    await assert.rejects(
+      javaSymbol(context, { ...symbolArgs, operation: "references" }),
+      error => isJdtNotReady(error, true)
+    );
+    factory.connections[0]?.emitNotification("language/status", { type: "ServiceReady", message: "ServiceReady" });
+    await ready;
+    const diagnostics = await javaDiagnostics(context, { files: ["Probe.java"], waitMs: 0 }, { budget: DeadlineBudget.fromTimeout(3000) }) as { totalDiagnostics: number };
+    assert.equal(diagnostics.totalDiagnostics, 0);
+    const queryResult = await javaSymbol(context, { ...symbolArgs, operation: "query", backend: "jdt", query: "Probe", semanticTimeoutMs: 3000 }) as { items: unknown[] };
+    assert.deepEqual(queryResult.items, []);
+  } finally {
+    await session.stop();
+    await ready.catch(() => undefined);
+  }
+});
+
+test("java_diagnostics and java_symbol preserve DEADLINE_EXCEEDED after JDT reaches READY", async () => {
+  const hang = deferred<unknown>();
+  const { session, repoRoot } = harness(fakeTransportFactory({
+    initializeResult: { capabilities: {} },
+    autoServiceReady: true,
+    handlers: {
+      "workspace/symbol": () => hang.promise,
+      "textDocument/references": () => hang.promise
+    }
+  }));
+  writeFileSync(path.join(repoRoot, "Probe.java"), "class Probe {}\n");
+  const context = { repoRoot, session } as ToolContext;
+  const symbolArgs = { file: "Probe.java", line: 1, column: 7, semanticTimeoutMs: 20, includeDeclaration: false, positionsPerFile: 3 };
+  try {
+    await session.ensureStarted(DeadlineBudget.fromTimeout(5000));
+    assert.equal(session.status().state, "READY");
+    await assert.rejects(
+      javaDiagnostics(context, { files: ["Probe.java"], waitMs: 500 }, { budget: DeadlineBudget.fromTimeout(20) }),
+      error => error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED"
+    );
+    await assert.rejects(
+      javaSymbol(context, { ...symbolArgs, operation: "query", backend: "jdt", query: "Probe" }),
+      error => error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED"
+    );
+    await assert.rejects(
+      javaSymbol(context, { ...symbolArgs, operation: "references" }),
+      error => error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED"
+    );
+  } finally {
+    hang.resolve([]);
+    await session.stop();
+  }
+});
+
+test("runWithJdtReadiness does not intercept non-DEADLINE_EXCEEDED errors while STARTING", async () => {
+  const context = {
+    session: {
+      status: () => ({ state: "STARTING" })
+    }
+  } as ToolContext;
+  for (const code of ["CANCELLED", "JDT_BACKOFF", "JDT_CONFIG_ERROR"] as const) {
+    const original = new JavaIntelligenceError(code, `simulated ${code}`);
+    await assert.rejects(
+      runWithJdtReadiness(context, async () => { throw original; }),
+      error => error === original
+    );
+  }
 });
