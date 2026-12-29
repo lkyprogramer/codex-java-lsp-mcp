@@ -15,6 +15,7 @@ import {
 import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { writeFileAtomicSync } from "./atomic-file.js";
 import { readRuntimeBuild } from "./build-info.js";
@@ -848,16 +849,10 @@ async function waitForExactProcessExitAsync(pid: number, identity: string, deadl
     if (remaining <= 0) {
       break;
     }
-    await delayAsync(Math.min(25, remaining));
+    await delay(Math.min(25, remaining));
     liveness = await processLivenessAsync(pid, identity);
   }
   return liveness;
-}
-
-function delayAsync(ms: number): Promise<void> {
-  return new Promise(resolve => {
-    setTimeout(resolve, ms);
-  });
 }
 
 function sleepSynchronously(ms: number): void {

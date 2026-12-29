@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 const here = import.meta.dirname;
 const worker = path.join(here, "lease-subprocess-smoke-worker.mjs");
@@ -43,7 +44,7 @@ async function scenarioSameWorktree() {
     // 100ms later, while A still holds it, guaranteeing real overlap.
     const [resultA, resultB] = await Promise.all([
       runWorker(leaseBase, 400, { SMOKE_REPO_HASH: "smoke-same", SMOKE_JDT_SLOTS: "1" }),
-      new Promise(resolve => setTimeout(resolve, 100))
+      delay(100)
         .then(() => runWorker(leaseBase, 0, { SMOKE_REPO_HASH: "smoke-same", SMOKE_JDT_SLOTS: "1" }))
     ]);
     const kinds = [resultA.kind, resultB.kind].sort();

@@ -16,6 +16,7 @@
 import { execFile, spawn } from "node:child_process";
 import { mkdir, readFile, readdir, realpath, rm, writeFile, appendFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { cliOptions, contains, isMain, readJson, requireValue, runCli, sha256, writeJson } from "./ilv2-mac-contracts.mjs";
 import { lineRange, readJsonl, verifyDataset } from "./ilv2-mac-eval-dataset.mjs";
@@ -254,7 +255,7 @@ export function productMcpDriver(config) {
           const status = (await call("java_status", { repoRoot: corpusRoot }, 60000)).value;
           if (status.indexView?.state === "FRESH") break;
           requireValue(performance.now() - started < readyTimeoutMs, `product index not FRESH within ${readyTimeoutMs} ms (state ${status.indexView?.state})`);
-          await new Promise(resolve => setTimeout(resolve, 1000));
+          await delay(1000);
         }
         const readyMs = performance.now() - started;
         return {
@@ -480,7 +481,7 @@ export async function runSlot({ slot, plan, session, signal }) {
     let result;
     try {
       result = await Promise.race([session.query(term, { remainingMs, signal }),
-        new Promise(resolve => setTimeout(() => resolve(null), Math.max(1, remainingMs())).unref?.())]);
+        delay(Math.max(1, remainingMs()), null, { ref: false })]);
     } catch (caught) { status = SLOT_STATUS.ERROR; error = String(caught?.message ?? caught).slice(0, 300); break; }
     if (result === null || remainingMs() < 0) { status = SLOT_STATUS.TIMEOUT; break; }
     payloadBytes += result.payloadBytes;

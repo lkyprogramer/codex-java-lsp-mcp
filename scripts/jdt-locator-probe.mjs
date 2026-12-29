@@ -5,6 +5,7 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { splitSourceLines } from './eval-tool-wire.mjs';
@@ -27,7 +28,7 @@ function summarize(position, declaration) {
   };
 }
 
-export async function runLocatorProbe({ repoRoot, queries, call, readSource = file => readFileSync(path.join(repoRoot, file), 'utf8'), sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+export async function runLocatorProbe({ repoRoot, queries, call, readSource = file => readFileSync(path.join(repoRoot, file), 'utf8'), sleep = ms => delay(ms) }) {
   if (!queries.length) throw new Error('no queries');
   const rows = [];
   let warm = false;

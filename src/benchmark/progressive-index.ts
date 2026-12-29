@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { probeLayout } from "../layout-probe.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { computeBuildFingerprint } from "../java-index/build-fingerprint.js";
@@ -186,7 +187,7 @@ export async function runProgressiveIndex(input: {
           }
           break;
         }
-        await sleep(pollMs);
+        await delay(pollMs);
       }
       if (stages.anchorReady.state === "FAILED") stages.anchorReady = timeout("anchor closure", elapsed());
       if (stages.moduleReady.state === "FAILED") stages.moduleReady = timeout("module roots", elapsed());
@@ -333,10 +334,6 @@ function normalizeModule(value: string): string {
 
 function timeout(subject: string, elapsedMs: number): ProgressiveStage {
   return { state: "TIMEOUT", elapsedMs, reason: `timed out waiting for ${subject}` };
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 function stableJson(value: unknown): string {

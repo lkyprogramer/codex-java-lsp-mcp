@@ -15,6 +15,7 @@ import { mkdtemp, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
+import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { AliasRegistry } from "../alias-registry.js";
@@ -164,7 +165,7 @@ export async function runRequestStep(harness: Harness, input: { concurrency: num
     // The measured rounds start once the first edit's round is in flight, so its publish lands under load.
     edit();
     const deadline = performance.now() + 5_000;
-    while (!harness.owner.status().workspaces.some(workspace => workspace.roundInFlight) && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 2));
+    while (!harness.owner.status().workspaces.some(workspace => workspace.roundInFlight) && performance.now() < deadline) await sleep(2);
   }
   const editTimer = input.updateIntervalMs ? setInterval(edit, input.updateIntervalMs) : undefined;
   const latencies: RequestStepReport["rawLatencies"] = [];
@@ -194,7 +195,7 @@ export async function runRequestStep(harness: Harness, input: { concurrency: num
   }
   // Settling is part of the contract: the step is not done until the pool and the application are idle.
   const settleDeadline = performance.now() + 5_000;
-  while (!poolSettled(harness) && performance.now() < settleDeadline) await new Promise(resolve => setTimeout(resolve, 10));
+  while (!poolSettled(harness) && performance.now() < settleDeadline) await sleep(10);
   return {
     concurrency: input.concurrency,
     requests: latencies.length,
@@ -285,7 +286,7 @@ export async function startRequestHarness(scratch: string, files: number, readyT
     const text = (status.content as Array<{ text?: string }>)[0]?.text ?? "{}";
     if ((JSON.parse(text) as { indexView?: { state?: string } }).indexView?.state === "FRESH") break;
     if (performance.now() - started > readyTimeoutMs) throw new Error(`snapshot not FRESH within ${readyTimeoutMs} ms: ${text.slice(0, 400)}`);
-    await new Promise(resolve => setTimeout(resolve, 100));
+    await sleep(100);
   }
   const readyMs = performance.now() - started;
   if (!opened) throw new Error("index owner was not opened by the request path");

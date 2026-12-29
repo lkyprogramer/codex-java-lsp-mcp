@@ -209,7 +209,7 @@ export async function closeRecoveryOwner(owner, frozen) {
   if (frozen) {
     const deadline = performance.now() + 5000;
     do result.daemonsAfterNormalStop = await liveDaemons(owner.home);
-    while (result.daemonsAfterNormalStop.length && performance.now() < deadline && await new Promise(resolve => setTimeout(resolve, 100, true)));
+    while (result.daemonsAfterNormalStop.length && performance.now() < deadline && await delay(100, true));
     if (result.daemonsAfterNormalStop.length) {
       const domain = new GradleDomain(owner.home, [frozen.distribution], defaultGradleCleanupIO);
       await domain.recover(async () => {});

@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { writeFileAtomicSync } from "./atomic-file.js";
 import { DeadlineBudget } from "./runtime/deadline-budget.js";
 import type { WorktreeIdentity } from "./worktree-identity.js";
@@ -368,7 +369,7 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
       const attempt = await this.tryAcquireJdt(identity);
       if (attempt.kind !== "NO_GLOBAL_SLOT") return attempt;
       if (budget.expired()) return attempt;
-      await delay(Math.min(50, budget.remainingMs(50)));
+      await delay(Math.max(0, Math.min(50, budget.remainingMs(50))));
     }
   }
 
@@ -378,7 +379,7 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
       const handle = this.claimFixedSlot("sweep-slots", this.sweepSlots, "SWEEP_SLOT", identity);
       if (handle) return handle;
       budget.throwIfExpired("cross-process-lease.acquireSweep");
-      await delay(Math.min(50, budget.remainingMs(50)));
+      await delay(Math.max(0, Math.min(50, budget.remainingMs(50))));
     }
   }
 
@@ -392,7 +393,7 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
       const handle = this.claimFixedSlot("build-slots", 1, "BUILD_SLOT", identity);
       if (handle) return handle;
       budget.throwIfExpired("cross-process-lease.acquireBuild");
-      await delay(Math.min(50, budget.remainingMs(50)));
+      await delay(Math.max(0, Math.min(50, budget.remainingMs(50))));
     }
   }
 
@@ -853,8 +854,4 @@ function isExistingDestination(error: unknown): boolean {
 
 function isMissingPath(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
 }

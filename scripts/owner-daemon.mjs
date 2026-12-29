@@ -8,6 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 const PRODUCTION_PORT = 38456;
@@ -78,7 +79,7 @@ export async function startOwnerDaemon({ serverJs, cacheRoot, env = process.env,
     process.removeListener("exit", onExit);
     if (daemon.pid && daemon.exitCode === null && daemon.signalCode === null) {
       signalGroup(daemon.pid, "SIGTERM");
-      const graceful = await Promise.race([closed.then(() => true), new Promise(resolve => setTimeout(resolve, STOP_GRACE_MS, false))]);
+      const graceful = await Promise.race([closed.then(() => true), delay(STOP_GRACE_MS, false)]);
       if (!graceful) signalGroup(daemon.pid, "SIGKILL");
       await closed;
     }
@@ -99,7 +100,7 @@ export async function startOwnerDaemon({ serverJs, cacheRoot, env = process.env,
         const record = JSON.parse(readFileSync(endpointFile, "utf8"));
         if (record.pid === daemon.pid) advertised = record;
       } catch { /* not advertised yet */ }
-      if (!advertised) await new Promise(resolve => setTimeout(resolve, 50));
+      if (!advertised) await delay(50);
     }
     const url = advertised.url;
     return {

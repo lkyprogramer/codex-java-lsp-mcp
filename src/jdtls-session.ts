@@ -4,6 +4,7 @@
 import { createWriteStream, existsSync, rmSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   NoopCrossProcessLeaseStore,
@@ -65,7 +66,6 @@ import {
   resolveJdtlsRuntimePaths,
   childHasExited,
   splitArgs,
-  delay,
   terminateChild,
   validateJdtlsTransportEnvironment,
   watchedFileChange,

@@ -11,6 +11,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cp, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { runLocatorProbe } from './jdt-locator-probe.mjs';
 import { candidateIdentity } from './run-release-contracts.mjs';
 
@@ -85,7 +86,7 @@ async function untilSemantic(action, status, boundMs = 180_000) {
     try { return await action(); }
     catch (error) {
       if (Date.now() >= deadline || !STARTING.test(String(error?.message))) throw error;
-      while (Date.now() < deadline && (await status()).state !== 'READY') await new Promise(resolve => setTimeout(resolve, 1000));
+      while (Date.now() < deadline && (await status()).state !== 'READY') await delay(1000);
     }
   }
 }

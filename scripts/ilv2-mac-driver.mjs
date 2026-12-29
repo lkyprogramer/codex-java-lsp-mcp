@@ -96,9 +96,14 @@ export async function connectDriver(config, options) {
     if (child.exitCode === null && child.signalCode === null) {
       try { process.kill(-child.pid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
     }
-    let timer;
-    const exited = await Promise.race([childClosed.then(() => true), new Promise(resolve => { timer = setTimeout(() => resolve(false), 2000); })]);
-    clearTimeout(timer);
+    const timeout = new AbortController();
+    let exited;
+    try {
+      exited = await Promise.race([
+        childClosed.then(() => true),
+        delay(2000, false, { signal: timeout.signal }).catch(error => { if (error?.name !== "AbortError") throw error; return false; })
+      ]);
+    } finally { timeout.abort(); }
     if (!exited) {
       try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
       const killed = await Promise.race([childClosed.then(() => true), delay(2000).then(() => false)]);
@@ -220,9 +225,14 @@ export async function connectDriver(config, options) {
     requireValue(identity, "driver startup timed out");
     async function waitForOwnedExit(timeoutMs) {
       requireValue(child && Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= 10000, "bounded owned-exit wait required");
-      let timer;
-      const exited = await Promise.race([childClosed.then(() => true), new Promise(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); })]);
-      clearTimeout(timer);
+      const timeout = new AbortController();
+      let exited;
+      try {
+        exited = await Promise.race([
+          childClosed.then(() => true),
+          delay(timeoutMs, false, { signal: timeout.signal }).catch(error => { if (error?.name !== "AbortError") throw error; return false; })
+        ]);
+      } finally { timeout.abort(); }
       requireValue(exited, "owned process did not exit before fault deadline");
     }
     return { identity, request, stop, waitForOwnedExit, ownedPid: servicePid ?? null, ownedPgid: child?.pid ?? null,

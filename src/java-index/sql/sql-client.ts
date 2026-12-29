@@ -1,4 +1,5 @@
 import { existsSync, rmSync, statSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { probeLayout } from "../../layout-probe.js";
 import type { LayoutContext } from "../../layout-probe.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
@@ -211,7 +212,7 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
       }
       const waitMs = Math.min(250, requestOptions?.budget?.remainingMs(250) ?? 250);
       if (waitMs <= 0) requestOptions?.budget?.throwIfExpired("awaitPrewarmReady");
-      await new Promise(resolve => setTimeout(resolve, waitMs));
+      await delay(waitMs);
     }
   }
   async flush(_requestOptions?: JavaIndexRequestOptions): Promise<JavaIndexStatus> {

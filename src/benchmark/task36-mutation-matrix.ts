@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { chmod, mkdtemp, mkdir, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ImpactOptions } from "../agent-types.js";
 import { AgentRouter } from "../agent-router/index.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
@@ -277,7 +278,7 @@ async function until(probe: () => boolean, label: string | (() => string), timeo
   const deadline = Date.now() + timeoutMs;
   while (!probe()) {
     if (Date.now() >= deadline) throw new Error(`timed out: ${typeof label === "function" ? label() : label}`);
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await delay(10);
   }
 }
 

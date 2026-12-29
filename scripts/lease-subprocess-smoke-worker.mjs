@@ -1,5 +1,6 @@
 // Child process for lease-subprocess-smoke.mjs: acquires (or fails to acquire)
 // a JDT lease for a fixed worktree identity, holds it briefly, then releases.
+import { setTimeout as delay } from "node:timers/promises";
 import { FileCrossProcessLeaseStore, defaultLeaseClockDeps } from "../dist/cross-process-lease.js";
 import { DeadlineBudget } from "../dist/runtime/deadline-budget.js";
 
@@ -31,6 +32,6 @@ const result = oneShot
 process.stdout.write(`${JSON.stringify({ pid: process.pid, kind: result.kind })}\n`);
 
 if (result.kind === "ACQUIRED") {
-  await new Promise(resolve => setTimeout(resolve, holdMs));
+  await delay(holdMs);
   await result.lease.release();
 }

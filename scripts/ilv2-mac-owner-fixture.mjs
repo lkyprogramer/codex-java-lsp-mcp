@@ -136,9 +136,15 @@ export async function createOwnerFixture(t, options = {}) {
       if (!direct) throw new Error("direct primitive fixture required");
       if (supervisor && supervisor.exitCode === null && supervisor.signalCode === null) process.kill(-supervisor.pid, "SIGTERM");
       if (supervisorClosed) {
-        let timer;
-        try { await Promise.race([supervisorClosed, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("direct fixture did not close")), 5000); })]); }
-        finally { clearTimeout(timer); }
+        const timeout = new AbortController();
+        try {
+          await Promise.race([
+            supervisorClosed,
+            delay(5000, undefined, { signal: timeout.signal })
+              .then(() => { throw new Error("direct fixture did not close"); })
+              .catch(error => { if (error?.name !== "AbortError") throw error; })
+          ]);
+        } finally { timeout.abort(); }
       }
       if (supervisor) await eventually(() => !processAlive(-supervisor.pid), 5000);
     },

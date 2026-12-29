@@ -9,6 +9,7 @@ import type { PrepareOutcome } from "../../telemetry/request-diagnostics.js";
 import type { ChildProcess } from "node:child_process";
 import { stat, statfs } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { builderJobFor, startBuildProcess, type BuilderHeartbeat } from "../../index-builder/build-process.js";
 import { BuildScheduler, DELTA_INPUT_LIMIT, type BuildAttempt, type BuildGrant, type BuildHint, type BuildSelection } from "../../index-builder/build-scheduler.js";
 import type { BuilderJob } from "../../index-builder/incremental.js";
@@ -571,12 +572,13 @@ export class IndexOwner {
     if (this.sweepTimer) clearTimeout(this.sweepTimer);
     // Bounded: a start that lands stops its own tracker; one that never comes up cannot hold stop past the grace.
     const starts = [...this.starting.values()].map(pending => pending.then(() => undefined, () => undefined));
-    let graceTimer: NodeJS.Timeout | undefined;
-    const grace = new Promise<void>(resolve => { graceTimer = setTimeout(resolve, this.options.startStopGraceMs ?? START_STOP_GRACE_MS); });
+    const graceAbort = new AbortController();
+    const grace = delay(this.options.startStopGraceMs ?? START_STOP_GRACE_MS, undefined, { signal: graceAbort.signal })
+      .catch((error: unknown) => { if (!(error instanceof Error && error.name === "AbortError")) throw error; });
     // Together: a round waiting on a builder or a query ends when the scheduler and pool stop.
     await Promise.all([...this.list().filter(workspace => !this.retiring.has(workspace.canonicalRoot)).map(workspace => workspace.stop()),
       this.scheduler.stop(), this.pool.stop(), this.verifier.stop(),
-      Promise.race([Promise.all(starts), grace]).finally(() => clearTimeout(graceTimer)), this.sweeping, ...this.retiring.values()]);
+      Promise.race([Promise.all(starts), grace]).finally(() => graceAbort.abort()), this.sweeping, ...this.retiring.values()]);
   }
 }
 

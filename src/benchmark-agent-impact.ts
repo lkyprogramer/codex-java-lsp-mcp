@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import { AgentRouter, type ImpactInternalObserver } from "./agent-router/index.js";
 import {
   asImpactResult,
@@ -657,7 +658,7 @@ async function prepareSnapshot(cli: Cli, owner: IndexOwner, session: JdtlsSessio
     if (Date.now() >= deadline) {
       throw new Error(`JavaIndex did not publish a FRESH snapshot within ${cli.indexPrepareTimeoutMs}ms${lastError ? `: ${lastError}` : ""}`);
     }
-    await new Promise(resolve => setTimeout(resolve, 100));
+    await delay(100);
   }
   const layout = probeLayout(cli.repoRoot);
   return withRequestView({ owner, budget: DeadlineBudget.fromTimeout(cli.deadlineMs), resolve: async () => workspace.canonicalRoot, handler: async view => {
@@ -695,7 +696,7 @@ async function waitForProgressIdle(session: JdtlsSession, timeoutMs: number): Pr
     if (status.active === 0) {
       return;
     }
-    await new Promise(resolve => setTimeout(resolve, 250));
+    await delay(250);
   }
 }
 

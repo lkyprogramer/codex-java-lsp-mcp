@@ -11,6 +11,7 @@
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { RepoRuntimeManager } from "../dist/repo-runtime-manager.js";
 import { RepoResolver } from "../dist/repo-resolver.js";
@@ -83,7 +84,7 @@ async function runCycle(runtimes, repoRoot, javaDir, index) {
     if (performance.now() - startedAt > PER_CYCLE_TIMEOUT_MS) {
       return { index, elapsedMs: performance.now() - startedAt, stale: true };
     }
-    await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+    await delay(POLL_INTERVAL_MS);
   }
 }
 

@@ -6,6 +6,7 @@ import { jdtGradleHome } from "./mac-platform/gradle-domain.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { CancellationTokenSource } from "vscode-jsonrpc/node.js";
 import type { JdtLeaseAcquireResult } from "./cross-process-lease.js";
 import { DocumentLru } from "./document-lru.js";
@@ -850,10 +851,6 @@ function truncate<T>(items: T[], limit: number): { items: T[]; truncated: boolea
     items: items.slice(0, limit),
     truncated: items.length > limit
   };
-}
-
-export function delay(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 export function childHasExited(child: JdtlsChild): boolean {

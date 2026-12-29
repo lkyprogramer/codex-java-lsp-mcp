@@ -9,6 +9,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import {
   createDetachedLocalClone,
@@ -339,7 +340,7 @@ async function pollUntilSettled(runtimes, repoRoot, isJavaIndexCompleteAt, isJav
         trail
       };
     }
-    await new Promise(resolve => setTimeout(resolve, SETTLE_POLL_MS));
+    await delay(SETTLE_POLL_MS);
   }
   return { settled: false, lastStorm, stormBatches: [...stormBatchesByObservedAt.values()], trail };
 }

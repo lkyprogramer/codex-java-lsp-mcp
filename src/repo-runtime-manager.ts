@@ -8,6 +8,7 @@
 //      the private Gradle domain's cleanup (at start, and again at a normal stop).
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { describeIndexPreparation, readMemoryIndexStatus, type MemoryIndexState } from "./runtime/index-readiness.js";
 import { AgentRouter } from "./agent-router/index.js";
 import {
@@ -357,9 +358,7 @@ export class RepoRuntimeManager {
       if (!owner) return;
       const budget = DeadlineBudget.fromTimeout(PREWARM_INDEX_MS);
       const workspace = await budget.race("prewarm.create", owner.workspace(entry.context.repoRoot));
-      while (!owner.store.binding(workspace.workspaceId) && !budget.expired()) {
-        await new Promise(resolve => setTimeout(resolve, Math.min(PREWARM_POLL_MS, budget.remainingMs())));
-      }
+      while (!owner.store.binding(workspace.workspaceId) && !budget.expired()) await delay(Math.min(PREWARM_POLL_MS, budget.remainingMs()));
     } catch (error) {
       console.error("[codex-java-lsp] pinned repo prewarm index wait failed", error);
     } finally {

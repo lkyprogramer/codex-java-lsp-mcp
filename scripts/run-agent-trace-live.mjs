@@ -8,6 +8,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { createHash } from "node:crypto";
 import { mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { buildSubmitAnswerTool, validateSubmission } from "./eval-answer-contract.mjs";
 import { serializeModelToolResult, MODEL_TOOL_MESSAGE_MAX_BYTES } from "./eval-tool-wire.mjs";
 import { startOwnerDaemon } from "./owner-daemon.mjs";
@@ -1092,7 +1093,7 @@ async function warmupImpact(session, task, attempts = 2) {
     }
     lastError = String(raw.error);
     process.stderr.write(`[live-trace] warmup ${task.taskId} fail attempt=${attempt}: ${lastError.slice(0, 200)}\n`);
-    if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, 1000));
+    if (attempt < attempts) await delay(1000);
   }
   process.stderr.write(`[live-trace] warmup ${task.taskId} gave up: ${String(lastError ?? "unknown").slice(0, 200)}\n`);
 }
@@ -1227,7 +1228,7 @@ export function impactSessionFromClient({ repoRoot, client }) {
         if (status?.error) throw new Error(`java_status failed: ${String(status.error).slice(0, 300)}`);
         if (status?.indexView?.state === "FRESH") return Math.round(performance.now() - started);
         if (performance.now() - started >= timeoutMs) throw new Error(`product index not FRESH within ${timeoutMs} ms (state ${status?.indexView?.state ?? "unknown"})`);
-        await new Promise(resolve => setTimeout(resolve, pollMs));
+        await delay(pollMs);
       }
     },
     async impact(args) {

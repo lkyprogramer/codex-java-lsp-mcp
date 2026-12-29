@@ -11,6 +11,7 @@
 // Private rows (paths, terms) stay under --out; summary.json carries counts only.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { cliOptions, isMain, readJson, requireValue, runCli, sha256 } from "./ilv2-mac-contracts.mjs";
 import { TEST_SOURCE, verifyDataset } from "./ilv2-mac-eval-dataset.mjs";
 import { materializeCorpus, planQueries } from "./ilv2-mac-retrieval-eval.mjs";
@@ -238,7 +239,7 @@ export async function openProductSession({ serverJs, corpusRoot, workDir, readyT
       const status = await call("java_status", {});
       if (status.indexView?.state === "FRESH") break;
       requireValue(performance.now() - started < readyTimeoutMs, `product index not FRESH within ${readyTimeoutMs} ms (state ${status.indexView?.state})`);
-      await new Promise(resolve => setTimeout(resolve, 1000));
+      await delay(1000);
     }
     return { call, callRaw, readyMs: performance.now() - started, close: async () => { try { await client.close(); } finally { await owner.stop(); } } };
   } catch (error) {

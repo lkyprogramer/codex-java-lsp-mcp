@@ -82,13 +82,18 @@ export async function runOwnedHttpSmoke({ port = 0, timeoutMs = 60000, signal } 
       }
     });
     supervisor.send({ type: "start", argv: [process.execPath, path.join(root, "scripts/run-v4-http-smoke.mjs"), "--serve", String(port), instanceId], env });
-    let timer;
-    let cancel;
+    const timeout = new AbortController();
+    const timerSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
     let result;
     try {
-      result = await Promise.race([closed.then(code => ({ code })), new Promise(resolve => { timer = setTimeout(() => resolve({ timeout: true }), timeoutMs); }),
-        new Promise(resolve => { cancel = () => resolve({ aborted: true }); signal?.addEventListener("abort", cancel, { once: true }); if (signal?.aborted) cancel(); })]);
-    } finally { clearTimeout(timer); signal?.removeEventListener("abort", cancel); }
+      result = await Promise.race([
+        closed.then(code => ({ code })),
+        delay(timeoutMs, { timeout: true }, { signal: timerSignal }).catch(error => {
+          if (error?.name !== "AbortError") throw error;
+          return { aborted: true };
+        })
+      ]);
+    } finally { timeout.abort(); }
     if (result.timeout || result.aborted || serviceExit?.code !== 0 || serviceExit?.signal !== null || serviceExit.pid !== servicePid) throw new Error("owned HTTP smoke failed or timed out");
     if (!identity || identity.pid !== servicePid || identity.instanceId !== instanceId || identity.runtime.runtimeManifestSha256 !== runtime.runtimeManifestSha256 ||
         identity.runtime.execPath !== runtime.execPath || identity.runtime.nodeSha256 !== runtime.nodeSha256 || !identity.port || (port && identity.port !== port)) throw new Error("owned HTTP readiness identity mismatch");
