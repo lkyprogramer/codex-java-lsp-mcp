@@ -64,14 +64,15 @@ import type { ToolContext } from "./tools/context.js";
 import { touchRepoCache, type RepoCacheTouch } from "./worktree-cache-cleanup.js";
 import { RuntimeLifecycleGate } from "./runtime-lifecycle-gate.js";
 import {
+  raceAbort,
   RuntimeOwnership,
+  settleWithDeadline,
   type RepoOwnershipLease,
   type RepoOwnershipProvider,
   type RepoOwnerTransport
 } from "./repo-ownership-lease.js";
 import { forceTerminateJdtlsChild } from "./jdtls-session.js";
 import { idlePrewarmTracker } from "./agent-router/prewarm-metrics.js";
-
 
 /** Per pinned repo: cover one cold full build (lishuedu ~106s) plus sealing. */
 const PREWARM_INDEX_MS = 300_000;
@@ -82,6 +83,7 @@ const CACHE_TOUCH_INTERVAL_MS = 60_000;
 const RETAINED_SNAPSHOT_RUNTIMES = 2;
 /** RuntimeManagerOptions.maxRuntimeEntries default (README: JAVA_LSP_MAX_RUNTIME_ENTRIES). */
 const DEFAULT_MAX_RUNTIME_ENTRIES = 16;
+const DEFAULT_SHUTDOWN_DRAIN_MS = 500;
 
 export type ManagedToolContext = ToolContext & {
   repoHash: string;
@@ -175,6 +177,8 @@ type RuntimeManagerOptions = {
   gradleDomain?: GradleDomain | false;
   /** Test seam: the retry floor after a blocked cleanup (default SEMANTIC_RETRY_MS). */
   semanticRetryMs?: number;
+  /** Bounded wait for in-flight runtime creations and ownership cleanups during shutdownAll. */
+  shutdownDrainMs: number;
 };
 
 /** A blocked Gradle cleanup is retried only on semantic demand, and not sooner than this (no busy retry). */
@@ -199,6 +203,7 @@ export class RepoRuntimeManager {
   private readonly runtimes = new Map<string, RuntimeEntry>();
   private readonly creating = new Map<string, Promise<RuntimeEntry>>();
   private readonly ownership: RuntimeOwnership;
+  private readonly shutdownController = new AbortController();
   private readonly slotWaiters: SlotWaiter[] = [];
   private servicingWaiters = false;
   private readonly options: RuntimeManagerOptions;
@@ -228,18 +233,13 @@ export class RepoRuntimeManager {
     this.options = {
       maxActiveRepos: positiveInteger(process.env.JAVA_LSP_MAX_ACTIVE_REPOS, this.defaults.maxActiveRepos),
       idleTtlMs: positiveInteger(process.env.JAVA_LSP_IDLE_TTL_MS, this.defaults.idleTtlMs),
-      freememPressureBytes: positiveInteger(
-        process.env.JAVA_LSP_FREEMEM_PRESSURE_BYTES,
-        DEFAULT_FREEMEM_PRESSURE_BYTES
-      ),
-      pressureIntervalMs: positiveInteger(
-        process.env.JAVA_LSP_FREEMEM_PRESSURE_INTERVAL_MS,
-        process.env.JAVA_LSP_ISOLATED_VALIDATION === "1" ? 0 : 5000
-      ),
+      freememPressureBytes: positiveInteger(process.env.JAVA_LSP_FREEMEM_PRESSURE_BYTES, DEFAULT_FREEMEM_PRESSURE_BYTES),
+      pressureIntervalMs: positiveInteger(process.env.JAVA_LSP_FREEMEM_PRESSURE_INTERVAL_MS, process.env.JAVA_LSP_ISOLATED_VALIDATION === "1" ? 0 : 5000),
       requestTimeoutMs: 120000,
       maxRetainedStoppedRepos: 2,
       maxRuntimeEntries: positiveInteger(process.env.JAVA_LSP_MAX_RUNTIME_ENTRIES, DEFAULT_MAX_RUNTIME_ENTRIES),
       transportMode: "stdio",
+      shutdownDrainMs: DEFAULT_SHUTDOWN_DRAIN_MS,
       ...options
     };
     this.gradleDomain = this.options.gradleDomain === false ? undefined
@@ -695,6 +695,7 @@ export class RepoRuntimeManager {
     await entry.context.router.flushSemanticEdgeStore().catch(() => undefined);
     await entry.runtimeLease?.release();
     entry.runtimeLease = undefined;
+    this.ownership.releaseEntry(entry);
     // This process's PID would otherwise keep looking alive to the janitor's
     // ownerPid fallback long after this repo's runtime (and its lease) is
     // gone — a long-lived server process is not proof this repo is still in use.
@@ -718,7 +719,9 @@ export class RepoRuntimeManager {
       .sort((left, right) => left[1].stoppedAt - right[1].stoppedAt);
     const excess = stopped.length - this.options.maxRetainedStoppedRepos;
     for (let index = 0; index < excess; index += 1) {
-      this.runtimes.delete(stopped[index][0]);
+      const [repoRoot, entry] = stopped[index];
+      this.ownership.releaseEntry(entry);
+      this.runtimes.delete(repoRoot);
     }
   }
 
@@ -729,10 +732,9 @@ export class RepoRuntimeManager {
 
   async shutdownAll(options: { releaseOwnership?: boolean; terminal?: boolean } = {}): Promise<void> {
     this.shuttingDown = true;
+    this.shutdownController.abort();
     this.stopPressureWatch();
-    for (const waiter of this.slotWaiters.splice(0)) {
-      waiter.cancel();
-    }
+    for (const waiter of this.slotWaiters.splice(0)) waiter.cancel();
     let closing: Promise<unknown> | undefined;
     const closeSessions = () => closing ??= Promise.all([...this.runtimes.values()].map(entry => this.stopEntry(entry)));
     // Normal stop (contract §2.1): recover() closes semantic admission before any session starts
@@ -741,22 +743,18 @@ export class RepoRuntimeManager {
     // The original rejection is returned after the other shutdown work.
     void semantic?.catch(() => undefined);
     await closeSessions();
+    const drainDeadline = Date.now() + Math.max(0, this.options.shutdownDrainMs);
+    await settleWithDeadline([...this.creating.values()], Math.max(0, drainDeadline - Date.now()));
     await Promise.all([...this.runtimes.values()].map(async entry => {
       for (const runtime of entry.snapshots.values()) runtime.router.dispose();
       entry.snapshots.clear();
       await entry.context.router.flushSemanticEdgeStore().catch(() => undefined);
       await entry.runtimeLease?.release();
       entry.runtimeLease = undefined;
-      if (options.releaseOwnership !== false) {
-        try {
-          entry.ownership?.release();
-        } catch {
-          // Ownership release is best-effort during shutdown.
-        }
-        entry.ownership = undefined;
-      }
+      if (options.releaseOwnership !== false) this.ownership.releaseEntry(entry);
       touchRepoCache(entry.context.repoRoot, { ownerPid: undefined, ownerToken: undefined });
     }));
+    await this.ownership.drain(Math.max(0, drainDeadline - Date.now()));
     for (const entry of this.runtimes.values()) {
       entry.unsubscribeLifecycle?.();
       entry.unsubscribeLifecycle = undefined;
@@ -852,9 +850,11 @@ export class RepoRuntimeManager {
     void leaseOperation.then(handle => {
       if (leaseTimedOut && handle) void handle.release().catch(() => undefined);
     });
+    const racedLease = raceAbort(leaseOperation, this.shutdownController.signal, () => { leaseTimedOut = true; },
+      () => new JavaIntelligenceError("CANCELLED", "Runtime manager is shutting down"));
     const runtimeLease = budget
-      ? await budget.race("runtime.lease", leaseOperation, undefined, () => { leaseTimedOut = true; })
-      : await leaseOperation;
+      ? await budget.race("runtime.lease", racedLease, undefined, () => { leaseTimedOut = true; })
+      : await racedLease;
     onRuntimeLease(runtimeLease);
     this.assertAcceptingRuntimes();
     const entry: RuntimeEntry = {

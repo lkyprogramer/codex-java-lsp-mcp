@@ -98,6 +98,16 @@ export class RuntimeOwnership {
   }
 
   /**
+   * Clear an entry's ownership handle and release the on-disk lock unless another
+   * entry in the same manager still holds the same lockPath.
+   */
+  releaseEntry(entry: { ownership?: RepoOwnershipLease }): void {
+    const ownership = entry.ownership;
+    entry.ownership = undefined;
+    this.releaseUnregistered(ownership);
+  }
+
+  /**
    * A same-process acquire() returns another handle on the one per-repo lock,
    * and release() removes that lock; keep it while a registered entry holds it.
    */
@@ -110,6 +120,51 @@ export class RuntimeOwnership {
       // Best-effort, as in shutdownAll; the creation error is the one to report.
     }
   }
+
+  /** Wait for pending timed-out acquisition cleanups up to deadlineMs. */
+  async drain(deadlineMs = 1000): Promise<void> {
+    await settleWithDeadline([...this.cleanup.values()], deadlineMs);
+  }
+}
+
+export async function settleWithDeadline(promises: Promise<unknown>[], deadlineMs: number): Promise<void> {
+  if (promises.length === 0) return;
+  const settled = Promise.allSettled(promises).then(() => undefined);
+  if (deadlineMs <= 0) return;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>(resolve => {
+    timer = setTimeout(resolve, deadlineMs);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([settled, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function raceAbort<T>(
+  operation: Promise<T>,
+  signal: AbortSignal,
+  onAbort: () => void,
+  createError: () => Error
+): Promise<T> {
+  if (signal.aborted) {
+    void operation.catch(() => undefined);
+    onAbort();
+    return Promise.reject(createError());
+  }
+  let onSignal: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onSignal = () => {
+      onAbort();
+      reject(createError());
+    };
+    signal.addEventListener("abort", onSignal, { once: true });
+  });
+  return Promise.race([operation, aborted]).finally(() => {
+    if (onSignal) signal.removeEventListener("abort", onSignal);
+  });
 }
 
 export type RepoOwnerLiveness = "alive" | "dead" | "unknown";

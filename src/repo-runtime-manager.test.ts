@@ -13,7 +13,7 @@ import { repoCacheRoot } from "./repo-layout.js";
 import { deferred, delay, type Deferred } from "./test-support/fake-jdtls.test.js";
 import type { JdtlsLifecycleState } from "./jdtls-session.js";
 import type { ResolvedRepo } from "./repo-resolver.js";
-import type { RepoOwnershipLease, RepoOwnershipProvider } from "./repo-ownership-lease.js";
+import { RepoOwnershipManager, type RepoOwnershipLease, type RepoOwnershipProvider } from "./repo-ownership-lease.js";
 import {
   defaultLeaseClockDeps,
   FileCrossProcessLeaseStore,
@@ -1186,6 +1186,212 @@ for (const mode of ["normal", "forced"]) {
     assert.deepEqual(ownership.released, ["/closing.lock"]);
   });
 }
+
+test("shutdown and eviction beyond maxRetainedStoppedRepos release on-disk ownership locks", async t => {
+  const baseDir = mkdtempSync(path.join(tmpdir(), "java-lsp-evict-own-"));
+  const repo1 = realpathSync(mkdtempSync(path.join(tmpdir(), "java-lsp-evict-r1-")));
+  const repo2 = realpathSync(mkdtempSync(path.join(tmpdir(), "java-lsp-evict-r2-")));
+  t.after(() => {
+    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(repo1, { recursive: true, force: true });
+    rmSync(repo2, { recursive: true, force: true });
+  });
+  const ownership = new RepoOwnershipManager({ baseDir, transport: "stdio", ownerToken: "proc-a", ownerLiveness: () => "alive" });
+  const peer = new RepoOwnershipManager({ baseDir, transport: "stdio", ownerToken: "proc-b", ownerLiveness: () => "alive" });
+  const manager = new RepoRuntimeManager(fakeResolver(),
+    { index: false, maxActiveRepos: 2, maxRetainedStoppedRepos: 1, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    resolved => fakeContext(resolved, new Map()), ownership, new NoopCrossProcessLeaseStore());
+
+  await manager.contextFor({ repoRoot: repo1 });
+  await manager.contextFor({ repoRoot: repo2 });
+  assert.equal(existsSync(ownership.lockPath(repo1)), true);
+  assert.equal(existsSync(ownership.lockPath(repo2)), true);
+
+  await manager.shutdown(repo1);
+  assert.equal(existsSync(ownership.lockPath(repo1)), false, "retired repo1 must release its on-disk lock");
+  assert.equal(existsSync(ownership.lockPath(repo2)), true);
+
+  await manager.shutdown(repo2);
+  assert.equal(manager.hasRuntime(repo1), false, "repo1 is evicted beyond maxRetainedStoppedRepos");
+  assert.equal(existsSync(ownership.lockPath(repo1)), false, "evicted repo1 lock must stay absent");
+  assert.equal(existsSync(ownership.lockPath(repo2)), false, "retired repo2 must release its on-disk lock");
+
+  const acquired1 = peer.acquire(repo1);
+  const acquired2 = peer.acquire(repo2);
+  acquired1.release();
+  acquired2.release();
+
+  await manager.shutdownAll();
+  assert.equal(existsSync(ownership.lockPath(repo1)), false);
+  assert.equal(existsSync(ownership.lockPath(repo2)), false);
+});
+
+test("retiring or evicting one entry keeps a shared ownership lock until the last holder retires", async () => {
+  const ownership = recordingOwnership(() => "/shared.lock");
+  const manager = new RepoRuntimeManager(fakeResolver(),
+    { index: false, maxActiveRepos: 2, maxRetainedStoppedRepos: 0, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    resolved => fakeContext(resolved, new Map()), ownership.provider, new NoopCrossProcessLeaseStore());
+
+  await manager.contextFor({ repoRoot: "/repo-a" });
+  await manager.contextFor({ repoRoot: "/repo-b" });
+
+  await manager.shutdown("/repo-a");
+  assert.equal(manager.hasRuntime("/repo-a"), false, "maxRetainedStoppedRepos=0 evicts immediately");
+  assert.deepEqual(ownership.released, [], "/repo-b still holds the shared lock");
+
+  await manager.shutdown("/repo-b");
+  assert.deepEqual(ownership.released, ["/shared.lock"], "last holder releases the shared lock");
+
+  await manager.shutdownAll();
+  assert.deepEqual(ownership.released, ["/shared.lock"]);
+});
+
+test("ownership release errors during retirement are best-effort and do not leave the entry stuck", async () => {
+  let releases = 0;
+  const provider: RepoOwnershipProvider = {
+    acquire(repoRoot) {
+      return {
+        lockPath: `${repoRoot}.lock`,
+        metadata: {} as RepoOwnershipLease["metadata"],
+        release() {
+          releases += 1;
+          throw new Error("injected release failure");
+        }
+      };
+    }
+  };
+  const manager = new RepoRuntimeManager(fakeResolver(),
+    { index: false, maxActiveRepos: 2, maxRetainedStoppedRepos: 0, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    resolved => fakeContext(resolved, new Map()), provider, new NoopCrossProcessLeaseStore());
+
+  await manager.contextFor({ repoRoot: "/repo-err" });
+  await manager.shutdown("/repo-err");
+  assert.equal(releases, 1);
+  assert.equal(manager.hasRuntime("/repo-err"), false);
+
+  await manager.contextFor({ repoRoot: "/repo-err" });
+  assert.equal(manager.hasRuntime("/repo-err"), true, "a subsequent creation is not blocked in retiring");
+  await manager.shutdownAll();
+  assert.equal(releases, 2);
+});
+
+test("shutdownAll drains in-flight creation awaiting slow acquireRuntime and removes its lock before resolving", async t => {
+  const baseDir = mkdtempSync(path.join(tmpdir(), "java-lsp-drain-lease-"));
+  const repoDir = realpathSync(mkdtempSync(path.join(tmpdir(), "java-lsp-drain-repo-")));
+  t.after(() => {
+    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+  const ownership = new RepoOwnershipManager({ baseDir, transport: "stdio", ownerToken: "proc-a", ownerLiveness: () => "alive" });
+  const leaseStarted = deferred<void>();
+  const leaseGate = deferred<LeaseHandle>();
+  let lateLeaseReleased = 0;
+  class SlowLeaseStore extends NoopCrossProcessLeaseStore {
+    override async acquireRuntime(): Promise<LeaseHandle> {
+      leaseStarted.resolve();
+      return leaseGate.promise;
+    }
+  }
+  const manager = new RepoRuntimeManager(fakeResolver(),
+    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    resolved => fakeContext(resolved, new Map()), ownership, new SlowLeaseStore());
+
+  const creating = manager.contextFor({ repoRoot: repoDir });
+  const creationError = creating.then(() => undefined, error => error);
+  await leaseStarted.promise;
+  assert.equal(existsSync(ownership.lockPath(repoDir)), true, "in-flight creation holds the on-disk lock");
+
+  await manager.shutdownAll();
+  assert.equal(existsSync(ownership.lockPath(repoDir)), false, "shutdownAll must remove the in-flight lock before resolving");
+  assert.equal(manager.hasRuntime(repoDir), false);
+  const error = await creationError;
+  assert.match(String(error), /shutting down/);
+
+  const lateHandle = fakeLeaseHandle();
+  lateHandle.release = async () => { lateLeaseReleased += 1; };
+  leaseGate.resolve(lateHandle);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(lateLeaseReleased, 1, "late-settling lease handle must still be released");
+});
+
+test("shutdownAll drains in-flight creation during probeLayoutOffThread and removes its lock before resolving", async t => {
+  const baseDir = mkdtempSync(path.join(tmpdir(), "java-lsp-drain-probe-"));
+  const repoDir = realpathSync(mkdtempSync(path.join(tmpdir(), "java-lsp-drain-probe-repo-")));
+  t.after(() => {
+    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+  const ownership = new RepoOwnershipManager({ baseDir, transport: "stdio", ownerToken: "proc-a", ownerLiveness: () => "alive" });
+  const acquired = deferred<void>();
+  const provider: RepoOwnershipProvider = {
+    acquire(root) {
+      const lease = ownership.acquire(root);
+      acquired.resolve();
+      return lease;
+    }
+  };
+  const manager = new RepoRuntimeManager(fakeResolver(),
+    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    resolved => fakeContext(resolved, new Map()), provider, new NoopCrossProcessLeaseStore());
+
+  const creating = manager.contextFor({ repoRoot: repoDir });
+  const creationError = creating.then(() => undefined, error => error);
+  await acquired.promise;
+  assert.equal(existsSync(ownership.lockPath(repoDir)), true);
+
+  await manager.shutdownAll();
+  assert.equal(existsSync(ownership.lockPath(repoDir)), false, "lock must be removed before shutdownAll resolves");
+  assert.equal(manager.hasRuntime(repoDir), false);
+  const error = await creationError;
+  assert.match(String(error), /shutting down/);
+});
+
+test("shutdownAll drains pending timed-out acquireAsync cleanups before resolving", async t => {
+  const baseDir = mkdtempSync(path.join(tmpdir(), "java-lsp-drain-cleanup-"));
+  const repoDir = realpathSync(mkdtempSync(path.join(tmpdir(), "java-lsp-drain-cleanup-repo-")));
+  t.after(() => {
+    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+  const ownership = new RepoOwnershipManager({ baseDir, transport: "stdio", ownerToken: "proc-a", ownerLiveness: () => "alive" });
+  const late = deferred<RepoOwnershipLease>();
+  const provider: RepoOwnershipProvider = {
+    acquire: root => ownership.acquire(root),
+    acquireAsync: () => late.promise
+  };
+  const manager = new RepoRuntimeManager(fakeResolver(),
+    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 25, shutdownDrainMs: 500 },
+    resolved => fakeContext(resolved, new Map()), provider, new NoopCrossProcessLeaseStore());
+
+  await assert.rejects(manager.contextFor({ repoRoot: repoDir }), /Deadline exceeded during runtime\.ownership/);
+  const shutdown = manager.shutdownAll();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  late.resolve(ownership.acquire(repoDir));
+  await shutdown;
+  assert.equal(existsSync(ownership.lockPath(repoDir)), false, "timed-out acquireAsync cleanup must complete before shutdownAll resolves");
+});
+
+test("shutdownAll({ releaseOwnership: false }) preserves ownership locks for active entries", async t => {
+  const baseDir = mkdtempSync(path.join(tmpdir(), "java-lsp-keep-own-"));
+  const repoDir = realpathSync(mkdtempSync(path.join(tmpdir(), "java-lsp-keep-repo-")));
+  t.after(() => {
+    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+  const ownership = new RepoOwnershipManager({ baseDir, transport: "stdio", ownerToken: "proc-a", ownerLiveness: () => "alive" });
+  const manager = new RepoRuntimeManager(fakeResolver(),
+    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    resolved => fakeContext(resolved, new Map()), ownership, new NoopCrossProcessLeaseStore());
+
+  await manager.contextFor({ repoRoot: repoDir });
+  assert.equal(existsSync(ownership.lockPath(repoDir)), true);
+
+  await manager.shutdownAll({ releaseOwnership: false });
+  assert.equal(existsSync(ownership.lockPath(repoDir)), true, "releaseOwnership: false must keep active ownership locks");
+
+  await manager.shutdownAll();
+  assert.equal(existsSync(ownership.lockPath(repoDir)), false);
+});
 
 async function waitFor(condition: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 200 && !condition(); attempt += 1) {
