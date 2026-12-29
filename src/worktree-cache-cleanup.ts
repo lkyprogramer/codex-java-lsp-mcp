@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   statSync
 } from "node:fs";
@@ -16,6 +17,7 @@ import path from "node:path";
 import { writeFileAtomicSync } from "./atomic-file.js";
 import { observeRuntimeLeaseLiveness } from "./cross-process-lease.js";
 import { canonicalPath } from "./path-utils.js";
+import { rethrowIfTerminal } from "./runtime/intelligence-error.js";
 import { OWNER_STORE_DIR, repoCacheBase, repoCacheRoot } from "./repo-layout.js";
 import {
   processLivenessAsync,
@@ -203,7 +205,7 @@ function prepareCleanupContext(options: WorktreeCacheCleanupAsyncOptions): Prepa
   const noMetaGraceMs = options.noMetaGraceMs ?? HOUR_MS;
   const unpinnedMaxDirs = options.unpinnedMaxDirs ?? unpinnedMaxDirsFromEnv();
   const unpinnedMaxBytes = options.unpinnedMaxBytes ?? unpinnedMaxBytesFromEnv();
-  const leaseBase = options.leaseBase ?? path.join(repoCacheBase(), "leases");
+  const leaseBase = options.leaseBase ?? path.join(base, "leases");
   const isAlive = options.isAlive ?? isProcessAlive;
   const protectedRoots = new Set(
     [...(options.protectedRepoRoots ?? [])].map(root => canonicalPath(root))
@@ -741,9 +743,11 @@ export function reclaimDeadRuntimeLeases(
 function pruneEmptyDir(dir: string, dryRun: boolean): void {
   if (dryRun) return;
   try {
-    if (readdirSync(dir).length === 0) rmSync(dir, { recursive: true, force: true });
-  } catch {
-    // Best-effort.
+    // The filesystem must check emptiness and remove the directory in one operation.
+    rmdirSync(dir);
+  } catch (error) {
+    rethrowIfTerminal(error);
+    // Best effort: a concurrent publisher may have populated the directory.
   }
 }
 
