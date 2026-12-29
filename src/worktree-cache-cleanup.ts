@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   statSync
 } from "node:fs";
@@ -792,9 +793,9 @@ export function reclaimDeadRuntimeLeases(
 function pruneEmptyDir(dir: string, dryRun: boolean): void {
   if (dryRun) return;
   try {
-    if (readdirSync(dir).length === 0) rmSync(dir, { recursive: true, force: true });
+    rmdirSync(dir);
   } catch {
-    // Best-effort.
+    // Best-effort: rmdirSync atomically fails on ENOTEMPTY/EEXIST/ENOENT/EBUSY.
   }
 }
 

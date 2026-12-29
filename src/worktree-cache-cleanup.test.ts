@@ -851,9 +851,13 @@ test("dry-run reports removals without deleting directories or retired files", a
 test("cleanupStaleWorktreeCaches removes dead runtime lease directories", async () => {
   const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-lease-gc-"));
   const leaseBase = path.join(cacheBase, "leases");
-  const deadDir = path.join(leaseBase, "runtime", "familydead", "repodead", "token-dead");
-  const liveDir = path.join(leaseBase, "runtime", "familylive", "repolive", "token-live");
-  const candidateDir = path.join(leaseBase, "runtime", "familylive", "repolive", ".candidate-in-flight");
+  const deadFamilyDir = path.join(leaseBase, "runtime", "familydead");
+  const deadRepoDir = path.join(deadFamilyDir, "repodead");
+  const deadDir = path.join(deadRepoDir, "token-dead");
+  const liveFamilyDir = path.join(leaseBase, "runtime", "familylive");
+  const liveRepoDir = path.join(liveFamilyDir, "repolive");
+  const liveDir = path.join(liveRepoDir, "token-live");
+  const candidateDir = path.join(liveRepoDir, ".candidate-in-flight");
   try {
     await mkdir(deadDir, { recursive: true });
     await mkdir(liveDir, { recursive: true });
@@ -866,9 +870,64 @@ test("cleanupStaleWorktreeCaches removes dead runtime lease directories", async 
       isAlive: pid => pid === process.pid
     });
     assert.equal(existsSync(deadDir), false);
+    assert.equal(existsSync(deadRepoDir), false, "empty repoDir should be pruned after dead lease removal");
+    assert.equal(existsSync(deadFamilyDir), false, "empty familyDir should be pruned after dead lease removal");
+    assert.equal(existsSync(liveRepoDir), true);
+    assert.equal(existsSync(liveFamilyDir), true);
     assert.equal(existsSync(liveDir), true);
     assert.equal(existsSync(candidateDir), true, "hidden staging directories must not be deleted");
     assert.ok((result.reclaimedLeases ?? 0) >= 1);
+  } finally {
+    await rm(cacheBase, { recursive: true, force: true });
+  }
+});
+
+test("reclaimDeadRuntimeLeases dryRun preserves empty parents and non-empty parents with hidden .candidate-* survive", async () => {
+  const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-lease-prune-"));
+  const leaseBase = path.join(cacheBase, "leases");
+  const deadFamilyDir = path.join(leaseBase, "runtime", "family-empty");
+  const deadRepoDir = path.join(deadFamilyDir, "repo-empty");
+  const deadTokenDir = path.join(deadRepoDir, "token-dead");
+  const stagedFamilyDir = path.join(leaseBase, "runtime", "family-staged");
+  const stagedRepoDir = path.join(stagedFamilyDir, "repo-staged");
+  const stagedDeadTokenDir = path.join(stagedRepoDir, "token-dead");
+  const stagedCandidateDir = path.join(stagedRepoDir, ".token-new.candidate-abc123");
+  const stagedCandidateMeta = path.join(stagedCandidateDir, "metadata.json");
+  try {
+    await mkdir(deadTokenDir, { recursive: true });
+    await mkdir(stagedDeadTokenDir, { recursive: true });
+    await mkdir(stagedCandidateDir, { recursive: true });
+    await writeFile(path.join(deadTokenDir, "metadata.json"), JSON.stringify({ pid: 1, ownerToken: "dead-1" }));
+    await writeFile(path.join(stagedDeadTokenDir, "metadata.json"), JSON.stringify({ pid: 2, ownerToken: "dead-2" }));
+    await writeFile(stagedCandidateMeta, JSON.stringify({ pid: process.pid, ownerToken: "staging" }));
+
+    const dryResult = cleanupStaleWorktreeCaches({
+      cacheBase,
+      leaseBase,
+      dryRun: true,
+      isAlive: pid => pid === process.pid
+    });
+    assert.equal(dryResult.reclaimedLeases, 2);
+    assert.equal(existsSync(deadTokenDir), true, "dryRun must preserve dead lease dir");
+    assert.equal(existsSync(deadRepoDir), true, "dryRun must preserve repoDir");
+    assert.equal(existsSync(deadFamilyDir), true, "dryRun must preserve familyDir");
+    assert.equal(existsSync(stagedDeadTokenDir), true, "dryRun must preserve staged repo dead lease");
+    assert.equal(existsSync(stagedCandidateMeta), true, "dryRun must preserve .candidate-* metadata");
+
+    const liveResult = cleanupStaleWorktreeCaches({
+      cacheBase,
+      leaseBase,
+      dryRun: false,
+      isAlive: pid => pid === process.pid
+    });
+    assert.equal(liveResult.reclaimedLeases, 2);
+    assert.equal(existsSync(deadTokenDir), false);
+    assert.equal(existsSync(deadRepoDir), false, "empty repoDir must be pruned");
+    assert.equal(existsSync(deadFamilyDir), false, "empty familyDir must be pruned");
+    assert.equal(existsSync(stagedDeadTokenDir), false, "dead lease alongside .candidate-* must be removed");
+    assert.equal(existsSync(stagedRepoDir), true, "repoDir with hidden .candidate-* must survive rmdirSync");
+    assert.equal(existsSync(stagedFamilyDir), true, "familyDir with non-empty repoDir must survive rmdirSync");
+    assert.equal(existsSync(stagedCandidateMeta), true, "hidden .candidate-* staging dir contents must survive");
   } finally {
     await rm(cacheBase, { recursive: true, force: true });
   }
