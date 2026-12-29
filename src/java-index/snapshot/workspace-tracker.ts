@@ -212,8 +212,11 @@ export class WorkspaceTracker {
     await this.source.stop(timeoutMs);
   }
 
-  /** The most recent fenced layout, for detecting gaps in a held snapshot's coverage. */
-  latestLayout(): LayoutContext | undefined {
+  /** Unfiltered for coverage gaps. For reuse, require the binding confirmed by this round.
+   * Ignored events advance currentSeq without invalidating that confirmation. */
+  latestLayout(binding?: WorkspaceBinding): LayoutContext | undefined {
+    if (binding && (binding.trackerEpoch !== this.epoch || binding.bindingVersion !== this.confirmed?.bindingVersion
+      || binding.coveredThroughSeq !== this.confirmed.seq)) return undefined;
     return this.layout;
   }
 

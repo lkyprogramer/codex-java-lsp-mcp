@@ -808,7 +808,7 @@
   },
   "src/java-index/snapshot/index-owner.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 9
+      "count": 8
     },
     "complexity": {
       "count": 1

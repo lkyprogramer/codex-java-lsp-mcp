@@ -26,6 +26,8 @@ import { queryOpTask, spawnQueryWorker } from "./query-process.js";
 import { PreparationWait, RoundPreparation, waitForRequestFence } from "./request-fence.js";
 import type { FaultHook } from "./seal.js";
 import { WorkspaceRounds } from "./workspace-rounds.js";
+import { SnapshotContents, type SnapshotContent } from "./seed-content.js";
+export { MAX_SEED_CANDIDATES } from "./seed-content.js";
 import { SeedProbe } from "./seed-digest.js";
 import { SnapshotStore, type BuildJob, type LeasePurpose, type SnapshotLease, type SweepReport } from "./snapshot-store.js";
 import type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
@@ -158,10 +160,6 @@ export function idleWorktreeBatch<T>(candidates: readonly T[], cursor: number): 
 const START_STOP_GRACE_MS = 6_000;
 /** Internal reads (the verification base) are bounded too. */
 const INTERNAL_QUERY_MS = 60_000;
-/** A workspace without a compatible binding judges at most this many sibling snapshots. */
-export const MAX_SEED_CANDIDATES = 16;
-
-type SnapshotContent = { entries: Map<string, ContentEntry>; status: SnapshotIndexStatus };
 /** A leased sibling snapshot used as a candidate base; the caller releases the lease. */
 type SeedBase = { snapshotId: string; status: SnapshotIndexStatus; lease: SnapshotLease; verification: TrackerVerification };
 
@@ -198,8 +196,7 @@ export class IndexOwner {
   private idleResults: Array<{ workspaceId: string; outcome: string }> = [];
   private readonly byId = new Map<string, WorkspaceIndex>();
   private readonly superseded = new Set<string>();
-  /** Sealed snapshots never change: their content is read once (bounded, oldest first out). */
-  private readonly contents = new Map<string, Promise<SnapshotContent>>();
+  private readonly contents = new SnapshotContents();
   private readonly publishListeners = new Set<(event: PublishEvent) => void>();
   private sweepTimer?: NodeJS.Timeout;
   private sweeping?: Promise<SweepReport | undefined>;
@@ -437,18 +434,16 @@ export class IndexOwner {
   }
 
   /** A sealed snapshot's captured content and status, read once through the pool. The caller holds a lease on it. */
-  content(snapshotId: string): Promise<SnapshotContent> {
-    const cached = this.contents.get(snapshotId);
-    if (cached) return cached;
-    const budget = DeadlineBudget.fromTimeout(INTERNAL_QUERY_MS);
-    const read = Promise.all([
-      this.query(snapshotId, { op: "contentEntries", args: {} }, budget),
-      this.query(snapshotId, { op: "status", args: {} }, budget)
-    ]).then(([rows, status]) => ({ entries: new Map(rows.map(row => [row.path, row])), status }));
-    this.contents.set(snapshotId, read);
-    read.catch(() => { if (this.contents.get(snapshotId) === read) this.contents.delete(snapshotId); });
-    while (this.contents.size > MAX_SEED_CANDIDATES) this.contents.delete(this.contents.keys().next().value!);
-    return read;
+  content(snapshotId: string, published?: ReadonlyMap<string, ContentEntry>): Promise<SnapshotContent> {
+    return this.contents.read(snapshotId, async () => {
+      const budget = DeadlineBudget.fromTimeout(INTERNAL_QUERY_MS);
+      const [entries, status] = await Promise.all([
+        published ?? this.query(snapshotId, { op: "contentEntries", args: {} }, budget)
+          .then(rows => new Map(rows.map(row => [row.path, row]))),
+        this.query(snapshotId, { op: "status", args: {} }, budget)
+      ]);
+      return { entries, status };
+    });
   }
 
   /**
@@ -463,7 +458,7 @@ export class IndexOwner {
     probe?.select(candidates[0]);
     observeCandidates?.(candidates.length);
     let best: (SeedBase & { size: number }) | undefined;
-    for (const snapshotId of candidates.slice(0, MAX_SEED_CANDIDATES)) {
+    for (const snapshotId of this.contents.scanWindow(candidates)) {
       probe?.select(snapshotId);
       let lease: SnapshotLease | undefined;
       try { lease = this.store.acquire(snapshotId, "candidate-scan"); } catch { continue; } // being reclaimed: not a base
@@ -525,6 +520,7 @@ export class IndexOwner {
       // A retained seed leaves this set; if it is displaced later, supersede() or the sweep takes it.
       if (result.reclaimed || result.reason === "missing" || result.reason === "bound" || result.reason === "retained") {
         this.superseded.delete(snapshotId);
+        if (result.reclaimed || result.reason === "missing") this.contents.forget(snapshotId);
         if (result.reclaimed) this.options.onEvent?.({ type: "reclaimed", snapshotId });
       }
     }
@@ -546,7 +542,10 @@ export class IndexOwner {
         const expired = await this.sweepIdleWorktrees();
         const report = await this.store.sweep();
         report.workspaces.unshift(...expired);
-        for (const snapshotId of report.snapshots) this.superseded.delete(snapshotId);
+        for (const snapshotId of report.snapshots) {
+          this.superseded.delete(snapshotId);
+          this.contents.forget(snapshotId);
+        }
         this.options.onEvent?.({ type: "sweep", report, elapsedMs: performance.now() - started });
         return report;
       } catch (error) {
@@ -596,7 +595,7 @@ export class IndexOwner {
 
 /** `buildKey`: what the round captured; the builder refuses to spend a build on other inputs. */
 /** The bound snapshot as a round reads it: its census, status and recorded build inputs. */
-type BaseView = { snapshotId: string; entries: Map<string, ContentEntry>; status: SnapshotIndexStatus; inputs: QueryOps["buildInputs"]["result"] };
+type BaseView = SnapshotContent & { snapshotId: string; inputs: QueryOps["buildInputs"]["result"] };
 
 type PreparedJob = { job: BuildJob; baseId?: string; buildKey: string; buildInputsMoved?: boolean };
 
@@ -1013,13 +1012,11 @@ export class WorkspaceIndex {
     if (this.base?.snapshotId === snapshotId) return this.base;
     const budget = DeadlineBudget.fromTimeout(INTERNAL_QUERY_MS);
     const published = this.publishedEntries?.snapshotId === snapshotId ? this.publishedEntries.entries : undefined;
-    const [entries, status, inputs] = await Promise.all([
-      published ? Promise.resolve(new Map(published))
-        : this.owner.query(snapshotId, { op: "contentEntries", args: {} }, budget).then(rows => new Map(rows.map(row => [row.path, row]))),
-      this.owner.query(snapshotId, { op: "status", args: {} }, budget),
+    const [content, inputs] = await Promise.all([
+      this.owner.content(snapshotId, published),
       this.owner.query(snapshotId, { op: "buildInputs", args: {} }, budget)
     ]);
-    this.base = { snapshotId, entries, status, inputs };
+    this.base = { snapshotId, ...content, inputs };
     return this.base;
   }
 

@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import { RepoRuntimeManager, type IndexOwnerSource, type ManagedToolContext } from "./repo-runtime-manager.js";
 import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
 import { isJavaIndexPrewarmReady } from "./java-index/java-index-client-api.js";
@@ -19,7 +20,9 @@ import {
   type CrossProcessLeaseStore,
   type LeaseHandle
 } from "./cross-process-lease.js";
-import type { PublishEvent } from "./java-index/snapshot/index-owner.js";
+import { IndexOwner, type PublishEvent } from "./java-index/snapshot/index-owner.js";
+import { FSEVENT_FLAGS } from "./java-index/snapshot/workspace-tracker.js";
+import { ownerFixture } from "./test-support/owner-fixture.js";
 import { recordToolInvocation, withTelemetryRequestScope } from "./telemetry/impact-telemetry.js";
 
 test("requests wait for overflow retirement before acquiring a replacement runtime", async t => {
@@ -405,7 +408,7 @@ test("fully stopped idle runtimes are removed from the runtime map beyond the re
   assert.equal(manager.hasRuntime("/repo-c"), true);
 });
 
-type FakeWorkspace = { workspaceId: string; canonicalRoot: string; viewState: () => "STALE" };
+type FakeWorkspace = { workspaceId: string; canonicalRoot: string; viewState: () => "STALE"; tracker: { latestLayout: () => undefined } };
 
 class FakeOwner {
   opens = 0;
@@ -429,7 +432,8 @@ class FakeOwner {
     this.workspaceCalls += 1;
     let workspace = this.workspaces.get(canonicalRoot);
     if (!workspace) {
-      workspace = { workspaceId: `ws${canonicalRoot.replace(/\W/g, "")}`, canonicalRoot, viewState: () => "STALE" as const };
+      workspace = { workspaceId: `ws${canonicalRoot.replace(/\W/g, "")}`, canonicalRoot, viewState: () => "STALE" as const,
+        tracker: { latestLayout: () => undefined } };
       this.workspaces.set(canonicalRoot, workspace);
     }
     return workspace;
@@ -528,6 +532,161 @@ test("prewarmRepo waits for the repo's own verified binding", async () => {
   await done;
   await manager.shutdownAll();
 });
+
+for (const initialProfile of ["generic-java", "maven-reactor"] as const) {
+  test(`first fresh request sees Java and XML roots added at the fence (${initialProfile})`, { timeout: 60_000 }, async t => {
+    const { dir, owners } = await ownerFixture(t, "runtime-layout-");
+    const repoRoot = path.join(dir, "repo");
+    const javaRoot = "new-module/src/main/java";
+    const xmlRoot = "new-module/src/main/resources";
+    const mapper = `${xmlRoot}/Mapper.xml`;
+    mkdirSync(repoRoot);
+    const previousBase = process.env.JAVA_LSP_CACHE_BASE;
+    process.env.JAVA_LSP_CACHE_BASE = path.join(dir, "cache");
+    t.after(() => {
+      if (previousBase === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+      else process.env.JAVA_LSP_CACHE_BASE = previousBase;
+    });
+    const sendToWorker = Worker.prototype.postMessage;
+    const postMessage = t.mock.method(Worker.prototype, "postMessage");
+    let firstFence = true;
+    let signalChange: ((flags: number, file: string) => void) | undefined;
+    const owner = await IndexOwner.open({
+      cacheRoot: path.join(dir, "cache"),
+      trackerSource: () => async onSignal => {
+        signalChange = onSignal;
+        return {
+          epoch: "layout-test",
+          async fence() {
+            if (!firstFence) return;
+            firstFence = false;
+            mkdirSync(path.join(repoRoot, javaRoot), { recursive: true });
+            mkdirSync(path.join(repoRoot, xmlRoot), { recursive: true });
+            writeFileSync(path.join(repoRoot, javaRoot, "Mapper.java"), "package demo; public interface Mapper { int find(); }");
+            writeFileSync(path.join(repoRoot, mapper), '<mapper namespace="demo.Mapper"><select id="find">SELECT 1</select></mapper>');
+          },
+          async stop() {},
+          closed: new Promise<void>(() => undefined)
+        };
+      }
+    });
+    owners.push(owner);
+    const resolver = fakeResolver();
+    let layoutProfile: ResolvedRepo["layoutProfile"] = initialProfile;
+    const manager = new RepoRuntimeManager({
+      async resolve(selector) {
+        return { ...await resolver.resolve(selector), layoutProfile };
+      }
+    },
+      { index: async () => owner, idleTtlMs: 0, pressureIntervalMs: 0 },
+      undefined, recordingOwnership().provider, new NoopCrossProcessLeaseStore());
+
+    try {
+      await manager.prewarmRepo({ repoRoot });
+      const workspace = owner.peek(repoRoot);
+      assert.ok(workspace);
+      await workspace.firstRoundSettled();
+      const beforeRequest = await manager.statusOnly({ repoRoot }, async value => value);
+      assert.deepEqual(beforeRequest.layout?.resourceRoots, initialProfile === "generic-java" ? [xmlRoot] : undefined);
+      await manager.withContext({ repoRoot }, async context => {
+        assert.equal(context.indexView?.state, "FRESH");
+        assert.deepEqual(context.layout?.sourceRoots.map(root => root.relativePath), [javaRoot]);
+        assert.deepEqual(context.layout?.resourceRoots, [xmlRoot]);
+        const resource = await context.javaIndexClient?.queryMyBatisResource(mapper);
+        assert.equal(resource?.namespace, "demo.Mapper");
+      });
+      const status = await manager.statusOnly({ repoRoot }, async value => value);
+      assert.deepEqual(status.layout?.resourceRoots, [xmlRoot]);
+      const profiles = () => postMessage.mock.calls.flatMap(({ arguments: [message] }) =>
+        typeof message === "object" && message !== null && "repoRoot" in message && message.repoRoot === repoRoot &&
+        "layoutProfile" in message ? [message.layoutProfile] : []);
+      const firstProbes = initialProfile === "generic-java" ? ["generic-java"] : ["generic-java", initialProfile];
+      assert.deepEqual(profiles(), firstProbes);
+      assert.ok(signalChange);
+      const firstRouter = await manager.withContext({ repoRoot }, async context => context.router);
+      signalChange(FSEVENT_FLAGS.ItemIsFile, path.join(repoRoot, "README.md"));
+      for (let request = 0; request < 2; request += 1) {
+        await manager.withContext({ repoRoot }, async context => {
+          assert.equal(context.indexView?.state, "FRESH");
+          assert.ok(context.router === firstRouter, "ignored changes must preserve the same snapshot router");
+        });
+      }
+      const afterIgnored = await manager.statusOnly({ repoRoot }, async value => value);
+      assert.deepEqual(afterIgnored.layout?.resourceRoots, [xmlRoot]);
+      assert.deepEqual(profiles(), firstProbes);
+
+
+      if (initialProfile !== "generic-java") {
+        const emptyRoot = path.join(repoRoot, "docs/sql");
+        mkdirSync(emptyRoot, { recursive: true });
+        assert.ok(signalChange);
+        signalChange(FSEVENT_FLAGS.ItemIsDir, emptyRoot);
+        const staleStatus = await manager.statusOnly({ repoRoot }, async value => value);
+        assert.equal(staleStatus.labels.state, "STALE");
+        assert.equal(staleStatus.layout, undefined);
+        await manager.withContext({ repoRoot }, async context => {
+          assert.equal(context.indexView?.state, "FRESH");
+          assert.equal(context.indexView?.snapshotId, status.labels.snapshotId);
+          assert.notEqual(context.indexView?.bindingVersion, status.labels.bindingVersion);
+          assert.deepEqual(context.layout?.resourceRoots, ["docs/sql", xmlRoot]);
+        });
+        const updatedStatus = await manager.statusOnly({ repoRoot }, async value => value);
+        assert.deepEqual(updatedStatus.layout?.resourceRoots, ["docs/sql", xmlRoot]);
+        assert.deepEqual(profiles(), [...firstProbes, "generic-java", initialProfile]);
+        return;
+      }
+
+      layoutProfile = "maven-reactor";
+      for (const code of ["CANCELLED", "DEADLINE_EXCEEDED"]) {
+        await t.test(`a late standalone probe cannot handle or cache a ${code} request`, async phase => {
+          if (code === "DEADLINE_EXCEEDED") phase.mock.timers.enable({ apis: ["setTimeout"] });
+          const paused = deferred<() => Promise<void>>();
+          postMessage.mock.mockImplementation(function (this: Worker, ...args: Parameters<Worker["postMessage"]>) {
+            const [message] = args;
+            if (message?.repoRoot !== repoRoot || message.layoutProfile !== layoutProfile) return sendToWorker.apply(this, args);
+            paused.resolve(async () => {
+              const replied = once(this, "message");
+              sendToWorker.apply(this, args);
+              await replied;
+              await new Promise<void>(resolve => setImmediate(resolve));
+            });
+          });
+          const controller = new AbortController();
+          let called = false;
+          const request = manager.withContext({ repoRoot }, async () => { called = true; }, {
+            signal: controller.signal,
+            requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 10_000 }
+          });
+          const release = await Promise.race([
+            paused.promise,
+            request.then(() => assert.fail("request finished before its layout probe"))
+          ]);
+          try {
+            if (code === "CANCELLED") controller.abort();
+            else phase.mock.timers.tick(10_000);
+            await assert.rejects(request, { code });
+          } finally {
+            postMessage.mock.mockImplementation(sendToWorker);
+            await release();
+          }
+          assert.equal(called, false);
+          const stoppedStatus = await manager.statusOnly({ repoRoot }, async value => value);
+          assert.equal(stoppedStatus.layout, undefined);
+        });
+      }
+      await manager.withContext({ repoRoot }, async context => {
+        assert.equal(context.indexView?.snapshotId, status.labels.snapshotId);
+        assert.equal(context.layout?.layoutProfile, layoutProfile);
+        assert.deepEqual(context.layout?.resourceRoots, [xmlRoot]);
+      });
+      const customStatus = await manager.statusOnly({ repoRoot }, async value => value);
+      assert.equal(customStatus.layout?.layoutProfile, layoutProfile);
+      assert.deepEqual(profiles(), ["generic-java", "maven-reactor", "maven-reactor", "maven-reactor"]);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+}
 
 test("freemem pressure does not retire a pin while its prewarm is waiting", async () => {
   const owner = new FakeOwner();

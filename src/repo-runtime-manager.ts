@@ -4,7 +4,8 @@
 //      sealed snapshots and query workers. Each request holds one snapshot.
 import os from "node:os";
 import path from "node:path";
-import { describeIndexPreparation, readMemoryIndexStatus, type MemoryIndexState } from "./runtime/index-readiness.js";
+import { isDeepStrictEqual } from "node:util";
+import { confirmedWorkspaceLayout, describeIndexPreparation, readMemoryIndexStatus, type MemoryIndexState } from "./runtime/index-readiness.js";
 import { AgentRouter } from "./agent-router/index.js";
 import {
   defaultLeaseClockDeps,
@@ -80,6 +81,9 @@ export type ManagedToolContext = ToolContext & {
 /** Index reads of one sealed snapshot. Router caches are snapshot-scoped, so a held view is never upgraded. */
 type SnapshotRuntime = {
   snapshotId: string;
+  workspaceId: string | undefined;
+  layout: LayoutContext;
+  layoutRound?: LayoutContext;
   status: JavaIndexStatus;
   javaIndexClient: SnapshotJavaIndexClient;
   javaIndex: RouterJavaIndex;
@@ -88,9 +92,9 @@ type SnapshotRuntime = {
   lastUsedAt: number;
 };
 
-/** What every router of one repo shares: its layout probe and rg runner. */
+/** The repo's rg runner and, when needed, the standalone context's layout. */
 export type SharedRouterState = {
-  layout: LayoutContext;
+  layout?: LayoutContext;
   rgRunner: RgRunner;
 };
 
@@ -247,9 +251,24 @@ export class RepoRuntimeManager {
 
   async contextFor(selector: RepoSelector): Promise<ManagedToolContext> {
     const resolved = await this.resolver.resolve(selector);
-    const entry = await this.getOrCreate(resolved);
+    const entry = await this.getOrCreate(resolved, undefined, true);
     this.refreshResource(entry);
-    return entry.context;
+    return this.standaloneContext(entry, resolved);
+  }
+
+  private async standaloneContext(entry: RuntimeEntry, resolved: ResolvedRepo, checkRequest?: () => void): Promise<ManagedToolContext> {
+    if (entry.shared.layout?.layoutProfile === resolved.layoutProfile) return entry.context;
+    const layout = await probeLayoutOffThread(resolved.repoRoot, resolved.layoutProfile);
+    checkRequest?.();
+    if (entry.shared.layout?.layoutProfile === resolved.layoutProfile) return entry.context;
+    const context = this.runtimeFactory(resolved, { ...entry.shared, layout });
+    context.resource = entry.context.resource;
+    const previous = entry.context;
+    if (previous.layoutProfile !== resolved.layoutProfile || entry.retiring || entry.stoppedAt !== undefined || this.shuttingDown) return context;
+    entry.shared.layout = layout;
+    entry.context = context;
+    previous.router.dispose();
+    return context;
   }
 
   /**
@@ -322,7 +341,7 @@ export class RepoRuntimeManager {
     try {
       noteTelemetryRequest({ stage: "runtime.index-owner" });
       const owner = await budget.race("runtime.index-owner", this.indexOwner());
-      return await this.withView(entry, owner, budget, options.signal, true, async (context, view) => {
+      return await this.withView(entry, owner, budget, options.signal, resolved, async (context, view) => {
         const request = this.requestContextFor(entry, view, requestOptions, budget);
         return handler(context, request);
       }, options.observeStaticRead);
@@ -362,33 +381,42 @@ export class RepoRuntimeManager {
   }
 
   /** One view for the whole request; the handler sees the context of the snapshot it holds. */
-  private withView<T>(
+  private async withView<T>(
     entry: RuntimeEntry,
     owner: IndexOwner | undefined,
     budget: DeadlineBudget,
     signal: AbortSignal | undefined,
-    start: boolean,
+    resolved: ResolvedRepo,
     handler: (context: ManagedToolContext, view: RequestView | undefined) => Promise<T>,
     observeStaticRead?: boolean
   ): Promise<T> {
     if (!owner) {
+      const checkRequest = () => assertRequestOpen(budget, signal);
+      checkRequest();
+      const context = await budget.race("runtime.layout", this.standaloneContext(entry, resolved, checkRequest));
+      checkRequest();
       noteTelemetryRequest({ stage: "request.handler", handlerRemainingMs: budget.remainingMs() });
-      return handler({ ...entry.context, indexView: { state: "NOT_READY" },
+      return handler({ ...context, indexView: { state: "NOT_READY" },
         indexPreparation: describeIndexPreparation(undefined, this.ownerError ?? "Static index is unavailable.") }, undefined);
     }
     return withRequestView({
-      owner, budget, signal, start, resolve: async () => entry.context.repoRoot,
+      owner, budget, signal, resolve: async () => entry.context.repoRoot,
       handler: async view => {
         const workspace = owner.peek(entry.context.repoRoot);
-        const trackedLayout = workspace?.workspaceId === view.labels.workspaceId ? workspace?.tracker.latestLayout() : undefined;
-        const runtime = view.snapshotId ? await this.snapshotRuntime(entry, view) : undefined;
-        if (!runtime) return handler({ ...entry.context, indexView: view.labels,
-          ...(view.labels.state === "NOT_READY" ? { indexPreparation: describeIndexPreparation(owner.peek(entry.context.repoRoot)?.status()) } : {}) }, view);
-        runtime.users += 1;
+        const tracker = workspace?.workspaceId === view.labels.workspaceId ? workspace?.tracker : undefined;
+        const trackedLayout = tracker?.latestLayout();
+        const layoutProfile = resolved.layoutProfile;
+        const runtime = await this.snapshotRuntime(entry, view, layoutProfile);
+        if (!runtime) {
+          assertRequestOpen(budget, signal, view);
+          return handler({ ...entry.context, layoutProfile, layout: entry.shared.layout, indexView: view.labels,
+            ...(view.labels.state === "NOT_READY" ? { indexPreparation: describeIndexPreparation(workspace?.status()) } : {}) }, view);
+        }
         runtime.lastUsedAt = Date.now();
         try {
+          assertRequestOpen(budget, signal, view);
           const context: ManagedToolContext = { ...entry.context, indexView: view.labels, javaIndexClient: runtime.javaIndexClient, javaIndex: runtime.javaIndex, router: runtime.router,
-            layout: trackedLayout ?? entry.context.layout };
+            layoutProfile, layout: trackedLayout?.layoutProfile === layoutProfile ? trackedLayout : runtime.layout };
           // Reads that carry no explicit options still run under this request's deadline and signal.
           let observed = false;
           const workspaceId = view.labels.workspaceId;
@@ -401,28 +429,48 @@ export class RepoRuntimeManager {
           return await withRequestDefaults(options, () => runtime.javaIndex.withRequestOptions(options, () => handler(context, view)));
         } finally {
           runtime.users -= 1;
+          if (runtime.users === 0 && entry.snapshots.get(runtime.snapshotId) !== runtime) runtime.router.dispose();
           this.trimSnapshotRuntimes(entry);
         }
       }
     });
   }
 
-  private async snapshotRuntime(entry: RuntimeEntry, view: RequestView): Promise<SnapshotRuntime | undefined> {
+  private async snapshotRuntime(entry: RuntimeEntry, view: RequestView, layoutProfile: string): Promise<SnapshotRuntime | undefined> {
     const snapshotId = view.snapshotId;
     if (!snapshotId) return undefined;
+    const workspaceId = view.labels.workspaceId;
+    const currentLayout = () => confirmedWorkspaceLayout(view, view.owner.peek(view.canonicalRoot));
+    const roundLayout = currentLayout();
+    const verifiedLayout = roundLayout?.layoutProfile === layoutProfile ? roundLayout : undefined;
+    const matches = (runtime: SnapshotRuntime): boolean =>
+      runtime.workspaceId === workspaceId && runtime.layout.layoutProfile === layoutProfile &&
+      (verifiedLayout ? verifiedLayout === runtime.layout || isDeepStrictEqual(verifiedLayout, runtime.layout)
+        : view.labels.state !== "FRESH" || (roundLayout !== undefined && runtime.layoutRound === roundLayout));
     const existing = entry.snapshots.get(snapshotId);
-    if (existing) return existing;
+    if (existing && matches(existing)) {
+      existing.users += 1;
+      return existing;
+    }
     const status = snapshotIndexStatus(await view.snapshotStatus(), snapshotId);
-    const raced = entry.snapshots.get(snapshotId);
-    if (raced) return raced;
+    assertRequestOpen(view.budget, view.signal, view);
     const shared = entry.shared;
-    const javaIndexClient = new SnapshotJavaIndexClient(view.owner, snapshotId, entry.context.repoRoot, status, shared.layout);
-    const javaIndex = new RouterJavaIndex(entry.context.repoRoot, javaIndexClient, {}, shared.layout);
+    const layout = verifiedLayout ?? await probeLayoutOffThread(entry.context.repoRoot, layoutProfile);
+    const javaIndexClient = new SnapshotJavaIndexClient(view.owner, snapshotId, entry.context.repoRoot, status, layout);
+    const javaIndex = new RouterJavaIndex(entry.context.repoRoot, javaIndexClient, {}, layout);
     await javaIndex.open(status.indexedGeneration);
-    const router = new AgentRouter(entry.context.repoRoot, javaIndex, shared.layout,
+    assertRequestOpen(view.budget, view.signal, view);
+    const layoutRound = currentLayout() === roundLayout ? roundLayout : undefined;
+    const raced = entry.snapshots.get(snapshotId);
+    if (raced && matches(raced)) {
+      raced.users += 1;
+      return raced;
+    }
+    const router = new AgentRouter(entry.context.repoRoot, javaIndex, layout,
       resolveRoutingPolicy(entry.context.repoRoot), shared.rgRunner);
-    const runtime: SnapshotRuntime = { snapshotId, status, javaIndexClient, javaIndex, router, users: 0, lastUsedAt: Date.now() };
+    const runtime: SnapshotRuntime = { snapshotId, workspaceId, layout, layoutRound, status, javaIndexClient, javaIndex, router, users: 1, lastUsedAt: Date.now() };
     entry.snapshots.set(snapshotId, runtime);
+    if (raced?.users === 0) raced.router.dispose();
     return runtime;
   }
 
@@ -608,7 +656,7 @@ export class RepoRuntimeManager {
   }
 
   /** Singleflight so two concurrent requests share one runtime entry. */
-  private async getOrCreate(resolved: ResolvedRepo, budget?: DeadlineBudget): Promise<RuntimeEntry> {
+  private async getOrCreate(resolved: ResolvedRepo, budget?: DeadlineBudget, standalone = false): Promise<RuntimeEntry> {
     this.assertAcceptingRuntimes();
     const existing = this.runtimes.get(resolved.repoRoot);
     if (existing) {
@@ -624,12 +672,15 @@ export class RepoRuntimeManager {
         } finally {
           endWait(succeeded);
         }
-        return this.getOrCreate(resolved, budget);
+        return this.getOrCreate(resolved, budget, standalone);
       }
       if (existing.stoppedAt === undefined) {
         existing.context.aliases = resolved.aliases;
         existing.context.rootSource = resolved.rootSource;
-        existing.context.layoutProfile = resolved.layoutProfile;
+        if (existing.context.layoutProfile !== resolved.layoutProfile) {
+          existing.shared.layout = undefined;
+          existing.context.layoutProfile = resolved.layoutProfile;
+        }
         existing.context.worktree = resolved.worktree;
         existing.context.pinned = resolved.pinned;
         return existing;
@@ -639,7 +690,7 @@ export class RepoRuntimeManager {
     }
     const pending = this.creating.get(resolved.repoRoot);
     if (pending) return budget ? budget.race("runtime.create", pending) : pending;
-    const started = this.createEntry(resolved, DeadlineBudget.fromTimeout(this.options.requestTimeoutMs));
+    const started = this.createEntry(resolved, DeadlineBudget.fromTimeout(this.options.requestTimeoutMs), standalone);
     this.creating.set(resolved.repoRoot, started);
     started.finally(() => {
       if (this.creating.get(resolved.repoRoot) === started) this.creating.delete(resolved.repoRoot);
@@ -653,13 +704,13 @@ export class RepoRuntimeManager {
     }
   }
 
-  private async createEntry(resolved: ResolvedRepo, budget: DeadlineBudget): Promise<RuntimeEntry> {
+  private async createEntry(resolved: ResolvedRepo, budget: DeadlineBudget, standalone: boolean): Promise<RuntimeEntry> {
     const ownership = await this.ownership.acquire(resolved.repoRoot, budget);
     let runtimeLease: LeaseHandle | undefined;
     let entry: RuntimeEntry;
     try {
       this.assertAcceptingRuntimes();
-      entry = await this.createOwnedEntry(resolved, ownership, budget, lease => { runtimeLease = lease; });
+      entry = await this.createOwnedEntry(resolved, ownership, budget, standalone, lease => { runtimeLease = lease; });
     } catch (error) {
       // Not registered yet, so shutdownAll cannot reach what was taken here.
       await runtimeLease?.release().catch(() => undefined);
@@ -674,11 +725,13 @@ export class RepoRuntimeManager {
     resolved: ResolvedRepo,
     ownership: RepoOwnershipLease | undefined,
     budget: DeadlineBudget | undefined,
+    standalone: boolean,
     onRuntimeLease: (lease: LeaseHandle | undefined) => void
   ): Promise<RuntimeEntry> {
+    const standaloneLayout = standalone || this.options.index === false;
     const shared: SharedRouterState = {
-      // Off the owner thread: the walk is synchronous fs and stalled every request on a busy disk.
-      layout: await probeLayoutOffThread(resolved.repoRoot, resolved.layoutProfile),
+      // The default owner workspace will fence and probe before serving a fresh snapshot.
+      layout: standaloneLayout ? await probeLayoutOffThread(resolved.repoRoot, resolved.layoutProfile) : undefined,
       rgRunner: new RgRunner()
     };
     this.assertAcceptingRuntimes();
@@ -816,6 +869,11 @@ export class RepoRuntimeManager {
   }
 }
 
+function assertRequestOpen(budget: DeadlineBudget, signal?: AbortSignal, view?: RequestView): void {
+  budget.throwIfExpired("runtime.layout");
+  if (signal?.aborted || view?.closed) throw new JavaIntelligenceError("CANCELLED", "Request closed during runtime.layout");
+}
+
 /** Confident negatives need a complete snapshot: every source and resource root COMPLETE with no failed or recovered files. */
 function negativeLookupAllowed(status: JavaIndexStatus): boolean {
   if (status.state !== "READY" || status.lastError !== undefined || status.coverage.length === 0) return false;
@@ -830,9 +888,12 @@ function createRuntime(
   shared: SharedRouterState
 ): ManagedToolContext {
   // Until a request holds a verified snapshot, every index read refuses (NOT_READY, never a sibling).
+  const layout: LayoutContext = shared.layout ?? {
+    layout: "flat-layers", layoutProfile: resolved.layoutProfile, sourceRoots: [], resourceRoots: [], broadRoots: [], moduleBases: []
+  };
   const javaIndexClient = new NotReadyJavaIndexClient();
-  const javaIndex = new RouterJavaIndex(resolved.repoRoot, javaIndexClient, {}, shared.layout);
-  const router = new AgentRouter(resolved.repoRoot, javaIndex, shared.layout,
+  const javaIndex = new RouterJavaIndex(resolved.repoRoot, javaIndexClient, {}, layout);
+  const router = new AgentRouter(resolved.repoRoot, javaIndex, layout,
     resolveRoutingPolicy(resolved.repoRoot), shared.rgRunner);
   return {
     repoRoot: resolved.repoRoot,

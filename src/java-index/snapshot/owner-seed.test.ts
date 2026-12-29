@@ -14,6 +14,7 @@ import { close, openImmutableIndexDb } from "../sql/driver.js";
 import { logicalDigest } from "../sql/logical-export.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { ownerFixture } from "../../test-support/owner-fixture.js";
+import { SnapshotContents } from "./seed-content.js";
 import { IndexOwner, MAX_SEED_CANDIDATES, type IndexOwnerOptions, type OwnerEvent } from "./index-owner.js";
 import { PUBLICATION_HISTORY_FILE, type SnapshotPublication } from "./publication-history.js";
 import { readSnapshotContent } from "./seal.js";
@@ -161,6 +162,76 @@ test("an exact twin of the latest sibling seed-binds after the candidate limit i
   assert.deepEqual(ctx.jobsFor(oldTwin), [], "an exact manifest match outside the recent scan must avoid a needless delta");
   assert.equal(match.binding.snapshotId, oldest.binding.snapshotId);
   assert.equal((await readdir(ctx.owner.store.layout.snapshots)).length, snapshotIds.size, "the twins create no new snapshots");
+
+  await ctx.owner.stop();
+  let unblock: () => void = () => {};
+  const hold = new Promise<void>(resolve => { unblock = resolve; });
+  let firstLease = true;
+  const cold = await openOwner(owners, path.join(dir, "cache"), { faultAt: async step => {
+    if (step !== "query-leased" || !firstLease) return;
+    firstLease = false;
+    await hold;
+  } });
+  const reads = t.mock.method(cold.owner, "query");
+  const leases = [...snapshotIds].map(id => cold.owner.store.acquire(id, "candidate-scan"));
+  try {
+    const pending = cold.owner.content(oldest.binding.snapshotId);
+    for (const lease of leases.slice(1)) await cold.owner.content(lease.snapshotId);
+    const again = cold.owner.content(oldest.binding.snapshotId);
+    unblock();
+    await Promise.all([pending, again]);
+    const manifests = () => reads.mock.calls.filter(call => call.arguments[1].op === "contentEntries").length;
+    assert.equal(manifests(), snapshotIds.size, "16 other completed candidates must not evict an in-flight read");
+    for (const id of snapshotIds) await cold.owner.content(id);
+    assert.ok(manifests() > snapshotIds.size, "completed results still respect the 16 snapshot limit");
+  } finally {
+    unblock();
+    for (const lease of leases) lease.release();
+  }
+});
+
+test("S5d shares pending content failures without caching a cancellation or deadline", async () => {
+  const contents = new SnapshotContents();
+  for (const code of ["CANCELLED", "DEADLINE_EXCEEDED"]) {
+    const error = Object.assign(new Error(code), { code });
+    const first = contents.read("快照", () => Promise.reject(error));
+    const joined = contents.read("快照", () => assert.fail("duplicated a pending read"));
+    assert.equal(joined, first);
+    await assert.rejects(joined, error);
+    assert.equal(contents.has("快照"), false);
+  }
+});
+
+test("S5d shares a seed census with its next bound round and retries failed reads", async t => {
+  const { dir, owners } = await ownerFixture(t, "s5d-owner-");
+  const cacheRoot = path.join(dir, "cache");
+  const initial = await openOwner(owners, cacheRoot);
+  const { binding } = await bound(initial, await repo(dir, "主仓"));
+  await initial.owner.stop();
+  let fail = true;
+  const ctx = await openOwner(owners, cacheRoot, { faultAt: point => {
+    if (point === "query-leased" && fail) {
+      fail = false;
+      throw new Error("first read failed");
+    }
+  } });
+  const lease = ctx.owner.store.acquire(binding.snapshotId, "candidate-scan");
+  try {
+    await assert.rejects(ctx.owner.content(binding.snapshotId));
+  } finally {
+    lease.release();
+  }
+  const reads = t.mock.method(ctx.owner, "query");
+  const root = await repo(dir, "副本");
+  const twin = await bound(ctx, root);
+  assert.equal(twin.binding.snapshotId, binding.snapshotId);
+  ctx.sources.emit(root, serviceRel);
+  await until(() => rounds(ctx, twin.workspace.workspaceId).length >= 2, "bound round after seed");
+  assert.equal(rounds(ctx, twin.workspace.workspaceId).at(-1)?.outcome, "noop");
+  const operations = reads.mock.calls.map(call => call.arguments[1].op);
+  assert.equal(operations.filter(op => op === "contentEntries").length, 1);
+  assert.equal(operations.filter(op => op === "status").length, 1);
+  assert.equal(operations.filter(op => op === "buildInputs").length, 1);
 });
 
 test("a worktree one file away seeds a delta from the sibling's base: only that file is rebuilt, and the result equals its own full", async t => {
