@@ -96,3 +96,32 @@ export class DeadlineBudget {
     }
   }
 }
+
+/** Cancel only this caller's waiting right. The shared operation keeps its own lifetime. */
+export function waitForSharedOperation<T>(shared: Promise<T>, budget: DeadlineBudget, signal?: AbortSignal, stage = "shared build"): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (complete: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      complete();
+    };
+    const abort = () => finish(() => reject(new JavaIntelligenceError("CANCELLED", `Caller cancelled ${stage} wait`)));
+    const expiry = () => {
+      if (budget.expired()) finish(() => reject(new JavaIntelligenceError("DEADLINE_EXCEEDED", `Deadline exceeded during ${stage}`)));
+      else timer = setTimeout(expiry, budget.remainingMs(2_147_483_647));
+    };
+    // Always observe shared rejection, including an already-expired caller.
+    const deliver = (complete: () => void) => budget.expired() ? expiry() : finish(complete);
+    shared.then(value => deliver(() => resolve(value)), error => deliver(() => reject(error)));
+    if (signal?.aborted) abort();
+    else if (budget.expired()) expiry();
+    else {
+      signal?.addEventListener("abort", abort, { once: true });
+      timer = setTimeout(expiry, budget.remainingMs(2_147_483_647));
+    }
+  });
+}

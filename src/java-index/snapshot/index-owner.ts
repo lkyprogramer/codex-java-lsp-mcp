@@ -271,6 +271,14 @@ export class IndexOwner {
       ?? Promise.resolve();
   }
 
+  /** Automatic retirement must not turn a shared index round into a foreground wait.
+   * Claim on the current root mapping before yielding. The stop microtask runs before any pending kick timer. */
+  tryRetireIdle(canonicalRoot: string): Promise<void> | undefined {
+    const workspace = this.workspaces.get(canonicalRoot);
+    if (this.stopped || workspace?.roundInFlight || (workspace && this.byId.get(workspace.workspaceId) !== workspace)) return;
+    return this.claimRetirement(canonicalRoot, () => this.stopWorkspace(canonicalRoot));
+  }
+
   /** Reserves admission synchronously, or returns a wait without reserving anything. */
   admitRequest(canonicalRoot: string): (() => void) | Promise<void> {
     const retiring = this.retiring.get(canonicalRoot);

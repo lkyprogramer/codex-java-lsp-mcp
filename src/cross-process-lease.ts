@@ -560,10 +560,10 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
       },
       release: async () => {
         if (released) return;
-        released = true;
         // Reread-and-confirm inside the mutex: never delete a directory when
         // metadata is missing or owned by another ownerToken.
         this.releaseOwnedDir(dir, owner.ownerToken);
+        released = true;
       }
     };
     return handle;

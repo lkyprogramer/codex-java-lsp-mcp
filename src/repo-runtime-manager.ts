@@ -40,7 +40,7 @@ import {
 } from "./resource-defaults.js";
 import { resolveRoutingPolicy } from "./routing-policy.js";
 import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
-import { DeadlineBudget } from "./runtime/deadline-budget.js";
+import { DeadlineBudget, waitForSharedOperation } from "./runtime/deadline-budget.js";
 import {
   createRequestBudget,
   createRequestContext,
@@ -174,6 +174,7 @@ export class RepoRuntimeManager {
   private leaseInitError?: string;
   private pressureTimer?: NodeJS.Timeout;
   private relievingPressure = false;
+  private owner?: IndexOwner;
   private ownerPromise?: Promise<IndexOwner | undefined>;
   private ownerError?: string;
   private unsubscribePublish?: () => void;
@@ -235,6 +236,7 @@ export class RepoRuntimeManager {
       worktreeIdle: this.options.worktreeIdle
     });
     return this.ownerPromise ??= source().then(owner => {
+      this.owner = owner;
       if (!this.shuttingDown) this.unsubscribePublish = owner.onPublished(event => this.onPublished(event));
       return owner;
     }, error => {
@@ -333,8 +335,8 @@ export class RepoRuntimeManager {
     const resolved = await budget.race("runtime.repo-resolve", this.resolver.resolve(selector));
     noteTelemetryRepoHash(resolved.repoHash);
     noteTelemetryRequest({ stage: "runtime.context" });
-    let entry = await this.getOrCreate(resolved, budget);
-    while (entry.retiring || entry.stoppedAt !== undefined) entry = await this.getOrCreate(resolved, budget);
+    let entry = await this.getOrCreate(resolved, budget, false, options.signal);
+    while (entry.retiring || entry.stoppedAt !== undefined) entry = await this.getOrCreate(resolved, budget, false, options.signal);
     this.refreshResource(entry);
     entry.refCount += 1;
     this.clearIdleTimers(entry);
@@ -577,10 +579,21 @@ export class RepoRuntimeManager {
     return retirement.completion;
   }
 
-  private async shutdownEntry(entry: RuntimeEntry, retirement: RuntimeRetirement): Promise<void> {
+  private async shutdownEntry(entry: RuntimeEntry, retirement: RuntimeRetirement, claimed?: Promise<void>): Promise<void> {
     this.clearIdleTimers(entry);
+    if (claimed) {
+      retirement.step = "workspace-stop";
+      await claimed;
+      retirement.step = "router-dispose";
+    }
     entry.context.router.dispose();
-    await this.retireIndex(entry, retirement);
+    for (const runtime of entry.snapshots.values()) runtime.router.dispose();
+    entry.snapshots.clear();
+    if (!claimed) {
+      retirement.step = "workspace-stop";
+      const owner = await this.openedOwner();
+      await owner?.retire(entry.context.repoRoot);
+    }
     retirement.step = "lease-release";
     await entry.runtimeLease?.release();
     entry.runtimeLease = undefined;
@@ -597,14 +610,6 @@ export class RepoRuntimeManager {
     }
     entry.stoppedAt = Date.now();
     this.evictStoppedBeyondLimit();
-  }
-
-  private async retireIndex(entry: RuntimeEntry, retirement: RuntimeRetirement): Promise<void> {
-    for (const runtime of entry.snapshots.values()) runtime.router.dispose();
-    entry.snapshots.clear();
-    retirement.step = "workspace-stop";
-    const owner = await this.openedOwner();
-    await owner?.retire(entry.context.repoRoot).catch(() => undefined);
   }
 
   private evictStoppedBeyondLimit(): void {
@@ -656,7 +661,7 @@ export class RepoRuntimeManager {
   }
 
   /** Singleflight so two concurrent requests share one runtime entry. */
-  private async getOrCreate(resolved: ResolvedRepo, budget?: DeadlineBudget, standalone = false): Promise<RuntimeEntry> {
+  private async getOrCreate(resolved: ResolvedRepo, budget?: DeadlineBudget, standalone = false, signal?: AbortSignal): Promise<RuntimeEntry> {
     this.assertAcceptingRuntimes();
     const existing = this.runtimes.get(resolved.repoRoot);
     if (existing) {
@@ -666,13 +671,13 @@ export class RepoRuntimeManager {
         let succeeded = false;
         try {
           const pending = retirement.completion.catch(() => undefined);
-          if (budget) await budget.race("runtime.retire", pending);
+          if (budget) await waitForSharedOperation(pending, budget, signal, "runtime.retire");
           else await pending;
           succeeded = true;
         } finally {
           endWait(succeeded);
         }
-        return this.getOrCreate(resolved, budget, standalone);
+        return this.getOrCreate(resolved, budget, standalone, signal);
       }
       if (existing.stoppedAt === undefined) {
         existing.context.aliases = resolved.aliases;
@@ -772,13 +777,17 @@ export class RepoRuntimeManager {
     if (this.shuttingDown) return;
     const live = [...this.runtimes.values()].filter(entry => entry.stoppedAt === undefined && !entry.retiring).length;
     if (live <= this.options.maxRuntimeEntries) return;
-    const victim = [...this.runtimes.values()]
-      .filter(entry => entry !== created && entry.refCount === 0 && entry.stoppedAt === undefined && !entry.retiring
-        && !this.options.isProtectedRepo?.(entry.context.repoRoot))
-      .sort((left, right) => left.lastUsedAt - right.lastUsedAt)[0];
-    if (!victim) return;
-    this.clearIdleTimers(victim);
-    void this.retireIdleEntry(victim);
+    void this.retireOldestIdle(created);
+  }
+
+  private retireOldestIdle(exclude?: RuntimeEntry): Promise<void> | undefined {
+    const entries = [...this.runtimes.values()].sort((left, right) => left.lastUsedAt - right.lastUsedAt);
+    for (const entry of entries) {
+      if (entry === exclude) continue;
+      const claimed = this.retireIdleEntry(entry);
+      if (claimed) return claimed;
+    }
+    return undefined;
   }
 
   private refreshResource(entry: RuntimeEntry): void {
@@ -814,25 +823,39 @@ export class RepoRuntimeManager {
     this.retireOverflow(entry);
     // An unused checkout gets a short handoff window, never a periodic ten-minute rehash.
     const ttl = speculative ? Math.min(this.options.idleTtlMs || 60_000, 60_000) : this.options.idleTtlMs;
-    if (ttl > 0) {
-      entry.idleTimer = setTimeout(() => {
-        if (this.shuttingDown || entry.refCount !== 0 || entry.stoppedAt !== undefined) return;
-        void this.retireIdleEntry(entry);
-      }, ttl);
-      entry.idleTimer.unref?.();
-    }
+    if (ttl > 0) this.armIdleTimer(entry, ttl);
+  }
+
+  private armIdleTimer(entry: RuntimeEntry, ttl: number): void {
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = undefined;
+      if (!this.canRetire(entry)) return;
+      if (!this.retireIdleEntry(entry, ttl)) this.armIdleTimer(entry, ttl);
+    }, ttl);
+    entry.idleTimer.unref?.();
   }
 
   /** Set by shutdownAll: no overflow retirement races the shutdown's own stops. */
   private shuttingDown = false;
 
-  private retireIdleEntry(entry: RuntimeEntry): Promise<void> {
-    if (this.options.isProtectedRepo?.(entry.context.repoRoot)) return Promise.resolve();
+  private canRetire(entry: RuntimeEntry): boolean {
+    return !this.shuttingDown && !entry.retiring && entry.refCount === 0 && entry.stoppedAt === undefined
+      && this.runtimes.get(entry.context.repoRoot) === entry && !this.options.isProtectedRepo?.(entry.context.repoRoot);
+  }
+
+  private retireIdleEntry(entry: RuntimeEntry, ttl = this.options.idleTtlMs): Promise<void> | undefined {
+    if (!this.canRetire(entry)) return;
+    // An unresolved open can still install a tracker. Never wait for it on an automatic path.
+    if (this.ownerPromise && !this.owner && this.ownerError === undefined) return;
+    const claimed = this.owner?.tryRetireIdle(entry.context.repoRoot);
+    if (this.owner && !claimed) return;
+    this.clearIdleTimers(entry);
     return this.beginRetirement(entry, async retirement => {
       try {
-        await this.shutdownEntry(entry, retirement);
+        await this.shutdownEntry(entry, retirement, claimed);
       } catch (error) { // Timer-triggered retirement logs failures without rejecting the event loop.
         console.error(`[codex-java-lsp] idle runtime retirement failed for ${entry.context.repoRoot}`, error);
+        if (!this.shuttingDown && ttl > 0) this.armIdleTimer(entry, ttl);
       }
     });
   }
@@ -855,14 +878,9 @@ export class RepoRuntimeManager {
     if (this.relievingPressure) return;
     const freemem = this.options.freemem ?? os.freemem;
     if (freemem() >= this.options.freememPressureBytes) return;
-    const victim = [...this.runtimes.values()]
-      .filter(entry => entry.refCount === 0 && entry.stoppedAt === undefined && !entry.retiring
-        && !this.options.isProtectedRepo?.(entry.context.repoRoot))
-      .sort((left, right) => left.lastUsedAt - right.lastUsedAt)[0];
-    if (!victim) return;
     this.relievingPressure = true;
     try {
-      await this.retireIdleEntry(victim);
+      await this.retireOldestIdle();
     } finally {
       this.relievingPressure = false;
     }

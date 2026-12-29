@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,6 +23,7 @@ import {
 import { IndexOwner, type PublishEvent } from "./java-index/snapshot/index-owner.js";
 import { FSEVENT_FLAGS } from "./java-index/snapshot/workspace-tracker.js";
 import { ownerFixture } from "./test-support/owner-fixture.js";
+import { startBuildProcess } from "./index-builder/build-process.js";
 import { recordToolInvocation, withTelemetryRequestScope } from "./telemetry/impact-telemetry.js";
 
 test("requests wait for overflow retirement before acquiring a replacement runtime", async t => {
@@ -440,6 +441,7 @@ class FakeOwner {
   }
   peek(canonicalRoot: string): FakeWorkspace | undefined { return this.workspaces.get(canonicalRoot); }
   acquireBound(): undefined { return undefined; }
+  tryRetireIdle(canonicalRoot: string): Promise<void> { return this.retire(canonicalRoot); }
   async retire(canonicalRoot: string): Promise<void> {
     this.retired.push(canonicalRoot);
     this.workspaces.delete(canonicalRoot);
@@ -747,6 +749,378 @@ test("idle TTL retires an unprotected runtime and its workspace but keeps a prot
   assert.equal(manager.retainedRepoRoots().has("/repo-pin"), true, "a pin keeps its index runtime after idle");
   await manager.shutdownAll();
 });
+
+for (const trigger of ["idle TTL", "capacity", "memory pressure"] as const) {
+  test(`S2 ${trigger} keeps a bound workspace available during an index round`, { timeout: 60_000 }, async t => {
+    const fixture = await retirementFixture(t, trigger);
+    const { manager, owner, selector, leases, trackerStarts, trackerStops } = fixture;
+    try {
+      const { workspace, binding } = await fixture.bind();
+      if (trigger === "idle TTL") {
+        // Register the next manager idle timer against the controlled clock.
+        await manager.withContext(selector, async context => {
+          assert.equal(context.indexView?.state, "FRESH");
+          t.mock.timers.enable({ apis: ["setTimeout"] });
+        });
+      }
+      if (trigger === "capacity") await manager.contextFor({ repoRoot: fixture.nextIdleRoot });
+      await manager.contextFor({ repoRoot: fixture.protectedRoot });
+
+      const pendingRound = fixture.pauseRound();
+      if (trigger === "idle TTL") t.mock.timers.tick(10);
+      await pendingRound;
+      assert.equal(workspace.roundInFlight, true);
+      const attempts = trigger === "idle TTL" ? t.mock.method(owner, "tryRetireIdle") : undefined;
+      await fixture.triggerRetirement();
+      if (attempts) {
+        assert.equal(attempts.mock.callCount(), 1);
+        await fixture.triggerRetirement();
+        assert.equal(attempts.mock.callCount(), 2, "one new attempt at the next TTL while busy");
+        t.mock.timers.reset();
+      }
+
+      const { row, value: view, failure } = await recordRetirementRequest(selector, () =>
+        manager.withContext(selector, async context => context.indexView, {
+          requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 3_000 }
+        }));
+      assert.equal(failure, undefined);
+      assert.equal(row.prepareCapMs, 1_000);
+      assert.equal(row.prepareOutcome, "capped");
+      assert.equal(view?.state, "STALE");
+      assert.equal(view?.snapshotId, binding.snapshotId);
+      assert.equal(view?.bindingVersion, binding.bindingVersion);
+      assert.equal(owner.peek(selector.repoRoot), workspace);
+      assert.equal(workspace.roundInFlight, true);
+      assert.equal(trackerStarts(), 1);
+      assert.equal(trackerStops(), 0);
+      assert.equal(leases.released.includes(selector.repoRoot), false);
+      assert.equal(manager.retainedRepoRoots().has(fixture.protectedRoot), true);
+      if (trigger === "capacity") {
+        assert.deepEqual(leases.released, [fixture.nextIdleRoot], "overflow continues past the busy oldest entry");
+      }
+    } finally {
+      await fixture.dispose();
+    }
+  });
+}
+
+test("S2 memory pressure keeps the first unbound build shared and returns NOT_READY", { timeout: 60_000 }, async t => {
+  const fixture = await retirementFixture(t, "memory pressure", { blockFirstBuild: true });
+  const { manager, owner, selector, leases, trackerStarts, trackerStops } = fixture;
+  try {
+    const initial = manager.withContext(selector, async context => context.indexView?.state);
+    assert.equal(await initial, "NOT_READY");
+    assert.equal(await fixture.enteredBuild, true, "the real builder was paused before it could exit");
+    const workspace = owner.peek(selector.repoRoot);
+    assert.ok(workspace);
+    assert.equal(workspace.roundInFlight, true);
+
+    await fixture.triggerRetirement();
+    await manager.withContext(selector, async context => {
+      assert.equal(context.indexView?.state, "NOT_READY");
+      assert.equal(context.indexView?.snapshotId, undefined);
+    });
+    assert.equal(owner.peek(selector.repoRoot), workspace);
+    assert.equal(fixture.buildStarts(), 1);
+    assert.equal(owner.scheduler.status().builders, 1);
+    assert.equal(trackerStarts(), 1);
+    assert.equal(trackerStops(), 0);
+    assert.deepEqual(leases.released, []);
+
+    fixture.releaseRound();
+    await workspace.firstRoundSettled();
+    assert.ok(owner.store.binding(workspace.workspaceId));
+    await fixture.triggerRetirement();
+    await leases.firstRelease;
+    assert.deepEqual(leases.released, [selector.repoRoot], "the next pressure sample can retire the settled workspace");
+    assert.equal(trackerStops(), 1);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("S2 accepted automatic retirement keeps one tracker and independently ends cancelled and expired waiters", { timeout: 60_000 }, async t => {
+  const fixture = await retirementFixture(t, "memory pressure", { blockTrackerStop: true });
+  const { manager, owner, selector, leases, trackerStarts, trackerStops } = fixture;
+  const abort = new AbortController();
+  try {
+    const { workspace, binding } = await fixture.bind();
+    await fixture.triggerRetirement();
+    await fixture.enteredStop;
+    assert.equal(owner.peek(selector.repoRoot), undefined);
+    assert.equal(trackerStarts(), 1);
+    assert.deepEqual(leases.released, []);
+
+    const cancelled = assert.rejects(manager.withContext(selector, async () => assert.fail("cancelled waiter entered its handler"), {
+      signal: abort.signal,
+      requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 3_000 }
+    }), { code: "CANCELLED" });
+    const expired = assert.rejects(manager.withContext(selector, async () => assert.fail("expired waiter entered its handler"), {
+      requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 50 }
+    }), { code: "DEADLINE_EXCEEDED", message: /runtime\.retire/ });
+    const survivors = Promise.allSettled([1, 2].map(() =>
+      manager.withContext(selector, async context => context.indexView?.snapshotId, {
+        requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 10_000 }
+      })));
+    await retirementTurn();
+    abort.abort();
+    await Promise.all([cancelled, expired]);
+    assert.equal(trackerStarts(), 1, "no replacement starts before the original tracker finishes stopping");
+    assert.deepEqual(leases.released, []);
+    fixture.releaseTrackerStop();
+    assert.deepEqual(await survivors, [1, 2].map(() => ({ status: "fulfilled", value: binding.snapshotId })));
+    assert.notEqual(owner.peek(selector.repoRoot), workspace);
+    assert.equal(trackerStarts(), 2);
+    assert.equal(trackerStops(), 1);
+    assert.deepEqual(leases.released, [selector.repoRoot]);
+  } finally {
+    abort.abort();
+    await fixture.dispose();
+  }
+});
+
+test("S2 failed automatic shutdown keeps the runtime lease and lets the same workspace serve again", { timeout: 60_000 }, async t => {
+  const fixture = await retirementFixture(t, "memory pressure");
+  const { manager, owner, selector, leases, trackerStarts, trackerStops } = fixture;
+  const entered = deferred<void>();
+  const fail = deferred<void>();
+  try {
+    const { workspace, binding } = await fixture.bind();
+    const stop = workspace.stop.bind(workspace);
+    workspace.stop = async () => {
+      workspace.stop = stop;
+      entered.resolve();
+      await fail.promise;
+      throw new Error("injected workspace stop failure");
+    };
+    await fixture.triggerRetirement();
+    await entered.promise;
+    const waiter = manager.withContext(selector, async context => context.indexView?.snapshotId);
+    void waiter.catch(() => undefined);
+    await retirementTurn();
+    assert.deepEqual(leases.released, []);
+    fail.resolve();
+    assert.equal(await waiter, binding.snapshotId);
+    assert.equal(owner.peek(selector.repoRoot), workspace);
+    assert.deepEqual(leases.acquired, [selector.repoRoot]);
+    assert.deepEqual(leases.released, []);
+    assert.equal(trackerStarts(), 1);
+    assert.equal(trackerStops(), 0);
+
+    await fixture.triggerRetirement();
+    await leases.firstRelease;
+    assert.deepEqual(leases.released, [selector.repoRoot]);
+    assert.equal(trackerStops(), 1);
+  } finally {
+    fail.resolve();
+    await fixture.dispose();
+  }
+});
+
+test("S2 an idle TTL retries a failed shutdown without requiring another request", { timeout: 60_000 }, async t => {
+  const fixture = await retirementFixture(t, "idle TTL");
+  const { manager, selector, leases } = fixture;
+  try {
+    const { workspace } = await fixture.bind();
+    const stop = workspace.stop.bind(workspace);
+    const attempts = t.mock.method(workspace, "stop", stop);
+    attempts.mock.mockImplementationOnce(async () => { throw new Error("first stop failed"); });
+    await manager.withContext(selector, async () => t.mock.timers.enable({ apis: ["setTimeout"] }));
+    await fixture.triggerRetirement();
+    assert.equal(attempts.mock.callCount(), 1);
+    assert.deepEqual(leases.released, []);
+    await fixture.triggerRetirement();
+    assert.equal(attempts.mock.callCount(), 2);
+    assert.deepEqual(leases.released, [selector.repoRoot]);
+  } finally {
+    t.mock.timers.reset();
+    await fixture.dispose();
+  }
+});
+
+test("S2 explicit retirement and owner shutdown wait for the running round and release once", { timeout: 60_000 }, async t => {
+  const fixture = await retirementFixture(t, "explicit");
+  const { manager, owner, selector, leases, trackerStarts, trackerStops } = fixture;
+  try {
+    const { workspace } = await fixture.bind();
+    await fixture.pauseRound();
+    const retired = manager.shutdown(selector.repoRoot);
+    void retired.catch(() => undefined);
+    await retirementTurn();
+    assert.equal(owner.peek(selector.repoRoot), undefined, "explicit retirement claims even with a running round");
+    const settled = Promise.allSettled([retired, manager.shutdownAll()]);
+    await retirementTurn();
+    assert.equal(workspace.roundInFlight, true);
+    assert.equal(trackerStarts(), 1);
+    assert.equal(trackerStops(), 0);
+    assert.deepEqual(leases.released, []);
+    fixture.releaseRound();
+    assert.deepEqual(await settled, [{ status: "fulfilled", value: undefined }, { status: "fulfilled", value: undefined }]);
+    assert.equal(trackerStops(), 1);
+    assert.deepEqual(leases.released, [selector.repoRoot]);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+type RetirementFixtureTrigger = "idle TTL" | "capacity" | "memory pressure" | "explicit";
+
+async function retirementFixture(
+  t: TestContext,
+  trigger: RetirementFixtureTrigger,
+  options: { blockFirstBuild?: boolean; blockTrackerStop?: boolean } = {}
+) {
+  const idleTtlMs = 20_000;
+  const pressureIntervalMs = 50;
+  // Workspace round timers are unref'd. Keep this fixture alive while it waits for dispatch.
+  const keepAlive = setInterval(() => undefined, 1_000);
+  const clearKeepAlive = clearInterval;
+  t.after(() => clearKeepAlive(keepAlive));
+  if (trigger === "memory pressure") t.mock.timers.enable({ apis: ["setInterval"] });
+  const { dir, owners } = await ownerFixture(t, "runtime-retirement-");
+  const repoRoot = path.join(dir, "仓库");
+  const nextIdleRoot = path.join(dir, "next-idle");
+  const protectedRoot = path.join(dir, "protected");
+  const overflowRoot = path.join(dir, "overflow");
+  const javaFile = path.join(repoRoot, "src/main/java/demo/Entry.java");
+  mkdirSync(path.dirname(javaFile), { recursive: true });
+  writeFileSync(javaFile, "package demo; public class Entry {}");
+  for (const root of [nextIdleRoot, protectedRoot, overflowRoot]) mkdirSync(root);
+  const previousBase = process.env.JAVA_LSP_CACHE_BASE;
+  const cacheRoot = path.join(dir, "cache");
+  process.env.JAVA_LSP_CACHE_BASE = cacheRoot;
+  t.after(() => {
+    if (previousBase === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+    else process.env.JAVA_LSP_CACHE_BASE = previousBase;
+  });
+
+  const enteredRound = deferred<void>();
+  const finishRound = deferred<void>();
+  const enteredBuild = deferred<boolean>();
+  const enteredStop = deferred<void>();
+  const finishStop = deferred<void>();
+  let blockRound = false;
+  let roundReleased = false;
+  let resumeBuild: (() => void) | undefined;
+  const releaseRound = () => {
+    roundReleased = true;
+    resumeBuild?.();
+    resumeBuild = undefined;
+    finishRound.resolve();
+  };
+  let builds = 0;
+  let starts = 0;
+  let stops = 0;
+  let emitDrop: (() => void) | undefined;
+  const owner = await IndexOwner.open({
+    cacheRoot, roundDelayMs: 5, verifyDelayMs: 60_000, minFreeBytes: 0,
+    startBuild: input => {
+      const attempt = startBuildProcess(input);
+      builds += 1;
+      if (options.blockFirstBuild && builds === 1 && !roundReleased) {
+        // The owner scheduler fixture also pauses the real child before it can complete.
+        const paused = attempt.child.kill("SIGSTOP");
+        if (paused) {
+          resumeBuild = () => { attempt.child.kill("SIGCONT"); };
+          attempt.child.once("close", () => { resumeBuild = undefined; });
+        }
+        enteredBuild.resolve(paused);
+      }
+      return attempt;
+    },
+    trackerSource: () => async onSignal => {
+      const epoch = `retirement-${++starts}`;
+      emitDrop = () => onSignal(FSEVENT_FLAGS.UserDropped, repoRoot);
+      return {
+        epoch, fence: async () => {},
+        async stop() {
+          stops += 1;
+          enteredStop.resolve();
+          if (options.blockTrackerStop) await finishStop.promise;
+        },
+        closed: new Promise<void>(() => undefined)
+      };
+    },
+    faultAt: async point => {
+      if (!blockRound || !point.startsWith("round-")) return;
+      blockRound = false;
+      enteredRound.resolve();
+      await finishRound.promise;
+    }
+  });
+  owners.push(owner);
+
+  let availableMemory = 1;
+  const leases = new RetirementLeaseStore();
+  const manager = new RepoRuntimeManager(fakeResolver(), {
+    index: async () => owner,
+    idleTtlMs: trigger === "idle TTL" ? idleTtlMs : 0,
+    maxRuntimeEntries: trigger === "capacity" ? 3 : 10,
+    pressureIntervalMs: trigger === "memory pressure" ? pressureIntervalMs : 0,
+    freememPressureBytes: 1,
+    freemem: () => availableMemory,
+    isProtectedRepo: root => root === protectedRoot || root === overflowRoot
+  }, fakeContext, recordingOwnership().provider, leases);
+  const selector = { repoRoot };
+  return {
+    manager, owner, selector, nextIdleRoot, protectedRoot, leases, idleTtlMs,
+    enteredBuild: enteredBuild.promise, enteredStop: enteredStop.promise,
+    releaseRound, releaseTrackerStop: finishStop.resolve,
+    buildStarts: () => builds, trackerStarts: () => starts, trackerStops: () => stops,
+    async bind() {
+      await manager.withContext(selector, async () => {});
+      const workspace = owner.peek(repoRoot);
+      assert.ok(workspace);
+      await workspace.firstRoundSettled();
+      const binding = owner.store.binding(workspace.workspaceId);
+      assert.ok(binding);
+      return { workspace, binding };
+    },
+    pauseRound() {
+      blockRound = true;
+      assert.ok(emitDrop);
+      emitDrop();
+      return enteredRound.promise;
+    },
+    async triggerRetirement() {
+      if (trigger === "idle TTL") t.mock.timers.tick(idleTtlMs);
+      if (trigger === "capacity") await manager.contextFor({ repoRoot: overflowRoot });
+      if (trigger === "memory pressure") {
+        availableMemory = 0;
+        t.mock.timers.tick(pressureIntervalMs);
+      }
+      await retirementTurn();
+    },
+    async dispose() {
+      releaseRound();
+      finishStop.resolve();
+      await manager.shutdownAll();
+    }
+  };
+}
+
+class RetirementLeaseStore extends NoopCrossProcessLeaseStore {
+  readonly acquired: string[] = [];
+  readonly released: string[] = [];
+  private readonly first = deferred<void>();
+  readonly firstRelease = this.first.promise;
+
+  override async acquireRuntime(identity?: Parameters<CrossProcessLeaseStore["acquireRuntime"]>[0]): Promise<LeaseHandle> {
+    assert.ok(identity);
+    this.acquired.push(identity.repoRoot);
+    return {
+      ...fakeLeaseHandle(),
+      release: async () => {
+        this.released.push(identity.repoRoot);
+        this.first.resolve();
+      }
+    };
+  }
+}
+
+function retirementTurn(): Promise<void> {
+  return new Promise(resolve => setImmediate(resolve));
+}
 
 test("an owner that fails to open leaves requests NOT_READY instead of failing them", async () => {
   const manager = managerWith({}, async () => { throw new Error("owner lock missing"); });

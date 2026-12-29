@@ -97,6 +97,23 @@ test("a directory created without metadata is reclaimed only after orphanGraceMs
   }
 });
 
+test("S2 a failed mutex open leaves the runtime lease releasable by its owner", async t => {
+  const root = tempLeaseRoot();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = await leaseStore(root, { pid: 101, alive: new Set([101]) });
+  const lease = await store.acquireRuntime(identity("/仓库", "retry"));
+  const mutex = path.join(root, ".lease-mutex.sqlite");
+  renameSync(mutex, mutex + ".saved");
+  mkdirSync(mutex);
+  await assert.rejects(lease.release(), /unable to open database/i);
+  assert.equal(existsSync(lease.path), true);
+  rmSync(mutex, { recursive: true });
+  renameSync(mutex + ".saved", mutex);
+  await lease.release();
+  assert.equal(existsSync(lease.path), false);
+  await lease.release();
+});
+
 test("release with a different ownerToken cannot delete another owner's lease", async () => {
   const shared = tempLeaseRoot();
   const store = await leaseStore(shared, { pid: 101, alive: new Set([101]), sweepSlots: 1 });
