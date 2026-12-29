@@ -12,6 +12,16 @@
 
 完整测试中的 MAC-10 修复验证需要冻结 JDK。将 `ILV2_TOOLCHAINS` 指向已登记的工具链清单，按清单中的 `javaHome` 设置 `JAVA_HOME`。该依赖仅供验收脚本编译测试样例。安装和运行静态服务无需 JDK 或 JDT。
 
+新构建在创建 `prepare-started.json` 前检查目录、可执行文件和登记摘要。已有成功回执或完整的 `seal-proof.json` 时，使用对应提交原有的发布 checkout 复核，无需重新配置 JDK。只有证明且回执尚未发布时，同根执行原验收命令可补写回执。已开始构建但没有完整证明的失败轮留存现场，不能拼接或补跑。
+
+验收期间，可在同一发布 checkout 读取当前阶段、正在执行的测试文件和已完成用例数。
+
+```sh
+sh scripts/run-isolated-node.sh scripts/ilv2-mac-release-timeline.mjs "$ILV2_RUN_ROOT"
+```
+
+两组测试仍依次串行执行。原始 TAP 与逐文件事件分别保存在 `raw/validation/upgrade/`，准备命令的双流日志在 `prepare-commands/`，阶段记录在 `release-events.jsonl`。保留整个登记根。控制器核对命令、TAP、文件事件、清理和签名后才发布证明。新版本的直接安装入口也需要匹配的成功回执。旧回执沿用原始 checkout 的校验逻辑。
+
 1. 正式验收时设好 `ILV2_CODESIGN_IDENTITY`、`ILV2_CODESIGN_KEYCHAIN`，指定 `TMPDIR="$ILV2_RUN_ROOT/tmp"` 和 `ILV2_EVIDENCE_ROOT="$ILV2_RUN_ROOT/raw"`。传入完整提交，执行一次：
 
    ```sh
