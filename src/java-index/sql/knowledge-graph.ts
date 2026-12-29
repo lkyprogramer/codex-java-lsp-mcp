@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { SQLOutputValue } from "node:sqlite";
+import { readMeta, writeMeta } from "../../index-builder/progress.js";
 import { REVERSE_EDGE_KIND, type EdgeKind } from "../../java-knowledge/edge-kinds.js";
 import { knowledgeEdgeId } from "../../java-knowledge/entity-id.js";
 import { graphEdgeOrdinal, type GraphFragment } from "../../java-knowledge/graph-fragment.js";
@@ -32,18 +33,6 @@ function xorBuffers(target: Buffer, item: Buffer): void {
   for (let index = 0; index < target.length; index += 1) {
     target[index] = (target[index] ?? 0) ^ (item[index] ?? 0);
   }
-}
-
-function readMeta(db: IndexDatabase, key: string): string | undefined {
-  const row = prepareCached(db, "SELECT value FROM meta WHERE key=?").get(key) as { value?: unknown } | undefined;
-  return typeof row?.value === "string" ? row.value : undefined;
-}
-
-function writeMeta(db: IndexDatabase, key: string, value: string): void {
-  prepareCached(
-    db,
-    "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value"
-  ).run(key, value);
 }
 
 function xorFromMeta(db: IndexDatabase, key: string): Buffer {

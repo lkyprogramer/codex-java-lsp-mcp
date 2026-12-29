@@ -29,6 +29,7 @@ import type {
 } from "../index-types.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import type { DeclarationIdentity, SymbolResolution } from "../symbol-identity.js";
+import { emptyStatus } from "../sql/coverage-status.js";
 import type { WorkspaceBinding } from "./binding.js";
 import type { IndexOwner, ViewState, WorkspaceIndex } from "./index-owner.js";
 import type { QueryOpName, QueryOps, QueryRequest, SnapshotIndexStatus } from "./query-ops.js";
@@ -249,11 +250,6 @@ function abortable<V>(operation: Promise<V>, signal: AbortSignal, stage: string)
     operation.then(value => { signal.removeEventListener("abort", abort); resolve(value); },
       error => { signal.removeEventListener("abort", abort); reject(error); });
   });
-}
-
-function emptyStatus(state: JavaIndexStatus["state"]): JavaIndexStatus {
-  return { state, indexedGeneration: 0, files: 0, types: 0, methods: 0, edges: 0, snapshotBytes: 0,
-    pendingForeground: 0, pendingBackground: 0, coverage: [], resourceCoverage: [] };
 }
 
 /** The JavaIndexStatus of one sealed snapshot: DURABLE, nothing pending, coverage as captured. */

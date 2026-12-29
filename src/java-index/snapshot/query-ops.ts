@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
-import { readIndexCounts, readMeta, readSourceRootCounts } from "../../index-builder/progress.js";
+import { readIndexCounts, readMeta } from "../../index-builder/progress.js";
 import { DELTA_DEPTH_META, EXTRACTOR_VERSION_META, LAYOUT_FINGERPRINT_META } from "../build-fingerprint.js";
 import { schemaVersionsMatch } from "../sql/schema.js";
 import type { DetailedEntitySearchResult, EntityHit, EntitySearchMode, EntitySearchScope } from "../entity-search.js";
@@ -31,7 +31,8 @@ import type {
 } from "../index-types.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import type { ContentEntry } from "../sql/snapshot-manifest.js";
-import { close as closeDb, openImmutableIndexDb, prepareCached, type IndexDatabase } from "../sql/driver.js";
+import { coverageStateFor, readCoverageRows, withUnresolvedCoverage } from "../sql/coverage-status.js";
+import { close as closeDb, openImmutableIndexDb, type IndexDatabase } from "../sql/driver.js";
 import { SqlEntitySearch } from "../sql/entity-search.js";
 import { queryEvidenceSources } from "../sql/evidence-sources.js";
 import { SqlFactsStore } from "../sql/facts-store.js";
@@ -126,7 +127,7 @@ export class SnapshotConnection {
       types: counts.types,
       methods: counts.methods,
       edges: counts.edges,
-      coverage: coverageRows(this.db)
+      coverage: readCoverageRows(this.db)
     };
     return this.cachedStatus;
   }
@@ -142,48 +143,6 @@ export class SnapshotConnection {
       toRelative: relative => relative.replaceAll("\\", "/")
     };
   }
-}
-
-function coverageRows(db: IndexDatabase): SourceRootCoverage[] {
-  const rows = prepareCached(db, "SELECT root AS root, state AS state, generation AS generation FROM source_root_coverage").all() as Array<{
-    root: string;
-    state: string;
-    generation: number | bigint;
-  }>;
-  const counts = readSourceRootCounts(db);
-  return rows.map(row => ({
-    root: row.root,
-    generation: Number(row.generation),
-    state: row.state as SourceRootCoverage["state"],
-    discoveredFiles: counts[row.root]?.discoveredFiles ?? 0,
-    indexedFiles: counts[row.root]?.indexedFiles ?? 0,
-    failedFiles: counts[row.root]?.failedFiles ?? 0,
-    recoveredFiles: counts[row.root]?.recoveredFiles ?? 0,
-    extractorVersion: counts[row.root]?.extractorVersion ?? ""
-  }));
-}
-
-function coverageStateFor(status: SnapshotIndexStatus, root: string): SourceRootCoverage["state"] {
-  const entry = status.coverage.find(candidate => candidate.root === root);
-  if (!entry) return "UNKNOWN";
-  if (entry.state === "COMPLETE" && entry.generation !== status.indexedGeneration) return "DEGRADED";
-  return entry.state;
-}
-
-function worstTypeLookupCoverage(status: SnapshotIndexStatus): "COMPLETE" | "PARTIAL" | "DEGRADED" {
-  const rank = (state: "COMPLETE" | "PARTIAL" | "DEGRADED"): number => state === "COMPLETE" ? 0 : state === "PARTIAL" ? 1 : 2;
-  let worst: "COMPLETE" | "PARTIAL" | "DEGRADED" = status.coverage.length === 0 ? "DEGRADED" : "COMPLETE";
-  for (const entry of status.coverage) {
-    const mapped: "COMPLETE" | "PARTIAL" | "DEGRADED" = entry.generation !== status.indexedGeneration
-      ? "DEGRADED"
-      : entry.state === "COMPLETE" ? "COMPLETE" : entry.state === "BUILDING" ? "PARTIAL" : "DEGRADED";
-    if (rank(mapped) > rank(worst)) worst = mapped;
-  }
-  return worst;
-}
-
-function withUnresolvedCoverage(result: JavaTypeLookupResult, status: SnapshotIndexStatus): JavaTypeLookupResult {
-  return result.state === "UNRESOLVED" ? { ...result, coverage: worstTypeLookupCoverage(status) } : result;
 }
 
 /** sha256 of the exact bytes, as capture computes contentHash. */
@@ -221,10 +180,18 @@ const OPS: Impl = {
   status: conn => conn.status(),
   anchor: (conn, { relativePath, line, column }) => {
     const anchor = conn.store.anchor(relativePath, line, column);
-    return anchor ? { ...anchor, coverage: coverageStateFor(conn.status(), anchor.file.sourceRoot) } : undefined;
+    if (!anchor) return undefined;
+    const status = conn.status();
+    return { ...anchor, coverage: coverageStateFor(status.coverage, status.indexedGeneration, anchor.file.sourceRoot) };
   },
-  type: (conn, { typeText, scope }) => withUnresolvedCoverage(conn.store.typeLookup(typeText, scope), conn.status()),
-  types: (conn, { queries }) => queries.map(query => withUnresolvedCoverage(conn.store.typeLookup(query.typeText, query.scope), conn.status())),
+  type: (conn, { typeText, scope }) => {
+    const status = conn.status();
+    return withUnresolvedCoverage(conn.store.typeLookup(typeText, scope), status.coverage, status.indexedGeneration);
+  },
+  types: (conn, { queries }) => {
+    const status = conn.status();
+    return queries.map(query => withUnresolvedCoverage(conn.store.typeLookup(query.typeText, query.scope), status.coverage, status.indexedGeneration));
+  },
   implementers: (conn, { typeId, limit }) => conn.store.implementers(typeId, limit),
   typeReferencers: (conn, { typeId, edgeKinds, limit }) => conn.store.typeReferencers(typeId, new Set(edgeKinds), limit),
   callers: (conn, { methodId, limit, callSitesOnly }) => conn.store.callers(methodId, limit, callSitesOnly),

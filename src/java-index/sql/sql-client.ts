@@ -24,12 +24,12 @@ import type {
   JavaTypeFacts,
   JavaTypeLookupResult,
   MyBatisResourceByNamespaceBatch,
-  SourceRootCoverage,
   StaticEdgeKind
 } from "../index-types.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
-import { readIndexCounts, readMeta, readSourceRootCounts } from "../../index-builder/progress.js";
+import { readIndexCounts, readMeta } from "../../index-builder/progress.js";
 import { noteTelemetryHydratePhases } from "../../telemetry/impact-telemetry.js";
+import { coverageStateFor, emptyStatus, readCoverageRows, withUnresolvedCoverage } from "./coverage-status.js";
 import { close as closeDb, compactWalFile, DEFAULT_SQLITE_CACHE_KB, isMemoryPath, openIndexDb, prepareCached, type IndexDatabase } from "./driver.js";
 import { schemaVersionsMatch } from "./schema.js";
 import { SqlEntitySearch } from "./entity-search.js";
@@ -50,22 +50,6 @@ import {
 function remainingMsOf(requestOptions: JavaIndexRequestOptions | undefined): (() => number) | undefined {
   const budget = requestOptions?.budget;
   return budget ? () => budget.remainingMs() : undefined;
-}
-
-function emptyStatus(state: JavaIndexStatus["state"] = "NEW"): JavaIndexStatus {
-  return {
-    state,
-    indexedGeneration: 0,
-    files: 0,
-    types: 0,
-    methods: 0,
-    edges: 0,
-    snapshotBytes: 0,
-    pendingForeground: 0,
-    pendingBackground: 0,
-    coverage: [],
-    resourceCoverage: []
-  };
 }
 
 export class SqlJavaIndexClient implements JavaIndexClientApi {
@@ -290,7 +274,7 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
     const anchor = relative ? this.requireStore().anchor(relative, line, column) : undefined;
     const generation = this.lastStatus.indexedGeneration;
     const value = anchor
-      ? { ...anchor, coverage: this.coverageStateFor(anchor.file.sourceRoot, generation) }
+      ? { ...anchor, coverage: coverageStateFor(this.db ? readCoverageRows(this.db) : [], generation, anchor.file.sourceRoot) }
       : undefined;
     return value;
   }
@@ -298,21 +282,17 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
   async queryType(typeText: string, scopeFile?: string): Promise<JavaTypeLookupResult> {
     const scope = scopeFile ? this.toRelative(scopeFile) : undefined;
     const result = this.requireStore().typeLookup(typeText, scope);
-    return result.state === "UNRESOLVED"
-      ? { ...result, coverage: this.worstTypeLookupCoverage(this.lastStatus.indexedGeneration) }
-      : result;
+    return withUnresolvedCoverage(result, this.db ? readCoverageRows(this.db) : [], this.lastStatus.indexedGeneration);
   }
 
   async queryTypes(queries: Array<{ typeText: string; scopeFile?: string }>): Promise<JavaTypeLookupResult[]> {
     if (queries.length === 0) return [];
     const generation = this.lastStatus.indexedGeneration;
     const store = this.requireStore();
+    const coverage = this.db ? readCoverageRows(this.db) : [];
     return queries.map(query => {
       const scope = query.scopeFile ? this.toRelative(query.scopeFile) : undefined;
-      const result = store.typeLookup(query.typeText, scope);
-      return result.state === "UNRESOLVED"
-        ? { ...result, coverage: this.worstTypeLookupCoverage(generation) }
-        : result;
+      return withUnresolvedCoverage(store.typeLookup(query.typeText, scope), coverage, generation);
     });
   }
 
@@ -527,51 +507,6 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
     }
   }
 
-  private coverageRows(): SourceRootCoverage[] {
-    if (!this.db) return [];
-    const rows = prepareCached(this.db, "SELECT root AS root, state AS state, generation AS generation FROM source_root_coverage").all() as Array<{
-      root: string;
-      state: string;
-      generation: number | bigint;
-    }>;
-    const counts = readSourceRootCounts(this.db);
-    return rows.map(row => ({
-      root: row.root,
-      generation: typeof row.generation === "bigint" ? Number(row.generation) : Number(row.generation),
-      state: row.state as SourceRootCoverage["state"],
-      discoveredFiles: counts[row.root]?.discoveredFiles ?? 0,
-      indexedFiles: counts[row.root]?.indexedFiles ?? 0,
-      failedFiles: counts[row.root]?.failedFiles ?? 0,
-      recoveredFiles: counts[row.root]?.recoveredFiles ?? 0,
-      extractorVersion: counts[row.root]?.extractorVersion ?? ""
-    }));
-  }
-
-  private coverageStateFor(root: string, generation: number): SourceRootCoverage["state"] {
-    const entry = this.coverageRows().find(candidate => candidate.root === root);
-    if (!entry) return "UNKNOWN";
-    if (entry.state === "COMPLETE" && entry.generation !== generation) return "DEGRADED";
-    return entry.state;
-  }
-
-  private worstTypeLookupCoverage(generation: number): "COMPLETE" | "PARTIAL" | "DEGRADED" {
-    const rank = (state: "COMPLETE" | "PARTIAL" | "DEGRADED"): number =>
-      state === "COMPLETE" ? 0 : state === "PARTIAL" ? 1 : 2;
-    const entries = this.coverageRows();
-    let worst: "COMPLETE" | "PARTIAL" | "DEGRADED" = entries.length === 0 ? "DEGRADED" : "COMPLETE";
-    for (const entry of entries) {
-      const mapped: "COMPLETE" | "PARTIAL" | "DEGRADED" = entry.generation !== generation
-        ? "DEGRADED"
-        : entry.state === "COMPLETE"
-          ? "COMPLETE"
-          : entry.state === "BUILDING"
-            ? "PARTIAL"
-            : "DEGRADED";
-      if (rank(mapped) > rank(worst)) worst = mapped;
-    }
-    return worst;
-  }
-
   private assembleStatus(): JavaIndexStatus {
     if (!this.db) return emptyStatus("DEGRADED");
     const counts = readIndexCounts(this.db) ?? { files: 0, types: 0, methods: 0, edges: 0 };
@@ -592,7 +527,7 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
       snapshotBytes: 0,
       pendingForeground: 0,
       pendingBackground: builder?.queued ?? 0,
-      coverage: this.coverageRows(),
+      coverage: readCoverageRows(this.db),
       resourceCoverage: [],
       ...(this.failReason ? { lastError: this.failReason } : {}),
       db: {
