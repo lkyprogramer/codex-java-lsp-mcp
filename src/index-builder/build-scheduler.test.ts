@@ -545,20 +545,28 @@ const epochNow = () => performance.timeOrigin + performance.now();
 
 /** A synthetic repo: `packages` x `perPackage` classes, each calling its predecessor. */
 async function writeRepo(dir: string, packages: number, perPackage: number): Promise<string[]> {
-  const files: string[] = [];
-  for (let p = 0; p < packages; p += 1) {
-    const pkg = path.join(dir, "src/main/java/demo", `p${p}`);
-    await mkdir(pkg, { recursive: true });
-    for (let i = 0; i < perPackage; i += 1) {
-      const file = path.join(pkg, `C${i}.java`);
-      const body = i === 0
-        ? `package demo.p${p};\npublic class C0 { public int value; public int get0() { return value; } }\n`
-        : `package demo.p${p};\npublic class C${i} { private final C${i - 1} prev = new C${i - 1}(); public int get${i}() { return prev.get${i - 1}() + ${i}; } }\n`;
-      await writeFile(file, body);
-      files.push(file);
+  const files: string[][] = [];
+  const lanes = Math.min(4, packages);
+  const writeLane = async (first: number) => {
+    for (let p = first; p < packages; p += lanes) {
+      const batch: string[] = [];
+      files[p] = batch;
+      const pkg = path.join(dir, "src/main/java/demo", `p${p}`);
+      await mkdir(pkg, { recursive: true });
+      for (let i = 0; i < perPackage; i += 1) {
+        const file = path.join(pkg, `C${i}.java`);
+        const body = i === 0
+          ? `package demo.p${p};\npublic class C0 { public int value; public int get0() { return value; } }\n`
+          : `package demo.p${p};\npublic class C${i} { private final C${i - 1} prev = new C${i - 1}(); public int get${i}() { return prev.get${i - 1}() + ${i}; } }\n`;
+        await writeFile(file, body);
+        batch.push(file);
+      }
     }
-  }
-  return files;
+  };
+  // Keep file order deterministic and finish all started writes before cleanup.
+  const writers = await Promise.allSettled(Array.from({ length: lanes }, (_, i) => writeLane(i)));
+  for (const writer of writers) if (writer.status === "rejected") throw writer.reason;
+  return files.flat();
 }
 
 async function rootsFor(base: string, layout: Array<[string, number, number]>) {
