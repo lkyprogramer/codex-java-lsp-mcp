@@ -98,7 +98,7 @@ export type SemanticLifecycleGate = () =>
       message: string;
     };
 
-export type SemanticGatewayOptions = {
+type SemanticGatewayOptions = {
   ttlMs?: number;
   absoluteCapMs?: number;
   maxCompletedEntries?: number;

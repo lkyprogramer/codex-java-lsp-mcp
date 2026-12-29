@@ -26,8 +26,6 @@ import { decodeFacts, readBundle, STATIC_EDGE_SELECT, staticEdgeFromSqlRow } fro
 import { FACT_MARKER_KIND, type FactMarkerKind } from "./schema.js";
 import { internSym, symId } from "./sym.js";
 
-export { decodeFacts };
-
 const LRU_LIMIT = 2048;
 type CacheKind = "type" | "method" | "field" | "file" | "fqn" | "simple" | "owner" | "methodsOf";
 

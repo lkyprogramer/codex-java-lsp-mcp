@@ -12,7 +12,7 @@ export type JdtFirstTouchExecution =
   | "joined-existing-start"
   | "reused-ready-session";
 
-export type JdtFirstTouchOperationTrace = {
+type JdtFirstTouchOperationTrace = {
   id: number;
   method: string;
   callerMs: TelemetryObservation<number>;

@@ -51,9 +51,9 @@ export type HierarchyWalkHost = {
 };
 
 /** Hard ceiling on expansion requests regardless of the caller's limit. */
-export const MAX_HIERARCHY_REQUESTS = 64;
-export const HIERARCHY_PREPARE_CAP_MS = 1000;
-export const HIERARCHY_STEP_CAP_MS = 1500;
+const MAX_HIERARCHY_REQUESTS = 64;
+const HIERARCHY_PREPARE_CAP_MS = 1000;
+const HIERARCHY_STEP_CAP_MS = 1500;
 
 export async function walkHierarchy(host: HierarchyWalkHost, input: HierarchyWalkInput): Promise<HierarchyResult> {
   const edges: HierarchyEdge[] = [];
@@ -151,13 +151,13 @@ export async function walkHierarchy(host: HierarchyWalkHost, input: HierarchyWal
   };
 }
 
-export function isRepoHierarchyItem(repoRoot: string, item: unknown): boolean {
+function isRepoHierarchyItem(repoRoot: string, item: unknown): boolean {
   const location = hierarchyItemLocation(item);
   return Boolean(location && normalizeRepoLocation(repoRoot, location));
 }
 
 /** Stable identity for a hierarchy item, so a cycle is visited exactly once. */
-export function hierarchyItemKey(item: unknown): string | undefined {
+function hierarchyItemKey(item: unknown): string | undefined {
   if (!item || typeof item !== "object") return undefined;
   const value = item as Record<string, unknown>;
   const uri = typeof value.uri === "string" ? value.uri : "";
@@ -171,7 +171,7 @@ export function hierarchyItemKey(item: unknown): string | undefined {
   return `${uri}:${range.start.line}:${range.start.character}:${name}`;
 }
 
-export function hierarchyItemLocation(item: unknown): LspLocation | undefined {
+function hierarchyItemLocation(item: unknown): LspLocation | undefined {
   if (!item || typeof item !== "object") return undefined;
   const record = item as { uri?: unknown; range?: unknown; selectionRange?: unknown };
   const range = isLspRange(record.selectionRange)

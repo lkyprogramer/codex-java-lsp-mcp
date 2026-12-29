@@ -6,7 +6,7 @@ import type { ImpactCostV6, ImpactFileV6, ImpactFreshnessV6, ImpactResult, Impac
 import { roleOf } from "./output-v6.js";
 import { withConvergedCostV6 } from "./output-v6.js";
 
-export const COMPACT_IMPACT_VERSION = 1 as const;
+const COMPACT_IMPACT_VERSION = 1 as const;
 const SUPPLEMENTAL_CONTEXT_LIMIT = 3;
 
 const ROLE_CODE: Record<string, string> = {
@@ -129,12 +129,12 @@ function selectCompactContexts(contexts: CompactContext[], files: ImpactFileV6[]
   return contexts.filter(context => required(context) || selected.includes(context));
 }
 
-export function compactRole(file: Pick<ImpactFileV6, "role" | "reasons">): string {
+function compactRole(file: Pick<ImpactFileV6, "role" | "reasons">): string {
   const role = file.role || roleOf(file.reasons ?? []);
   return ROLE_CODE[role] ?? "REL";
 }
 
-export function compactProof(file: Pick<ImpactFileV6, "reasons">): string[] {
+function compactProof(file: Pick<ImpactFileV6, "reasons">): string[] {
   const kinds = (file.reasons ?? []).filter(kind => kind !== "target" && kind !== "anchor");
   return [...new Set(kinds)].slice(0, 3);
 }

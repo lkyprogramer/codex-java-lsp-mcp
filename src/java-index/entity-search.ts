@@ -16,7 +16,6 @@ import { JAVA_IDENTIFIER, selectorParameters } from "./method-selector.js";
 export {
   bm25Score,
   extractFqnCandidates,
-  fileStem,
   identifierLexemes,
   splitIdentifier,
   tokenize
@@ -178,19 +177,6 @@ export function matchesExactSelector(alternative: ExactSelectorAlternative, enti
   if (alternative.owner === undefined) return true;
   const hash = entity.fqn.lastIndexOf("#");
   return hash > 0 && qualifiedBy(entity.fqn.slice(0, hash), alternative.owner);
-}
-
-/** Scope is applied before the result cap: a scoped candidate can never be
- *  pushed out of the cap by an out-of-scope candidate. */
-export function filterHitsByScope(hits: readonly EntityHit[], scope: EntitySearchScope | undefined): EntityHit[] {
-  const roots = scope?.sourceRoots;
-  if (!roots || roots.length === 0) return [...hits];
-  return hits.filter(hit =>
-    roots.some(root => {
-      const prefix = root.endsWith("/") ? root : `${root}/`;
-      return hit.relativePath === root || hit.relativePath.startsWith(prefix);
-    })
-  );
 }
 
 function typeRecord(type: JavaTypeFacts, relativePath: string, fields: readonly JavaFieldFacts[], methods: readonly JavaMethodFacts[]): EntityRecord {

@@ -6,7 +6,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 
 export const MAX_COLD_DECLARATION_FQN_RETRIES = 16;
-export const MAX_COLD_DECLARATION_PATH_CHECKS = 512;
+const MAX_COLD_DECLARATION_PATH_CHECKS = 512;
 
 export function conventionalDeclarationCandidates(
   repoRoot: string,

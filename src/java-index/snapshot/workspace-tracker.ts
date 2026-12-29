@@ -25,7 +25,7 @@ export const FSEVENT_FLAGS = {
 } as const;
 
 /** A full content hash of every active workspace at least this often (§2.4). */
-export const FULL_HASH_INTERVAL_MS = 10 * 60 * 1000;
+const FULL_HASH_INTERVAL_MS = 10 * 60 * 1000;
 
 /** One event stream: its random epoch, a fence over the flushed prefix, and stop. */
 export type TrackerSource = { readonly epoch: string; fence(timeoutMs: number): Promise<void>; stop(timeoutMs: number): Promise<void>; readonly closed: Promise<void> };
@@ -694,7 +694,7 @@ async function exactlyNamed(root: string, relative: string, listings: Map<string
 }
 
 /** The index census membership of a relative path, by the same rules discovery uses. */
-export function memberKind(relative: string, layout: LayoutContext): ContentEntry["kind"] | undefined {
+function memberKind(relative: string, layout: LayoutContext): ContentEntry["kind"] | undefined {
   if (javaSourceRoot(relative, layout)) return "java";
   return resourceMemberRoot(relative, layout) ? "resource" : undefined;
 }

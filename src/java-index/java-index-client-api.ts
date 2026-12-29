@@ -206,5 +206,3 @@ export interface JavaIndexClientApi {
   close(): Promise<void>;
   localStatus(): JavaIndexStatus;
 }
-
-export type { DeadlineBudget };

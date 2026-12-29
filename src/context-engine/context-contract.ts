@@ -3,8 +3,8 @@
 // pos: JIN N4-03. Inherits V5R sessionId+generation+repoHash+plannerVersion. No score on the wire.
 export const PLANNER_VERSION = "jin-n4-1";
 export const CONTEXT_CONTRACT_VERSION = 3 as const;
-export const SESSION_TTL_MS = 180_000;
-export const SESSION_LRU = 128;
+const SESSION_TTL_MS = 180_000;
+const SESSION_LRU = 128;
 
 export type ContextSpan = {
   start: number;

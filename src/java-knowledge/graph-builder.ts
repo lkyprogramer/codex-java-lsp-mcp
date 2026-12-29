@@ -24,7 +24,7 @@ function relativePathOfFileId(fileId: string): string {
   return fileId.startsWith("file:") ? fileId.slice("file:".length) : fileId;
 }
 
-export function knowledgeIdForMethod(method: JavaMethodFacts, owner: JavaTypeFacts | undefined): string {
+function knowledgeIdForMethod(method: JavaMethodFacts, owner: JavaTypeFacts | undefined): string {
   const typeId = owner
     ? knowledgeIdForType(owner)
     : knowledgeExternalTypeId(method.ownerTypeId);

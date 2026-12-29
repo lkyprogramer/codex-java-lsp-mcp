@@ -29,7 +29,7 @@ export const QUERY_WORKER_QUEUE_MAX = 32;
  * handler, and Worker.terminate() only takes effect once a native SQLite
  * step returns, so a single long native step is NOT bounded by this grace.
  */
-export const QUERY_WORKER_KILL_GRACE_MS = 250;
+const QUERY_WORKER_KILL_GRACE_MS = 250;
 const QUERY_WORKER_ROLE = "java-static-query-worker";
 
 export type QueryWorkerRequest = {

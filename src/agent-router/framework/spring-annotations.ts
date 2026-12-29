@@ -5,7 +5,7 @@
 //      per the resolver's existing "no guessing" contract); this module only recognizes names.
 import type { FrameworkAnnotation, FrameworkImport } from "../framework-index-view.js";
 
-export const SPRING_STEREOTYPE_ANNOTATIONS: ReadonlySet<string> = new Set([
+const SPRING_STEREOTYPE_ANNOTATIONS: ReadonlySet<string> = new Set([
   "org.springframework.stereotype.Component",
   "org.springframework.stereotype.Service",
   "org.springframework.stereotype.Repository",
@@ -27,10 +27,10 @@ export const SPRING_EVENT_LISTENER_FQN = "org.springframework.context.event.Even
 export const SPRING_BEAN_FQN = "org.springframework.context.annotation.Bean";
 export const SPRING_TRANSACTIONAL_FQN = "org.springframework.transaction.annotation.Transactional";
 export const SPRING_AUTOWIRED_FQN = "org.springframework.beans.factory.annotation.Autowired";
-export const SPRING_CONFIGURATION_FQN = "org.springframework.context.annotation.Configuration";
+const SPRING_CONFIGURATION_FQN = "org.springframework.context.annotation.Configuration";
 export const SPRING_APPLICATION_EVENT_PUBLISHER_FQN = "org.springframework.context.ApplicationEventPublisher";
 
-export const SPRING_ANNOTATIONS: ReadonlySet<string> = new Set([
+const SPRING_ANNOTATIONS: ReadonlySet<string> = new Set([
   ...SPRING_STEREOTYPE_ANNOTATIONS,
   ...SPRING_MAPPING_ANNOTATIONS.keys(),
   SPRING_REQUEST_MAPPING_FQN,
@@ -74,7 +74,7 @@ export function normalizeSpringAnnotations(
   });
 }
 
-export function findAnnotation(
+function findAnnotation(
   annotations: readonly FrameworkAnnotation[],
   fqn: string
 ): FrameworkAnnotation | undefined {

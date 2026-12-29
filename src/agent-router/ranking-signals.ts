@@ -45,7 +45,7 @@ const STRUCTURAL_SIGNAL_IDS = new Set([
 
 const MIN_STRUCTURAL_EVIDENCE_FOR_TAIL_TRUNCATION = 6;
 
-export function stereotypeOf(annotations: string[]): string | undefined {
+function stereotypeOf(annotations: string[]): string | undefined {
   for (const annotation of annotations) {
     const match = annotation.trim().match(/^@?(?:[A-Za-z0-9_]+\.)*([A-Za-z_][A-Za-z0-9_]*)/);
     const simple = match?.[1];

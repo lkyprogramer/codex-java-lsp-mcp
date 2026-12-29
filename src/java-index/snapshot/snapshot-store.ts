@@ -24,7 +24,7 @@ import { assertId, DB_FILE, mac1Layout, MANIFEST_FILE, newSnapshotId, readSealed
  * snapshot of disk until it is displaced, the owner restarts, or the cache volume runs low
  * (IndexOwner.ensureDiskHeadroom releases them).
  */
-export const MAX_RETAINED_SEEDS = 4;
+const MAX_RETAINED_SEEDS = 4;
 
 export type LeasePurpose = "request" | "query-worker" | "candidate-scan" | "base" | "publish" | "verify";
 export type SnapshotLease = { readonly snapshotId: string; readonly purpose: LeasePurpose; readonly dbPath: string; release(): void };

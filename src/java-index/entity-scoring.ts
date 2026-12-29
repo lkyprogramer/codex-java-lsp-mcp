@@ -3,16 +3,16 @@
 // pos: P0-T7 extraction from entity-search.ts; query and SQL writer share these functions.
 import type { JavaFieldFacts, JavaMethodFacts, JavaTypeFacts } from "./index-types.js";
 
-export const BM25_K1 = 1.2;
-export const BM25_B = 0.75;
+const BM25_K1 = 1.2;
+const BM25_B = 0.75;
 const ASCII_STOP = new Set(["a", "an", "the", "and", "or", "to", "of", "in", "for", "with", "on", "by"]);
 
-export function fileStem(relativePath: string): string {
+function fileStem(relativePath: string): string {
   const base = relativePath.split("/").pop() ?? relativePath;
   return base.replace(/\.java$/i, "");
 }
 
-export function unique(tokens: readonly string[]): string[] {
+function unique(tokens: readonly string[]): string[] {
   return [...new Set(tokens.filter(Boolean))];
 }
 

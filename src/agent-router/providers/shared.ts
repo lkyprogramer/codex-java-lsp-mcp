@@ -27,7 +27,7 @@ export function candidateMetadata(
  * running, report each touched entry as exactly this provider's own net
  * contribution - the stub contributes nothing to score/reasons/positions.
  */
-export function zeroCandidateStub(repoRoot: string, absolutePath: string): CandidateFile {
+function zeroCandidateStub(repoRoot: string, absolutePath: string): CandidateFile {
   const context = classifyPath(repoRoot, absolutePath);
   return {
     absolutePath,

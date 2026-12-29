@@ -26,8 +26,8 @@ import {
   type FrameworkTarget
 } from "./shared.js";
 
-export const MAPSTRUCT_ADAPTER_ID = "mapstruct";
-export const MAPSTRUCT_ADAPTER_VERSION = "1";
+const MAPSTRUCT_ADAPTER_ID = "mapstruct";
+const MAPSTRUCT_ADAPTER_VERSION = "1";
 
 const MAPSTRUCT_DEPENDENCY_PATTERN = /org\.mapstruct/;
 const MAPSTRUCT_MAPPER_FQN = "org.mapstruct.Mapper";

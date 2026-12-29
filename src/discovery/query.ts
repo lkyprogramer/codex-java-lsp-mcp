@@ -27,7 +27,7 @@ import {
   type ExactLookupOutcome
 } from "../java-index/entity-search.js";
 
-export const DISCOVERY_SCHEMA_VERSION = "java-discovery/v1" as const;
+const DISCOVERY_SCHEMA_VERSION = "java-discovery/v1" as const;
 
 /**
  * M2 T08 M2-2: an exact discovery request can ask for a shape the static
@@ -44,9 +44,9 @@ export class DiscoveryUnsupportedError extends JavaIntelligenceError {
 }
 /** R07: one limit contract for the tool, this API and the SQL clamp. */
 export { DISCOVERY_DEFAULT_LIMIT, ENTITY_SEARCH_MAX_LIMIT as DISCOVERY_MAX_LIMIT } from "../java-index/entity-search.js";
-export const DISCOVERY_QUERY_MAX_UNITS = 512;
-export const DISCOVERY_MAX_TERMS = 6;
-export const DISCOVERY_TERM_MAX_UNITS = 64;
+const DISCOVERY_QUERY_MAX_UNITS = 512;
+const DISCOVERY_MAX_TERMS = 6;
+const DISCOVERY_TERM_MAX_UNITS = 64;
 export const DISCOVERY_PREVIEW_LINES = 12;
 // R08 safety initial values (docs/03 §4), not profiled optima: bytes per
 // preview, preview bytes per request, bytes read per file and per request.
@@ -61,10 +61,10 @@ export const DISCOVERY_REQUEST_PREVIEW_MAX_BYTES = 16384;
  * "none" returns hash-verified locators only.
  */
 export type DiscoveryPreviewMode = "none" | "head" | "window";
-export const DISCOVERY_DEFAULT_PREVIEW_MODE: DiscoveryPreviewMode = "head";
-export const DISCOVERY_HEAD_PREVIEW_LINES = 4;
-export const DISCOVERY_HEAD_PREVIEW_MAX_BYTES = 1024;
-export const DISCOVERY_HEAD_REQUEST_PREVIEW_MAX_BYTES = 2048;
+const DISCOVERY_DEFAULT_PREVIEW_MODE: DiscoveryPreviewMode = "head";
+const DISCOVERY_HEAD_PREVIEW_LINES = 4;
+const DISCOVERY_HEAD_PREVIEW_MAX_BYTES = 1024;
+const DISCOVERY_HEAD_REQUEST_PREVIEW_MAX_BYTES = 2048;
 const PREVIEW_PROFILES: Record<Exclude<DiscoveryPreviewMode, "none">, { lines: number; maxBytes: number; requestBytes: number }> = {
   head: { lines: DISCOVERY_HEAD_PREVIEW_LINES, maxBytes: DISCOVERY_HEAD_PREVIEW_MAX_BYTES, requestBytes: DISCOVERY_HEAD_REQUEST_PREVIEW_MAX_BYTES },
   window: { lines: DISCOVERY_PREVIEW_LINES, maxBytes: DISCOVERY_PREVIEW_MAX_BYTES, requestBytes: DISCOVERY_REQUEST_PREVIEW_MAX_BYTES }
@@ -266,7 +266,7 @@ function validateArgs(args: StaticDiscoveryArgs): { task: string; limit: number;
 }
 
 /** Index coverage roots (the layout roots the builder indexed) as scope records. */
-export function sourceRootRecords(coverage: ReadonlyArray<{ root: string }> | undefined): SourceRootRecord[] {
+function sourceRootRecords(coverage: ReadonlyArray<{ root: string }> | undefined): SourceRootRecord[] {
   return (coverage ?? [])
     .map(entry => sourceRootRecordFromPath(entry.root))
     .filter((record): record is SourceRootRecord => record !== undefined);

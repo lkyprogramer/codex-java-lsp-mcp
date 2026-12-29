@@ -31,7 +31,7 @@ import {
 import { retrievalBudgetOverflowGaps } from "./retrieval/selection-policy.js";
 import { protectedSelectionUtility, selectionUtility, compareSelectionUtility } from "./retrieval/selection-utility.js";
 
-export const READ_PLAN_BUDGETS = {
+const READ_PLAN_BUDGETS = {
   minimal: { maxFiles: 4, maxReadBytes: 6 * 1024 },
   balanced: { maxFiles: 6, maxReadBytes: 14 * 1024 },
   precision: { maxFiles: 8, maxReadBytes: 20 * 1024 },
@@ -282,7 +282,7 @@ export async function buildReadPlan(input: BuildReadPlanInput): Promise<ReadPlan
   };
 }
 
-export function readPlanBudget(options: Pick<ImpactOptions, "mode" | "readPlanMaxItems" | "readPlanMaxBytes">): ReadPlanBudget {
+function readPlanBudget(options: Pick<ImpactOptions, "mode" | "readPlanMaxItems" | "readPlanMaxBytes">): ReadPlanBudget {
   const defaults = READ_PLAN_BUDGETS[options.mode];
   return {
     maxFiles: options.readPlanMaxItems ?? defaults.maxFiles,
@@ -327,7 +327,7 @@ export function protectedReadPlanPaths(
   return paths;
 }
 
-export function readPriority(file: CandidateFile, options: ImpactOptions): ReadPriority {
+function readPriority(file: CandidateFile, options: ImpactOptions): ReadPriority {
   if (file.sourceSet === "test") return options.testReadMode === "priority" ? "P1" : "P2";
   if (file.categories.includes("config") || file.categories.includes("nonJava")) return "P2";
   if (isPureIndexRecall(file)) return "P2";
@@ -351,7 +351,7 @@ export function candidateLimit(mode: ImpactMode, profile?: ResolvedImpactProfile
   return 26;
 }
 
-export function priorityRank(priority: ReadPriority): number {
+function priorityRank(priority: ReadPriority): number {
   return priority === "P0" ? 0 : priority === "P1" ? 1 : 2;
 }
 

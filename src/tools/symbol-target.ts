@@ -8,7 +8,7 @@ import type { RequestContext } from "../runtime/request-context.js";
 import type { ToolContext } from "./context.js";
 
 /** At most this many candidates are listed for an ambiguous name. */
-export const SYMBOL_CANDIDATE_LIMIT = 10;
+const SYMBOL_CANDIDATE_LIMIT = 10;
 
 export type SymbolTarget = { relativePath: string; line: number; column: number; symbolId?: string };
 

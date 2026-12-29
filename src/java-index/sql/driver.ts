@@ -9,7 +9,7 @@ export const DEFAULT_SQLITE_CACHE_KB = 32768;
 export const DEFAULT_WAL_AUTOCHECKPOINT_PAGES = 1000;
 /** After a successful checkpoint, cap leftover WAL (bytes). */
 export const DEFAULT_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
-export const DEFAULT_BUSY_TIMEOUT_MS = 5000;
+const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 /**
  * A new file's page size: APFS unshares a cloned file in 16 KiB units, so a delta's scattered 4 KiB page
  * writes would each pay for four.
@@ -88,7 +88,7 @@ function resolveCacheKb(cacheKb: number | undefined): number {
 }
 
 /** A published mac1 snapshot (contract §2.7): never opened by a writer. */
-export function isSealedSnapshotPath(path: string): boolean {
+function isSealedSnapshotPath(path: string): boolean {
   return /(^|\/)mac1\/snapshots\//.test(path);
 }
 
@@ -132,7 +132,7 @@ export function openImmutableIndexDb(path: string, options: { cacheKb?: number }
   return db;
 }
 
-export function checkpointWal(db: IndexDatabase, mode: "PASSIVE" | "TRUNCATE" | "RESTART" = "PASSIVE"): void {
+function checkpointWal(db: IndexDatabase, mode: "PASSIVE" | "TRUNCATE" | "RESTART" = "PASSIVE"): void {
   try {
     db.exec(`PRAGMA wal_checkpoint(${mode})`);
   } catch {

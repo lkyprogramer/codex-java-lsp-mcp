@@ -45,7 +45,7 @@ export function assertOwnerLock(env: NodeJS.ProcessEnv = process.env): void {
  * nothing in the owner closes fd 4 and reopens the lock file onto it. Neither is visible to stat. Any
  * mismatch falls back to the native verification. Commit points keep calling assertOwnerLock.
  */
-export function assertOwnerLockHeld(env: NodeJS.ProcessEnv = process.env): void {
+function assertOwnerLockHeld(env: NodeJS.ProcessEnv = process.env): void {
   const root = ownerCacheRoot(env);
   if (!root) return;
   const verified = nativelyVerified;

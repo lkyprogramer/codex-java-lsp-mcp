@@ -30,8 +30,8 @@ import {
   type FrameworkTarget
 } from "./shared.js";
 
-export const MYBATIS_ADAPTER_ID = "mybatis";
-export const MYBATIS_ADAPTER_VERSION = "1";
+const MYBATIS_ADAPTER_ID = "mybatis";
+const MYBATIS_ADAPTER_VERSION = "1";
 
 const MYBATIS_DEPENDENCY_PATTERN = /org\.mybatis|mybatis-spring/;
 

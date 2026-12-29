@@ -45,7 +45,7 @@ import type { WorktreeIdentity } from "./worktree-identity.js";
 
 export const DEFAULT_LSP_REQUEST_TIMEOUT_MS = positiveInteger(process.env.JDTLS_REQUEST_TIMEOUT_MS, 120000);
 
-export type JdtlsRuntimePaths = {
+type JdtlsRuntimePaths = {
   cacheRoot: string;
   dataDir: string;
   logDir: string;

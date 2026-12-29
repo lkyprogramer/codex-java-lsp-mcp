@@ -13,7 +13,7 @@ import { METHOD_ID_PREFIX } from "./stable-id.js";
 // line shifts and full rebuilds, and dies only when the path/name/signature
 // changes or the declaration is deleted. A local/anonymous declaration is
 // keyed by position, so it only gets a SNAPSHOT-stable evidence handle.
-export const SYMBOL_ID_FORMAT = "mac1";
+const SYMBOL_ID_FORMAT = "mac1";
 const SYMBOL_PREFIX = `jsym:${SYMBOL_ID_FORMAT}:`;
 const HANDLE_PREFIX = `jev:${SYMBOL_ID_FORMAT}:`;
 const WORKSPACE_ID = /^[A-Za-z0-9_-]{8,128}$/;
@@ -53,7 +53,7 @@ export type EvidenceCheck =
 
 const TABLE: Record<DeclarationKind, "type" | "method" | "field"> = { type: "type", method: "method", field: "field" };
 
-export function declarationKind(declarationKey: string): DeclarationKind | undefined {
+function declarationKind(declarationKey: string): DeclarationKind | undefined {
   if (declarationKey.startsWith("type:v2:") || declarationKey.startsWith("type-local:")) return "type";
   // Pre-v3 signatures double-counted array dimensions or lost declarator
   // dimensions. Accepting those keys after normalization could rebind an ID.
@@ -152,7 +152,7 @@ export function resolveSymbolId(db: IndexDatabase, workspaceId: string, symbolId
 
 // Fields have no name index: a field miss scans the field table, and a count
 // equal to the cap means "at least".
-export const FIELD_CANDIDATE_CAP = 100;
+const FIELD_CANDIDATE_CAP = 100;
 
 /** Same-name declarations a name query can re-locate: types and methods through the indexed entity table. */
 function sameNameCandidates(db: IndexDatabase, kind: DeclarationKind, name: string): number {

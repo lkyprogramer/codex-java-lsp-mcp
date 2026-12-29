@@ -7,7 +7,7 @@ export function evidenceKeys(file: CandidateFile): string[] {
   return [...new Set([...file.reasons, ...(file.verifiedBy || [])])];
 }
 
-export function plannerEvidenceKeys(file: CandidateFile): string[] {
+function plannerEvidenceKeys(file: CandidateFile): string[] {
   if ((file.plannerEvidence?.length ?? 0) > 0) {
     return file.plannerEvidence!.map(item => `${item.family}\0${item.kind}\0${item.sourceTarget}\0${item.callOrigin ?? ""}`);
   }

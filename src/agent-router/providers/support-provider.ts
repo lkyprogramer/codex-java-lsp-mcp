@@ -7,8 +7,8 @@ import { matchesAny } from "../candidate-helpers.js";
 import type { EvidenceSignal, ProviderInput, ProviderOutcome } from "../evidence.js";
 import { nextSignalId } from "./shared.js";
 
-export const SUPPORT_PROVIDER_ID = "support";
-export const SUPPORT_PROVIDER_VERSION = "1";
+const SUPPORT_PROVIDER_ID = "support";
+const SUPPORT_PROVIDER_VERSION = "1";
 
 const SUPPORT_FILE_PATTERN = /\.(xml|sql|ya?ml|properties)$/i;
 

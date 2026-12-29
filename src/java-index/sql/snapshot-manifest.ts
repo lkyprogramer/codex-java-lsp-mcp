@@ -70,7 +70,7 @@ export function currentBuildKey(buildFingerprint: string): string {
 }
 
 /** The key a plan expects, from the same inputs; the extractor is this build of the daemon. */
-export function buildKeyFor(input: { schemaVersion: number; identityVersion: number; factsRevision: number; buildFingerprint: string }): string {
+function buildKeyFor(input: { schemaVersion: number; identityVersion: number; factsRevision: number; buildFingerprint: string }): string {
   return createHash("sha256").update(JSON.stringify({ schemaVersion: input.schemaVersion, identityVersion: input.identityVersion,
     factsRevision: input.factsRevision, extractor: computeExtractorVersion(), buildFingerprint: input.buildFingerprint })).digest("hex");
 }

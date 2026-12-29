@@ -13,7 +13,7 @@ import { anchorWindows } from "./anchor-windows.js";
 import { redactPreviewLine } from "./search-document.js";
 import { EVIDENCE_SOURCE_MAX_FILE_BYTES, containedIn as contained, readVerifiedEvidenceFile } from "./evidence-source-reader.js";
 
-export const EVIDENCE_UNIT_LIMITS = { maxUnits: 8, maxLines: 80, maxBytes: 16000, maxFileBytes: EVIDENCE_SOURCE_MAX_FILE_BYTES } as const;
+const EVIDENCE_UNIT_LIMITS = { maxUnits: 8, maxLines: 80, maxBytes: 16000, maxFileBytes: EVIDENCE_SOURCE_MAX_FILE_BYTES } as const;
 /** Lines kept for a type's declaration head when no "{" is found earlier. */
 const TYPE_HEAD_MAX_LINES = 8;
 /** Java fragments take at most half the budget, so the indexed XML links that v1 delivered keep room. */

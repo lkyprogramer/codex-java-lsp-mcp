@@ -37,7 +37,7 @@ export interface SearchDocument {
   normalizedText: string;
 }
 
-export const SEARCH_DOCUMENT_REPRESENTATION_VERSION = 2;
+const SEARCH_DOCUMENT_REPRESENTATION_VERSION = 2;
 
 type DocIdentity = Pick<SearchDocument, "declarationId" | "sourceKind" | "source" | "representationVersion">;
 
@@ -84,7 +84,7 @@ function looksLikeSecretValue(value: string): boolean {
 /** String literals whose values look like credentials are redacted in every
  *  document text, so a secret can never be retrieved, embedded, or echoed -
  *  including inside raw signature lines that carry annotation arguments. */
-export function redactSecretLiterals(text: string): string {
+function redactSecretLiterals(text: string): string {
   return text.replace(/"([^"]{1,200})"/g, (literal, value: string) =>
     looksLikeSecretValue(value) ? '"<value-redacted>"' : literal
   );

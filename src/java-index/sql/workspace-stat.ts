@@ -10,15 +10,14 @@ import { indexDbPath, isMemoryPath, isReadOnlyConnection, prepareCached, withTra
 // match the file AND its content_hash equals the hash the facts database recorded
 // for that path. size+mtime alone is never enough (ledger D07): a same-size edit
 // with a restored mtime still moves ctime.
-export const WORKSPACE_STAT_FILE = "workspace-stat.sqlite";
+const WORKSPACE_STAT_FILE = "workspace-stat.sqlite";
 const STAT_SCHEMA_VERSION = 2;
 const attached = new WeakSet<IndexDatabase>();
 
 export type StatKind = "java" | "resource";
-export type { FileStat };
 export type StatRow = FileStat & { path: string; contentHash: string };
 
-export function workspaceStatPath(factsPath: string): string {
+function workspaceStatPath(factsPath: string): string {
   return isMemoryPath(factsPath) ? ":memory:" : path.join(path.dirname(factsPath), WORKSPACE_STAT_FILE);
 }
 

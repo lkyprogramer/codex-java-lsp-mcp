@@ -6,9 +6,9 @@ import { layoutPrefix, pathNameTokens } from "./context-helpers.js";
 import { BYTES_DIV_4, estimateTokens } from "./token-estimator.js";
 
 export const DEFAULT_TOKEN_BUDGET = 1400;
-export const MAX_DISTINCT_FILES_GUARD = 14;
-export const MAX_AMBIGUITY_PER_OBLIGATION = 2;
-export const MAX_BUNDLES_GUARD = 64;
+const MAX_DISTINCT_FILES_GUARD = 14;
+const MAX_AMBIGUITY_PER_OBLIGATION = 2;
+const MAX_BUNDLES_GUARD = 64;
 
 export type PlanResult = {
   selected: EvidenceBundle[];

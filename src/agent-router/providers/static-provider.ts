@@ -19,8 +19,8 @@ import { rethrowIfTerminal } from "../../runtime/intelligence-error.js";
 import { updateTypeReferenceCacheMetrics } from "../impact-metrics.js";
 import { candidateMetadata, nextSignalId, seedZeroStubs } from "./shared.js";
 
-export const STATIC_PROVIDER_ID = "static";
-export const STATIC_PROVIDER_VERSION = "1";
+const STATIC_PROVIDER_ID = "static";
+const STATIC_PROVIDER_VERSION = "1";
 
 type StaticStage = "typeGraph" | "importGraph";
 

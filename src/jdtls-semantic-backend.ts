@@ -14,7 +14,6 @@ import type {
   SemanticBackend,
   SemanticBackendResult,
   SemanticBackendValue,
-  SemanticGatewayOptions,
   SemanticValueMap
 } from "./semantic-gateway.js";
 import type { HierarchyResult } from "./jdtls-hierarchy-walk.js";
@@ -191,12 +190,6 @@ export function lifecycleGateFromRestartBackoffStatus(
     };
   }
   return { allowed: true };
-}
-
-export function semanticLifecycleGateFor(
-  session: { status(): { restartBackoff: JdtRestartBackoffStatus } }
-): SemanticGatewayOptions["lifecycleGate"] {
-  return () => lifecycleGateFromRestartBackoffStatus(session.status().restartBackoff);
 }
 
 const LOMBOK_LOG_ANNOTATION = /@(?:[A-Za-z_$][\w$]*\.)*(?:Slf4j|XSlf4j|Log4j2?|CommonsLog|Flogger|JBossLog|Log)\b/;

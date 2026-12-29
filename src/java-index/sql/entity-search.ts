@@ -78,9 +78,9 @@ const ENTITY_SELECT = `SELECT e.sym AS sym, s.text AS entityId, e.kind AS kind, 
 
 /**
  * R06: the scope predicate every route pushes into its SQL, so out-of-scope
- * rows never reach the postings budget, ranking or the result cap. Same
- * semantics as filterHitsByScope (path === root or under `root/`); roots are
- * bound parameters, never interpolated.
+ * rows never reach the postings budget, ranking or the result cap. Matches
+ * paths equal to `root` or under `root/`; roots are bound parameters, never
+ * interpolated.
  */
 type ScopeSql = { sql: string; params: string[] };
 

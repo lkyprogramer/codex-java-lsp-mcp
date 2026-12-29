@@ -46,7 +46,7 @@ export function deriveJavaSourceLayout(
     ...(testFixtureRoots?.length ? { testFixtureRoots } : {}) };
 }
 
-export function resolveSourceRoot(
+function resolveSourceRoot(
   relativePath: string,
   module: string,
   rawSourceSet: string | undefined,

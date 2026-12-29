@@ -133,7 +133,7 @@ function requireSectionAnchorId(
  * The plan's completion is the weakest of its sections: one truncated section
  * means the lexical evidence as a whole is incomplete.
  */
-export function worstCompletion(values: readonly Completion[]): Completion {
+function worstCompletion(values: readonly Completion[]): Completion {
   const rank: Record<Completion, number> = {
     COMPLETE: 0,
     PARTIAL_LIMIT: 1,

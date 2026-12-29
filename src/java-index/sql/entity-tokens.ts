@@ -147,7 +147,7 @@ export function rebuildEntityDf(db: IndexDatabase): void {
 export const ENTITY_STATS_KEYS = { identifier: "entityStats:identifier", chunk: "entityStats:chunk" } as const;
 
 /** Publishes per-field docCount/totalLen so queries never scan the entity table. */
-export function commitEntityStats(db: IndexDatabase): void {
+function commitEntityStats(db: IndexDatabase): void {
   const identifier = entityFieldStats(db, "ident_len");
   const chunk = entityFieldStats(db, "chunk_len");
   const upsert = prepareCached(

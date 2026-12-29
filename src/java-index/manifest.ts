@@ -29,7 +29,7 @@ export async function discoverMyBatisResourceFiles(repoRoot: string, layout: Lay
   return files;
 }
 
-export function resourceSourceRoot(relativePath: string, layout: LayoutContext): string | undefined {
+function resourceSourceRoot(relativePath: string, layout: LayoutContext): string | undefined {
   const normalizedPath = relativePath.replace(/\\/g, "/");
   return [...layout.resourceRoots]
     .map(root => root.replace(/\\/g, "/"))

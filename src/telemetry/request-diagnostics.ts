@@ -1,8 +1,8 @@
 // Optional request-level fields shared by the JSONL recorder and stats reader.
-export const REQUEST_SCOPES = ["repo", "daemon"] as const;
-export const DEADLINE_SOURCES = ["default", "explicit", "route"] as const;
-export const PREPARE_OUTCOMES = ["none", "covered", "capped", "backoff", "aborted", "stopped"] as const;
-export const REQUEST_STAGES = [
+const REQUEST_SCOPES = ["repo", "daemon"] as const;
+const DEADLINE_SOURCES = ["default", "explicit", "route"] as const;
+const PREPARE_OUTCOMES = ["none", "covered", "capped", "backoff", "aborted", "stopped"] as const;
+const REQUEST_STAGES = [
   "status.resolve", "status.view", "runtime.repo-resolve", "runtime.context", "runtime.index-owner",
   "request.resolve", "request.admit", "request.create", "request.prepare", "request.acquire", "request.handler",
   "impact.symbol", "impact.anchor", "impact.persisted", "impact.structure", "impact.lexical",

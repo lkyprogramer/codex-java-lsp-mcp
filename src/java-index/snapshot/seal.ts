@@ -40,7 +40,7 @@ export function newSnapshotId(): string {
 }
 
 // Moved to src/atomic-file.ts; re-exported so snapshot modules keep one import site.
-export { syncDir, syncFile, writeFileAtomic } from "../../atomic-file.js";
+export { syncDir, writeFileAtomic } from "../../atomic-file.js";
 
 async function fileSha256(file: string, signal?: AbortSignal): Promise<string> {
   const hash = createHash("sha256");
@@ -277,7 +277,7 @@ export async function readSealedManifest(layout: Mac1Layout, snapshotId: string,
 
 // ------------------------------------------------------------ verification records
 
-export const VERIFICATION_FORMAT = "ilv2-snapshot-verification/v1";
+const VERIFICATION_FORMAT = "ilv2-snapshot-verification/v1";
 /** The background verifier's verdict on one sealed snapshot (absent: not verified yet). */
 export type VerificationRecord =
   | { formatVersion: typeof VERIFICATION_FORMAT; snapshotId: string; result: "VERIFIED"; bytes: number; sha256: string; at: number }
@@ -298,7 +298,7 @@ export async function writeVerification(layout: Mac1Layout, verdict: Verificatio
 }
 
 /** Strict: a record of another shape is an error, never "verified". */
-export function parseVerification(value: unknown, snapshotId: string): VerificationRecord {
+function parseVerification(value: unknown, snapshotId: string): VerificationRecord {
   const fail = (why: string): never => { throw new Error(`invalid verification record ${snapshotId}: ${why}`); };
   if (!value || typeof value !== "object" || Array.isArray(value)) fail("not an object");
   const r = value as Record<string, unknown>;

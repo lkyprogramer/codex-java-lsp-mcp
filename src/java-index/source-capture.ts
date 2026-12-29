@@ -39,7 +39,7 @@ export async function hashSourceWithin(canonicalRoot: string, absolutePath: stri
  try {return createHash("sha256").update(await fd.readFile()).digest("hex");} finally {await fd.close();}
 }
 
-export function fileStatOf(info: BigIntStats): FileStat {
+function fileStatOf(info: BigIntStats): FileStat {
  return { size: Number(info.size), mtimeNs: String(info.mtimeNs), ctimeNs: String(info.ctimeNs), ino: String(info.ino), dev: String(info.dev) };
 }
 

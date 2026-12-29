@@ -25,7 +25,7 @@ export type SliceRequest = {
 };
 
 const CONTEXT_PAD = 2;
-export const LARGE_METHOD_LINES = 300;
+const LARGE_METHOD_LINES = 300;
 const LARGE_METHOD_WINDOW = 40;
 
 function clamp(line: number, start: number, end: number): number {

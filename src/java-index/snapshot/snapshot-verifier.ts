@@ -30,16 +30,16 @@ export type SnapshotVerifierOptions = {
 
 export const VERIFY_DELAY_MS = 2_000;
 /** Let a burst of edits settle before reading the whole replacement database. */
-export const VERIFY_REPLACEMENT_DELAY_MS = 30_000;
+const VERIFY_REPLACEMENT_DELAY_MS = 30_000;
 /** A check that ended without a verdict for another reason than an abort is retried this much later. */
-export const VERIFY_RETRY_MS = 30_000;
+const VERIFY_RETRY_MS = 30_000;
 /** An edit storm that never goes quiet still starts a check this long after the oldest unchecked publish. */
 export const VERIFY_MAX_WAIT_MS = 60_000;
 /**
  * Superseded checks stopped in a row before the next one is let finish. Its verdict still counts:
  * VERIFIED shortens the lineage of what was cloned from it, FAILED quarantines those clones.
  */
-export const VERIFY_MAX_ABORTS = 3;
+const VERIFY_MAX_ABORTS = 3;
 
 export class SnapshotVerifier {
   private readonly pending = new Map<string, { due: number; deadline: number }>();

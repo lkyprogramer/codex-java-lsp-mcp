@@ -7,8 +7,8 @@ import { buildRgPlan } from "../rg-plan.js";
 import { timed } from "../runtime.js";
 import { candidateMetadata, nextSignalId } from "./shared.js";
 
-export const LEXICAL_PROVIDER_ID = "lexical";
-export const LEXICAL_PROVIDER_VERSION = "1";
+const LEXICAL_PROVIDER_ID = "lexical";
+const LEXICAL_PROVIDER_VERSION = "1";
 
 /**
  * Base strength of a completed rg section. These are deliberately the

@@ -449,7 +449,7 @@ export async function cleanupStaleWorktreeCachesAsync(
   return ctx.result;
 }
 
-export function reclaimRetiredIndexFiles(cacheRoot: string, dryRun = false): number {
+function reclaimRetiredIndexFiles(cacheRoot: string, dryRun = false): number {
   if (!existsSync(cacheRoot)) {
     return 0;
   }
@@ -724,7 +724,7 @@ function hasActiveRuntimeOwner(
   return meta.ownerToken === undefined && Boolean(meta.ownerPid && isAlive(meta.ownerPid));
 }
 
-export function reclaimDeadRuntimeLeases(
+function reclaimDeadRuntimeLeases(
   leaseBase: string,
   isAlive: (pid: number) => boolean = isProcessAlive,
   dryRun = false

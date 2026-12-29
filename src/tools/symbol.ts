@@ -24,7 +24,7 @@ import { CANONICAL_DETAIL_VALUES, compact, describeFile, describeLocation, isDia
 // constant. The schema field is shared with references/jdt (clamped at
 // SYMBOL_LIMIT_MAX); a static query outside 1..DISCOVERY_MAX_LIMIT is
 // rejected by discovery, never clamped, and the description says so.
-export const SYMBOL_LIMIT_MAX = 300;
+const SYMBOL_LIMIT_MAX = 300;
 export const STATIC_QUERY_LIMIT_DESCRIPTION =
   `limit 1..${DISCOVERY_MAX_LIMIT} (default ${DISCOVERY_DEFAULT_LIMIT}; larger is rejected; selectionLimited=true means more matched)`;
 const SYMBOL_QUERY_EXAMPLE =
@@ -69,7 +69,7 @@ export const symbolSchema = {
 };
 
 /** Owner env switch for operation=outline and operation=evidence (java-evidence-unit/v2); off by default. */
-export const EXPERIMENTAL_SYMBOL_OPS_ENV = "JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS";
+const EXPERIMENTAL_SYMBOL_OPS_ENV = "JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS";
 export function experimentalSymbolOpsFromEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[EXPERIMENTAL_SYMBOL_OPS_ENV] === "1";
 }

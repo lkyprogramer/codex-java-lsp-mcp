@@ -17,8 +17,8 @@ import { collectSemanticSeed, semanticVerify } from "../semantic.js";
 import { timed } from "../runtime.js";
 import { candidateMetadata, isTouchedCandidate, nextSignalId } from "./shared.js";
 
-export const SEMANTIC_PROVIDER_ID = "semantic";
-export const SEMANTIC_PROVIDER_VERSION = "1";
+const SEMANTIC_PROVIDER_ID = "semantic";
+const SEMANTIC_PROVIDER_VERSION = "1";
 
 /**
  * The additive implementation's `reference` bonus (10) rode on top of a

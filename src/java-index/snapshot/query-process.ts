@@ -22,7 +22,7 @@ export type QueryRunPayload = {
 };
 
 /** Connections one worker keeps between runs; older ones are closed (and their leases released). */
-export const WORKER_CONNECTIONS = 4;
+const WORKER_CONNECTIONS = 4;
 
 const workerPath = import.meta.filename;
 

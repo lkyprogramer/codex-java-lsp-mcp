@@ -149,7 +149,7 @@ function poolSettled(harness: Harness): boolean {
 }
 
 /** `concurrency` public calls in flight at once, `rounds` times; with `updateIntervalMs`, a file edit is published that often. */
-export async function runRequestStep(harness: Harness, input: { concurrency: number; rounds: number; updateIntervalMs?: number }): Promise<RequestStepReport> {
+async function runRequestStep(harness: Harness, input: { concurrency: number; rounds: number; updateIntervalMs?: number }): Promise<RequestStepReport> {
   harness.probe.submits = 0; harness.probe.queuePeak = 0; harness.probe.workersPeak = 0; harness.probe.pids.clear(); harness.probe.taskMs.clear();
   const publishedBefore = harness.publishes.length;
   let edits = 0;
@@ -220,7 +220,7 @@ export async function runRequestStep(harness: Harness, input: { concurrency: num
 }
 
 /** Start the in-process daemon stack over a generated corpus and wait until its snapshot is FRESH. */
-export async function startRequestHarness(scratch: string, files: number, readyTimeoutMs: number): Promise<Harness & { readyMs: number; stop(): Promise<void> }> {
+async function startRequestHarness(scratch: string, files: number, readyTimeoutMs: number): Promise<Harness & { readyMs: number; stop(): Promise<void> }> {
   const repoRoot = path.join(scratch, "repo");
   const relative = generateRepo(repoRoot, files);
   // Isolated state for the leases, ownership and JDT settings the manager opens; JDT is never started.

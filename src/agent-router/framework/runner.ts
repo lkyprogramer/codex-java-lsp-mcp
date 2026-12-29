@@ -9,8 +9,8 @@ import type { ProviderOutcome } from "../evidence.js";
 import type { FrameworkAdapter, FrameworkAdapterContext, FrameworkAdapterMetadata } from "./adapter.js";
 import { createFrameworkPreflight } from "./shared.js";
 
-export const FRAMEWORK_PROVIDER_ID = "framework";
-export const FRAMEWORK_PROVIDER_VERSION = "1";
+const FRAMEWORK_PROVIDER_ID = "framework";
+const FRAMEWORK_PROVIDER_VERSION = "1";
 
 /** A traversal seed larger than this is a candidate-discovery problem upstream, not something an adapter should pay to scan per request. */
 export const MAX_FRAMEWORK_TRAVERSAL_FILES = 200;

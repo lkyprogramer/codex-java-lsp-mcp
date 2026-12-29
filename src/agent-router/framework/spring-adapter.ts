@@ -34,8 +34,8 @@ import {
 } from "./spring-annotations.js";
 import { composeEndpointFact, mappingOf, type SpringEndpointFact } from "./spring-endpoint.js";
 
-export const SPRING_ADAPTER_ID = "spring";
-export const SPRING_ADAPTER_VERSION = "3";
+const SPRING_ADAPTER_ID = "spring";
+const SPRING_ADAPTER_VERSION = "3";
 
 const SPRING_DEPENDENCY_PATTERN = /org\.springframework|spring-boot/;
 const SPRING_INJECTION_WEIGHT = 90;

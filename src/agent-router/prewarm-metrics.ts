@@ -4,7 +4,7 @@
 // pos: V4-11. Production opt-in prewarm stays default-off; this tracker is the
 //      measurement surface the trial gate reads.
 
-export type IdlePrewarmSnapshot = {
+type IdlePrewarmSnapshot = {
   prewarmedSessions: number;
   firstSemanticDelayMs: number[];
   neverQueried: number;

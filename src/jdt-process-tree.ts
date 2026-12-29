@@ -66,7 +66,7 @@ export function classifyWorkspaceCommand(
   return command.includes(dataDir) ? "owned" : "collision";
 }
 
-export function isJdtWorkspaceMarker(pathMarker: string): boolean {
+function isJdtWorkspaceMarker(pathMarker: string): boolean {
   return path.isAbsolute(pathMarker)
     && pathMarker.length >= 16
     && pathMarker.includes(`${path.sep}workspace`);

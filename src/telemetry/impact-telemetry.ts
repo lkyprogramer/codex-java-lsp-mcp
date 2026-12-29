@@ -78,7 +78,7 @@ export function telemetryEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
   return env.JAVA_LSP_TELEMETRY !== "0";
 }
 
-export function telemetryDir(env: NodeJS.ProcessEnv = process.env): string {
+function telemetryDir(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.JAVA_LSP_TELEMETRY_DIR?.trim();
   return override ? path.resolve(override) : path.join(repoCacheBase(env), "telemetry");
 }

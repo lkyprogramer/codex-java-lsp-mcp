@@ -54,7 +54,7 @@ export function computeExtractorVersion(): string {
  * enumeration order (both are normalized away by sorting before hashing), so
  * only content and repo shape can change the result.
  */
-export async function computeBuildFingerprintEntries(repoRoot: string, layout: LayoutContext): Promise<string[]> {
+async function computeBuildFingerprintEntries(repoRoot: string, layout: LayoutContext): Promise<string[]> {
   const activeSources: LayoutContext["sourceRoots"] = [];
   const entries: string[] = [];
   for (const sourceRoot of layout.sourceRoots) {

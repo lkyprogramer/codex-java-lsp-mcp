@@ -179,7 +179,7 @@ function insertOrTakeoverStaticEdge(
   return false;
 }
 
-export function fileRow(bundle: JavaFileBundle): FileRow {
+function fileRow(bundle: JavaFileBundle): FileRow {
   const file = bundle.file;
   return {
     path: file.relativePath,
@@ -195,7 +195,7 @@ export function fileRow(bundle: JavaFileBundle): FileRow {
   };
 }
 
-export function typeRows(bundle: JavaFileBundle): TypeRow[] {
+function typeRows(bundle: JavaFileBundle): TypeRow[] {
   return bundle.types.map(type => ({
     typeId: type.typeId,
     fqn: type.fqn ?? null,
@@ -206,7 +206,7 @@ export function typeRows(bundle: JavaFileBundle): TypeRow[] {
   }));
 }
 
-export function fieldRows(bundle: JavaFileBundle): FieldRow[] {
+function fieldRows(bundle: JavaFileBundle): FieldRow[] {
   return bundle.fields.map(field => ({
     fieldId: field.fieldId,
     ownerTypeId: field.ownerTypeId,
@@ -215,7 +215,7 @@ export function fieldRows(bundle: JavaFileBundle): FieldRow[] {
   }));
 }
 
-export function methodRows(bundle: JavaFileBundle): MethodRow[] {
+function methodRows(bundle: JavaFileBundle): MethodRow[] {
   return bundle.methods.map(method => ({
     methodId: method.methodId,
     ownerTypeId: method.ownerTypeId,
@@ -226,7 +226,7 @@ export function methodRows(bundle: JavaFileBundle): MethodRow[] {
   }));
 }
 
-export function myBatisRow(resource: MyBatisMapperResourceFacts): MyBatisRow {
+function myBatisRow(resource: MyBatisMapperResourceFacts): MyBatisRow {
   return {
     path: resource.relativePath,
     namespace: resource.namespace,
@@ -479,7 +479,7 @@ const REF_IDENTIFIER = /[A-Za-z_$][A-Za-z0-9_$]*/g;
  * call receiver text and annotation name. Over-approximate on purpose: the
  * set only decides which files an incremental refresh re-resolves.
  */
-export function typeReferenceNames(bundle: JavaFileBundle): string[] {
+function typeReferenceNames(bundle: JavaFileBundle): string[] {
   const names = new Set<string>();
   const addText = (text: unknown) => {
     if (typeof text !== "string") return;

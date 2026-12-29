@@ -6,7 +6,7 @@ export type Tokenizer = {
   estimateTokens(text: string): number;
 };
 
-export const BYTES_PER_TOKEN = 4;
+const BYTES_PER_TOKEN = 4;
 
 export const BYTES_DIV_4: Tokenizer = {
   id: "bytes/4",

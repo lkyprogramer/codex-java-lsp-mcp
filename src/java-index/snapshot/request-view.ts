@@ -40,7 +40,7 @@ const requestDefaults = new AsyncLocalStorage<JavaIndexRequestOptions>();
  * Facts (types, fields, methods, edges) one snapshot client keeps decoded across requests: an IPC copy
  * of a large bundle costs more than its query. About 2.8 KiB of heap per fact, so roughly 45 MiB.
  */
-export const FILE_BUNDLE_CACHE_FACTS = 16_384;
+const FILE_BUNDLE_CACHE_FACTS = 16_384;
 
 function factCount(bundle: JavaFileBundle): number {
   return 1 + bundle.types.length + bundle.fields.length + bundle.methods.length + bundle.edges.length;

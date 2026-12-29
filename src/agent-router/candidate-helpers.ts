@@ -108,7 +108,7 @@ export function positionsFromFacts(
   return [positionFromFacts(facts, hint)];
 }
 
-export function isPrimaryImplementer(facts: JavaSourceFacts): boolean {
+function isPrimaryImplementer(facts: JavaSourceFacts): boolean {
   return (facts.annotations ?? []).some(name => simpleTypeName(name) === "Primary");
 }
 
@@ -135,7 +135,7 @@ export function isSpringBootApplicationType(facts: JavaSourceFacts): boolean {
   return (facts.annotations ?? []).some(name => BOOT_APPLICATION_ANNOTATIONS.has(simpleTypeName(name)));
 }
 
-export function sourceModuleKey(file: { module?: string; absolutePath?: string; path?: string }): string {
+function sourceModuleKey(file: { module?: string; absolutePath?: string; path?: string }): string {
   if (file.module) return file.module;
   const candidate = file.absolutePath || file.path || "";
   const parts = candidate.replace(/\\/g, "/").split("/");

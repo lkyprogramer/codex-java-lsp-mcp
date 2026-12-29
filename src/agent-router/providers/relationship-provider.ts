@@ -20,8 +20,8 @@ import {
 } from "../relationship-deltas.js";
 import { nextSignalId } from "./shared.js";
 
-export const RELATIONSHIP_PROVIDER_ID = "relationship";
-export const RELATIONSHIP_PROVIDER_VERSION = "1";
+const RELATIONSHIP_PROVIDER_ID = "relationship";
+const RELATIONSHIP_PROVIDER_VERSION = "1";
 
 export type RelationshipProviderInput = ProviderInput & {
   /** Retained request pool metadata for provider sequencing compatibility. */

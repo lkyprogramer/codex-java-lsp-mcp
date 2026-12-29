@@ -10,9 +10,9 @@ export const CANDIDATE_WIRE_N = 24;
 export const CANDIDATE_FRONTIER_N_MAX = 40;
 export const EVIDENCE_FILE_CAP = 3;
 /** Hop-2 persistence / name-near files reserved after hop-1 core, so hop-1 holdouts are not displaced. */
-export const WIRE_HOP2_SLOTS = 4;
+const WIRE_HOP2_SLOTS = 4;
 /** Hop-1 CONTRACT reserved so DTOs are not dropped when hop-1 CALLS fill the cap. */
-export const WIRE_HOP1_CONTRACT_SLOTS = 4;
+const WIRE_HOP1_CONTRACT_SLOTS = 4;
 const WIRE_NAME_STOP = new Set([
   "service", "impl", "default", "abstract", "base", "manager", "controller",
   "repository", "mapper", "util", "utils", "helper", "common", "config",
@@ -62,7 +62,7 @@ export function capEvidenceByFile<T extends { path: string }>(items: T[], cap = 
   return out;
 }
 
-export function symbolFromNodeId(id: string): string {
+function symbolFromNodeId(id: string): string {
   const parts = String(id).split("#");
   const type = parts[1] || "";
   const method = parts[2] || "";
@@ -117,7 +117,7 @@ function isHop2WireFocus(bundle: EvidenceBundleCandidate, hop0Tokens: Set<string
   return tokenOverlap(bundle.path, hop0Tokens) > 0 || isPersistenceProving(bundle) || isPersistenceLayout(bundle.path);
 }
 
-export function isBoilerplateWirePath(path: string): boolean {
+function isBoilerplateWirePath(path: string): boolean {
   return BOILERPLATE_WIRE_PATH.test(path);
 }
 
@@ -339,7 +339,7 @@ export function frontierCandidates(
   }));
 }
 
-export function looksLikePath(value: string): boolean {
+function looksLikePath(value: string): boolean {
   return value.includes("/") || value.endsWith(".java");
 }
 

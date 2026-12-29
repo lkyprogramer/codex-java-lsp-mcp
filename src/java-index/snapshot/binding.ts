@@ -33,7 +33,7 @@ export function sameRoot(a: RootIdentity, b: RootIdentity): boolean {
 }
 
 /** Strict reader: no other format, no missing or extra field. */
-export function parseBinding(value: unknown, workspaceId: string): WorkspaceBinding {
+function parseBinding(value: unknown, workspaceId: string): WorkspaceBinding {
   const fail = (why: string): never => { throw new Error(`invalid binding for ${workspaceId}: ${why}`); };
   if (!value || typeof value !== "object" || Array.isArray(value)) fail("not an object");
   const b = value as Record<string, unknown>;

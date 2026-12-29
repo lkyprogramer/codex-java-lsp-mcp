@@ -37,7 +37,7 @@ function integrity(db: DatabaseSync, sql: string): void {
  * them, and the graph rows of the Java types their namespaces bind. Every other row (the sym dictionary, search and entity postings, graph rows only
  * another file owns) and SQLite's own page structure are the background verifier's.
  */
-export function deltaScopes(db: DatabaseSync): Map<string, string | undefined> {
+function deltaScopes(db: DatabaseSync): Map<string, string | undefined> {
   const generation = Number((db.prepare("SELECT value FROM main.meta WHERE key='indexedGeneration'").get() as { value?: string } | undefined)?.value);
   if (!Number.isSafeInteger(generation) || generation <= 0) throw new Error("seal: missing meta indexedGeneration");
   const written = db.prepare("SELECT id, path FROM main.file WHERE generation=?").all(generation) as Array<{ id: number; path: string }>;

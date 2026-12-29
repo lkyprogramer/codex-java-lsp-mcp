@@ -13,7 +13,7 @@ export const STRUCTURAL_EDGE_KINDS = [
   "MODULE_DEPENDS_ON"
 ] as const;
 
-export const CALL_EDGE_KINDS = [
+const CALL_EDGE_KINDS = [
   "CALLS_EXACT",
   "CALLS_VIRTUAL",
   "DISPATCHES_TO",
@@ -22,7 +22,7 @@ export const CALL_EDGE_KINDS = [
   "CALLED_BY"
 ] as const;
 
-export const DATAFLOW_EDGE_KINDS = [
+const DATAFLOW_EDGE_KINDS = [
   "READS_FIELD",
   "WRITES_FIELD",
   "DEFINES_LOCAL",
@@ -34,7 +34,7 @@ export const DATAFLOW_EDGE_KINDS = [
   "THROWS_TO"
 ] as const;
 
-export const FRAMEWORK_EDGE_KINDS = [
+const FRAMEWORK_EDGE_KINDS = [
   "SPRING_INJECTS",
   "SPRING_BEAN_BINDS_TO",
   "PUBLISHES_EVENT",
@@ -48,7 +48,7 @@ export const FRAMEWORK_EDGE_KINDS = [
   "SQL_TOUCHES_TABLE"
 ] as const;
 
-export const TEST_EDGE_KINDS = [
+const TEST_EDGE_KINDS = [
   "TESTS_TYPE",
   "TESTS_METHOD",
   "MOCKS_TYPE",

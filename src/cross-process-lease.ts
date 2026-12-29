@@ -180,7 +180,7 @@ export type LeaseClockDeps = {
  * another user) is treated as alive. Getting EPERM wrong here is how a lease
  * would be stolen out from under a still-running process.
  */
-export function defaultIsAlive(pid: number): boolean {
+function defaultIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;

@@ -100,7 +100,7 @@ const typeText = (text: string, varargs: boolean) => varargs && !text.endsWith("
  * text, so no initializer or body); fields carry no name range in the facts, so their selection is
  * the declaration start (recorded in decisions.md D6).
  */
-export function outlineEntriesOf(bundle: JavaFileBundle): OutlineEntryInput[] {
+function outlineEntriesOf(bundle: JavaFileBundle): OutlineEntryInput[] {
   const lines = (range: { start: { line: number }; end: { line: number } }) => ({ startLine: range.start.line, endLine: range.end.line });
   const selection = (range: { start: { line: number; column: number } }) => ({ line: range.start.line, column: range.start.column });
   return [

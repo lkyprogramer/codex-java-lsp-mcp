@@ -14,7 +14,7 @@ import { decodeFacts } from "./rows.js";
 //   - `generation` columns and facts fields (a publication counter, not a fact),
 //   - meta other than the format versions (progress, publication state and
 //     stats derivable from the exported rows).
-export const LOGICAL_EXPORT_VERSION = "ilv2-logical-export/v1";
+const LOGICAL_EXPORT_VERSION = "ilv2-logical-export/v1";
 const LOGICAL_META_KEYS = ["schemaVersion", "identityVersion", "factsRevision"] as const;
 const SKIPPED_TABLES = new Set(["sym", "meta"]);
 const MOD = 1n << 256n;

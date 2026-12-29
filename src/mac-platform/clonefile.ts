@@ -4,7 +4,6 @@ import path from "node:path";
 import { MAC_NATIVE_PROTOCOL } from "./native-protocol.js";
 import { executeMacNativeProcess } from "./native-exec.js";
 
-export { MAC_NATIVE_PROTOCOL } from "./native-protocol.js";
 const execute = executeMacNativeProcess;
 const nativeDirectory = path.resolve(import.meta.dirname, "../native");
 export type MacNativeIdentity = {

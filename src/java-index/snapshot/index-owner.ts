@@ -26,7 +26,7 @@ import { waitForRequestFence } from "./request-fence.js";
 import { hashSeedFile, type FaultHook, type SeedDigest } from "./seal.js";
 import { SnapshotStore, type BuildJob, type LeasePurpose, type SnapshotLease, type SweepReport } from "./snapshot-store.js";
 import type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
-export type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
+export type { OwnerEvent } from "./owner-telemetry.js";
 import { SnapshotVerifier } from "./snapshot-verifier.js";
 import { nativeTrackerSource, rebase, WorkspaceTracker, type TrackerSourceFactory, type TrackerStatus, type TrackerVerification } from "./workspace-tracker.js";
 
@@ -100,29 +100,29 @@ export type IndexOwnerOptions = {
 type BuildStart = { repoRoot: string; dbPath: string; job: BuilderJob; grant: BuildGrant; onHeartbeat?: (beat: BuilderHeartbeat) => void };
 
 /** A builder phase without real progress this long is reported for diagnosis (contract §2.6). */
-export const STALL_DIAGNOSIS_MS = 30_000;
+const STALL_DIAGNOSIS_MS = 30_000;
 /** Ordinary freshness prepare cap (contract §2.6). */
-export const PREPARE_CAP_MS = 1_000;
+const PREPARE_CAP_MS = 1_000;
 const FIRST_SEED_PREPARE_CAP_MS = 4_000;
 const ROUND_DELAY_MS = 25;
 /** The first retry after a failed round; each further failure without new owed work doubles it. */
-export const ROUND_RETRY_MS = 1_000;
+const ROUND_RETRY_MS = 1_000;
 /** The retry backoff never grows past this: a persistent failure costs one round per five minutes. */
-export const ROUND_RETRY_MAX_MS = 5 * 60 * 1000;
+const ROUND_RETRY_MAX_MS = 5 * 60 * 1000;
 /**
  * Below this much free space on the cache volume no job is created: a full build or a clone could
  * fill the disk the user works on. Retained seed snapshots are released first. statfs's f_bavail does
  * not count APFS purgeable space, so the floor is kept low: it stops a build on a nearly full volume,
  * it is not a capacity estimate.
  */
-export const MIN_FREE_BYTES = 512 * 1024 * 1024;
+const MIN_FREE_BYTES = 512 * 1024 * 1024;
 /** The initial GC cycle (contract §2.7). */
-export const GC_CYCLE_MS = 30_000;
+const GC_CYCLE_MS = 30_000;
 /**
  * Deltas a workspace's lineage takes before its next build is a full one (JAVA_LSP_MAX_DELTA_LINEAGE,
  * 0 disables). Conservative: there is no full-versus-delta comparison data yet to tune it.
  */
-export const DEFAULT_MAX_DELTA_LINEAGE = 256;
+const DEFAULT_MAX_DELTA_LINEAGE = 256;
 function maxDeltaLineage(): number {
   const raw = process.env.JAVA_LSP_MAX_DELTA_LINEAGE?.trim() ?? "";
   return /^\d{1,9}$/.test(raw) ? Number(raw) : DEFAULT_MAX_DELTA_LINEAGE;
@@ -135,7 +135,7 @@ function maxDeltaLineage(): number {
  * exception to the two-cycle bound (deletion safety is unchanged: tryReclaim still decides). Volume
  * UUIDs in the workspace identity would remove the need (deferred).
  */
-export const RENUMBERED_GRACE_MS = 10 * 60_000;
+const RENUMBERED_GRACE_MS = 10 * 60_000;
 export const WORKTREE_IDLE_MS = 48 * 60 * 60 * 1000;
 const WORKTREE_GC_BATCH = 8;
 type IdleObservation = { idleSince: number; observedAt?: number; lastAccessAt?: number; dirty: boolean };

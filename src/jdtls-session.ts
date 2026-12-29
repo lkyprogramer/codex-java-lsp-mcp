@@ -74,37 +74,26 @@ import {
 } from "./jdtls-lsp-io.js";
 import type { LspDiagnostic } from "./jdtls-lsp-types.js";
 
-export type { HierarchyEdge, HierarchyResult } from "./jdtls-hierarchy-walk.js";
 export {
   createJdtlsSemanticBackend,
   filterGeneratedCodeDiagnostics,
-  lifecycleGateFromRestartBackoffStatus,
-  semanticLifecycleGateFor
+  lifecycleGateFromRestartBackoffStatus
 } from "./jdtls-semantic-backend.js";
 export type {
-  JdtFirstTouchExecution,
-  JdtFirstTouchOperationTrace,
   JdtFirstTouchSessionTrace,
   JdtFirstTouchTraceHandle,
   TelemetryObservation
 } from "./jdtls-first-touch.js";
 export type {
-  DiagnosticFilterInput,
   LspDiagnostic,
-  LspDocumentSymbol,
   LspLocation,
-  LspLocationLink,
-  LspPosition,
-  LspRange,
-  LspSymbol
+  LspLocationLink
 } from "./jdtls-lsp-types.js";
 export {
-  classifyJdtStartError,
   forceTerminateJdtlsChild,
   resolveJdtlsRuntimePaths,
   validateJdtlsTransportEnvironment
 } from "./jdtls-lsp-io.js";
-export type { JdtlsRuntimePaths, SemanticGenerationClock } from "./jdtls-lsp-io.js";
 
 export type JdtlsLifecycleState =
   | "NEW"

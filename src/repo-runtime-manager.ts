@@ -184,7 +184,7 @@ const SEMANTIC_RETRY_MS = 30_000;
  * The daemon's one owner over `<owner cache root>/mac1`; the launcher's lock is checked before every
  * binding write. Without the launcher there is no lock, so there is no GC cycle either.
  */
-export function defaultIndexOwner(overrides: Partial<IndexOwnerOptions> = {}): () => Promise<IndexOwner> {
+function defaultIndexOwner(overrides: Partial<IndexOwnerOptions> = {}): () => Promise<IndexOwner> {
   const faultAt = faultBarrier();
   // Isolated validation only: a short GC cycle, so convergence within two cycles is observable.
   const gcCycleMs = process.env.JAVA_LSP_ISOLATED_VALIDATION === "1" && process.env.JAVA_LSP_GC_CYCLE_MS

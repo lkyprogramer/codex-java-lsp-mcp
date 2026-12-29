@@ -3,11 +3,9 @@
 // pos: V5R Phase 3. Diagnostic-only vector. TaskSuccess stays UNMEASURED without authorization.
 import type { ImpactCostV6, RetrievalCostVectorV1 } from "../../agent-types.js";
 
-export const BYTES_PER_TOKEN = 4;
+const BYTES_PER_TOKEN = 4;
 
 export type LambdaCalibrationStatus = "CALIBRATED_OFFLINE" | "BLOCKED_EXTERNAL" | "CALIBRATED_LIVE";
-
-export type { RetrievalCostVectorV1 };
 
 export type CostStepExtras = {
   toolCalls?: number;

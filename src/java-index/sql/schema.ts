@@ -34,7 +34,7 @@ export const FACT_MARKER_KIND = {
 
 export type FactMarkerKind = (typeof FACT_MARKER_KIND)[keyof typeof FACT_MARKER_KIND];
 
-export const INDEX_SCHEMA_SQL = `
+const INDEX_SCHEMA_SQL = `
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE sym(id INTEGER PRIMARY KEY, hash BLOB NOT NULL CHECK(length(hash)=16), text TEXT NOT NULL);
 CREATE INDEX sym_hash ON sym(hash);

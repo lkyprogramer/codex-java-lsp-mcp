@@ -29,7 +29,7 @@ const FRAMEWORK: EdgeKind[] = [
 ];
 const TESTS: EdgeKind[] = ["TESTS_TYPE", "TESTS_METHOD", "MOCKS_TYPE", "USES_FIXTURE"];
 
-export const OBLIGATIONS_BY_INTENT: Record<Intent, Obligation[]> = {
+const OBLIGATIONS_BY_INTENT: Record<Intent, Obligation[]> = {
   IMPLEMENTATION_CHANGE: [
     { id: "O1", role: "anchor-method", edgeKinds: ["DECLARES", "CONTAINS"] },
     { id: "O2", role: "direct-callees", edgeKinds: ["CALLS_EXACT", "CALLS_VIRTUAL", "DISPATCHES_TO"] },

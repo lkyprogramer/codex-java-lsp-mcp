@@ -1,20 +1,17 @@
 // input: Graph-search candidates plus sliced spans.
 // output: EvidenceBundle records. A bundle is not a file.
 // pos: JIN N4-02. Roles follow JIN §10.1.
-export const EVIDENCE_ROLES = [
-  "ANCHOR",
-  "CHANGE_SITE",
-  "CONTRACT",
-  "CALLEE",
-  "CALLER",
-  "IMPLEMENTATION",
-  "PERSISTENCE",
-  "DATAFLOW",
-  "FRAMEWORK",
-  "TEST"
-] as const;
-
-export type EvidenceRole = (typeof EVIDENCE_ROLES)[number];
+export type EvidenceRole =
+  | "ANCHOR"
+  | "CHANGE_SITE"
+  | "CONTRACT"
+  | "CALLEE"
+  | "CALLER"
+  | "IMPLEMENTATION"
+  | "PERSISTENCE"
+  | "DATAFLOW"
+  | "FRAMEWORK"
+  | "TEST";
 
 export type CodeSpan = {
   start: number;

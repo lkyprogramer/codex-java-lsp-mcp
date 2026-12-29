@@ -94,8 +94,8 @@ type Entry = {
 export const DELTA_INPUT_LIMIT = 400;
 /** Maximum dependency closure computed by an incremental builder. */
 export const DELTA_CLOSURE_LIMIT = 800;
-export const MAX_BUILDERS = 2;
-export const PARSERS_PER_BUILDER = 2;
+const MAX_BUILDERS = 2;
+const PARSERS_PER_BUILDER = 2;
 const JOB_MS = { delta: 60_000, full: 1_230_000 };
 /** A builder that sent its result exits on its own well within this. */
 const EXIT_GRACE_MS = 5_000;
