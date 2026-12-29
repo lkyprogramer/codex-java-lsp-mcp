@@ -14,7 +14,6 @@ import { createServer } from "node:net";
 import express from "express";
 import {
   HTTP_BODY_LIMIT_BYTES,
-  installDaemonSignalHandling,
   JavaLspHttpServer,
   listenLoopback,
   type JavaLspHttpServerAddress

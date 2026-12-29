@@ -17,7 +17,7 @@ import { javaFieldId, javaFileId, javaMethodId, javaTypeId } from "./stable-id.j
 import { collectCallSites } from "./ast-call-sites.js";
 import {
   buildParameter, buildTypeRef, countDimensions, extractAnnotations, findChildOfType,
-  parameterTypeNode, rangeOf, simpleNameOf, textOf, TYPE_DECL_TYPES, unknownTypeRef, type EnclosingFrame
+  parameterTypeNode, rangeOf, textOf, TYPE_DECL_TYPES, unknownTypeRef, type EnclosingFrame
 } from "./ast-fact-syntax.js";
 
 export type ExtractJavaInput = {

@@ -1,7 +1,7 @@
 // input: Java repo files and installed local JDKs.
 // output: Project JDK status and build-system facts for JDT LS settings.
 // pos: Small stdlib resolver; env is override/fallback, not the normal path.
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";

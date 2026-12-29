@@ -123,7 +123,7 @@ test("multiple wildcard candidates remain ambiguous", async () => {
 });
 
 test("repo-unique simple name is a lower-priority fallback", async () => {
-  const { registry, bundles } = await loadRegistry();
+  const { bundles } = await loadRegistry();
   const onlyOne = fakeType({ typeId: "type:only.OnlyOne", simpleName: "OnlyOne", fqn: "only.OnlyOne" });
   const augmented = buildTypeRegistryView([...Object.values(bundles).flatMap(b => b.types), onlyOne]);
   const resolver = new JavaNameResolver(augmented);

@@ -28,8 +28,7 @@ import {
   SnapshotJavaIndexClient,
   withRequestDefaults,
   withRequestView,
-  type RequestView,
-  type ViewLabels
+  type RequestView
 } from "./java-index/snapshot/request-view.js";
 import { probeLayoutOffThread, type LayoutContext } from "./layout-probe.js";
 import { OwnerAdmission, type OwnerAdmissionStatus } from "./index-builder/owner-admission.js";

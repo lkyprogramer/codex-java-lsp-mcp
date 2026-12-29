@@ -8,7 +8,7 @@ import test from "node:test";
 import { buildStaticEdges, resolveFileRefs } from "../edge-builder.js";
 import type { FactsIter, FactsReader } from "../facts-reader.js";
 
-import type { IndexedReference, JavaFileBundle, JavaSourceSet, JavaTypeFacts, JavaTypeRef, StaticEdgeKind } from "../index-types.js";
+import type { IndexedReference, JavaFileBundle, JavaSourceSet, JavaTypeFacts, StaticEdgeKind } from "../index-types.js";
 import { parseJavaSourceFile } from "../java-index-file-parse.js";
 import { createJavaParserBackend } from "../java-parser-backend.js";
 import { myBatisQualifiedId, type MyBatisMapperResourceFacts } from "../mybatis-types.js";
@@ -223,25 +223,6 @@ test("SqlFactsStore point lookups, files, mybatis, and iterators match JavaIndex
 
 function relativePathOfFileId(fileId: string): string {
   return fileId.startsWith("file:") ? fileId.slice("file:".length) : fileId;
-}
-
-function resolvedRepoTypeIds(ref: JavaTypeRef | undefined): string[] {
-  if (!ref) return [];
-  const ids: string[] = [];
-  if (ref.resolution.state === "RESOLVED_REPO") ids.push(ref.resolution.typeId);
-  for (const argument of ref.typeArguments) ids.push(...resolvedRepoTypeIds(argument));
-  return ids;
-}
-
-function refTargetsType(ref: JavaTypeRef, target: JavaTypeFacts, store: SqlFactsStore, implementerFile?: string): boolean {
-  if (resolvedRepoTypeIds(ref).includes(target.typeId)) return true;
-  if (ref.simpleName !== target.simpleName) return false;
-  if (target.fqn && ref.qualifiedName === target.fqn) return true;
-  const ids = store.typeIdsBySimpleName.get(ref.simpleName);
-  if (ids && ids.size === 1 && [...ids][0] === target.typeId) return true;
-  if (!implementerFile || !target.fqn) return false;
-  const file = store.filesByPath.get(implementerFile);
-  return Boolean(file?.imports.some(item => item.qualifiedName === target.fqn));
 }
 
 function implementersOfAnyFromStore(store: SqlFactsStore, typeIds: readonly string[]): string[] {

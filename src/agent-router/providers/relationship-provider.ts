@@ -6,7 +6,6 @@ import type { CandidateFile, ResolvedAnchor } from "../../agent-types.js";
 import type { FrameworkCallSite, FrameworkFileFacts, FrameworkMethodDeclaration, FrameworkTypeRef } from "../framework-index-view.js";
 import {
   MAX_FACTS_FOR_FILES,
-  type FactsForFileItem,
   type JavaMethodFact,
   type JavaSourceFacts
 } from "../router-facts.js";

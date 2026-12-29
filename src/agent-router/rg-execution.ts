@@ -1,14 +1,13 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import type { CandidateFile, ImpactOptions, ResolvedAnchor, RgPlanSection, RgSectionSummary } from "../agent-types.js";
-import type { RoutingPolicy } from "../routing-policy.js";
 import type { Completion } from "../runtime/completion.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { RgRunner } from "../search/rg-runner.js";
 import type { RgQuery, SearchResult } from "../search/search-types.js";
 import { mergeCandidate } from "./candidate-helpers.js";
-import { summaryFromSearchResult, type RgCommandSummary } from "./rg-plan.js";
+import type { RgCommandSummary } from "./rg-plan.js";
 
 /** Upper bound on any single section; the request deadline is the real bound. */
 const RG_SECTION_CAP_MS = 15000;

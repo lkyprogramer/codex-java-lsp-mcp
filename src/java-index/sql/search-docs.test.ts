@@ -11,7 +11,7 @@ import { extractMyBatisMapperFacts } from "../mybatis-xml-extractor.js";
 import { close, openIndexDb } from "./driver.js";
 import { ensureSchema } from "./schema.js";
 import { recordsFromBundle } from "../entity-search.js";
-import { readBundle, writeBundle } from "./rows.js";
+import { writeBundle } from "./rows.js";
 import { rebuildEntityDf, writeEntityRecord } from "./entity-tokens.js";
 import {
   commitSearchDocStats,

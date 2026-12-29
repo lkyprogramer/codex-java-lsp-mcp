@@ -161,7 +161,6 @@ export function searchContextGraph(
 ): GraphSearchResult {
   const maxHops = Math.min(8, Math.max(0, budgets.maxHops ?? DEFAULT_BUDGETS.maxHops));
   const maxExpansions = Math.min(2048, Math.max(1, budgets.maxExpansions ?? DEFAULT_BUDGETS.maxExpansions));
-  const tokenBudget = Math.max(256, budgets.tokenBudget ?? DEFAULT_BUDGETS.tokenBudget);
   const pathNodes = graph.nodesByPath(startRelativePath).map(node => node.id);
   const startNode = graph.nodesById.get(startRelativePath);
   if (startNode && !pathNodes.includes(startNode.id)) pathNodes.push(startNode.id);

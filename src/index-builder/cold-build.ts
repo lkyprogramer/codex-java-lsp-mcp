@@ -5,7 +5,6 @@ import { captureCensus, finishCaptureCensus, type CaptureCensusEntry } from "./c
 import { realpath } from "node:fs/promises";
 import { cpus } from "node:os";
 import { setImmediate } from "node:timers/promises";
-import path from "node:path";
 import { probeLayout, type LayoutContext } from "../layout-probe.js";
 import { buildStaticEdges, resolveFileRefs } from "../java-index/edge-builder.js";
 import { recordsFromBundle } from "../java-index/entity-search.js";
@@ -18,7 +17,7 @@ import type { MyBatisMapperResourceFacts } from "../java-index/mybatis-types.js"
 import { JavaNameResolver } from "../java-index/name-resolver.js";
 import { KnowledgeGraphBuilder } from "../java-knowledge/graph-builder.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../java-index/builder/parse-cache.js";
-import { prepareCached, withTransaction, type IndexDatabase } from "../java-index/sql/driver.js";
+import { prepareCached, type IndexDatabase } from "../java-index/sql/driver.js";
 import { rebuildEntityDf, writeEntityRecord } from "../java-index/sql/entity-tokens.js";
 import {
   commitSearchDocStats,
@@ -544,7 +543,7 @@ function isFatalIndexIoError(err: unknown): boolean {
   return /invalid repo-relative|not within the repo/.test(message);
 }
 
-export function writeKnowledgeAndEntities(db: IndexDatabase, generation: number, repoRoot: string, stages?: PipelineMetrics, batchSize = COLD_BUILD_BATCH_SIZE): void {
+export function writeKnowledgeAndEntities(db: IndexDatabase, generation: number, _repoRoot: string, stages?: PipelineMetrics, batchSize = COLD_BUILD_BATCH_SIZE): void {
   if (!Number.isInteger(batchSize) || batchSize <= 0) throw new Error("positive graph batch size required");
   const sql = new SqlFactsStore(db, { factsAreImmutable: true });
   const graph = new SqlKnowledgeGraph(db);

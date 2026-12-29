@@ -86,7 +86,7 @@ async function startStatelessHost(projectsConfigPath: string, port = 0): Promise
     try {
       await protocol.connect(transport);
       await transport.handleRequest(request, response, request.body);
-    } catch (error) {
+    } catch {
       if (!response.headersSent) {
         response.status(500).json({
           jsonrpc: "2.0",

@@ -56,7 +56,6 @@ import {
   type JavaIndexView
 } from "../java-index/java-index-view.js";
 import {
-  anchorToSourceFacts,
   bundleToSourceFacts,
   fallbackSourceFacts,
   MAX_FACTS_FOR_FILES,
@@ -106,7 +105,6 @@ const TYPE_REFERENCE_EDGE_KINDS: StaticEdgeKind[] = [
 ];
 
 const IMPORT_EDGE_KINDS: StaticEdgeKind[] = ["IMPORTS"];
-const IMPLEMENTS_EDGE_KINDS: StaticEdgeKind[] = ["IMPLEMENTS", "EXTENDS"];
 
 export type RouterIndexStatus = {
   entries: number;

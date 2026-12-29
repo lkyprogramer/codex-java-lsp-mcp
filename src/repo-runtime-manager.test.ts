@@ -5,8 +5,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { changeBatchFor, RepoRuntimeManager, type IndexOwnerSource, type ManagedToolContext } from "./repo-runtime-manager.js";
 import { GenerationClock, type RepoChangeBatch } from "./repo-generation.js";
-import type { JavaIndexStatus } from "./java-index/index-types.js";
-import { DeadlineBudget } from "./runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
 import { isJavaIndexPrewarmReady } from "./java-index/java-index-client-api.js";
 import { repoCacheRoot } from "./repo-layout.js";
@@ -1343,37 +1341,5 @@ function fakeContext(
       dispose() {}
     } as never,
     javaIndex: {} as never
-  };
-}
-
-function completeJavaIndexStatus(generation: number): JavaIndexStatus {
-  return {
-    state: "READY",
-    indexedGeneration: generation,
-    files: 1,
-    types: 1,
-    methods: 1,
-    edges: 0,
-    snapshotBytes: 0,
-    pendingForeground: 0,
-    pendingBackground: 0,
-    coverage: [{
-      root: "src/main/java",
-      generation,
-      state: "COMPLETE",
-      discoveredFiles: 1,
-      indexedFiles: 1,
-      failedFiles: 0,
-      recoveredFiles: 0,
-      extractorVersion: "test"
-    }],
-    resourceCoverage: [{
-      root: "src/main/resources",
-      generation,
-      state: "COMPLETE",
-      discoveredFiles: 1,
-      indexedFiles: 1,
-      failedFiles: 0
-    }]
   };
 }

@@ -17,7 +17,7 @@ import { searchEntitiesDetailed } from "../../test-support/entity-search-oracle.
 import { close, openIndexDb, statementCacheSizeForTesting } from "./driver.js";
 import { ensureSchema } from "./schema.js";
 import { writeBundle } from "./rows.js";
-import { replaceAllEntities, writeEntityRecord } from "./entity-tokens.js";
+import { replaceAllEntities } from "./entity-tokens.js";
 import { SqlEntitySearch } from "./entity-search.js";
 import { attachLocators } from "./entity-locators.js";
 import { commitSearchDocStats, rebuildSearchDocDf, replaceSearchDocuments } from "./search-docs.js";

@@ -18,7 +18,7 @@ import { mkdir, readFile, readdir, realpath, rm, writeFile, appendFile } from "n
 import path from "node:path";
 import { promisify } from "node:util";
 import { cliOptions, contains, isMain, readJson, requireValue, runCli, sha256, writeJson } from "./ilv2-mac-contracts.mjs";
-import { lineRange, readJsonl, verifyDataset } from "./ilv2-mac-eval-dataset.mjs";
+import { lineRange, verifyDataset } from "./ilv2-mac-eval-dataset.mjs";
 import { isResourceSelector, readNamedResources } from "./ilv2-mac-named-resources.mjs";
 import { callerWindowPlan, readCallerWindows } from "./ilv2-mac-caller-windows.mjs";
 

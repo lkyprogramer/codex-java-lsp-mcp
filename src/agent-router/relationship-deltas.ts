@@ -4,7 +4,7 @@
 //      candidate score mutation or routing-policy-dependent behavior.
 import type { RouterIndex } from "./java-index-router.js";
 import type { JavaMethodFact, JavaSourceFacts } from "./router-facts.js";
-import type { CandidateFile, ImpactOptions, ResolvedAnchor } from "../agent-types.js";
+import type { CandidateFile, ResolvedAnchor } from "../agent-types.js";
 import {
   annotationCollaborationDelta,
   kindPairingDelta,

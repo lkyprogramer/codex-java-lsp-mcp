@@ -21,7 +21,8 @@ export default tseslint.config(
       "@typescript-eslint/no-non-null-assertion": "error",
       "@typescript-eslint/no-unused-vars": ["error", {
         argsIgnorePattern: "^_",
-        caughtErrorsIgnorePattern: "^_"
+        caughtErrorsIgnorePattern: "^_",
+        ignoreRestSiblings: true
       }],
       // node:test's test/describe/it return a promise the runner awaits; an unawaited call there is the idiom.
       "@typescript-eslint/no-floating-promises": ["error", {

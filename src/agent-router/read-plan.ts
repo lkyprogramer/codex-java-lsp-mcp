@@ -9,7 +9,6 @@ import type {
   ReadPlanBudget,
   ReadPlanItemV6,
   ReadPriority,
-  ReadRange,
   ResolvedImpactProfile
 } from "../agent-types.js";
 import type { IndexedReadRangeResult } from "../java-index/index-types.js";

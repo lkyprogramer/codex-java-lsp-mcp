@@ -9,7 +9,6 @@ import {
   type JavaSourceFacts
 } from "../router-facts.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
-import type { ProviderInput } from "../evidence.js";
 import { collectRelationshipEvidence, prioritizedImplementationContinuationPaths, type RelationshipProviderInput } from "./relationship-provider.js";
 
 const options: ImpactOptions = {
@@ -1306,12 +1305,6 @@ test("relationship typed batch preserves deadline and cancellation completions",
     assert.equal(postTerminalCalls, 0, "deadline/cancellation must stop all later JavaIndex work");
   }
 });
-
-function evidenceIdentity(result: { evidence: Array<{ kind: string; candidateFile: string; anchorId: string; weight: number }> }): string {
-  return result.evidence
-    .map(item => `${item.kind}:${item.candidateFile}:${item.anchorId}:${item.weight}`)
-    .join("|");
-}
 
 test("an already-expired relationship request performs no JavaIndex work", async () => {
   let calls = 0;

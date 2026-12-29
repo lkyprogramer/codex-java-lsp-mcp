@@ -156,7 +156,7 @@ function javaBaseName(path: string): string {
   return path.split("/").pop()?.replace(/\.java$/i, "") ?? "";
 }
 
-function companionNames(paths: readonly string[], tokenSet: Set<string> = new Set(), hop0Tokens: Set<string> = new Set()): Set<string> {
+function companionNames(paths: readonly string[], hop0Tokens: Set<string> = new Set()): Set<string> {
   const names = new Set<string>();
   for (const path of paths) {
     const base = javaBaseName(path);
@@ -313,7 +313,7 @@ export function frontierCandidates(
   const selectedTokens = tokensOf(selectedPaths);
   const hop1Paths = new Set(selected.filter(item => item.hops === 1).map(item => item.path));
   const serviceTokens = tokensOf(selectedPaths.filter(path => /Service(?:Impl)?\.java$/i.test(path)));
-  const companions = companionNames(selectedPaths, selectedTokens, hop0Tokens);
+  const companions = companionNames(selectedPaths, hop0Tokens);
   const stems = controllerStems([...hop0.map(item => item.path), ...selectedPaths]);
   const rankHop2 = (bundle: EvidenceBundleCandidate) => hop2PickRank(bundle, companions, stems, hop1Paths, anchorPrefix, serviceTokens);
   const hop2Near = hop2

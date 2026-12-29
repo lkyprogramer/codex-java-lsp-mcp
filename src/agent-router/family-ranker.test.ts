@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { CandidateEvidence, EvidenceCompleteness, EvidenceFamily, EvidenceSignal } from "./evidence.js";
+import type { CandidateEvidence, EvidenceCompleteness, EvidenceSignal } from "./evidence.js";
 import { confidenceLabel, familyContribution, genericFamilyRankPolicy, rankCandidates } from "./family-ranker.js";
 
 let nextSignalId = 0;

@@ -22,12 +22,10 @@ import { extractMyBatisMapperFacts } from "../java-index/mybatis-xml-extractor.j
 import type { MyBatisMapperResourceFacts } from "../java-index/mybatis-types.js";
 import { JavaNameResolver } from "../java-index/name-resolver.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../java-index/builder/parse-cache.js";
-import { bindChunks, inClause, prepareCached, withTransaction, withAsyncTransaction, indexDbPath, isMemoryPath, type IndexDatabase } from "../java-index/sql/driver.js";
+import { prepareCached, withTransaction, withAsyncTransaction, indexDbPath, isMemoryPath, type IndexDatabase } from "../java-index/sql/driver.js";
 import { replaceEntitiesForPath, withEntitySearchDelta } from "../java-index/sql/entity-tokens.js";
 import {
-  commitSearchDocStats,
   deleteSearchDocumentsForPath,
-  rebuildSearchDocDf,
   myBatisBindingFilter,
   replaceSearchDocuments,
   replaceSearchDocumentsForSource

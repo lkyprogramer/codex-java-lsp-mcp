@@ -29,7 +29,6 @@ import type {
 } from "../index-types.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { readIndexCounts, readMeta, readSourceRootCounts } from "../../index-builder/progress.js";
-import { noteTelemetryHydratePhases } from "../../telemetry/impact-telemetry.js";
 import { close as closeDb, compactWalFile, DEFAULT_SQLITE_CACHE_KB, isMemoryPath, openIndexDb, prepareCached, type IndexDatabase } from "./driver.js";
 import { schemaVersionsMatch } from "./schema.js";
 import { SqlEntitySearch } from "./entity-search.js";

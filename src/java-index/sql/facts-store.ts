@@ -24,7 +24,7 @@ import { loadFileForAnchor, loadOwnerMemberRows, loadTypesForAnchor, resolveAnch
 import { bindChunks, inClause, prepareCached, toSafeInt, type IndexDatabase } from "./driver.js";
 import { decodeFacts, readBundle, STATIC_EDGE_SELECT, staticEdgeFromSqlRow } from "./rows.js";
 import { FACT_MARKER_KIND, type FactMarkerKind } from "./schema.js";
-import { internSym, symId } from "./sym.js";
+import { symId } from "./sym.js";
 
 export { decodeFacts };
 

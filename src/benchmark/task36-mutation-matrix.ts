@@ -11,7 +11,7 @@ import path from "node:path";
 import type { ImpactOptions } from "../agent-types.js";
 import { AgentRouter } from "../agent-router/index.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
-import type { JavaFileBundle, JavaIndexStatus } from "../java-index/index-types.js";
+import type { JavaFileBundle } from "../java-index/index-types.js";
 import { RouterJavaIndex } from "../agent-router/java-index-router.js";
 import { fqnOfTypeId } from "../agent-router/framework-index-view.js";
 import { IndexOwner, type PublishEvent, type WorkspaceIndex } from "../java-index/snapshot/index-owner.js";

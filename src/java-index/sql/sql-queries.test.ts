@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -56,28 +56,6 @@ function normalizeContext(value: unknown): unknown {
     unresolved: [...(cloned.unresolved ?? [])].sort(byPath),
     evidence: [...(contract?.evidence ?? [])].map(item => item.path ?? "").sort()
   };
-}
-
-function listAbsolute(root: string, suffix: string): string[] {
-  const out: string[] = [];
-  const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (entry.name.endsWith(suffix)) out.push(full);
-    }
-  };
-  walk(root);
-  return out.sort();
-}
-
-async function waitUntil(condition: () => Promise<boolean>, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    if (await condition()) return;
-    if (Date.now() >= deadline) throw new Error(`timed out after ${timeoutMs}ms`);
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
 }
 
 function goldenRows(): GoldenRow[] {

@@ -2,25 +2,20 @@
 // output: End-to-end proof that AgentRouter consumes async V2 facts without falling back to a repository scan.
 // pos: Task 22 router integration and no-hidden-rg-fallback coverage.
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { AgentRouter } from "../agent-router/index.js";
-import { asImpactResult, viewImpactFiles } from "../agent-router/output-compact.js";
+import { asImpactResult } from "../agent-router/output-compact.js";
 import type { ImpactOptions } from "../agent-types.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { RgRunner } from "../search/rg-runner.js";
 import type { RgQuery, SearchResult } from "../search/search-types.js";
-import { createGitWorktreeFamily } from "../test-support/git-worktree.test.js";
-import { resolveWorktreeIdentity } from "../worktree-identity.js";
-import { probeLayout } from "../layout-probe.js";
-import { computeBuildFingerprint, computeExtractorVersion } from "./build-fingerprint.js";
 import { SqlJavaIndexClient } from "./sql/sql-client.js";
 import { LocalBuilder } from "./local-builder.js";
 import { localRouterIndex } from "./local-index.js";
 import { RouterJavaIndex } from "../agent-router/java-index-router.js";
-import { STABLE_ID_VERSION } from "./stable-id.js";
 
 function options<const T extends Partial<ImpactOptions>>(overrides: T): ImpactOptions & T {
   return {
@@ -110,26 +105,6 @@ async function waitForCompleteIndex(index: RouterJavaIndex): Promise<void> {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   assert.fail("fixture JavaIndex did not reach complete coverage within 2 seconds");
-}
-
-async function waitForBackgroundSweep(client: SqlJavaIndexClient): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if ((await client.status()).pendingBackground === 0) return;
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-  assert.fail("fixture JavaIndex background sweep did not settle within 2 seconds");
-}
-
-async function buildCompleteSnapshot(root: string, cacheDir: string): Promise<void> {
-  const dbPath = path.join(cacheDir, "index.sqlite");
-  const client = new SqlJavaIndexClient(root, dbPath, new LocalBuilder({ repoRoot: root, dbPath }));
-  try {
-    await client.open(0);
-    await client.reconcile(0);
-    await waitForBackgroundSweep(client);
-  } finally {
-    await client.close();
-  }
 }
 
 async function writeJava(root: string, relativePath: string, content: string): Promise<string> {
