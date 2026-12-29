@@ -4,6 +4,7 @@
 
 | 脚本 | 用途 | 入口 |
 |---|---|---|
+| `s5c-apfs/run.mjs` | 在隔离工作区比较 APFS 克隆属性与完整源码哈希。入口调用 `fixtures.mjs`、`compare.mjs` 和 `clone-attributes.c` | [S5c 实验与验收](../docs/s5c-apfs-source-reuse.md) |
 | `new-java-worktree.sh` | 从主仓创建 Java 工作区，检出成功后异步通知现有 owner | [工作区预热](../README.md#工作区预热) |
 | `notify-java-worktree.mjs` | 验证 linked worktree 并向受管本机 owner 发送一次通知 | `new-java-worktree.sh` |
 | `ilv2-mac-release.mjs` | 正式候选一次验收、复核和原地升级 | [发布流程](../docs/operations/mac-17-release.md) |
