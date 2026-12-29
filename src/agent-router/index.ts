@@ -1,12 +1,9 @@
-// input: java_impact tool arguments, JavaIndex facts, optional JDT LS context, and rg output.
+// input: java_impact tool arguments, JavaIndex facts, and rg output.
 // output: Compact V6 impact map, read plan, and evidence gaps.
-// pos: Single agent-grade semantic router for Java navigation (Task 22: JavaIndex V2).
+// pos: Single agent-grade static router for Java navigation (Task 22: JavaIndex V2).
 import { availableParallelism } from "node:os";
-import { JdtlsSession } from "../jdtls-session.js";
 import type { RouterIndex } from "./java-index-router.js";
 import type { FrameworkIndexView } from "./framework-index-view.js";
-import { FileSemanticEdgeStoreV2, type SemanticEdgeStoreV2 } from "../semantic-edge-store.js";
-import { computeBuildFingerprint } from "../java-index/build-fingerprint.js";
 import { probeLayout, type LayoutContext } from "../layout-probe.js";
 import { resolveFamilyRankPolicy, resolveRoutingPolicy, type RoutingPolicy } from "../routing-policy.js";
 import { resolveAnchor } from "./anchor.js";
@@ -27,11 +24,8 @@ import {
   createImportGraphMetrics,
   JavaIndexRpcTelemetryCollector,
   relationshipRpcSummary,
-  createPersistedSemanticMetrics,
-  createSemanticMetrics,
   createTypeReferenceMetrics,
   rgCacheDelta,
-  sessionCacheDelta,
   sourceFactsDelta,
   updateCollectorElapsed
 } from "./impact-metrics.js";
@@ -39,7 +33,6 @@ import { runRgSection } from "./rg-execution.js";
 import { summaryFromSearchResult, type RgCommandSummary } from "./rg-plan.js";
 import { noteImpactStage, noteTelemetryHydratePhases } from "../telemetry/impact-telemetry.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
-import type { RepoChangeBatch } from "../repo-generation.js";
 import type { RequestContext } from "../runtime/request-context.js";
 import type { SourceRange } from "../runtime/source-range.js";
 import { GenerationRgCache } from "../search/rg-cache.js";
@@ -53,7 +46,6 @@ import {
   collectTypeReferenceEvidence
 } from "./providers/static-provider.js";
 import { collectLexicalEvidence } from "./providers/lexical-provider.js";
-import { collectLiveSemanticEvidence, collectPersistedSemanticEvidence } from "./providers/semantic-provider.js";
 import { collectSupportEvidence } from "./providers/support-provider.js";
 import { collectRelationshipEvidence } from "./providers/relationship-provider.js";
 import { collectFrameworkEvidence, FRAMEWORK_ADAPTERS } from "./providers/framework-provider.js";
@@ -87,9 +79,7 @@ const RG_CACHE_TTL_MS = positiveInteger(process.env.JAVA_LSP_RG_CACHE_TTL_MS, 30
 const RG_CONCURRENCY = positiveInteger(process.env.JAVA_LSP_RG_CONCURRENCY, Math.min(4, availableParallelism()));
 // Used only when a caller does not supply the request budget (benchmarks, tests).
 const DEFAULT_ROUTER_DEADLINE_MS = positiveInteger(process.env.JAVA_LSP_ROUTER_DEADLINE_MS, 15000);
-// Live JDT is optional enrichment. Preserve enough of the caller's absolute
-// budget for the mandatory AST range batch, final freshness sample and result
-// assembly; the child budget can expire without extending the parent request.
+// Preserve request budget for the mandatory range batch and result assembly.
 const FINALIZATION_RESERVE_MS = 500;
 
 /**
@@ -110,10 +100,10 @@ export class AgentRouter {
   private readonly rgCache = new GenerationRgCache(RG_CACHE_TTL_MS);
   private rgHits = 0;
   private rgMisses = 0;
+  private rgGeneration = 0;
 
   constructor(
     private readonly repoRoot: string,
-    private readonly session: JdtlsSession,
     // Every real caller passes a RouterJavaIndex, which implements both -
     // a separate constructor param for the same underlying object would
     // just be two names for one instance. See evidence.ts's ProviderInput
@@ -122,28 +112,9 @@ export class AgentRouter {
     private readonly layoutContext: LayoutContext = probeLayout(repoRoot),
     private readonly routingPolicy: RoutingPolicy = resolveRoutingPolicy(repoRoot),
     private readonly rgRunner: RgRunner = new RgRunner(),
-    // Appended last (not inserted among the params above) so every existing
-    // positional call site - several tests pass rgRunner positionally with
-    // `undefined` placeholders before it - keeps working unchanged.
-    private readonly edgeStoreV2: SemanticEdgeStoreV2 = new FileSemanticEdgeStoreV2(repoRoot),
     // V3.2-29 benchmark-only ablation override; production callers never pass this.
     private readonly frameworkAdapters: typeof FRAMEWORK_ADAPTERS = FRAMEWORK_ADAPTERS
   ) {}
-
-  /**
-   * Computed once per AgentRouter instance (i.e. once per repo-runtime) and
-   * cached - computeBuildFingerprint() does real file I/O, so this must
-   * never run per request. Reset to undefined only by a BUILD_CHANGE batch
-   * in onRepoChanged().
-   */
-  private buildFingerprintCache: Promise<string> | undefined;
-
-  private buildFingerprint(): Promise<string> {
-    if (!this.buildFingerprintCache) {
-      this.buildFingerprintCache = computeBuildFingerprint(this.repoRoot, this.layoutContext);
-    }
-    return this.buildFingerprintCache;
-  }
 
   rgCacheStatus(): RouterStatus {
     this.rgCache.evictExpired();
@@ -152,7 +123,7 @@ export class AgentRouter {
       entries: this.rgCache.size,
       hits: this.rgHits,
       misses: this.rgMisses,
-      generation: this.session.cacheStatus().invalidations,
+      generation: this.rgGeneration,
       ttlMs: RG_CACHE_TTL_MS
     };
   }
@@ -165,40 +136,10 @@ export class AgentRouter {
     this.clearRgCache();
   }
 
-  /**
-   * SemanticEdgeStoreV2's writes are debounced in-memory (see
-   * semantic-edge-store.ts's scheduleFlush) - this forces the pending gzip
-   * write immediately, for repo-runtime shutdown. A failed flush must never
-   * fail shutdown; callers are expected to `.catch()` this like the
-   * neighboring javaIndexClient?.close() call.
-   */
-  async flushSemanticEdgeStore(): Promise<void> {
-    await this.edgeStoreV2.flush();
-  }
-
   /** Drop cache entries taken before the current generation. */
   invalidateGeneration(generation: number): void {
-    this.rgCache.invalidateBefore(generation);
-  }
-
-  /**
-   * Applies a coordinator change batch: the rg cache is invalidated below the
-   * new generation, and SemanticEdgeStoreV2 is invalidated to match. A
-   * BUILD_CHANGE anywhere in the batch treats the whole batch as a build
-   * change (every prior buildFingerprint is suspect, so a full wipe via
-   * clearForBuildChange matches putComplete()'s own per-edge fingerprint
-   * semantics) and also invalidates the cached buildFingerprint so the next
-   * request recomputes it; otherwise applyChanges() does dependency-based
-   * selective invalidation instead of a full wipe.
-   */
-  onRepoChanged(batch: RepoChangeBatch): void {
-    this.rgCache.invalidateBefore(batch.generation);
-    if (batch.changes.some(change => change.kind === "BUILD_CHANGE")) {
-      this.edgeStoreV2.clearForBuildChange(batch.generation);
-      this.buildFingerprintCache = undefined;
-    } else {
-      this.edgeStoreV2.applyChanges(batch);
-    }
+    this.rgGeneration = Math.max(this.rgGeneration, generation);
+    this.rgCache.invalidateBefore(this.rgGeneration);
   }
 
   async impact(
@@ -252,13 +193,9 @@ export class AgentRouter {
     const phaseMs: Record<string, number> = {};
     noteImpactStage("impact.anchor", budget);
     const sourceBefore = await timed(phaseMs, "sourceStatusBefore", async () => this.javaIndex.routerStatus());
-    const cacheBefore = await timed(phaseMs, "sessionCacheBefore", async () => this.session.cacheStatus());
     const rgBefore = await timed(phaseMs, "rgCacheBefore", async () => this.rgCacheStatus());
-    const semantic = createSemanticMetrics(options);
     const typeReference = createTypeReferenceMetrics();
     const importGraph = createImportGraphMetrics();
-    const persistedSemantic = createPersistedSemanticMetrics();
-    const buildFingerprint = await this.buildFingerprint();
     const anchors = await timed(phaseMs, "resolveAnchors", async () => Promise.all(options.anchors.map((anchor, index) => resolveAnchor({
       repoRoot: this.repoRoot,
       javaIndex: this.javaIndex,
@@ -281,12 +218,9 @@ export class AgentRouter {
       generation,
       budget,
       phaseMs,
-      session: this.session,
-      edgeStoreV2: this.edgeStoreV2,
-      buildFingerprint,
       concurrency: RG_CONCURRENCY,
       loadRgSummary: (section, currentOptions, currentAnchors) => this.rgSummary(section, currentOptions, currentAnchors, budget, freshness),
-      metrics: { typeReference, importGraph, persistedSemantic, semantic }
+      metrics: { typeReference, importGraph }
     };
     const anchorPaths = anchors.map(anchor => anchor.absolutePath);
     const evidenceLedger = new EvidenceLedger(this.repoRoot, anchorPaths);
@@ -294,7 +228,7 @@ export class AgentRouter {
     // Stop admitting optional work at the finalization boundary. In-flight
     // reads still obey the original request's cancellation and hard deadline.
     const enrichment = budget.forStage(Number.MAX_SAFE_INTEGER, FINALIZATION_RESERVE_MS);
-    const lexicalOutcome = await collectInitialEvidence(providerInputBase, evidenceLedger, anchorPaths, enrichment);
+    const lexicalOutcome = await collectInitialEvidence(providerInputBase, evidenceLedger, enrichment);
     const normalizedStaticEvidence = [...evidenceLedger.normalized().values()]
       .filter(candidate => candidate.signals.some(signal => signal.family === "STATIC_STRUCTURE"));
     noteImpactStage("impact.framework", budget);
@@ -308,7 +242,7 @@ export class AgentRouter {
     const timedOut = evidenceLedger.outcomes().filter(item => item.completion === "PARTIAL_TIMEOUT").map(item => item.providerId);
 
     const familyRankPolicy = resolveFamilyRankPolicy(this.routingPolicy);
-    // Static CALLS and METHOD_RELATION evidence shape the protected plan before live JDT.
+    // Static CALLS and METHOD_RELATION evidence shape the protected plan.
     noteImpactStage("impact.relationship", budget);
     const relationshipCandidates = await rankCandidatePool(evidenceLedger.normalized(), {
       anchors,
@@ -336,22 +270,6 @@ export class AgentRouter {
       }
     ));
 
-    // Live JDT budget is spent only after the protected read-plan paths are
-    // already pinned from cheaper evidence, matching the pre-Task-24 order.
-    // Both seed and verification consume this one child deadline. The nested
-    // JavaIndex binding also prevents optional edge-persistence lookups from
-    // borrowing the finalization reserve through the outer request scope.
-    noteImpactStage("impact.semantic", budget);
-    const liveSemanticBudget = budget.forStage(options.semanticTimeoutMs, FINALIZATION_RESERVE_MS);
-    const collectLiveSemantic = () => collectLiveSemanticEvidence({
-      ...providerInputBase,
-      budget: liveSemanticBudget,
-      existingCandidatePaths: evidenceLedger.paths()
-    });
-    const liveSemanticOutcome = await (this.javaIndex.withRequestOptions
-      ? this.javaIndex.withRequestOptions({ budget: liveSemanticBudget }, collectLiveSemantic)
-      : collectLiveSemantic());
-    evidenceLedger.append(liveSemanticOutcome);
     noteImpactStage("impact.support", budget);
     const supportOutcome = await collectSupportEvidence({ ...providerInputBase, existingCandidatePaths: evidenceLedger.paths() });
     evidenceLedger.append(supportOutcome);
@@ -398,11 +316,7 @@ export class AgentRouter {
     } = readPlanResult;
     noteImpactStage("impact.finalize", budget);
     const ranked = truncateRankedCandidatePool(rankedPool, rankContext, new Set(readPlanResult.selectedPaths));
-    const cacheAfter = await timed(phaseMs, "sessionCacheAfter", async () => this.session.cacheStatus());
     const rgAfter = await timed(phaseMs, "rgCacheAfter", async () => this.rgCacheStatus());
-    // One status() call shared by the Lombok gap and semantic.readiness below -
-    // both want the same JDT session snapshot, and status() is not free.
-    const sessionStatus = this.session.status();
     // The result-level Lombok gap is about the files this request will expose
     // to the agent, not only the anchor declaration.  A service can call a
     // Lombok-generated getter on a selected DTO/entity without carrying any
@@ -412,7 +326,7 @@ export class AgentRouter {
       ...readPlanResult.selectedPaths
     ])];
     const lombok = await timed(phaseMs, "lombokCompleteness", async () =>
-      lombokCompleteness(sessionStatus.generatedCode, lombokScopePaths, this.javaIndex, generation, budget));
+      lombokCompleteness(lombokScopePaths, this.javaIndex, generation, budget));
     // Earlier request-scoped status consumers share sourceBefore. Force the
     // final probe after every request-time JavaIndex consumer (including
     // Lombok completeness) so generation/coverage changes remain observable.
@@ -430,7 +344,7 @@ export class AgentRouter {
       suppressed,
       evidenceGaps: [
         ...(timedOut.length ? [`${[...new Set(timedOut)].join(", ")} evidence partial; time reserved for the read plan.`] : []),
-        ...evidenceGaps(anchors, options, { ...semantic, lombokIncomplete: lombok.taskGapDetected }),
+        ...evidenceGaps(anchors, options, lombok.taskGapDetected),
         ...(readPlanBound.gap ? [readPlanBound.gap] : []),
         ...readPlanResult.evidenceGaps
       ],
@@ -441,14 +355,9 @@ export class AgentRouter {
         coverage: coverageV6(sourceAfter.coverage),
         changedDuringRequest: sourceAfter.javaIndex.indexedGeneration !== sourceBefore.javaIndex.indexedGeneration
       },
-      semanticCompletion: liveSemanticOutcome.completion,
-      semanticReadiness: sessionStatus.state,
       metrics: {
-        semantic,
         typeReference,
         importGraph,
-        persistedSemantic,
-        cache: sessionCacheDelta(cacheBefore, cacheAfter),
         rgCache: rgCacheDelta(rgBefore, rgAfter),
         sourceFacts: sourceFactsDelta(sourceBefore, sourceAfter, anchors),
         javaIndex: {
@@ -480,9 +389,6 @@ export class AgentRouter {
     freshness: RouterFreshness
   ): Promise<RgCommandSummary> {
     this.rgCache.evictExpired();
-    // The request's repo generation is the single cache key dimension. The old
-    // session.cacheStatus().invalidations source was 0 on the fast path, so an
-    // edit never invalidated an rg result (C-03).
     const generation = freshness.generation;
     const key = JSON.stringify({ repoRoot: this.repoRoot, section, focusModules: options.focusModules, excludeModules: options.excludeModules });
     const score = (result: SearchResult): RgCommandSummary => summaryFromSearchResult({
@@ -531,11 +437,8 @@ function coverageV6(coverage: "complete" | "partial" | "degraded"): "COMPLETE" |
 async function collectInitialEvidence(
   input: Omit<ProviderInput, "existingCandidatePaths">,
   ledger: EvidenceLedger,
-  anchorPaths: readonly string[],
   enrichment: DeadlineBudget
 ): ReturnType<typeof collectLexicalEvidence> {
-  noteImpactStage("impact.persisted", input.budget);
-  ledger.append(await collectPersistedSemanticEvidence({ ...input, existingCandidatePaths: anchorPaths }));
   noteImpactStage("impact.structure", input.budget);
   ledger.append(await collectStaticStructureEvidence({ ...input, existingCandidatePaths: ledger.paths() }));
   noteImpactStage("impact.lexical", input.budget);
@@ -543,7 +446,7 @@ async function collectInitialEvidence(
   ledger.append(lexical);
   noteImpactStage("impact.type-reference", input.budget);
   ledger.append(await collectTypeReferenceEvidence({ ...input, budget: enrichment, existingCandidatePaths: ledger.paths() }));
-  const { typeReference, importGraph, persistedSemantic } = input.metrics;
-  updateCollectorElapsed(input.phaseMs, typeReference, importGraph, persistedSemantic);
+  const { typeReference, importGraph } = input.metrics;
+  updateCollectorElapsed(input.phaseMs, typeReference, importGraph);
   return lexical;
 }

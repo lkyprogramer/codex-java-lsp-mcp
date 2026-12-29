@@ -53,34 +53,18 @@ test("AgentRouter binds the request's absolute budget around the complete JavaIn
     async repositoryFactMarkers() { return { importPrefixFound: false, annotationPrefixFound: false }; },
     async frameworkStatus() { return { coverage: "partial" }; }
   };
-  const session = {
-    cacheStatus() { return { invalidations: 0, entries: 0, hits: 0, misses: 0 }; },
-    status() {
-      return {
-        state: "NEW",
-        started: false,
-        progress: { active: 0 },
-        generatedCode: {
-          lombok: { detected: false, agentEnabled: false, status: "not-detected" },
-          annotationProcessing: { detectedProcessors: [], enabled: false, source: "auto" },
-          generatedCodeSemantics: "complete"
-        }
-      };
-    }
-  };
   const options: ImpactOptions = {
     anchors: [],
     mode: "balanced",
     profile: "service",
     semanticPolicy: "fast",
-    semanticTimeoutMs: 100,
     testReadMode: "defer",
     focusModules: [],
     excludeModules: [],
     taskKeywords: [],
     crossModulePolicy: "auto"
   };
-  const router = new AgentRouter(root, session as never, javaIndex as never, undefined, undefined, new EmptyRgRunner());
+  const router = new AgentRouter(root, javaIndex as never, undefined, undefined, new EmptyRgRunner());
 
   await assert.rejects(
     () => router.impact(options, {
@@ -102,7 +86,7 @@ test("AgentRouter binds the request's absolute budget around the complete JavaIn
   assert.equal(boundOptions?.budget, requestBudget, "AgentRouter must not snapshot remaining milliseconds into a new budget");
 });
 
-test("live semantic timeouts share one bounded stage budget and leave time for the read plan", async () => {
+test("legacy auto policy runs the static plan and keeps the finalization reserve", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "agent-router-finalization-budget-"));
   const file = path.join(root, "OrderService.java");
   writeFileSync(file, "public class OrderService { void place() {} }\n", "utf8");
@@ -198,44 +182,14 @@ test("live semantic timeouts share one bounded stage budget and leave time for t
     async myBatisResourcesByNamespaces() { return new Map(); },
     async frameworkStatus() { return { coverage: "complete" }; }
   };
-  const waitUntilDeadline = async (timeoutOrBudget: number | DeadlineBudget, stage: string): Promise<void> => {
-    const operationBudget = typeof timeoutOrBudget === "number"
-      ? DeadlineBudget.fromTimeout(timeoutOrBudget)
-      : timeoutOrBudget;
-    await operationBudget.race(stage, new Promise<void>(() => undefined));
-  };
-  const session = {
-    cacheStatus() { return { invalidations: 0, entries: 0, hits: 0, misses: 0 }; },
-    status() {
-      return {
-        state: "READY",
-        started: true,
-        progress: { active: 0 },
-        generatedCode: {
-          lombok: { detected: true, agentEnabled: false, status: "missing-agent" },
-          annotationProcessing: { detectedProcessors: [], enabled: false, source: "auto" },
-          generatedCodeSemantics: "incomplete"
-        }
-      };
-    },
-    async semanticLocations(_file: string, _line: number, _column: number, timeoutOrBudget: number | DeadlineBudget) {
-      await waitUntilDeadline(timeoutOrBudget, "test.semanticLocations");
-      return { definitions: [], implementations: [] };
-    },
-    async references(_file: string, _line: number, _column: number, _includeDeclaration: boolean, timeoutOrBudget: number | DeadlineBudget) {
-      await waitUntilDeadline(timeoutOrBudget, "test.references");
-      return { items: [], totalReferences: 0, truncated: false };
-    }
-  };
-  const router = new AgentRouter(root, session as never, javaIndex as never, undefined, undefined, new EmptyRgRunner());
-  const requestBudget = DeadlineBudget.fromTimeout(700);
+  const router = new AgentRouter(root, javaIndex as never, undefined, undefined, new EmptyRgRunner());
+  const requestBudget = DeadlineBudget.fromTimeout(700, () => 0);
 
   const result = await router.impact({
     anchors: [{ file, line: 1, column: 14 }],
     mode: "balanced",
     profile: "service",
     semanticPolicy: "auto",
-    semanticTimeoutMs: 400,
     testReadMode: "defer",
     focusModules: [],
     excludeModules: [],
@@ -257,8 +211,8 @@ test("live semantic timeouts share one bounded stage budget and leave time for t
   });
 
   assert.equal(readRangeCalls, 1, "the read-plan range batch must still run before the absolute deadline");
-  assert.equal(result.semantic.completion, "PARTIAL_TIMEOUT");
-  assert.ok(result.readPlan.length > 0, "deadline degradation must return a usable bounded read plan");
+  assert.deepEqual(result.semantic, { policy: "auto", used: false, completion: "COMPLETE", readiness: "DISABLED" });
+  assert.ok(result.readPlan.length > 0, "the static route must return a usable bounded read plan");
   assert.equal(result.freshness.indexedGeneration, 2, "final freshness must include JavaIndex work performed by Lombok completeness");
   assert.equal(result.freshness.changedDuringRequest, true);
   assert.equal(JSON.stringify(result).includes("selectedCoordinateRangesByPath"), false, "exact benchmark coordinates must not leak into ImpactResultV6");
@@ -267,7 +221,7 @@ test("live semantic timeouts share one bounded stage budget and leave time for t
   const tail = DeadlineBudget.fromTimeout(450, () => 0);
   const short = await router.impact({
     anchors: [{ file, line: 1, column: 14 }], mode: "balanced", profile: "service",
-    semanticPolicy: "fast", semanticTimeoutMs: 400, testReadMode: "defer",
+    semanticPolicy: "fast", testReadMode: "defer",
     focusModules: [], excludeModules: [], taskKeywords: [], crossModulePolicy: "auto", verbosity: "compact"
   }, {
     requestId: "static-reserve-test", repoRoot: root, repoHash: "fixture", budget: tail, generation: 2,
@@ -275,6 +229,7 @@ test("live semantic timeouts share one bounded stage budget and leave time for t
     freshnessMode: "NORMAL", mode: "balanced", startedAtMs: 0
   });
   assert.ok("contexts" in short);
+  assert.deepEqual(short.semantic, { used: false, completion: "COMPLETE" });
   assert.ok(short.contexts.some(item => item.spans.length > 0));
   assert.ok(short.unresolved.some(gap => /framework.*partial/i.test(gap)), "optional work must leave a visible gap");
   assert.equal(tail.remainingMs(), 450, "reserving finalization cannot change the parent deadline");

@@ -1,13 +1,13 @@
 // input: Public java_impact options and internal routing state.
 // output: Shared agent router types, including the public ImpactResultV6 output contract.
-// pos: Type contracts for the lishuedu JDT LS MCP router.
+// pos: Type contracts for the static Java MCP router.
 import type { Completion } from "./runtime/completion.js";
 import type { SourceRange } from "./runtime/source-range.js";
 
 export type ImpactMode = "minimal" | "balanced" | "precision" | "recall";
 export type ImpactProfile = "auto" | "controller" | "service" | "port" | "repository" | "parser" | "dto" | "entity" | "mapper" | "vo" | "job" | "listener";
 export type ResolvedImpactProfile = Exclude<ImpactProfile, "auto">;
-export type SemanticPolicy = "auto" | "fast" | "required";
+type SemanticPolicy = "auto" | "fast" | "required";
 export type TestReadMode = "defer" | "include" | "priority";
 export type CrossModulePolicy = "auto" | "focused" | "all";
 export type ReadPriority = "P0" | "P1" | "P2";
@@ -33,7 +33,6 @@ export type ImpactOptions = {
   mode: ImpactMode;
   profile: ImpactProfile;
   semanticPolicy: SemanticPolicy;
-  semanticTimeoutMs: number;
   readPlanMaxItems?: number;
   /** Internal/benchmark override; the MCP schema deliberately exposes no byte knob. */
   readPlanMaxBytes?: number;
@@ -240,7 +239,6 @@ export type ImpactDiagnosticMetrics = {
   semantic?: Record<string, unknown>;
   typeReference?: Record<string, unknown>;
   importGraph?: Record<string, unknown>;
-  persistedSemantic?: Record<string, unknown>;
   javaIndex?: Record<string, unknown>;
   readPlan?: Record<string, unknown>;
   framework?: Record<string, unknown>;

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Bind installation to the exact tree accepted by the validation broker.
-import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { execute, isMain, managedPath, readJson, requireUnprotectedRoot, requireValue, runCli, sha256, verifyRuntime } from "./ilv2-mac-contracts.mjs";
 import { dependencyTreeInventory, sameDependencyInventory } from "./isolation-utils.mjs";
@@ -45,7 +45,7 @@ async function loadAcceptedRelease(file, digest, formal) {
   const bytes = await readFile(file);
   requireValue(/^[0-9a-f]{64}$/.test(digest) && sha256(bytes) === digest, "sealed release acceptance digest mismatch");
   const seal = JSON.parse(bytes);
-  requireValue(seal.schema === "ilv2-mac-sealed-release/v1" && ["targeted", "full"].includes(seal.profile)
+  requireValue(seal.schema === "ilv2-mac-sealed-release/v1" && (formal ? seal.profile === "full" : ["targeted", "full"].includes(seal.profile))
     && /^[a-f0-9]{12}$/.test(seal.gitSha), "invalid sealed release acceptance");
   requireValue(await managedPath(root, seal.candidate) === seal.candidate, "candidate must belong to the registered run");
   await managedPath(root, path.join(seal.candidate, "node_modules"));
@@ -103,22 +103,58 @@ async function materialize(file, digest, destination, formal) {
   return verifySealedRelease(file, digest, destination, formal);
 }
 
-export async function validateUpgradeTarget([runtime, plist, logs, cache, ownership, label, port, candidatePort]) {
+async function validateTarget([runtime, plist, logs, cache, ownership, label, port, candidatePort], operation) {
   const root = process.env.ILV2_RUN_ROOT;
   requireValue(root && await realpath(root) === root
-    && (await readFile(path.join(root, "run-root.txt"), "utf8")).trim() === root, "registered upgrade run required");
-  requireUnprotectedRoot(root, "sealed upgrade");
+    && (await readFile(path.join(root, "run-root.txt"), "utf8")).trim() === root, `registered ${operation} run required`);
+  requireUnprotectedRoot(root, `sealed ${operation}`);
+  requireValue([port, candidatePort].every(value => /^[1-9]\d{0,4}$/.test(value) && Number(value) <= 65535)
+    && port !== candidatePort, `sealed ${operation} requires distinct HTTP ports`);
   const paths = { runtime, plist, logs, cache, ownership };
   const isolated = process.env.JAVA_LSP_ISOLATED_VALIDATION === "1";
   if (isolated) {
     requireValue(ISOLATED_LAUNCHD_LABEL.test(label) && ![port, candidatePort].some(value => [38456,38457].includes(Number(value))),
-      "isolated upgrade label and ports required");
-    for (const target of Object.values(paths)) requireValue(target !== root && await managedPath(root, target) === target, "isolated upgrade path escapes run");
+      `isolated ${operation} label and ports required`);
+    for (const target of Object.values(paths)) requireValue(target !== root && await managedPath(root, target) === target, `isolated ${operation} path escapes run`);
   } else {
     const target = formalTarget();
-    requireValue(!process.env.JAVA_LSP_ISOLATED_VALIDATION && label === target.label && port === target.port, "formal upgrade label or port mismatch");
+    requireValue(!process.env.JAVA_LSP_ISOLATED_VALIDATION && label === target.label && port === target.port,
+      `formal ${operation} label or port mismatch`);
     for (const [key, value] of Object.entries(paths)) await requireFormalPath(target[key], value);
   }
+  return { root, isolated };
+}
+
+export async function validateInstallTarget(args) {
+  const { root, isolated } = await validateTarget(args, "install");
+  const [runtime, plist, , , , , , candidatePort] = args;
+  const environmentPaths = [process.env.TMPDIR];
+  const projects = process.env.JAVA_LSP_PROJECTS_JSON;
+  if (isolated) {
+    environmentPaths.push(process.env.HOME);
+    if (projects) environmentPaths.push(projects);
+  } else {
+    requireValue(candidatePort !== "38457", "formal first installation requires a non-reserved candidate port");
+    if (projects) await requireFormalPath(formalTarget().projects, projects);
+  }
+  for (const key of ["CODEX_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) {
+    if (process.env[key]) environmentPaths.push(process.env[key]);
+  }
+  for (const target of environmentPaths) {
+    requireValue(target && await managedPath(root, target) === target, "installer environment paths must belong to this run");
+  }
+  for (const target of [runtime, plist]) {
+    const exists = await lstat(target).then(() => true, error => {
+      if (error.code !== "ENOENT") throw error;
+      return false;
+    });
+    requireValue(!exists, "sealed first installation requires a new runtime and plist; use --upgrade for an existing runtime");
+  }
+}
+
+export async function validateUpgradeTarget(args) {
+  await validateTarget(args, "upgrade");
+  const [runtime, plist] = args;
   const current = path.join(runtime, "current");
   requireValue((await lstat(current)).isSymbolicLink(), "installed current release link required");
   const release = await realpath(current);
@@ -132,7 +168,64 @@ export async function validateUpgradeTarget([runtime, plist, logs, cache, owners
   return release;
 }
 
+function processExists(pid) {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { if (error.code === "ESRCH") return false; throw error; }
+}
+
+async function readLegacyProcess(pid) {
+  if (!processExists(pid)) return;
+  let output;
+  try {
+    ({ stdout: output } = await execute("/bin/ps", ["-ww", "-p", String(pid), "-o", "uid=,lstart=,command="],
+      { timeout: 2000, maxBuffer: 256 * 1024, env: { ...process.env, LC_ALL: "C" } }));
+  } catch (error) {
+    if (!processExists(pid)) return;
+    throw new Error(`Could not verify exit of legacy private daemon PID ${pid}`, { cause: error });
+  }
+  const row = /^\s*(\d+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/s.exec(output.trim());
+  requireValue(row && Number.isFinite(Date.parse(row[2])), `Could not verify process identity for legacy private daemon PID ${pid}`);
+  return { uid: Number(row[1]), startedMs: Date.parse(row[2]), command: row[3] };
+}
+
+export async function assertLegacyDaemonsExited(home, lookup = readLegacyProcess) {
+  requireValue(path.isAbsolute(home) && path.resolve(home) === home, "invalid legacy private daemon home");
+  const daemonHome = path.join(home, "daemon");
+  const real = await realpath(daemonHome).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (!real) return;
+  requireValue(real === daemonHome, "legacy private daemon home must be canonical");
+  for (const version of await readdir(daemonHome, { withFileTypes: true })) {
+    if (!version.isDirectory() || !/^\d[\w.-]*$/.test(version.name)) continue;
+    const versionDir = path.join(daemonHome, version.name);
+    for (const file of await readdir(versionDir, { withFileTypes: true })) {
+      const pid = Number(/^daemon-([1-9]\d{0,8})\.out\.log$/.exec(file.name)?.[1]);
+      if (!file.isFile() || !(pid > 1)) continue;
+      const log = await lstat(path.join(versionDir, file.name));
+      const owner = await lookup(pid);
+      // A stale log may name a reused PID. The original JVM started before creating it.
+      if (!owner || owner.uid !== process.getuid() || owner.startedMs > log.birthtimeMs) continue;
+      const args = owner.command.split(/\s+/);
+      const main = args.indexOf("org.gradle.launcher.daemon.bootstrap.GradleDaemon");
+      requireValue(main < 0 || args[main + 1] !== version.name,
+        `Legacy private Gradle daemon PID ${pid} (version ${version.name}) is still running. Confirm its exit before retrying the upgrade.`);
+    }
+  }
+}
+
 if (isMain(import.meta.url)) runCli(async () => {
+  if (process.argv[2] === "--assert-legacy-daemons-exited") {
+    requireValue(process.argv.length === 4, "invalid legacy daemon exit check arguments");
+    await assertLegacyDaemonsExited(process.argv[3]);
+    return;
+  }
+  if (process.argv[2] === "--validate-install-target") {
+    requireValue(process.argv.length === 11, "invalid install target arguments");
+    await validateInstallTarget(process.argv.slice(3));
+    return;
+  }
   if (process.argv[2] === "--validate-upgrade-target") {
     requireValue(process.argv.length === 11, "invalid upgrade target arguments");
     console.log(await validateUpgradeTarget(process.argv.slice(3)));

@@ -13,7 +13,8 @@ test("a driver's owner daemon is isolated, advertised on loopback and fully reap
   const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "owner-daemon-test-")));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const cacheRoot = path.join(base, "cache");
-  const owner = await startOwnerDaemon({ serverJs, cacheRoot, ephemeralCache: true, env: { PATH: process.env.PATH, HOME: "/nonexistent-production-home" } });
+  const ambient = path.join(base, "ambient");
+  const owner = await startOwnerDaemon({ serverJs, cacheRoot, ephemeralCache: true, env: { JAVA_LSP_CACHE_BASE: ambient, JAVA_LSP_TELEMETRY_DIR: ambient, PATH: process.env.PATH, HOME: "/nonexistent-production-home" } });
   let stopped = false;
   t.after(() => stopped ? undefined : owner.stop());
   const endpoint = new URL(owner.url);
@@ -22,6 +23,9 @@ test("a driver's owner daemon is isolated, advertised on loopback and fully reap
   assert.equal(JSON.parse(readFileSync(path.join(cacheRoot, "owner-endpoint.json"), "utf8")).pid, owner.pid);
   assert.equal(owner.relayEnv.JAVA_LSP_OWNER_ENDPOINT, owner.url, "the relay reaches this owner and no other");
   assert.equal(owner.relayEnv.JAVA_LSP_CACHE_ROOT, realpathSync(cacheRoot));
+  assert.equal(owner.relayEnv.JAVA_LSP_CACHE_BASE, realpathSync(cacheRoot));
+  assert.notEqual(owner.relayEnv.JAVA_LSP_TELEMETRY_DIR, ambient);
+  assert.equal(existsSync(ambient), false);
   const reply = await fetch(owner.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "owner-daemon-test", version: "1" } } }) });
   assert.equal(reply.status, 200, await reply.text());

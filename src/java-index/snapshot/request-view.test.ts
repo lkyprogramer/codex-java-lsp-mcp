@@ -16,7 +16,7 @@ import { ownerChildStdio } from "../../mac-platform/owner-lock.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
 import { buildImpactDetail, withTelemetryRequestScope } from "../../telemetry/impact-telemetry.js";
-import { deferred } from "../../test-support/fake-jdtls.test.js";
+import { deferred } from "../../test-support/deferred.test.js";
 import { idleWorktreeBatch, IndexOwner, type IndexOwnerOptions, type OwnerEvent } from "./index-owner.js";
 import type { QueryRequest } from "./query-ops.js";
 import { snapshotIndexStatus, SnapshotJavaIndexClient, withRequestView, type RequestView } from "./request-view.js";

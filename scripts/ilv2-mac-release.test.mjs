@@ -8,7 +8,7 @@ const sha256 = "c".repeat(64);
 const policy = JSON.parse(await readFile(new URL("./ilv2-mac-release-policy.json", import.meta.url)));
 const receipt = {
   status: "PASS", gitSha, exitCode: 0, sealedRelease: { path: "/run/sealed-release.json", sha256 },
-  tap: { tests: [1920, 729], pass: [1919, 718], fail: [0, 0], todo: [0, 0], cancelled: [0, 0], skipped: [1, 11] },
+  tap: { tests: [1652, 706], pass: [1651, 695], fail: [0, 0], todo: [0, 0], cancelled: [0, 0], skipped: [1, 11] },
   skips: policy.skips
 };
 
@@ -30,7 +30,7 @@ test("release rejects stale, partial or differently skipped evidence before inst
     { sealedRelease: { ...receipt.sealedRelease, sha256: "b".repeat(64) } },
     { skips: [...receipt.skips.slice(1), "another test # SKIP"] },
     ...["fail", "todo", "cancelled", "tests", "pass", "skipped"].map(k => ({ tap: { ...receipt.tap, [k]: [1, 1] } })),
-    { tap: { ...receipt.tap, tests: [1919, 729], pass: [1918, 718] } },
-    { tap: { ...receipt.tap, tests: [1920, 728], pass: [1919, 717] } }
+    { tap: { ...receipt.tap, tests: [1651, 706], pass: [1650, 695] } },
+    { tap: { ...receipt.tap, tests: [1652, 705], pass: [1651, 694] } }
   ]) assert.throws(() => validateAcceptance({ ...receipt, ...change }, gitSha, sha256, policy));
 });

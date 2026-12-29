@@ -1,7 +1,7 @@
 // input: MCP JSON-RPC messages on stdio and the owner daemon's loopback endpoint.
 // output: the same messages relayed to the owner's Streamable HTTP /mcp; its replies on stdout.
 // pos: D05 stdio entry (contract §1): stdio only forwards. It never builds a runtime, an index,
-//      a scheduler or a JDT session; with no reachable owner every request fails explicitly.
+//      or a scheduler; with no reachable owner every request fails explicitly.
 import { readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import path from "node:path";

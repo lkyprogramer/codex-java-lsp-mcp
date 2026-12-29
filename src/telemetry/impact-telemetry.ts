@@ -9,7 +9,7 @@ import { repoCacheBase } from "../repo-layout.js";
 import { repoHash } from "../path-utils.js";
 import type { DeadlineBudget } from "../runtime/deadline-budget.js";
 import type { ViewState } from "../java-index/snapshot/index-owner.js";
-import { IMPACT_RESULT_KINDS, symbolExactOutcome, type SymbolQueryTelemetry, type RequestDiagnostics, type RequestStage } from "./request-diagnostics.js";
+import { IMPACT_RESULT_KINDS, REQUESTED_POLICIES, symbolExactOutcome, type SymbolQueryTelemetry, type RequestDiagnostics, type RequestStage } from "./request-diagnostics.js";
 
 type TelemetryRequestScope = Omit<RequestDiagnostics, "failureStage" | "resultKind"> & {
   repoHash?: string;
@@ -54,7 +54,7 @@ export type ToolCounterRecord = RequestDiagnostics & {
   operation?: string;
   /** indexView.state of the answer (FRESH|STALE|NOT_READY) when the tool reported one. */
   indexState?: string;
-  /** java_symbol backend the request needs: static index or live JDT (tools/symbol.ts symbolNeedsJdt). */
+  /** java_symbol requested backend. Legacy attempts remain visible as jdt. */
   backend?: "static" | "jdt";
 };
 export type ImpactDetailRecord = RequestDiagnostics & {
@@ -166,7 +166,7 @@ export function buildImpactDetail(input: {
     error: input.error,
     ...(input.errorCode ? { errorCode: input.errorCode } : {}),
     ...(indexState ? { indexState } : {}),
-    semanticPolicy: str(args.semanticPolicy) ?? "auto",
+    semanticPolicy: REQUESTED_POLICIES.find(policy => policy === args.semanticPolicy) ?? "auto",
     ...(typeof semanticUsed === "boolean" ? { semanticUsed } : {})
   };
 }
@@ -318,12 +318,10 @@ function toolErrorCode(failure: unknown, value: unknown): string | undefined {
   return message ? "QUERY_FAILED" : undefined;
 }
 
-/** Mirrors tools/symbol.ts symbolNeedsJdt (kept local so telemetry does not import the tool layer; a test pins them). */
+/** Classify the requested route, including legacy requests that will be rejected. */
 export function symbolBackend(args: Record<string, unknown>): "static" | "jdt" {
   const operation = str(args.operation) ?? (args.query ? "query" : "position");
-  if (operation === "evidence" || operation === "outline") return "static";
-  const backend = str(args.backend) ?? (operation === "query" ? "static" : "jdt");
-  return operation !== "query" || backend === "jdt" ? "jdt" : "static";
+  return args.backend === "jdt" || operation === "position" || operation === "references" ? "jdt" : "static";
 }
 
 function indexStateOf(value: Record<string, unknown>): string | undefined {

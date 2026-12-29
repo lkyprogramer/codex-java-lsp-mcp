@@ -9,6 +9,7 @@ import { noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
 import { DeadlineBudget } from "./deadline-budget.js";
 
 export type RequestMode = "minimal" | "balanced" | "precision" | "recall";
+// The legacy selector still determines the request budget before static routing.
 export type SemanticPolicy = "fast" | "auto" | "required";
 
 export type RequestOptionsInput = {

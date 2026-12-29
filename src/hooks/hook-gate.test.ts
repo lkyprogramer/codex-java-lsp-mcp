@@ -45,7 +45,7 @@ function assertSilentContinue(config: string, cwd: string, prompt: string): void
   assert.deepEqual(output, { continue: true });
 }
 
-function assertCompactAdvice(advice: string, expectedRoot: string, expectedMode: "lsp" | "static-only"): void {
+function assertCompactAdvice(advice: string, expectedRoot: string, expectedMode: "static-only"): void {
   const overhead = advice.length - expectedRoot.length;
   assert.ok(overhead < 100, `expected advice template overhead < 100 chars, got ${overhead} (${advice.length} total): ${advice}`);
   assert.ok(advice.includes(expectedRoot), `expected repoRoot ${expectedRoot} in: ${advice}`);
@@ -79,7 +79,7 @@ test("hook emits compact delta advice for English and Chinese Java prompts in LS
     "debug UserService callers"
   ]) {
     const advice = runHookAdvice(config, root, prompt);
-    assertCompactAdvice(advice, canonicalRoot, "lsp");
+    assertCompactAdvice(advice, canonicalRoot, "static-only");
     assert.doesNotMatch(advice, /Git worktree/);
   }
 });
@@ -148,7 +148,7 @@ test("hook stays silent on non-Java file prompts, generic chatter, and non-Java 
   assertSilentContinue(config, plainDir, "排查接口实现");
 });
 
-test("hook flags linked Git worktrees and stays silent on worktree family conflicts", { skip: !hasGit() }, async t => {
+test("hook flags linked Git worktrees and uses the explicit build root even with duplicate aliases", { skip: !hasGit() }, async t => {
   const family = await createGitWorktreeFamily();
   t.after(() => rm(path.dirname(family.primary), { recursive: true, force: true }));
   const config = path.join(family.primary, "projects.json");
@@ -159,11 +159,11 @@ test("hook flags linked Git worktrees and stays silent on worktree family confli
   }));
 
   const worktreeAdvice = runHookAdvice(config, family.linked, "排查 Java service 调用链");
-  assertCompactAdvice(worktreeAdvice, family.linked, "lsp");
+  assertCompactAdvice(worktreeAdvice, family.linked, "static-only");
   assert.match(worktreeAdvice, /Git worktree/);
 
   const primaryAdvice = runHookAdvice(config, family.primary, "排查 Java service 调用链");
-  assertCompactAdvice(primaryAdvice, family.primary, "lsp");
+  assertCompactAdvice(primaryAdvice, family.primary, "static-only");
   assert.doesNotMatch(primaryAdvice, /Git worktree/);
 
   const conflictConfig = path.join(family.primary, "projects-conflict.json");
@@ -173,7 +173,7 @@ test("hook flags linked Git worktrees and stays silent on worktree family confli
       { id: "demo-b", root: family.primary, lspEnabled: true, layoutProfile: "generic-java" }
     ]
   }));
-  assertSilentContinue(conflictConfig, family.linked, "refactor UserService#create callers");
+  assertCompactAdvice(runHookAdvice(conflictConfig, family.linked, "refactor UserService#create callers"), family.linked, "static-only");
 });
 
 test("run-hook-gate.sh resolves NODE_BIN from daemon.env with empty PATH and fails open cleanly", async t => {

@@ -20,9 +20,9 @@ MAC-02A已将native builder和runtime manifest校验接入普通构建、隔离/
 - 命令在新建的`runs/dev-<tree>/<id>/`下运行，HOME、cache和TMPDIR都隔离，launchd fixture可用。结束后核对登记的进程、launchd job和配额都已退出，并确认没有活进程的命令行引用该运行根。只保留最近N个已结束的干净运行；有残留或未结束的运行不删。
 - 同一tree串行执行；锁被活进程持有时拒绝启动。
 
-Tier-0不产生证据，不得写入task-result。Tier-1是下文的broker：每张卡的最终候选只构建一次，只有它上面的运行计入门。`node --test`遇到不存在的文件参数时会静默不选；broker和Tier-0因此拒绝候选中不存在的测试文件参数，包括zsh未分词的数组。卡开始时先在Tier-1候选里运行环境探针：`--name env-probe -- "$ILV2_NODE_BIN" scripts/ilv2-mac-env-probe.mjs [--toolchains "$ILV2_TOOLCHAINS"]`，未到READY就停止。之后的命令用`--reuse`在同一候选上执行。`--read <保护目录内文件>`会让系统弹出真实的TCC对话框，所以只在用户事先同意时运行，并按“不允许”作答，记为`BLOCKED_ENV_TCC`。
+Tier-0不产生证据，不得写入task-result。Tier-1是下文的broker：每张卡的最终候选只构建一次，只有它上面的运行计入门。`node --test`遇到不存在的文件参数时会静默不选；broker和Tier-0因此拒绝候选中不存在的测试文件参数，包括zsh未分词的数组。卡开始时先在Tier-1候选里运行环境探针：`--name env-probe -- "$ILV2_NODE_BIN" scripts/ilv2-mac-env-probe.mjs`，未到READY就停止。之后的命令用`--reuse`在同一候选上执行。`--read <保护目录内文件>`会让系统弹出真实的TCC对话框，所以只在用户事先同意时运行，并按“不允许”作答，记为`BLOCKED_ENV_TCC`。
 
-**JDT/Gradle工具链：** `ILV2_TOOLCHAINS`冻结JDT 1.56.0、Gradle 9.3.1、JDK 25.0.2及其22,304个文件的sha。Homebrew已执行`brew pin gradle jdtls openjdk`（2026-10-14），`brew upgrade`不会改动它们；换版本须先`brew unpin`、重建INPUT，并重跑依赖它的门。JDT设置只给`java.import.gradle.home`，不给`gradle.version`：JDT LS优先采用version，Tooling API随后按版本下载发行版到私有Gradle home，绕开冻结home，耗时还取决于网络（WF-MAC5的JDT导入超时即此原因）。fixture断言daemon的`-cp`位于冻结home之下。
+**静态工具链。** 验收使用冻结 Node 和 native launcher。需要证明退役的场景使用无可执行 `jdtls`、未准备私有 Gradle 的隔离环境，记录安装、启动、静态调用和停止全过程。旧工具链清单是旧版证据。
 
 以下为完整子shell模板，在源码checkout执行，替换freeze/task/run ID及测试路径。也可保存为任务脚本后用`/bin/sh`执行，禁止source到持久shell。每次新建并登记运行根；环境在子shell退出后恢复。MAC-00尚无manifest时直接固定并记录runtime；后续指向持久冻结文件。`TMPDIR`必须在broker启动前设置，子进程的`--env TMPDIR=...`不能约束broker自身mkdtemp。
 
@@ -42,8 +42,6 @@ Tier-0不产生证据，不得写入task-result。Tier-1是下文的broker：每
   mkdir "$ILV2_RUN_ROOT/tmp"
   export TMPDIR="$ILV2_RUN_ROOT/tmp"
   export PATH="/opt/homebrew/bin:$PATH"
-  # JDT/Gradle cards only:
-  # export ILV2_TOOLCHAINS="$ILV2_WORK_ROOT/inputs/toolchains/jdt-1.56.0-gradle-9.3.1-jdk-25.0.2/toolchains.json"
   unset NODE_OPTIONS NODE_PATH NODE_REPL_HISTORY NODE_V8_COVERAGE NODE_COMPILE_CACHE NODE_REDIRECT_WARNINGS
 
   "$ILV2_NODE_BIN" scripts/run-isolated-validation.mjs --name main --profile targeted -- \
@@ -114,7 +112,7 @@ start 拒绝占用端口并只关闭自己启动的实例。attach 必须核对 
 | 运行 | runId、source/tree/native/build/runtime/driver/plan digest、实际execPath和process.versions、输入身份、host、windowKind、开始结束时刻、精确 argv |
 | 调用 | requestId、workspaceId、工具、请求开始 serving/freshness、deadline、elapsed、状态、errorCode、snapshot/capture/manifest hash、firstCorrect、payloadBytes |
 | 作业 | jobId、incarnation、workspace、full/delta/noop、原因、queue/run/seal/publish/reap 时间、changed/affected/parsed 数、CPU、physicalBytes、lastHeartbeat/workCounter、result/exit |
-| 资源 | 当前 owner/build/query/parser 数、各类 lease、队列、tmp/retired 数和物理占用；Gradle home/version/PID/PGID与实际退出单列；取消/故障前后有配对快照 |
+| 资源 | 当前 owner/build/query/parser 数、各类 lease、队列、tmp/retired 数和物理占用；PID、PGID、fd4 和实际退出单列；取消/故障前后有配对快照 |
 | 判定 | gateId、PASS/FAIL/BLOCKED、n/分母、完整样本引用、阈值、实测值、输入有效性、未覆盖项 |
 
 普通性能运行保留 lifecycle、阶段耗时、RSS/CPU/GC/event-loop 和 heartbeat 遥测，但不启用滚动 V8 CPU profiler。需要 CPU 栈诊断时，在 owner 环境显式设置 `JAVA_LSP_OWNER_CPU_PROFILE=1`；该运行计时只作 `NOT_GATED` 诊断，不能并入正式性能样本。Profiler 在大堆上重启本身会造成数百毫秒停顿，不能把观测器开销误判成查询路径成本；已有 FAIL/INVALID 记录保持原判。
@@ -160,7 +158,7 @@ clonefile 返回成功证明请求了原生克隆；`ls -l` 不能证明共享 e
 | 内容/隔离 | 0 跨 worktree 证据；0 旧 hash 标新文本；full/delta logicalDigest 一致；坏文件不阻断正常更新，相关否定保留 PARTIAL | G03、G05、G08、G11 |
 | 请求截止 | 每个调用 elapsed ≤ deadline+1000 ms；正常窗口 watchdog 硬截止 0 次；fault 窗口按预期返回且资源收敛 | G06、G08、G11 |
 | status | start=false 无副作用；每工具/workspace 状态分层及总体 status p99 ≤200 ms，≥100 个样本 | G08、G11、G17 |
-| owner/资源 | 同域builder≤2、full≤1、parser≤冻结数、query≤2；取消≤2 s；完整恢复仍要求两类旧进程同一≤10 s窗口退出；Gradle故障时静态降级可用另验，不能抵扣完整恢复FAIL；性能窗口零遗留进程 | G02、G06、G09、G11 |
+| owner/资源 | 同域builder≤2、full≤1、parser≤冻结数、query≤2；取消≤2 s；从同一故障时刻核对旧受管组退出、锁交接和正确静态查询的 10 秒恢复预算；性能窗口零遗留进程 | G02、G06、G09、G11 |
 | full | 三次真实 lishu-v2 full，0 健康 stall kill；中位墙钟 ≤0.8×B_full（B_full=409.9 s，即≤327.9 s，见`mac-00/b-full.json`）；基线无有效值时绝对门≤600 s，并明确未证明相对提速 | G11、G12 |
 | seed 首次正确查询 | 兼容 base 已可用后，≤20 文件 p95≤5 s，21–200 文件 p95≤15 s，每档≥20 样本；大分支按 full 门，禁止套 seed 门 | G11、G12 |
 | 公平性 | 混合 full 负载中，小 delta queued p95≤2 s、max≤5 s；等待的 full 在前一 full 退出后≤5 s dispatch | G06、G11 |
@@ -172,13 +170,13 @@ clonefile 返回成功证明请求了原生克隆；`ls -l` 不能证明共享 e
 | 三仓质量/耗时 | 保留全部必要质量断言；每cell 5次，按原三轮合并分母计算严格p95比≤1.25，不加50ms宽限；候选/基线驱动/runtime/contractVersion可追溯 | G08C、G14 |
 | 工具证据 | deterministic recall 不下降>2pp，hash/实际内容范围可核验；没有靠 gold 生成 query | G10、G13 |
 | agent 收益 | 新MCP对冻结旧MCP：成功率不降+token减少≥20%，或成功率提高≥10pp；分层、区间、失败slot全部报告 | G15 |
-| 语义隔离 | 任意 worktree同URI 0串扰；精度实验另有≥200符号、≥98%语义一致率，不能抵扣隔离错误 | G16 |
+| 工作区隔离 | 不同 worktree 的同一相对路径内容不同。并发和交错查询只读取选中的 workspace 与内容身份 | K26 |
 
 直接变更与删除合计超过 400 个路径、依赖闭包超过 800 个文件或全仓语义变化均可触发 full。这类样本单列 full 组，并保留在用户端时延报告中。物理差量超过门时先分析 DB 页更新与关系闭包，不自动引入分片/第二种数据库。
 
 ### 6.2 K01–K32 具体改造
 
-当前 K 定义仍从 [runtime contract matrix](../../java-specialist-release-audit-v1.1/docs/09-runtime-contract-matrix.md) 追踪，MAC-08C前移K29驱动，MAC-14完成当前定义和runner的契约版本更新；已有历史报告不覆盖。未列出的 K 仍逐项执行原业务断言，只适配新入口，不能隐式取消。
+当前 K 定义由 [J0 更新矩阵](../../../scripts/release-k-contract-matrix.json) 和 [runner](../../../scripts/run-release-contracts.mjs) 指定。历史报告保留。未列出的 K 继续逐项执行原业务断言。
 
 | K | 需要改变的场景 / oracle |
 | --- | --- |
@@ -188,7 +186,8 @@ clonefile 返回成功证明请求了原生克隆；`ls -l` 不能证明共享 e
 | K20 | hits 后 publish 新快照，再读 coverage/preview，仍同一个旧 lease；GC 期间旧快照不消失 |
 | K21 | sealed seed 后仅 XML 修改/删除；结果必须是目标 worktree 内容；不再调用 VACUUM INTO |
 | K24 | 一个 FAILED/RECOVERED Java + 正常更新，正常更新可见、受影响否定有缺口；修复后完整 |
-| K26 / K28 | 使用真实隔离 JDT；缺环境明确 BLOCKED_ENV；增加并发同 URI worktree 隔离 |
+| K26 | 同一真实 owner 上让两个 linked worktree 的同相对路径包含不同 Java。退役请求在建索引前返回 `JDT_REMOVED`，交错及并发的声明和调用方查询只看到目标工作区 |
+| K28 | 同一真实构建的短期限等待者和显式取消等待者分别退出。共享构建继续，长等待者最终成功 |
 | K29 | 保留固定1000文件容量门；真实 lishu-v2 cold/seed/full 混合压力是另外 G11，不相互替代 |
 | K30 | SEALED 无 WAL/SHM；reader/query/base/publication lease；CURRENT绑定/GC/持续发布物理收敛，不能仅证明 WAL checkpoint |
 
@@ -230,7 +229,7 @@ clonefile 返回成功证明请求了原生克隆；`ls -l` 不能证明共享 e
 
 runner已在内部调用同一verifier；第二条是对持久产物的独立复验，不重跑矩阵。manifest位于`three-repo/run-manifest.json`，18个cell位于`three-repo/matrix/`，两个参数不能写成同一目录。当前旧verifier的50ms宽限不满足本计划严格门，必须先完成MAC-08C改造和合同版本校验。
 
-完整K合同模板如下；G08C只跑K29时将task-id改为mac-08，使用新run-id，以`--cases K29`替换`--jdt-evidence ...`整行。选定门退出码仍须先完成MAC-08C改造。
+以下是完整 K 合同模板。G08C 只跑 K29 时将 task-id 改为 `mac-08`，使用新 run-id，在命令末尾追加 `--cases K29`。
 
 ```sh
 (
@@ -251,11 +250,10 @@ runner已在内部调用同一verifier；第二条是对持久产物的独立复
 
   "$ILV2_NODE_BIN" scripts/run-isolated-validation.mjs --profile targeted --keep -- \
     "$ILV2_NODE_BIN" scripts/run-release-contracts.mjs --isolated \
-    --output '{state}/k-contracts' \
-    --jdt-evidence "$ILV2_WORK_ROOT/runs/mac-14/<jdt-run-id>/real-jdt-evidence.json"
+    --output '{state}/k-contracts'
 )
 ```
 
-现有binder要求`--output`使用`{state}`/`{candidate}`；K输出又必须在candidate外，所以上例用`'{state}/k-contracts'`及`--keep`。随机根在持久run root的tmp内；成功或失败均登记其精确路径，将证据按§0.3归档/核验后才清理，不能让finally删掉唯一正式证据。子shell的`set -e`保留失败退出码，失败后不继续声称后续命令已运行。JDT输入由MAC-14前置步骤生成，source/native/runtime身份一致；其缺失不能当全K PASS。
+现有binder要求`--output`使用`{state}`/`{candidate}`；K输出又必须在candidate外，所以上例用`'{state}/k-contracts'`及`--keep`。随机根在持久run root的tmp内；成功或失败均登记其精确路径，将证据按§0.3归档/核验后才清理，不能让finally删掉唯一正式证据。子shell的`set -e`保留失败退出码，失败后不继续声称后续命令已运行。K 矩阵独立记录 source/native/runtime 身份与每一项回执。只跑选定 K 用例不能声明完整矩阵通过，也不计入 MAC-17 full。
 
 脚本当前按旧 API/schema 驱动的部分必须先改造；命令保留不代表新 candidate 已兼容。若 baseline 的历史缺陷使某项无法完成，保留失败和比较缺口；新候选按绝对功能 oracle 验收，不可凭缺失基线宣布相对提升。

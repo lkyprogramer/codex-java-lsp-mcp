@@ -1,26 +1,14 @@
 // input: Tool selectors, aliases, cwd, and Git worktree metadata.
-// output: Effective repo root plus LSP enablement decision.
+// output: Effective repo root and workspace identity.
 // pos: Single root/worktree resolver shared by server and hook gate.
 //      WorktreeIdentityCache is the only owner of Git common-dir discovery.
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { AliasRegistry, type ProjectAliasConfig } from "./alias-registry.js";
+import { AliasRegistry } from "./alias-registry.js";
 import { canonicalPath, isWithin } from "./path-utils.js";
 import { findRepoRoot } from "./repo-layout.js";
 import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
-import { isVerifiedLinkedWorktree, WorktreeIdentityCache, type WorktreeIdentity } from "./worktree-identity.js";
-
-function formatEnableLspCommand(repoRoot: string, aliasId = "<id>"): string {
-  return `${resolveRegisterAliasCommand()} --enable-lsp ${aliasId} ${shellQuote(repoRoot)}`;
-}
-
-export function lspDisabledError(
-  lsp?: Pick<LspEnablement, "reason" | "enableHint">
-): JavaIntelligenceError {
-  const parts = [lsp?.reason?.trim(), lsp?.enableHint?.trim()].filter((part): part is string => Boolean(part));
-  const message = parts.length > 0 ? parts.join(" ") : "This repo is not LSP-enabled.";
-  return new JavaIntelligenceError("JDT_CONFIG_ERROR", message);
-}
+import { WorktreeIdentityCache, type WorktreeIdentity } from "./worktree-identity.js";
 
 export type RepoSelector = {
   projectId?: string;
@@ -36,22 +24,13 @@ export type RepoResolverOptions = {
 
 export type RootSource = "explicit" | "projectId" | "cwd" | "inferred";
 
-export type LspEnablement = {
-  enabled: boolean;
-  matchedBy: "direct-root" | "git-worktree-family" | "disabled" | "unregistered" | "conflict";
-  configuredRoot?: string;
-  effectiveRepoRoot: string;
-  reason?: string;
-  enableHint?: string;
-};
-
 export type ResolvedRepo = {
   repoRoot: string;
   rootSource: RootSource;
   repoHash: string;
   aliases: string[];
   layoutProfile: "ddd-gradle" | "maven-reactor" | "generic-java";
-  lsp: LspEnablement;
+  pinned: boolean;
   worktree: WorktreeIdentity;
 };
 
@@ -89,70 +68,15 @@ export class RepoResolver {
       repoHash: worktree.repoHash,
       aliases: matchingAliases.map(alias => alias.id),
       layoutProfile: matchingAliases[0]?.layoutProfile || inferLayoutProfile(repoRoot),
-      lsp: await this.resolveEnablementFromIdentity(worktree),
+      pinned: this.registry.pinnedAliases().some(alias => alias.root === repoRoot),
       worktree
     };
   }
 
-  async resolveEnablement(repoRoot: string): Promise<LspEnablement> {
+  /** Validate selectors without inspecting worktree identity or creating a runtime. */
+  async validateSelector(selector: RepoSelector): Promise<void> {
     await this.registry.reloadIfChanged();
-    return this.resolveEnablementFromIdentity(await this.identities.resolve(repoRoot));
-  }
-
-  private async resolveEnablementFromIdentity(identity: WorktreeIdentity): Promise<LspEnablement> {
-    const repoRoot = identity.repoRoot;
-    const enabledAliases = this.registry.aliases().filter(alias => alias.lspEnabled);
-    const direct = deepestWithin(enabledAliases, repoRoot);
-    if (direct) {
-      return {
-        enabled: true,
-        matchedBy: "direct-root",
-        configuredRoot: direct.root,
-        effectiveRepoRoot: repoRoot
-      };
-    }
-
-    if (identity.isLinkedWorktree && identity.gitCommonDir) {
-      const familyMatches: ProjectAliasConfig[] = [];
-      for (const alias of enabledAliases) {
-        const aliasIdentity = await this.identities.resolve(alias.root);
-        if (
-          aliasIdentity.gitCommonDir === identity.gitCommonDir
-          && isVerifiedLinkedWorktree(identity, aliasIdentity.gitCommonDir)
-        ) {
-          familyMatches.push(alias);
-        }
-      }
-      const matched = familyMatches[0];
-      if (familyMatches.length === 1 && matched) {
-        return {
-          enabled: true,
-          matchedBy: "git-worktree-family",
-          configuredRoot: matched.root,
-          effectiveRepoRoot: repoRoot
-        };
-      }
-      if (familyMatches.length > 1) {
-        const aliasList = familyMatches.map(alias => alias.id).join(", ");
-        return {
-          enabled: false,
-          matchedBy: "conflict",
-          effectiveRepoRoot: repoRoot,
-          reason: `Multiple enabled aliases (${aliasList}) share this Git common-dir; configure this worktree explicitly.`,
-          enableHint: `Register this worktree explicitly with ${formatEnableLspCommand(repoRoot)} or disable conflicting aliases in projects.json.`
-        };
-      }
-    }
-
-    const disabled = deepestWithin(this.registry.aliases().filter(alias => !alias.lspEnabled), repoRoot);
-    return {
-      enabled: false,
-      matchedBy: disabled ? "disabled" : "unregistered",
-      configuredRoot: disabled?.root,
-      effectiveRepoRoot: repoRoot,
-      reason: disabled ? "Project alias is registered with lspEnabled=false." : "Project root is not LSP-enabled.",
-      enableHint: formatEnableLspCommand(repoRoot, disabled?.id ?? "<id>")
-    };
+    this.resolveRoot(selector);
   }
 
   private resolveRoot(selector: RepoSelector): { repoRoot: string; source: RootSource } {
@@ -211,12 +135,6 @@ function assertSelectorFilesWithinRoot(repoRoot: string, files: string[], relati
   }
 }
 
-function deepestWithin(aliases: ProjectAliasConfig[], repoRoot: string): ProjectAliasConfig | undefined {
-  return aliases
-    .filter(alias => isWithin(alias.root, repoRoot))
-    .sort((a, b) => b.root.length - a.root.length)[0];
-}
-
 function inferLayoutProfile(repoRoot: string): "ddd-gradle" | "maven-reactor" | "generic-java" {
   if (existsSync(path.join(repoRoot, "settings.gradle")) || existsSync(path.join(repoRoot, "settings.gradle.kts"))) {
     return existsSync(path.join(repoRoot, "modules")) || existsSync(path.join(repoRoot, "apps")) ? "ddd-gradle" : "generic-java";
@@ -225,20 +143,4 @@ function inferLayoutProfile(repoRoot: string): "ddd-gradle" | "maven-reactor" | 
     return "maven-reactor";
   }
   return "generic-java";
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
-export function resolveRegisterAliasCommand(env: NodeJS.ProcessEnv = process.env): string {
-  const explicitRuntime = env.CODEX_JAVA_LSP_RUNTIME_DIR?.trim();
-  if (explicitRuntime && path.isAbsolute(explicitRuntime)) {
-    return shellQuote(path.join(explicitRuntime, "register-alias.sh"));
-  }
-  const stateRoot = env.JAVA_LSP_SERVICE_STATE_ROOT?.trim();
-  if (stateRoot && path.isAbsolute(stateRoot)) {
-    return shellQuote(path.join(path.dirname(path.resolve(stateRoot)), "register-alias.sh"));
-  }
-  return "./register-alias.sh";
 }

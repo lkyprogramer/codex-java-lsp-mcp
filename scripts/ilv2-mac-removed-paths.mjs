@@ -59,7 +59,7 @@ export const LEDGER = [
   { id: "D08", type: "CODE", owner: "MAC-04, MAC-07, MAC-08B, MAC-13", names: ["v1AliasIds"], replacement: "one schema format, BLOB hash identity, context name resolution to real declaration IDs" },
   { id: "D09", type: "CODE", owner: "MAC-08B, MAC-13", names: ["IDLE_WARMING"], replacement: "request view acquires after prepare; held-view labels (request-view.ts)" },
   { id: "D10", type: "CODE", owner: "MAC-08, MAC-14, MAC-17", names: ["JAVA_LSP_BUILDER_IDLE_MS"], replacement: "no builder idle serve; canonical config only" },
-  { id: "D11", type: "PLAN", owner: "manual, MAC-16", names: [], replacement: "dedicated JDT session per worktree; K26 same-URI two-worktree isolation",
+  { id: "D11", type: "PLAN", owner: "manual, MAC-16", names: [], replacement: "workspace-bound static snapshots; K26 same-path two-worktree isolation",
     plan: "old P3 family-shared JDT same-URI overlay was a plan, never an implementation" },
   { id: "D12", type: "PLAN", owner: "manual; code sub-item MAC-10", names: [], replacement: "comparator with real diff inputs (ilv2-mac-paired-compare.mjs)",
     plan: "old P0→v9→v10 forced order and stage tasks withdrawn; the comparator's implicit pilot input was existing code, replaced in MAC-10" },

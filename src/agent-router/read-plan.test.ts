@@ -29,8 +29,9 @@ test("protected read plan retains exact structural evidence without turning a ge
     verifiedBy: ["typeReference"]
   });
   const implementation = candidate({
-    reasons: ["persisted-typeHierarchy"],
-    verifiedBy: ["persisted-typeHierarchy"]
+    reasons: ["TYPE_SYMMETRIC"],
+    verifiedBy: ["TYPE_SYMMETRIC"],
+    scoreBreakdown: [{ id: "finalize.type-relation", source: "finalize", delta: 95, reason: "declared parent" }]
   });
   const directImplementation = candidate({
     absolutePath: "/repo/src/main/java/demo/GatewayAdapter.java",
@@ -611,7 +612,6 @@ test("token-aware read plan keeps its anchor, respects bytes, and makes one shor
     mode: "minimal",
     profile: "service",
     semanticPolicy: "fast",
-    semanticTimeoutMs: 1_500,
     readPlanMaxItems: 2,
     readPlanMaxBytes: 2_000,
     testReadMode: "defer",
@@ -669,7 +669,6 @@ test("token-aware read plan keeps a framework collaborator ahead of duplicate le
       mode: "minimal",
       profile: "service",
       semanticPolicy: "fast",
-      semanticTimeoutMs: 1_500,
       testReadMode: "defer",
       focusModules: [],
       excludeModules: [],
@@ -711,7 +710,6 @@ test("anchor range may exceed bytes but does not force an additional file", asyn
       mode: "minimal",
       profile: "service",
       semanticPolicy: "fast",
-      semanticTimeoutMs: 1_500,
       readPlanMaxBytes: 1_000,
       testReadMode: "defer",
       focusModules: [],
@@ -813,14 +811,14 @@ test("protected core uses absolute utility when the file cap binds but bytes do 
   assert.deepEqual(result.items.map(item => item.fileId), ["F1", "F2"]);
 });
 
-test("Spring injection remains structural and cannot displace resolved JDT core evidence", async () => {
+test("Spring injection remains structural and cannot displace resolved static core evidence", async () => {
   const anchor = candidate({ absolutePath: "/repo/src/main/java/demo/Anchor.java", path: "src/main/java/demo/Anchor.java", reasons: ["target"], categories: ["target"], score: 1_000 });
   const definition = candidate({
     absolutePath: "/repo/src/main/java/demo/ResolvedDefinition.java",
     path: "src/main/java/demo/ResolvedDefinition.java",
-    reasons: ["DEFINITION"],
+    reasons: ["TYPE_SYMMETRIC"],
     score: 200,
-    plannerEvidence: [{ family: "EXACT_SEMANTIC", kind: "DEFINITION", sourceTarget: "A1->type:ResolvedDefinition" }]
+    plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "TYPE_SYMMETRIC", sourceTarget: "A1->type:ResolvedDefinition" }]
   });
   const injection = candidate({
     absolutePath: "/repo/src/main/java/demo/InjectedService.java",
@@ -841,7 +839,7 @@ test("Spring injection remains structural and cannot displace resolved JDT core 
   assert.deepEqual(result.items.map(item => item.fileId), ["F1", "F2"]);
 });
 
-test("structured JDT definition evidence is protected core without legacy reason aliases", async () => {
+test("structured type-relation evidence is protected core without legacy reason aliases", async () => {
   const anchor = candidate({
     absolutePath: "/repo/src/main/java/demo/Anchor.java",
     path: "src/main/java/demo/Anchor.java",
@@ -854,7 +852,7 @@ test("structured JDT definition evidence is protected core without legacy reason
     path: "src/main/java/demo/Definition.java",
     reasons: [],
     score: 400,
-    plannerEvidence: [{ family: "EXACT_SEMANTIC", kind: "DEFINITION", sourceTarget: "A1->type:Definition" }]
+    plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "TYPE_SYMMETRIC", sourceTarget: "A1->type:Definition" }]
   });
   const lexical = candidate({
     absolutePath: "/repo/src/main/java/demo/NameMatch.java",
@@ -1676,17 +1674,17 @@ test("deferred tests never consume protected core quota", async () => {
     absolutePath: `/repo/src/test/java/demo/Exact${index}Test.java`,
     path: `src/test/java/demo/Exact${index}Test.java`,
     sourceSet: "test",
-    reasons: ["IMPLEMENTATION"],
+    reasons: ["IMPLEMENTS"],
     score: 900 - index,
-    plannerEvidence: [{ family: "EXACT_SEMANTIC", kind: "IMPLEMENTATION", sourceTarget: `A1->test:${index}` }]
+    plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "IMPLEMENTS", sourceTarget: `A1->test:${index}` }]
   }));
   const main = Array.from({ length: 2 }, (_, index) => candidate({
     absolutePath: `/repo/src/main/java/demo/Main${index}.java`,
     path: `src/main/java/demo/Main${index}.java`,
     sourceSet: "main",
-    reasons: ["IMPLEMENTATION"],
+    reasons: ["IMPLEMENTS"],
     score: 500 - index,
-    plannerEvidence: [{ family: "EXACT_SEMANTIC", kind: "IMPLEMENTATION", sourceTarget: `A1->main:${index}` }]
+    plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "IMPLEMENTS", sourceTarget: `A1->main:${index}` }]
   }));
   const files = [anchor, ...deferredTests, ...main];
 
@@ -1762,17 +1760,17 @@ test("externally protected deferred tests cannot displace an exact main-source c
     absolutePath: "/repo/src/test/java/demo/AnchorTest.java",
     path: "src/test/java/demo/AnchorTest.java",
     sourceSet: "test",
-    reasons: ["IMPLEMENTATION"],
+    reasons: ["IMPLEMENTS"],
     score: 900,
-    plannerEvidence: [{ family: "EXACT_SEMANTIC", kind: "IMPLEMENTATION", sourceTarget: "A1->test" }]
+    plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "IMPLEMENTS", sourceTarget: "A1->test" }]
   });
   const mainImplementation = candidate({
     absolutePath: "/repo/src/main/java/demo/AnchorImplementation.java",
     path: "src/main/java/demo/AnchorImplementation.java",
     sourceSet: "main",
-    reasons: ["IMPLEMENTATION"],
+    reasons: ["IMPLEMENTS"],
     score: 400,
-    plannerEvidence: [{ family: "EXACT_SEMANTIC", kind: "IMPLEMENTATION", sourceTarget: "A1->main" }]
+    plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "IMPLEMENTS", sourceTarget: "A1->main" }]
   });
   const files = [anchor, deferredTest, mainImplementation];
 
@@ -1915,9 +1913,9 @@ test("token-aware read plan retains every readable anchor in a multi-anchor requ
 test("multi-anchor protected core reserves coverage for a lower-scored second-anchor candidate", async () => {
   const first = candidate({ absolutePath: "/repo/src/main/java/demo/First.java", path: "src/main/java/demo/First.java", reasons: ["target"], categories: ["target"], score: 1_000 });
   const second = candidate({ absolutePath: "/repo/src/main/java/demo/Second.java", path: "src/main/java/demo/Second.java", reasons: ["target"], categories: ["target"], score: 1_000 });
-  const firstHigh = candidate({ absolutePath: "/repo/src/main/java/demo/FirstHigh.java", path: "src/main/java/demo/FirstHigh.java", score: 900, plannerEvidence: [{ family: "EXACT_SEMANTIC", kind: "DEFINITION", sourceTarget: `A1:${first.absolutePath}->first-high` }] });
-  const firstOther = candidate({ absolutePath: "/repo/src/main/java/demo/FirstOther.java", path: "src/main/java/demo/FirstOther.java", score: 800, plannerEvidence: [{ family: "EXACT_SEMANTIC", kind: "DEFINITION", sourceTarget: `A1:${first.absolutePath}->first-other` }] });
-  const secondOnly = candidate({ absolutePath: "/repo/src/main/java/demo/SecondOnly.java", path: "src/main/java/demo/SecondOnly.java", score: 100, plannerEvidence: [{ family: "EXACT_SEMANTIC", kind: "DEFINITION", sourceTarget: `A2:${second.absolutePath}->second-only` }] });
+  const firstHigh = candidate({ absolutePath: "/repo/src/main/java/demo/FirstHigh.java", path: "src/main/java/demo/FirstHigh.java", score: 900, plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "TYPE_SYMMETRIC", sourceTarget: `A1:${first.absolutePath}->first-high` }] });
+  const firstOther = candidate({ absolutePath: "/repo/src/main/java/demo/FirstOther.java", path: "src/main/java/demo/FirstOther.java", score: 800, plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "TYPE_SYMMETRIC", sourceTarget: `A1:${first.absolutePath}->first-other` }] });
+  const secondOnly = candidate({ absolutePath: "/repo/src/main/java/demo/SecondOnly.java", path: "src/main/java/demo/SecondOnly.java", score: 100, plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "TYPE_SYMMETRIC", sourceTarget: `A2:${second.absolutePath}->second-only` }] });
   const files = [first, second, firstHigh, firstOther, secondOnly];
   const result = await buildReadPlan({
     files,
@@ -1933,14 +1931,14 @@ test("multi-anchor protected core reserves coverage for a lower-scored second-an
 test("one shared protected candidate can cover both anchors in one core slot", async () => {
   const first = candidate({ absolutePath: "/repo/src/main/java/demo/First.java", path: "src/main/java/demo/First.java", reasons: ["target"], categories: ["target"], score: 1_000 });
   const second = candidate({ absolutePath: "/repo/src/main/java/demo/Second.java", path: "src/main/java/demo/Second.java", reasons: ["target"], categories: ["target"], score: 1_000 });
-  const firstOnly = candidate({ absolutePath: "/repo/src/main/java/demo/FirstOnly.java", path: "src/main/java/demo/FirstOnly.java", score: 900, plannerEvidence: [{ family: "EXACT_SEMANTIC", kind: "DEFINITION", sourceTarget: `A1:${first.absolutePath}->first-only` }] });
+  const firstOnly = candidate({ absolutePath: "/repo/src/main/java/demo/FirstOnly.java", path: "src/main/java/demo/FirstOnly.java", score: 900, plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "TYPE_SYMMETRIC", sourceTarget: `A1:${first.absolutePath}->first-only` }] });
   const shared = candidate({
     absolutePath: "/repo/src/main/java/demo/Shared.java",
     path: "src/main/java/demo/Shared.java",
     score: 100,
     plannerEvidence: [
-      { family: "EXACT_SEMANTIC", kind: "DEFINITION", sourceTarget: `A1:${first.absolutePath}->shared` },
-      { family: "EXACT_SEMANTIC", kind: "DEFINITION", sourceTarget: `A2:${second.absolutePath}->shared` }
+      { family: "STATIC_STRUCTURE", kind: "TYPE_SYMMETRIC", sourceTarget: `A1:${first.absolutePath}->shared` },
+      { family: "STATIC_STRUCTURE", kind: "TYPE_SYMMETRIC", sourceTarget: `A2:${second.absolutePath}->shared` }
     ]
   });
   const files = [first, second, firstOnly, shared];
@@ -1965,8 +1963,8 @@ test("swapping multi-anchor input order keeps the protected read-plan stable", a
       path: anchorFile.absolutePath === first.absolutePath ? "src/main/java/demo/FirstCore.java" : "src/main/java/demo/SecondCore.java",
       score: anchorFile.absolutePath === first.absolutePath ? 900 : 100,
       plannerEvidence: [{
-        family: "EXACT_SEMANTIC",
-        kind: "DEFINITION",
+        family: "STATIC_STRUCTURE",
+        kind: "TYPE_SYMMETRIC",
         sourceTarget: `A${index + 1}:${anchorFile.absolutePath}->${anchorFile.absolutePath === first.absolutePath ? firstCorePath : secondCorePath}`
       }]
     }));
@@ -2235,7 +2233,7 @@ test("a merged worker range reports every retained source-window reason", async 
   assert.match(result.items[0]!.ranges[0]!.reason!, /AST owner type header/);
 });
 
-test("semanticPolicy required still uses one bounded V6 range batch", async () => {
+test("the static planner uses one bounded V6 range batch", async () => {
   const anchor = candidate({
     absolutePath: "/repo/src/main/java/demo/Anchor.java",
     path: "src/main/java/demo/Anchor.java",
@@ -2256,7 +2254,7 @@ test("semanticPolicy required still uses one bounded V6 range batch", async () =
   const result = await buildReadPlan({
     files,
     ids: new Map(files.map((file, index) => [file.absolutePath, `F${index + 1}`])),
-    options: optionsFor(anchor, { semanticPolicy: "required", readPlanMaxItems: 2 }),
+    options: optionsFor(anchor, { semanticPolicy: "auto", readPlanMaxItems: 2 }),
     javaIndex: {
       async queryReadRanges(requests: Array<{ file: string }>) {
         queryCount += 1;
@@ -2417,7 +2415,6 @@ function optionsFor(anchor: CandidateFile, overrides: Partial<Parameters<typeof 
     mode: "balanced",
     profile: "service",
     semanticPolicy: "fast",
-    semanticTimeoutMs: 1_500,
     testReadMode: "defer",
     focusModules: [],
     excludeModules: [],

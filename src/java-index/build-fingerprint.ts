@@ -107,7 +107,7 @@ export async function computeBuildFingerprint(repoRoot: string, layout: LayoutCo
  * source roots with their module/source set, resource roots, symlinked roots, layout kind and
  * profile), without raw build file bytes. Include the recognized integrationTest compile dependency
  * on local unit tests because name binding uses it. The buildKey keeps the full
- * fingerprint, so a build-file edit still moves it and reaches JDT and the router as a build change;
+ * fingerprint, so a build-file edit still moves it and reaches the router as a build change;
  * this one only lets the builder take that edit as a delta on its base instead of a full rebuild.
  */
 export async function computeInputFingerprints(repoRoot: string, layout: LayoutContext): Promise<{ buildFingerprint: string; layoutFingerprint: string }> {

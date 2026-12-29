@@ -10,13 +10,11 @@
 - 默认选择launchd进程组清理 + flock生命周期锁。Apple文档支持job退出时清理同进程组剩余进程，`AbandonProcessGroup=false`；这不证明任意后代都在同PGID，也不证明Node默认继承锁。MAC-02B必须实测后才能认定该路线成立。
 - 锁文件固定在canonical cache root内，生命周期内不unlink、rename或被GC重建，防止不同inode上各持一把锁。launcher单次等待锁最多5 s，用monotonic时钟、`LOCK_NB`与约100 ms的sleep重试，期间不exec、不spawn、不偷锁；到期以非零退出码返回OWNER_BUSY。launchd配置显式固定`RunAtLoad=true`、`KeepAlive={SuccessfulExit=false}`、`ThrottleInterval=1`、`AbandonProcessGroup=false`，OWNER_BUSY与异常退出可重启；有意停服使用bootout或约定的正常退出0。默认10 s节流不能与故障后10 s恢复门混用；这些配置也不保证系统调度时延，G02B须实测整个故障时间线。
 - launcher把锁映射到固定fd4，清除该fd的`FD_CLOEXEC`后exec绝对`NODE_BIN`。Node的Darwin spawn默认关闭未显式映射的fd，所有访问服务缓存/持有快照的受管子进程必须显式传递同一open-file-description的锁fd（IPC用fd3，lock用fd4）；下一层spawn也遵守。子进程只close自己的引用，禁止`LOCK_UN`，因为它会解除共享锁。不得靠每个子进程重新open锁文件冒充继承。
-- daemon、builder/query/parser子进程、FSEvents helper以及JDT wrapper→JVM属于`OWNER_PROCESS`，不得detached/setsid逃出受管组。Node→builder→parser、Node→JDT wrapper→JVM的PGID和fd继承逐级验证；线程共享进程锁。现有`ps -o lstart`只能辅助诊断，不能当高精度birth identity或以裸PID杀未知进程。
-- JDT导入引起的Gradle daemon单列为`EXTERNAL_BUILD_DAEMON`：不假定与owner同PGID或继承fd4，也不能以launchd清组证明它已回收。三个冻结Gradle仓（lishuedu、cipherlink、lishu-v2）的wrapper目前均为9.3.1；exam-parent-v3没有Gradle wrapper。该版本源码存在detach路径，实际PGID/fd行为由G02B实测。Tooling API使用daemon，不能靠普通`--no-daemon`省略生命周期证明。
-- `serviceStateRoot`定义为正式服务的`~/Library/Application Support/codex-java-lsp-mcp/state/`；独立Gradle home固定为其`jdt-gradle-home/`。canary/fixture改用各自登记的`<runRoot>/service-state/jdt-gradle-home/`，不得复用生产或其他owner域的路径。不共用用户`~/.gradle`；环境`GRADLE_USER_HOME`与`java.import.gradle.user.home`必须指向同一路径，冻结JDT/TAPI/JDK和实际Gradle版本，核验有效home及registry/log。当前`src/jdtls-lsp-io.ts`未传该环境变量，外层设置或改HOME不算完成。该目录不属于快照GC，不随schema/cache重建、release切换或回滚删除；卸载/手动清理先确认本域daemon全部退出，再按对应授权执行。
-- 正常停止：阻止新导入 → 取消在途操作并关闭连接/JDT → 对私有home内实际使用的每个Gradle版本，以已核验的本机分发程序、显式该home执行`--stop` → 确认本域daemon实际退出。`--stop`只覆盖对应版本；退出0、关闭TAPI连接或idle timeout都不单独证明退出。恢复清理同域最多一个在途操作；失败不忙重试、不临时下载新版本、不广泛pkill或裸PID猜杀、不清理其他域、不删除home。
-- 恢复分两道门：旧OWNER_PROCESS全部退出、原锁独占且binding恢复完成后，可接纳静态请求、开放静态builder/query槽及publisher/快照GC。Gradle清理在后台门控**新JDT/Gradle导入和语义请求**；未完成记`semanticState=RECOVERING`，失败记`RECOVERY_BLOCKED`，required语义请求有界返回明确缺口，auto仅交付可证明的静态结果。不复用旧JDT结果，也不把semanticState混入indexFreshness/coverage。纯静态full/delta不得启动Gradle/JDT或把未核验的外部依赖当完整语义事实；外部daemon不得访问mac1的snapshot/binding/jobs。只有先证明此资源边界，才允许静态服务独立恢复。
-- daemon死亡后launchd清同PGID后代；任何OWNER_PROCESS仍持锁时第二launcher只可有界等待，不启动新owner。取得锁不等于外部Gradle已退出；静态可用不等于完整恢复。测试harness分别证明组内退出、锁获取、静态可用、外部清理和语义恢复；finally失效窗口由隔离launchd测试证明，不把单纯`process.kill(parent)`当完整恢复。
-- MAC-02B覆盖刚启动后及稳定运行时SIGKILL、锁暂占用、锁等待超时/OWNER_BUSY重启、活动Gradle导入中故障、同root重复启动、父死子存和锁fd意外关闭。原“故障后≤10 s完整清理”仍为G02B（原语，真实launchd）与G09（正式产品恢复）硬门，G06C只验调度准入、不重复该证明；两类进程从同一故障时刻计时；静态降级可用不能将清理超时改判PASS。若互斥或完整收敛失败，用失败证据修复该门，不预先增加自有持久PID日志/start gate/常驻guardian。
+- daemon、builder/query/parser 子进程及 FSEvents helper 属于 `OWNER_PROCESS`。它们留在受管进程组内，逐级验证 PGID 和 fd 继承。`ps -o lstart` 仅辅助诊断，进程清理必须核验身份。
+- 服务状态根是 `<runtime>/state/`。正式安装默认 runtime 为 `~/Library/Application Support/codex-java-lsp-ilv2`。canary 和 fixture 使用各自登记的服务状态根。静态安装只需要冻结 Node、签名 launcher 和封存凭证。
+- 停止 owner 时拒绝新请求并收敛既有请求、查询和构建。异常退出后由 launchd 清理受管进程组。旧 `OWNER_PROCESS` 仍持锁时第二 launcher 只做有界等待。原锁独占且 workspace binding 可恢复后接纳静态请求。隔离 launchd 验收记录组内进程退出、锁交接、收敛和正确查询。
+- MAC-02B 覆盖刚启动或稳定运行后 SIGKILL、锁暂占用、等待超时及 `OWNER_BUSY` 重启。G02B 验证原语，G09 验证活动 builder、query 和 lease 下产品恢复，按同一故障起点核对 10 秒恢复门。G06C 验证调度准入。用实际进程及锁时间线留证。
+- 从旧版升级时，按原版本合同确认受管进程及旧私有 Gradle daemon 已退出。保留原 release、工具链、旧配置、私有目录和前序指针，供 [安装与回滚](../../operations/mac-17-release.md) 使用。新 owner 不启动 JVM，也不读取历史 `semantic-edges-v2.json.gz`。
 - 原生部分限于capability、clonefile、FSEvents和小型exec/flock launcher，使用C17系统API；架构/协议/binary digest可验证，不做universal或Node ABI addon。clonefile只用于**缓存卷内**SEALED DB→私有tmp DB。APFS、同卷是缓存路径硬前提；业务仓库可在另一卷，capture读取实际字节，不调用clonefile。
 - 不支持clone、helper缺失或runtime身份不符明确失败，不转普通复制。Node/OS升级重新冻结并跑受影响门；不能把另一PATH会话的版本当本候选版本。
 - **TCC责任进程（开放决定）：** 2026-10-14的隔离launchd探针中，job的Program是本launcher，exec冻结Node后读取`~/Documents`下的文件，仍触发`kTCCServiceSystemPolicyDocumentsFolder`的`AUTHREQ_PROMPTING`。TCC把launcher记为`responsible_path`，`binary_path`为node（`status.json`的`openDecisions`引用该证据）。业务仓库位于`~/Documents/program/`，所以生产owner首次读取业务仓会等待隐私授权，未获授权时capture被阻塞。可选路线有三条：给launcher稳定的代码签名身份，再由用户一次性授权；把业务worktree迁出保护目录；或换用另一种经同一探针证明的启动拓扑。**用户2026-10-15选定第一条**，业务仓库与worktree保持原位：设`ILV2_CODESIGN_IDENTITY`时`build-macos-native.mjs`以固定identifier `com.lky.codex-java-lsp-mcp.ilv2-mac`签名，要求有团队ID且designated requirement不是cdhash，并把它写进native manifest；未设时仍为ad-hoc（隔离测试默认）。验收：签名launcher经A4探针首次读取时由用户点“允许”，之后不再提示；重编译并重新签名后仍不提示。授权的时间、designated requirement和团队ID记入`status.json`。2026-10-15已在dev路径上实测通过：首次读取弹框、用户允许后读到文件；再读无提示；改代码重编译重签（cdhash改变）后仍无提示。tccd把责任进程记为签名launcher（binary_path为node），且按**launcher绝对路径**（`identifier_type=Path`）保存授权，因此MAC-17必须把launcher装在不带版本号的固定路径，升级时原地原子替换，不能让launchd从`releases/<id>/`启动，否则每次发布都会重新弹框、daemon阻塞；经`current`软链接启动时记录的是链接还是解析后路径尚未验证，MAC-17须实测。生产路径授权并实测前，不得把生产读取业务仓视为已验证。按TCC以cdhash识别ad-hoc签名的一般行为推断，每次重建的候选binary身份都会变；该推断尚未实测，不能据此复用授权。
@@ -70,7 +68,7 @@
 - 服务域最多 2 个活动 builder，最多 1 个 full/大作业；另一槽保留给 capture/seed/小 delta。误估的小作业发现超过阈值时保存可复用捕获、释放槽并进入 full 队列，不能占住保留槽继续长跑。
 - 同 workspace 最多一个作业，其余提示合并；dispatch 重新选 base，不能把排队时的 CURRENT 路径当永久有效。队列同类 FIFO，等待中的旧 full 必须在前一 full 退出后获得机会；测量小 delta 的等待上限。
 - parser worker 总量由 owner 授予 token，初始全域 ≤ 4，MAC-12 在 {1,2,4} 中冻结；不能每个 builder 各开 8 个。query 子进程初始池上限 2，有界排队，SQL/大范围解析/目录遍历不在 daemon 主事件循环同步执行。
-- 请求从入口创建 budget，覆盖 resolve/create/prepare/query/preview/序列化。所有调用在 `deadline + 1000 ms` 内返回。freshness prepare 在首次 acquire 前，通常最多等 1 秒。无绑定且当前轮有可复用的兼容快照时可等到 4 秒，进入构建前停止额外等待。两种情况都最多使用进入准备阶段时剩余预算的一半。status(start=false) 只读内存状态，不建 entry、不扫描、不启动 JDT/build。
+- 请求从入口创建 budget，覆盖 resolve/create/prepare/query/preview/序列化。所有调用在 `deadline + 1000 ms` 内返回。freshness prepare 在首次 acquire 前，通常最多等 1 秒。无绑定且当前轮有可复用的兼容快照时可等到 4 秒，进入构建前停止额外等待。两种情况都最多使用进入准备阶段时剩余预算的一半。`java_status` 只读内存状态，`start=true` 返回 `started:false` 和退役说明。两个调用均不建 entry、不准备索引。
 - deadline/取消撤销请求等待和响应权；共享 build 归 scheduler 管理，不因一个 caller 超时而取消。请求专属 worker 必须可终止，stop 时 queued promise 全部 settle；只做 Promise.race 和 finally 不算完成。
 - 进程或worker真正停止/reap前不能释放其snapshot lease。query取消到资源收敛上限2 s；owner完整恢复仍从故障注入起≤10 s，分别核验OWNER_PROCESS和本域EXTERNAL_BUILD_DAEMON退出，超时则完整恢复门FAIL。旧OWNER_PROCESS未退出时不接纳任何请求、不开放槽或publisher/GC；它们退出且锁/binding恢复后允许静态服务，外部清理只阻塞语义，状态按§2.1披露。正式性能窗口必须等两类遗留进程清到0，不带残留JVM继续矩阵/K29；这项“零残留”不禁止语义专项按计划新启动的受管进程。
 - builder 心跳每 1 s 最多一次、正常到达间隔目标 ≤ 2 s；协调线程发送 liveness，另有真实阶段 work counter。两者分开，心跳存在不能掩盖无限工作。阶段无工作进展 30 s 进入诊断，按冻结预算终止；健康大阶段必须拆批或提供可观察进展。
@@ -91,9 +89,9 @@ mac1/
   verified/<snapshotId>.json      # 后台全量校验结论（VERIFIED+文件sha256 / FAILED）；2026-10-22起
 ```
 
-独立服务状态目录为`serviceStateRoot/jdt-gradle-home/`（绝对路径及隔离实例规则见§2.1），位于上述mac1缓存树之外。它保存Gradle发行版、依赖和daemon registry，不是快照可回收物；snapshot/workspace GC不得遍历或删除它。安装/回滚清单明确保留该目录；清理入口复用外部daemon停止与授权边界。
+旧版私有 Gradle home 位于快照树之外。升级保留该目录供回滚，snapshot/workspace GC 不遍历它。
 
-已存在的 linked worktree 可以按 48 小时静态索引闲置期回收。默认关闭，`JAVA_LSP_STATIC_WORKTREE_GC=observe` 仅记录候选，`enforce` 才允许到期解绑。主仓库和配置中 `lspEnabled=true` 的精确路径受保护。实际前台静态事实读取续期，包括内存命中。状态读取、预热和后台构建不续期。`observations.json` 是批量写入的观测记录。owner 重启后无法证明上一次写入覆盖最后一次访问，因此首次重新确认时给足 48 小时。活跃请求、在途构建和共享快照租约可以延后解绑。解除绑定后，现有快照 GC 才判断能否删除 SQLite。Git worktree、未提交文件、JDT 和 Gradle 缓存不属于这项回收。
+已存在的 linked worktree 可以按 48 小时静态索引闲置期回收。默认关闭，`JAVA_LSP_STATIC_WORKTREE_GC=observe` 仅记录候选，`enforce` 才允许到期解绑。主仓库和配置中按 `pinned ?? lspEnabled ?? false` 选中的规范根受保护。实际前台静态事实读取续期，包括内存命中。状态读取、预热和后台构建不续期。`observations.json` 是批量写入的观测记录。owner 重启后无法证明上一次写入覆盖最后一次访问，因此首次重新确认时给足 48 小时。活跃请求、在途构建和共享快照租约可以延后解绑。解除绑定后，现有快照 GC 才判断能否删除 SQLite。回收单位是 workspace binding 和可回收快照。Git worktree、未提交文件和旧版私有目录保留。
 
 发布次序：私有写入完成 → checkpoint/关闭所有写句柄 → integrity/外键/census/派生校验 → 保证无 WAL/SHM → 写封存 manifest → 同卷 rename 到 snapshots 并同步文件/目录 → 写临时 binding、同步并原子 rename → 同步 workspace 目录。失败结果不得进入绑定。SIGKILL 恢复与断电耐久分开报告；fsync API 调用过不等于做过断电试验。
 
@@ -116,8 +114,8 @@ GC 仅处理无绑定、无任何 lease、无有效在途发布/进程的快照�
 - 方法声明键为 `method:v3:<owner>#signature`，`identityVersion=3`、`factsRevision=6`，外层 `jsym:mac1` 不变；type/field ID 保留。参数签名计入参数类型与声明符上的数组维度，并正确处理带注解 varargs。旧 method key（包括 mac1 包裹）返回 `REJECTED`，其中 mac1 包裹的旧键为 `reason=MALFORMED`，给出重新定位提示，不保留别名；mac1 之前的 ID 格式也拒绝。旧库和缓存按现有版本机制重建。当前格式的 mac1 符号ID在当前view解析，签名/名称/源路径改变或符号删除才失效，返回NOT_FOUND/AMBIGUOUS并给出重新定位提示，不猜测重绑定。root同路径重建生成新workspace身份，旧workspace ID明确拒绝。方法体、注释、行位移不改变命名符号ID，但sourceHash/range随新snapshot更新。匿名/局部符号若没有可证明的结构身份，显式返回`stability=SNAPSHOT`的evidence handle，不能混称长期symbolId。
 - `evidenceHandle`才包含snapshot/capture/sourceHash与range，服务精确版本读取；它与跨请求symbolId是两种用途，不为每次发布重造符号ID。索引组织按真实查询计划验证。
 - 当前 facts 已使用 deflate 压缩。字典编码不是预定必做项；先测重复列、索引和压缩 BLOB 的物理占比，再决定 MAC-12 的收益项。同一候选只读一个正式schema，内部试验缓存可重建；若选择提前发布，后续schema变更的重建成本按§3.1披露，不保留旧格式兼容读取。
-- JDT session 以 workspace/root/environment 绑定，独立文档 URI/状态；禁止一个 family 的同 URI didOpen overlay 在 worktree 间切换共享。独立语义会话使用全局配额与 idle 回收。
-- 内容寻址语法缓存仅在 MAC-12 的 profile 支持时引入；key 含字节与 grammar/extractor 版本，缓存位置无关语法数据。模块、路径、resolver、JDT 结果不能仅凭相同 contentHash 复用。
+- 同一相对路径的静态声明、调用者和源码仍按独立 workspace binding 查询。隔离验收见 K26。
+- 内容寻址语法缓存仅在 MAC-12 的 profile 支持时引入；key 含字节与 grammar/extractor 版本，缓存位置无关语法数据。模块、路径和 resolver 结果不能仅凭相同 contentHash 复用。
 
 ### 2.9 标识符与数据模型
 

@@ -237,7 +237,7 @@ export class JavaLspHttpServer {
       return;
     }
 
-    // One absolute deadline for the whole shutdown: the application's drain and JDT close get what the
+    // One absolute deadline for the whole shutdown: the application's drain and index-owner close get what the
     // request drain left, so the signal handler's forced exit (grace + 1 s) does not cut them short.
     const startedAt = performance.now();
     const remaining = () => Math.max(1, Math.floor(deadlineMs - (performance.now() - startedAt)));
@@ -446,13 +446,13 @@ export function installDaemonSignalHandling(
     void daemon.shutdown(shutdownGraceMs).then(() => {
       clearTimeout(failSafe);
       // Requests may have ignored protocol cancellation and still hold Node handles.
-      // The daemon has already completed its bounded JDT shutdown, so exit now to
+      // The daemon has already completed its bounded owner shutdown, so exit now to
       // release the cross-process lease and let launchd perform a clean restart.
       exit(0);
     }, error => {
       reportError("[codex-java-lsp] HTTP daemon shutdown failed", error);
       process.exitCode = 1;
-      // Keep the hard-exit timer armed: an uncertain JDT child or non-cooperative request
+      // Keep the hard-exit timer armed: an uncertain index child or non-cooperative request
       // must not leave a failed daemon resident forever and prevent launchd recovery.
     });
   };

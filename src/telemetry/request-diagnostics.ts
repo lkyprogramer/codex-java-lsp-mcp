@@ -1,5 +1,6 @@
 // Optional request-level fields shared by the JSONL recorder and stats reader.
 export const REQUEST_SCOPES = ["repo", "daemon"] as const;
+export const REQUESTED_POLICIES = ["auto", "fast", "required"] as const;
 export const DEADLINE_SOURCES = ["default", "explicit", "route"] as const;
 export const PREPARE_OUTCOMES = ["none", "covered", "capped", "backoff", "aborted", "stopped"] as const;
 export const REQUEST_STAGES = [
@@ -17,6 +18,8 @@ export type ImpactResultKind = typeof IMPACT_RESULT_KINDS[number];
 
 export type RequestDiagnostics = {
   scope?: typeof REQUEST_SCOPES[number];
+  requestedPolicy?: typeof REQUESTED_POLICIES[number];
+  effectivePolicy?: "fast";
   effectiveDeadlineMs?: number;
   deadlineSource?: typeof DEADLINE_SOURCES[number];
   prepareMs?: number;
@@ -39,6 +42,8 @@ export function parseRequestDiagnostics(row: Record<string, unknown>): RequestDi
   const fields = {
     scope: oneOf("scope", REQUEST_SCOPES),
     repoHash: typeof row.repoHash === "string" && /^[0-9a-f]{12}$/.test(row.repoHash) ? row.repoHash : undefined,
+    requestedPolicy: oneOf("requestedPolicy", REQUESTED_POLICIES),
+    effectivePolicy: oneOf("effectivePolicy", ["fast"] as const),
     effectiveDeadlineMs: nonNegativeInt("effectiveDeadlineMs", 15_000),
     deadlineSource: oneOf("deadlineSource", DEADLINE_SOURCES),
     prepareMs: nonNegativeInt("prepareMs"),

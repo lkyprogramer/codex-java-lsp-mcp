@@ -74,9 +74,9 @@ function v6(): ImpactResultV6 {
     ],
     evidenceGaps: [
       "Run Gradle compile/test before claiming behavior.",
-      "LSP semantic enrichment was skipped by policy; raise semanticPolicy or mode if exact symbol binding is required.",
+      "Some source facts used the degraded fallback because JavaIndex facts were unavailable.",
       "Review persistence/config evidence in the returned files (role=config or framework) before changing behavior.",
-      "Lombok is detected but the JDT javaagent is missing/disabled; generated members (getters/setters/builders) on types in scope may not resolve - verify with a full compile before assuming a member is absent."
+      "Static analysis may miss Lombok-generated members on types in scope. Verify with a build before assuming a member is absent."
     ],
     cost: { resultBytes: 100, readBytes: 60, estimatedTokens: 40, suppressedRawBytes: 0 }
   };

@@ -15,7 +15,6 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { writeFileAtomicSync } from "./atomic-file.js";
 import { observeRuntimeLeaseLiveness } from "./cross-process-lease.js";
-import { killOwnedProcessTree, listProcesses } from "./jdt-process-tree.js";
 import { canonicalPath } from "./path-utils.js";
 import { OWNER_STORE_DIR, repoCacheBase, repoCacheRoot } from "./repo-layout.js";
 import {
@@ -41,6 +40,7 @@ const RETIRED_INDEX_FILES = [
 type RepoCacheMeta = {
   schemaVersion?: number;
   repoRoot?: string;
+  // Legacy markers only. A live predecessor still protects its workspace from GC.
   jdtlsPid?: number;
   jdtlsProcessStartIdentity?: string;
   ownerToken?: string;
@@ -61,13 +61,11 @@ type RemovalTarget = {
   sizeBytes: number;
 };
 
-export type RepoCacheTouch = {
-  jdtlsPid?: number | null;
-  jdtlsProcessStartIdentity?: string | null;
+type RepoCacheTouch = {
   ownerPid?: number;
   ownerToken?: string;
   lastRequestAt?: string;
-  /** When true, stamp lastRequestAt to now. JDT pid updates must leave this unset. */
+  /** When true, stamp lastRequestAt to now. Non-request updates must leave this unset. */
   touchLastRequest?: boolean;
   repoHash?: string;
   familyHash?: string;
@@ -164,66 +162,12 @@ export function touchRepoCache(repoRoot: string, extra: RepoCacheTouch = {}): vo
     if (extra.familyHash !== undefined) {
       meta.familyHash = extra.familyHash;
     }
-    if (extra.jdtlsPid === null || ("jdtlsPid" in extra && extra.jdtlsPid === undefined)) {
-      delete meta.jdtlsPid;
-      delete meta.jdtlsProcessStartIdentity;
-    } else if (extra.jdtlsPid !== undefined) {
-      meta.jdtlsPid = extra.jdtlsPid;
-      meta.jdtlsProcessStartIdentity = extra.jdtlsProcessStartIdentity
-        ?? processStartIdentityForPid(extra.jdtlsPid);
-    }
-    if (extra.jdtlsProcessStartIdentity === null) {
-      delete meta.jdtlsProcessStartIdentity;
-    }
     writeFileAtomicSync(path.join(cacheRoot, META_FILE), `${JSON.stringify(meta, null, 2)}\n`, 0o600);
   } catch {
     // Best-effort cache metadata only; Java navigation must not depend on it.
   }
 }
 
-/**
- * Kill a recorded JDT when this process is its parent, launchd has reparented
- * it, or the recorded owner is gone or reused. A child whose parent is some
- * other live process is left alone, even when `ownerPid` equals this pid.
- */
-export function reapAbandonedWorkspaceJdtls(cacheBase = repoCacheBase()): number {
-  if (!existsSync(cacheBase)) return 0;
-  let killed = 0;
-  let entries;
-  try {
-    entries = readdirSync(cacheBase, { withFileTypes: true });
-  } catch {
-    return 0;
-  }
-  const processes = listProcesses();
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-    const cacheRoot = path.join(cacheBase, entry.name);
-    const meta = readRepoCacheMeta(cacheRoot);
-    if (!meta?.jdtlsPid || !meta.jdtlsProcessStartIdentity) continue;
-    const workspace = path.join(cacheRoot, "workspace");
-    if (!shouldReapRecordedJdt(meta, processes)) continue;
-    if (killOwnedProcessTree(meta.jdtlsPid, workspace, meta.jdtlsProcessStartIdentity)) {
-      killed += 1;
-    }
-  }
-  return killed;
-}
-
-function shouldReapRecordedJdt(
-  meta: RepoCacheMeta,
-  processes: ReturnType<typeof listProcesses>
-): boolean {
-  const child = processes.find(row => row.pid === meta.jdtlsPid);
-  if (!child) return false;
-  if (child.ppid === process.pid || child.ppid === 1) return true;
-  if (!meta.ownerPid) return false;
-  const owner = processes.find(row => row.pid === meta.ownerPid);
-  if (!owner) return true;
-  if (!meta.ownerProcessStartIdentity) return false;
-  const ownerIdentity = processStartIdentityForPid(meta.ownerPid);
-  return ownerIdentity !== undefined && ownerIdentity !== meta.ownerProcessStartIdentity;
-}
 
 type PreparedCleanupContext = {
   result: WorktreeCacheCleanupResult;
@@ -313,6 +257,11 @@ type ScannedCacheCandidate = {
   meta: RepoCacheMeta;
 };
 
+// Preserve the predecessor's opaque rollback data without opening its payload.
+function containsLegacyEdges(cacheRoot: string): boolean {
+  return existsSync(path.join(cacheRoot, "semantic-edges-v2.json.gz"));
+}
+
 function scanCacheEntryPrefix(
   entryName: string,
   ctx: PreparedCleanupContext,
@@ -331,7 +280,7 @@ function scanCacheEntryPrefix(
   const noMetaAgeMs = metaBeforeL0 ? undefined : directoryAgeMs(cacheRoot, ctx.now);
   ctx.result.reclaimedFiles = (ctx.result.reclaimedFiles ?? 0) + reclaimRetiredIndexFiles(cacheRoot, ctx.dryRun);
 
-  if (ctx.protectedDirNames.has(entryName)) {
+  if (ctx.protectedDirNames.has(entryName) || containsLegacyEdges(cacheRoot)) {
     ctx.result.skipped += 1;
     return undefined;
   }
@@ -545,7 +494,7 @@ function removeTarget(
 ): void {
   if (!target.repoRoot) {
     // Scanned without repo-meta; a runtime may have adopted the directory since (writing its meta).
-    if (readRepoCacheMeta(target.cacheRoot)) {
+    if (readRepoCacheMeta(target.cacheRoot) || containsLegacyEdges(target.cacheRoot)) {
       result.skipped += 1;
       return;
     }
@@ -580,7 +529,7 @@ function removeTarget(
   try {
     const current = readRepoCacheMeta(target.cacheRoot);
     const currentRoot = current?.repoRoot ? canonicalPath(current.repoRoot) : undefined;
-    if (currentRoot !== target.repoRoot) {
+    if (currentRoot !== target.repoRoot || containsLegacyEdges(target.cacheRoot)) {
       result.skipped += 1;
       return;
     }
@@ -623,7 +572,7 @@ async function removeTargetAsync(
   dryRun: boolean
 ): Promise<void> {
   if (!target.repoRoot) {
-    if (readRepoCacheMeta(target.cacheRoot)) {
+    if (readRepoCacheMeta(target.cacheRoot) || containsLegacyEdges(target.cacheRoot)) {
       result.skipped += 1;
       return;
     }
@@ -660,7 +609,7 @@ async function removeTargetAsync(
   try {
     const current = readRepoCacheMeta(target.cacheRoot);
     const currentRoot = current?.repoRoot ? canonicalPath(current.repoRoot) : undefined;
-    if (currentRoot !== target.repoRoot) {
+    if (currentRoot !== target.repoRoot || containsLegacyEdges(target.cacheRoot)) {
       result.skipped += 1;
       return;
     }

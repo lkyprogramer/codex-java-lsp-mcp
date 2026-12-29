@@ -40,18 +40,13 @@ export const READ_PLAN_BUDGETS = {
 
 const SHORTLIST_MULTIPLIER = 4;
 const PROTECTED_CORE_KINDS = new Set([
-  "DEFINITION",
-  "IMPLEMENTATION",
-  "TYPEHIERARCHY",
   "IMPLEMENTS",
   "TYPE_RELATION",
   "TYPE_SYMMETRIC",
   "METHOD_RELATION",
   "IMPLEMENTATION_METHOD_TYPE",
   "CALLS",
-  "definition",
   "implementation",
-  "typeHierarchy",
   "typeGraph:implementation-lookup",
   "SPRING_INJECTION",
   "SPRING_CALL_PATH",
@@ -65,7 +60,6 @@ const PROTECTED_CORE_KINDS = new Set([
 // small protected core before the concrete alternatives themselves.
 const FIRST_HOP_IMPLEMENTATION_KINDS = new Set([
   "IMPLEMENTS",
-  "IMPLEMENTATION",
   "TYPE_RELATION"
 ]);
 const SECOND_HOP_IMPLEMENTATION_KINDS = new Set(["IMPLEMENTATION_METHOD_TYPE"]);
@@ -318,8 +312,6 @@ export function protectedReadPlanPaths(
   for (const file of files) {
     if (file.sourceSet === "test" && options.testReadMode === "defer") continue;
     if (hasProtectedStructuralSignal(file)
-      || file.reasons.includes("persisted-implementation")
-      || file.reasons.includes("persisted-typeHierarchy")
       || file.reasons.includes("implementation")) {
       paths.add(file.absolutePath);
     }
@@ -660,14 +652,6 @@ function protectedCorePriority(
     ...file.reasons,
     ...(file.verifiedBy || [])
   ]);
-  if ([...kinds].some(kind => kind === "DEFINITION"
-    || kind === "IMPLEMENTATION"
-    || kind === "TYPEHIERARCHY"
-    || kind === "definition"
-    || kind === "implementation"
-    || kind === "typeHierarchy")) {
-    return 3;
-  }
   // A concrete anchor's directly declared interface/parent is its public
   // contract, not a downstream expansion. Keep this inverse type edge ahead
   // of implementation alternatives and field context when the bounded core
@@ -680,8 +664,7 @@ function protectedCorePriority(
   // raising all IMPLEMENTS to 2.65 evicted first-hop collaborators.
   if ([...kinds].some(kind => FIRST_HOP_IMPLEMENTATION_KINDS.has(kind)
     || kind === "typeGraph:implementation-lookup"
-    || kind === "implementation"
-    || kind === "persisted-implementation")) {
+    || kind === "implementation")) {
     // A listed non-@Primary alternative stays a first-hop implementer but
     // yields the tie to the runtime-preferred bean (S1).
     const alternative = file.plannerEvidence?.some(evidence => evidence.implementationRole === "alternative") ? 0.01 : 0;
@@ -742,7 +725,6 @@ function calledPortPaths(files: readonly CandidateFile[]): Set<string> {
 
 function implementedTypePath(file: CandidateFile): string | undefined {
   const evidence = file.plannerEvidence?.find(item => item.kind === "IMPLEMENTS"
-    || item.kind === "IMPLEMENTATION"
     || item.kind === "TYPE_RELATION"
     || item.kind === "typeGraph:implementation-lookup");
   if (!evidence) return undefined;
@@ -898,5 +880,5 @@ function readReason(file: CandidateFile, priority: ReadPriority): string {
   if (file.reasons.includes("implementation")) return "main implementation candidate";
   if (file.categories.includes("persistence")) return "persistence or migration evidence";
   if (file.sourceSet === "test") return priority === "P1" ? "priority verification candidate" : "deferred verification candidate";
-  return "ranked candidate from Java index, rg summary, and optional LSP";
+  return "ranked candidate from static Java index and rg evidence";
 }

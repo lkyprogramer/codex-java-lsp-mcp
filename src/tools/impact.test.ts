@@ -14,7 +14,7 @@ import type { ToolContext } from "./context.js";
 import type { ImpactOptions, ImpactResult } from "../agent-types.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
-import { createRequestContext } from "../runtime/request-context.js";
+import { createRequestContext, defaultDeadlineMs, type RequestContext } from "../runtime/request-context.js";
 import { NotReadyJavaIndexClient } from "../java-index/snapshot/request-view.js";
 
 test("public impact exposes canonical detail enum and omits legacy verbosity from schema", () => {
@@ -101,13 +101,13 @@ test("impact exposes exactly one timeout control", () => {
   assert.equal(Object.hasOwn(impactSchema, "semanticTimeoutMs"), false);
 });
 
-test("impact schema describes when auto skips JDT and how to retry", () => {
-  assert.match(IMPACT_SEMANTIC_POLICY_DESCRIPTION, /service-profile/);
+test("impact schema describes static behavior and the retired required policy", () => {
+  assert.match(IMPACT_SEMANTIC_POLICY_DESCRIPTION, /auto.*fast.*static/);
   assert.match(IMPACT_SEMANTIC_POLICY_DESCRIPTION, /semantic\.used=false/);
-  assert.match(IMPACT_SEMANTIC_POLICY_DESCRIPTION, /java_symbol/);
+  assert.match(IMPACT_SEMANTIC_POLICY_DESCRIPTION, /required is retired/);
   assert.equal(impactSchema.semanticPolicy.description, IMPACT_SEMANTIC_POLICY_DESCRIPTION);
-  assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /semanticPolicy=auto/);
-  assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /java_symbol/);
+  assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /static index facts/);
+  assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /Verify call sites in source/);
   const parsed = z.object(impactSchema).parse({
     file: "src/main/java/demo/Demo.java",
     line: 1,
@@ -154,19 +154,26 @@ test("impact keeps internal legacy anchorRole fallback normalization", async () 
   assert.equal(seen[0]?.anchors[0]?.role, "controller");
 });
 
-test("impact projects the absolute deadline onto the internal semantic stage timeout", async () => {
-  const seen: ImpactOptions[] = [];
-  const context = capturingContext(seen);
-
-  await javaImpact(context, { ...args("standard"), deadlineMs: 200 });
-  assert.equal(seen[0].semanticTimeoutMs <= 200, true);
-  assert.equal(seen[0].semanticTimeoutMs > 0, true);
-
-  await javaImpact(context, { ...args("standard"), deadlineMs: 15000 });
-  assert.equal(seen[1].semanticTimeoutMs, 1500);
+test("impact preserves budgets for compatible policies and uses the supplied absolute budget", async t => {
+  const deadlines: Array<{ policy: string; remaining: number }> = [];
+  const context = contextFor("compact");
+  const original = context.router.impact.bind(context.router);
+  t.mock.method(context.router, "impact", async (options: ImpactOptions, request: RequestContext) => {
+    deadlines.push({ policy: options.semanticPolicy, remaining: request.budget.remainingMs() });
+    return original(options, request);
+  });
+  for (const [mode, semanticPolicy] of [["balanced", "auto"], ["balanced", "fast"], ["minimal", "fast"]] as const) {
+    await javaImpact(context, { ...args("compact"), mode, semanticPolicy });
+    const actual = deadlines.at(-1);
+    const expected = defaultDeadlineMs(mode, semanticPolicy);
+    assert.equal(actual?.policy, semanticPolicy);
+    assert.ok(actual && actual.remaining <= expected && actual.remaining > expected - 100);
+  }
+  await javaImpact(context, { ...args("compact"), deadlineMs: 15_000 });
+  assert.ok((deadlines.at(-1)?.remaining ?? 0) > 14_900);
 });
 
-test("java_impact preserves request-local timings and excludes shared session timings", async () => {
+test("java_impact includes request-local timings in diagnostic detail", async () => {
   const standard = await javaImpact(contextFor("standard"), args("standard")) as ImpactResult;
   const diagnostic = await javaImpact(contextFor("diagnostic"), args("diagnostic")) as ImpactResult;
 
@@ -189,24 +196,13 @@ test("java_impact carries the request's held view labels, counted in resultBytes
   assert.equal(Object.hasOwn(bare, "indexView"), false, "no view, no labels");
 });
 
-test("java_impact semanticPolicy=required throws JDT_CONFIG_ERROR with both reason and enableHint", async () => {
-  const context: ToolContext = {
-    ...contextFor("compact"),
-    lsp: {
-      enabled: false,
-      matchedBy: "conflict",
-      effectiveRepoRoot: "/tmp/demo",
-      reason: "Multiple enabled aliases (a, b) share this Git common-dir; configure this worktree explicitly.",
-      enableHint: "Register this worktree explicitly with /abs/register-alias.sh --enable-lsp <id> /tmp/demo or disable conflicting aliases in projects.json."
-    }
-  };
+test("java_impact semanticPolicy=required fails permanently and offers the static migration", async () => {
+  const seen: ImpactOptions[] = [];
   await assert.rejects(
-    () => javaImpact(context, { ...args("compact"), semanticPolicy: "required" }),
-    error => error instanceof JavaIntelligenceError
-      && error.code === "JDT_CONFIG_ERROR"
-      && error.message.includes(context.lsp?.reason ?? "")
-      && error.message.includes(context.lsp?.enableHint ?? "")
+    javaImpact(capturingContext(seen), { ...args("compact"), semanticPolicy: "required" }),
+    { code: "JDT_REMOVED", message: /semanticPolicy=fast.*static candidates/ }
   );
+  assert.deepEqual(seen, []);
 });
 
 test("java_impact gates file/line/column and anchors[] targets on static index readiness before routing", async () => {
@@ -287,11 +283,6 @@ test("java_impact forwards DeadlineBudget to waitStaticIndexReady and does not a
 function capturingContext(seen: ImpactOptions[]): ToolContext {
   return {
     repoRoot: "/tmp/demo",
-    session: {
-      drainPhaseMetrics() {
-        return {};
-      }
-    },
     router: {
       async impact(options: ImpactOptions) {
         seen.push(options);
@@ -319,11 +310,6 @@ function args(verbosity: NonNullable<ImpactOptions["verbosity"]>): Parameters<ty
 function contextFor(verbosity: NonNullable<ImpactOptions["verbosity"]>): ToolContext {
   return {
     repoRoot: "/tmp/demo",
-    session: {
-      drainPhaseMetrics() {
-        return { sessionDrain: 1 };
-      }
-    },
     router: {
       async impact(options: ImpactOptions) {
         const payload = sampleResult(

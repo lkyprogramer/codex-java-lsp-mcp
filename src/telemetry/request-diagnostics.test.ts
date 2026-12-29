@@ -26,3 +26,10 @@ test("request diagnostics retain measured zero and keep optional legacy data unk
   assert.match(formatSummary(summary), /result=AMBIGUOUS=1/);
   assert.doesNotMatch(JSON.stringify(summary), /任意字段|arbitrary|private\/path/);
 });
+
+test("policy telemetry keeps the requested policy and allowlists the static effective policy", () => {
+  assert.deepEqual(parseRequestDiagnostics({ requestedPolicy: "auto", effectivePolicy: "fast" }),
+    { requestedPolicy: "auto", effectivePolicy: "fast" });
+  assert.deepEqual(parseRequestDiagnostics({ requestedPolicy: "required" }), { requestedPolicy: "required" });
+  assert.deepEqual(parseRequestDiagnostics({ requestedPolicy: "private symbol", effectivePolicy: "required" }), {});
+});

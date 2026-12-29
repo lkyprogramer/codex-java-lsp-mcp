@@ -8,7 +8,7 @@
 | `check-repo-hygiene.mjs` | 仓库卫生门禁（基线模式） | `gate:pr`、AGENTS.md |
 | `ci-runtime-manifest.mjs` | CI 上为 runner 的 Node 生成 runtime manifest | `.github/workflows/gates.yml` |
 | `ilv2-mac-fixture-exec.mjs` | 隔离安装候选准入与受管进程组执行 | `install-runtime.sh` |
-| `ilv2-mac-gradle-prepare.mjs` | 安装阶段 Gradle 依赖与 JAR 索引准备（不启动 JDT 或服务） | `install-runtime.sh` |
+| `run-release-contracts.mjs` | 独立 K01–K32 合同验证，K26 检查静态隔离，K28 检查共享构建取消 | [K 矩阵](release-k-contract-matrix.json) |
 | `verify-candidate-health.mjs` | 校验候选实例健康检查响应与 `instanceId` | `install-runtime.sh` |
 | `verify-clean-source-tree.mjs` | 发布打包前校验源码树干净（无未提交或未跟踪改动） | `install-runtime.sh` |
 | `ilv2-mac-owner-scheduler.mjs` | G06C owner 调度测试入口（真实 `BuildScheduler` 与 `QueryPool`） | `src/index-builder/build-scheduler.test.ts` |

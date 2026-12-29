@@ -64,6 +64,26 @@ test("the relay posts each request to the owner with the negotiated protocol ver
   assert.deepEqual(sent.map(message => (message as { id?: unknown }).id), [0, 7], "a notification gets no reply");
 });
 
+test("stdio preserves the owner retirement error and remains available for static queries", async () => {
+  const retired = {
+    jsonrpc: "2.0", id: 1,
+    result: { isError: true, _meta: { errorCode: "JDT_REMOVED" }, content: [{ type: "text", text: "JDT is retired." }] }
+  };
+  const staticReply = {
+    jsonrpc: "2.0", id: 2,
+    result: { content: [{ type: "text", text: '{"scopeState":"READY"}' }] }
+  };
+  const { relay, sent, posted } = relayWith(({ body }) => json("id" in body && body.id === 1 ? retired : staticReply));
+  await relay.handle(toolCall("java_symbol", { file: "src/订单.java", line: 2, column: 1 }, 1));
+  await relay.handle(toolCall("java_symbol", { query: "订单" }, 2));
+
+  const [legacy, query] = posted;
+  assert.ok(legacy && query);
+  assert.deepEqual(argsOf(legacy.body), { file: "/work/repo/src/订单.java", line: 2, column: 1 });
+  assert.deepEqual(argsOf(query.body), { query: "订单", repoRoot: cwd });
+  assert.deepEqual(sent, [retired, staticReply]);
+});
+
 test("with no owner endpoint every request fails explicitly and nothing is fetched", async () => {
   const { relay, sent, posted } = relayWith(() => assert.fail("must not fetch"), { endpoint: () => undefined });
   await relay.handle(toolCall("java_symbol", {}, 3));

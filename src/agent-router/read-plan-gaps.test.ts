@@ -29,7 +29,6 @@ function optionsFor(anchor: CandidateFile, overrides: Partial<Parameters<typeof 
     mode: "balanced",
     profile: "service",
     semanticPolicy: "fast",
-    semanticTimeoutMs: 1_500,
     testReadMode: "defer",
     focusModules: [],
     excludeModules: [],
@@ -107,7 +106,7 @@ test("T08: protected coverage gaps use repository-relative anchor paths for abso
     score: 1_000
   }));
   const files = [...anchors, candidate({
-    plannerEvidence: [{ family: "EXACT_SEMANTIC", kind: "DEFINITION", sourceTarget: `A2:${anchors[1]!.absolutePath}->definition` }]
+    plannerEvidence: [{ family: "STATIC_STRUCTURE", kind: "TYPE_SYMMETRIC", sourceTarget: `A2:${anchors[1]!.absolutePath}->definition` }]
   })];
   const result = await buildReadPlan({
     files,
@@ -130,10 +129,10 @@ test("T08: only ordinary unselected position gaps are marked for compact summary
   });
   const anchor = file("Anchor", { reasons: ["target"], positions: [{ line: 50, column: 1 }] });
   const selected = file("Selected", {
-    reasons: ["DEFINITION"], score: 900,
+    reasons: ["TYPE_SYMMETRIC"], score: 900,
     positions: [{ line: 1, column: 1 }, { line: 42, column: 1 }]
   });
-  const protectedCore = file("ProtectedCore", { reasons: ["DEFINITION"], score: 80 });
+  const protectedCore = file("ProtectedCore", { reasons: ["TYPE_SYMMETRIC"], score: 80 });
   const protectedPath = file("ProtectedPath", { reasons: ["rg:java"], score: 60 });
   const ordinary = file("Ordinary", { reasons: ["rg:java"], score: 40 });
   const files = [anchor, selected, protectedCore, protectedPath, ordinary];
@@ -156,7 +155,7 @@ test("T08: only ordinary unselected position gaps are marked for compact summary
     assert.ok(gap);
     assert.equal(result.compactPositionGaps.get(gap.message), `Uncovered lines ${line} in ${expectedFile.path}; read plan partial.`);
   }
-  const extra = Array.from({ length: 3 }, (_, i) => file(`Excess${i}`, { reasons: ["DEFINITION"], score: 1 }));
+  const extra = Array.from({ length: 3 }, (_, i) => file(`Excess${i}`, { reasons: ["TYPE_SYMMETRIC"], score: 1 }));
   const pool = [...files, ...extra];
   const crowded = await buildReadPlan({
     files: pool,

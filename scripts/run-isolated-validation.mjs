@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // input: The current source worktree plus either a targeted command or the full local validation profile.
-// output: Validation executed in a detached patched local clone with isolated caches and JDT disabled.
+// output: Validation executed in a detached patched local clone with isolated caches.
 // pos: Mandatory safety boundary between development validation and the user's active LSP runtime.
 import { appendFile, mkdir, rm, symlink, writeFile, readFile, realpath, lstat } from "node:fs/promises";
 import { openSync, writeSync, closeSync, writeFileSync, renameSync } from "node:fs";
@@ -58,8 +58,7 @@ export function isolatedValidationEnvironment(root, overrides = {}) {
     HOME: path.join(root, "home"),
     ...isolatedDirectoryEnvironment(root),
     ILV2_RUN_ROOT: process.env.ILV2_RUN_ROOT,
-    ILV2_RUNTIME_MANIFEST: process.env.ILV2_RUNTIME_MANIFEST,
-    JDTLS_BIN: typeof overrides.JDTLS_BIN === "string" ? overrides.JDTLS_BIN : "/usr/bin/false"
+    ILV2_RUNTIME_MANIFEST: process.env.ILV2_RUNTIME_MANIFEST
   };
   delete environment.JAVA_LSP_CACHE_BASE;
   delete environment.JAVA_LSP_OWNERSHIP_BASE;
@@ -77,7 +76,11 @@ export function isolatedValidationEnvironment(root, overrides = {}) {
     "LISHUEDU_ROOT",
     "CIPHERLINK_ROOT",
     "EXAM_PARENT_V3_ROOT",
+    "JDTLS_BIN",
+    "JDTLS_DATA_DIR",
+    "JDTLS_LOG_DIR",
     "JDTLS_EXTRA_ARGS",
+    "GRADLE_USER_HOME",
     "JAVA_LSP_RESOURCE_TELEMETRY_FILE",
     "JAVA_LSP_RESOURCE_INTERVAL_MS",
     "JAVA_LSP_ENGINE",
@@ -147,7 +150,7 @@ export async function validationResultDirectory(root, name) {
 }
 
 function evidenceEnvironment(env) {
-  return Object.fromEntries(Object.entries(env).filter(([key]) => /^(?:HOME|TMPDIR|PATH|ILV2_(?:RUN_ROOT|RUNTIME_MANIFEST|NODE_BIN|TOOLCHAINS)|JAVA_LSP_(?:ISOLATED_VALIDATION|CACHE_ROOT|SERVICE_STATE_ROOT)|GRADLE_USER_HOME|MAVEN_USER_HOME|JDTLS_(?:BIN|DATA_DIR|LOG_DIR))$/.test(key)));
+  return Object.fromEntries(Object.entries(env).filter(([key]) => /^(?:HOME|TMPDIR|PATH|ILV2_(?:RUN_ROOT|RUNTIME_MANIFEST|NODE_BIN|TOOLCHAINS)|JAVA_LSP_(?:ISOLATED_VALIDATION|CACHE_ROOT|SERVICE_STATE_ROOT)|MAVEN_USER_HOME)$/.test(key)));
 }
 
 /** Readers poll the record while the command runs: replace it whole, never truncate it in place. */
@@ -297,7 +300,7 @@ async function main() {
     env.JAVA_LSP_ISOLATED_DEPENDENCY_INVENTORY_FILE = dependencyInventoryFile;
     if (cli.profile === "full") {
       for (const glob of ["dist/**/*.test.js", "scripts/*.test.mjs"]) await invoke(process.execPath, expandCandidateTestGlobs(["--test", "--test-concurrency=1", glob], candidateRoot), { cwd: candidateRoot, env });
-      await invoke(process.execPath, [path.join(candidateRoot, "dist", "smoke.js")], { cwd: candidateRoot, env: { ...env, JAVA_LSP_SMOKE_REPO_ROOT: candidateRoot, JAVA_LSP_SMOKE_START: "false" } });
+      await invoke(process.execPath, [path.join(candidateRoot, "dist", "smoke.js")], { cwd: candidateRoot, env });
     }
     if (cli.command.length) {
       const command = bindCandidateNodeCommand(cli.command, { candidateRoot, stateRoot: validationRoot });
@@ -308,7 +311,7 @@ async function main() {
     if (inventory) assertReleaseInventory(inventory, await releaseInventory(candidateRoot));
   } catch (error) { mainError = error; }
   finally {
-    // Only the gate closeout can prove descendants/launchd/Gradle have exited.
+    // Only the gate closeout can prove descendants/launchd jobs have exited.
     // Retain the registered broker here; deleting it on command exit would erase
     // diagnostic evidence and could unlink files still owned by descendants.
     try {

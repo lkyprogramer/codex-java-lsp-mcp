@@ -2,7 +2,7 @@
 // output: Score-sorted candidates with protected read-plan paths, via family-ranker.ts's family-saturated score.
 // pos: Task 25's production cutover. Ranking and candidate metadata both come
 //      from typed evidence; no additive CandidateFile fold remains. The same
-//      family path also derives the pre-semantic protected read-plan paths.
+//      family path also derives the protected read-plan paths.
 import type { CandidateFile, ImpactOptions, ResolvedAnchor } from "../agent-types.js";
 import type { CandidateEvidence } from "./evidence.js";
 import { genericFamilyRankPolicy, rankCandidates as rankByFamily, type FamilyRankPolicy, type RankContext } from "./family-ranker.js";
@@ -161,12 +161,6 @@ export function baselineReadPlanSafePaths(
 function isBaselineSafeCore(file: CandidateFile, options: ImpactOptions): boolean {
   if (file.reasons.includes("target")) return true;
   if (file.sourceSet === "test" && options.testReadMode === "defer") return false;
-  if ((file.verifiedBy || []).some(source => source === "typeHierarchy"
-    || source === "semantic-definition"
-    || source === "semantic-implementation"
-    || source === "persisted-reference"
-    || source === "persisted-implementation"
-    || source === "persisted-typeHierarchy")) return true;
   if (file.reasons.some(reason => reason === "typeGraph:implementation-lookup"
     || reason === "implementation"
     || reason === "SPRING_INJECTION"
@@ -218,7 +212,7 @@ function focusModuleRepresentatives(
 }
 
 /**
- * Selects the non-LSP protection set from the same family-ranked candidates
+ * Selects the protected read-plan paths from the same family-ranked candidates
  * production will later return. This replaces the retired additive
  * pre-pass, whose result previously leaked legacy policy scores back into
  * the real tail and read-plan selection.
@@ -229,35 +223,32 @@ export async function familyReadPlanProtectedPaths(
 ): Promise<ReadonlySet<string>> {
   return new Set([...normalized.values()]
     // Deferred tests remain available to candidate discovery, but they cannot
-    // consume a read-plan slot. Do not let a pre-semantic signal reserve one
+    // consume a read-plan slot. Do not let a protected signal reserve one
     // of the bounded range-query shortlist entries for a file the planner
     // will necessarily omit later.
     .filter(candidate => candidate.sourceSet !== "test" || context.options.testReadMode !== "defer")
-    .filter(candidate => candidate.signals.some(signal => isPreSemanticProtectedSignal(signal, context.anchors)))
+    .filter(candidate => candidate.signals.some(signal => isProtectedReadPlanSignal(signal, context.anchors)))
     .map(candidate => candidate.file));
 }
 
-/** Framework evidence kinds strong enough to protect a pre-semantic read-plan slot. */
-const FRAMEWORK_PRE_SEMANTIC_PROTECTED_KINDS = new Set([
+/** Framework evidence kinds that qualify for a protected read-plan slot. */
+const PROTECTED_FRAMEWORK_KINDS = new Set([
   "SPRING_CALL_PATH",
   "MYBATIS_NAMESPACE",
   "MYBATIS_STATEMENT_METHOD"
 ]);
 
-function isPreSemanticProtectedSignal(
+function isProtectedReadPlanSignal(
   signal: CandidateEvidence["signals"][number],
   anchors: readonly ResolvedAnchor[]
 ): boolean {
   if (signal.family === "FRAMEWORK") {
-    if (!FRAMEWORK_PRE_SEMANTIC_PROTECTED_KINDS.has(signal.kind)) return false;
+    if (!PROTECTED_FRAMEWORK_KINDS.has(signal.kind)) return false;
     // A call path emitted while a framework adapter expands a structural seed
     // remains valid framework evidence, but only a call originating at this
-    // request's anchor can reserve a pre-semantic core slot.
+    // request's anchor can reserve a protected slot.
     return signal.kind !== "SPRING_CALL_PATH"
       || anchors.some(anchor => anchor.absolutePath === signal.sourceFile);
-  }
-  if (signal.family === "EXACT_SEMANTIC") {
-    return signal.kind === "DEFINITION" || signal.kind === "IMPLEMENTATION" || signal.kind === "TYPEHIERARCHY";
   }
   return signal.family === "STATIC_STRUCTURE"
     && (signal.kind === "IMPLEMENTS"

@@ -78,10 +78,8 @@ export class DeadlineBudget {
       );
     }
     let timer: NodeJS.Timeout | undefined;
-    // Deliberately not unref'd. Some raced operations (an in-process slot
-    // waiter, for example) hold nothing else open, and an unref'd timer would
-    // let the process exit instead of delivering the deadline rejection. The
-    // finally below always clears it, so it never outlives the race.
+    // Keep the timer referenced so a pending in-process operation can deliver
+    // its deadline rejection even when it holds no other event-loop handles.
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         onTimeout?.();

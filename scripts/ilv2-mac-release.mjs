@@ -101,8 +101,8 @@ async function prepare(root, sha, signal) {
   }
   requireValue(process.env.TMPDIR && await realpath(process.env.TMPDIR) === path.join(root, "tmp")
     && process.env.ILV2_EVIDENCE_ROOT === path.join(root, "raw"), "expected registered tmp and evidence directories");
-  requireValue(process.env.ILV2_TOOLCHAINS && process.env.ILV2_CODESIGN_IDENTITY && process.env.ILV2_CODESIGN_KEYCHAIN,
-    "missing frozen toolchains or signing identity");
+  requireValue(process.env.ILV2_CODESIGN_IDENTITY && process.env.ILV2_CODESIGN_KEYCHAIN,
+    "missing signing identity or keychain");
   await writeFile(path.join(root, "prepare-started.json"), JSON.stringify({ sha, at: new Date() }), { flag: "wx" });
   const npm = path.resolve(path.dirname(process.execPath), "../lib/node_modules/npm/bin/npm-cli.js");
   await run(process.execPath, [npm, "ci", "--include=dev", "--no-audit", "--no-fund"], signal);

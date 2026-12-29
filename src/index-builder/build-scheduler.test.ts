@@ -660,7 +660,7 @@ test("owner-restart-admission-with-active-workers", { timeout: 240_000 }, async 
   const oldExitedMs = epochNow() - faultAt;
   await a.close();
 
-  // 4. Restart: queued work waits for static admission; semantic admission waits for external cleanup.
+  // 4. Restart: queued work waits for static admission.
   const c = await fixtures.createOwnerFixture(t, { route: "direct", entry: HARNESS_ENTRY, cacheRoot: a.cacheRoot, scheduler: { ...settings, startup: [
     { workspaceId: "big", kind: "delta", generation: 100 },
     { workspaceId: "small-1", kind: "delta", generation: 100 },
@@ -673,8 +673,6 @@ test("owner-restart-admission-with-active-workers", { timeout: 240_000 }, async 
   assert.equal(gated.admission.staticAdmission, "CLOSED");
   assert.equal(gated.scheduler.builders, 0);
   assert.equal(gated.scheduler.queued, 3);
-  await send(c, { type: "check-semantic" });
-  assert.equal((await when(c, row => row.type === "semantic-blocked")).code, "JDT_NOT_READY");
   await delay(200);
   assert.equal((await c.records()).some(row => row.type === "fork"), false, "no worker before static admission");
   await send(c, { type: "open-static" });
@@ -689,8 +687,6 @@ test("owner-restart-admission-with-active-workers", { timeout: 240_000 }, async 
   const bigResultsC = recordsC.filter(row => row.type === "build-result" && row.workspaceId === "big").map(row => row.outcome);
   assert.deepEqual(bigResultsC, bigBaseBeforeFault ? ["result"] : ["needs-full", "result"]);
   assert.deepEqual(recordsC.filter(row => row.type === "fork" && row.workspaceId === "big").map(row => row.kind), bigBaseBeforeFault ? ["delta"] : ["delta", "full"]);
-  await send(c, { type: "check-semantic" });
-  assert.equal((await c.records()).filter(row => row.type === "semantic-blocked").length, 2, "static work ran while semantic admission waited");
 
   // 5. Result, deadline and cancellation converge with real query processes.
   await send(c, { type: "query", name: "normal", workspaceId: "big", task: "C42", timeoutMs: 10_000 });
@@ -712,11 +708,6 @@ test("owner-restart-admission-with-active-workers", { timeout: 240_000 }, async 
   const cancelClose = await when(c, row => row.type === "close" && row.name === "cancel", 5000);
   assert.ok(cancelClose.at - cancelAt <= 2000, `cancel reap ${cancelClose.at - cancelAt} ms`);
 
-  // 6. Semantic admission opens only after the external cleanup.
-  await send(c, { type: "recover-semantic" });
-  assert.equal((await when(c, row => row.type === "semantic-recovered")).admission.semanticState, "READY");
-  await send(c, { type: "check-semantic" });
-  await when(c, row => row.type === "semantic-admitted");
   await c.command({ type: "stop" });
   const stopped = await when(c, row => row.type === "stopped", 20_000);
   assert.equal(stopped.held, 0);

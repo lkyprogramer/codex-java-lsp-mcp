@@ -3,7 +3,9 @@ import { chmod, mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "n
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { assertReleaseInventory, releaseInventory, validateUpgradeTarget } from "./ilv2-mac-sealed-release.mjs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { assertLegacyDaemonsExited, assertReleaseInventory, releaseInventory, validateInstallTarget, validateUpgradeTarget } from "./ilv2-mac-sealed-release.mjs";
 
 test("sealed release identity follows the bytes, modes, and relative dependency links across paths", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "sealed-release-"));
@@ -57,6 +59,29 @@ async function upgradeTarget(t) {
   return { root, runtime, run };
 }
 
+test("sealed first install accepts a static target with isolated configuration and refuses an existing installation", async t => {
+  const { root } = await upgradeTarget(t);
+  for (const key of ["HOME", "TMPDIR", "CODEX_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+    "XDG_STATE_HOME", "JAVA_LSP_PROJECTS_JSON"]) {
+    const saved = process.env[key];
+    process.env[key] = path.join(root, key);
+    t.after(() => { if (saved === undefined) delete process.env[key]; else process.env[key] = saved; });
+  }
+  const runtime = path.join(root, "中文 static");
+  const plist = path.join(root, "static.plist");
+  const args = [runtime, plist, path.join(root, "logs"), path.join(root, "cache"),
+    path.join(root, "ownership"), "com.lky.ilv2-mac-install.fixture", "1", "65535"];
+  await validateInstallTarget(args);
+  for (const canaryPort of ["", "1", "65536", "38457"]) {
+    await assert.rejects(validateInstallTarget([...args.slice(0, -1), canaryPort]), /ports/);
+  }
+  await mkdir(runtime);
+  await assert.rejects(validateInstallTarget(args), /use --upgrade/);
+  await rm(runtime, { recursive: true });
+  await symlink(path.join(root, "absent.plist"), plist);
+  await assert.rejects(validateInstallTarget(args), /use --upgrade/);
+});
+
 test("isolated upgrade target returns the installed immutable release", async t => {
   const { runtime, run } = await upgradeTarget(t);
   assert.equal(await run(), path.join(runtime, "releases", RELEASE));
@@ -93,4 +118,42 @@ test("upgrade rejects group- or world-writable installed state", async t => {
   const { runtime, run } = await upgradeTarget(t);
   await chmod(path.join(runtime, "state", "daemon.env"), 0o620);
   await assert.rejects(run(), /invalid installed upgrade state/);
+});
+
+test("legacy private daemon exit check detects a live PID from that home's logs", async t => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "legacy-daemon-exit-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const candidate = spawn(process.execPath, ["-e", "process.stdin.resume()", "--",
+    "org.gradle.launcher.daemon.bootstrap.GradleDaemon", "8.10.1"], { stdio: ["pipe", "ignore", "ignore"] });
+  const closed = new Promise(resolve => candidate.once("close", resolve));
+  t.after(async () => { candidate.kill("SIGTERM"); await closed; });
+  await once(candidate, "spawn");
+  const home = path.join(root, "中文 state", "jdt-gradle-home");
+  const version = path.join(home, "daemon", "8.10.1");
+  await mkdir(version, { recursive: true });
+  await assertLegacyDaemonsExited(home);
+  await writeFile(path.join(version, `daemon-${candidate.pid}.out.log`), "");
+  await assert.rejects(assertLegacyDaemonsExited(home), /Legacy private Gradle daemon PID .* is still running/);
+  candidate.stdin.end();
+  await closed;
+  await assertLegacyDaemonsExited(home);
+});
+
+test("legacy private daemon exit check ignores stale PID reuse and unrelated processes", async t => {
+  const home = await realpath(await mkdtemp(path.join(os.tmpdir(), "legacy-daemon-log-")));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const version = path.join(home, "daemon", "8.10.1");
+  await mkdir(version, { recursive: true });
+  await writeFile(path.join(version, "daemon-2396.out.log"), "");
+  const tracked = { uid: process.getuid(), startedMs: 1, command: "java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10.1" };
+  const unrelated = [
+    { ...tracked, uid: tracked.uid + 1 },
+    { ...tracked, startedMs: Date.now() + 60000 },
+    { ...tracked, command: "java org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10.2" },
+    { ...tracked, command: "java com.example.Other" }
+  ];
+  for (const record of unrelated) {
+    await assertLegacyDaemonsExited(home, async pid => { assert.equal(pid, 2396); return record; });
+  }
+  await assert.rejects(assertLegacyDaemonsExited(home, async () => tracked), /Legacy private Gradle daemon PID 2396/);
 });

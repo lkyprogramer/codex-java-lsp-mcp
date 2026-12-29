@@ -1,5 +1,5 @@
 // input: Canonical repository roots and process identity metadata.
-// output: Cross-process exclusive ownership leases for JDT workspace and SourceIndex state.
+// output: Cross-process exclusive ownership leases for static index state.
 // pos: Fail-closed safety boundary shared by stdio compatibility and HTTP daemon runtimes.
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
@@ -16,7 +16,6 @@ import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { writeFileAtomicSync } from "./atomic-file.js";
 import { readRuntimeBuild } from "./build-info.js";
 import type { DeadlineBudget } from "./runtime/deadline-budget.js";
 import { canonicalPath } from "./path-utils.js";
@@ -55,9 +54,6 @@ export type RepoOwnershipMetadata = {
 export type RepoOwnershipLease = {
   readonly metadata: RepoOwnershipMetadata;
   readonly lockPath: string;
-  markJdtlsStarting?(): void;
-  markJdtlsRunning?(pid: number, processStartIdentity: string): void;
-  clearJdtlsState?(): void;
   release(): void;
 };
 
@@ -124,8 +120,6 @@ export type RepoOwnershipManagerOptions = {
   processStartIdentity?: string;
   now?: () => Date;
   ownerLiveness?: (metadata: RepoOwnershipMetadata) => RepoOwnerLiveness;
-  orphanJdtlsLiveness?: (repoRoot: string) => RepoOwnerLiveness;
-  orphanJdtlsRecovery?: (repoRoot: string, jdtls: Extract<RepoOwnershipJdtlsState, { state: "running" }>) => RepoOwnerLiveness;
 };
 
 export class RepoOwnershipConflictError extends Error {
@@ -137,7 +131,7 @@ export class RepoOwnershipConflictError extends Error {
 
 export class RepoOwnershipOrphanJdtlsError extends Error {
   constructor(repoRoot: string, readonly liveness: Exclude<RepoOwnerLiveness, "dead">) {
-    super(`Repository ownership owner is dead, but its recorded JDT LS state is ${liveness}; refusing to start another JDT LS for ${repoRoot}.`);
+    super(`Repository ownership owner is dead, but its recorded JDT LS state is ${liveness}; refusing to reclaim the legacy workspace for ${repoRoot}.`);
     this.name = "RepoOwnershipOrphanJdtlsError";
   }
 }
@@ -152,10 +146,9 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
   private readonly now: () => Date;
   private readonly ownerLiveness: (metadata: RepoOwnershipMetadata) => RepoOwnerLiveness;
   private readonly ownerLivenessAsync: (metadata: RepoOwnershipMetadata) => Promise<RepoOwnerLiveness>;
-  private readonly orphanJdtlsLiveness: (repoRoot: string) => RepoOwnerLiveness;
-  private readonly orphanJdtlsLivenessAsync: (repoRoot: string) => Promise<RepoOwnerLiveness>;
-  private readonly orphanJdtlsRecovery: (repoRoot: string, jdtls: Extract<RepoOwnershipJdtlsState, { state: "running" }>) => RepoOwnerLiveness;
-  private readonly orphanJdtlsRecoveryAsync: (repoRoot: string, jdtls: Extract<RepoOwnershipJdtlsState, { state: "running" }>) => Promise<RepoOwnerLiveness>;
+
+  // Read legacy child metadata only to protect old workspaces during upgrade. Never signal a PID.
+  private readonly cacheBase: string;
 
   constructor(options: RepoOwnershipManagerOptions) {
     this.baseDir = repoOwnershipBase(options.baseDir);
@@ -170,21 +163,9 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
     this.ownerLivenessAsync = customOwnerLiveness
       ? async metadata => customOwnerLiveness(metadata)
       : ownerProcessLivenessAsync;
-    const cacheBase = options.cacheBase
+    this.cacheBase = options.cacheBase
       ? resolveConfiguredBase(options.cacheBase, "RepoOwnershipManager.cacheBase")
       : repoCacheBase();
-    const customOrphanLiveness = options.orphanJdtlsLiveness;
-    this.orphanJdtlsLiveness = customOrphanLiveness
-      ?? (repoRoot => recordedJdtlsLiveness(repoRoot, cacheBase));
-    this.orphanJdtlsLivenessAsync = customOrphanLiveness
-      ? async repoRoot => customOrphanLiveness(repoRoot)
-      : (repoRoot => recordedJdtlsLivenessAsync(repoRoot, cacheBase));
-    const customOrphanRecovery = options.orphanJdtlsRecovery;
-    this.orphanJdtlsRecovery = customOrphanRecovery
-      ?? ((repoRoot, jdtls) => recoverRecordedJdtls(repoRoot, jdtls));
-    this.orphanJdtlsRecoveryAsync = customOrphanRecovery
-      ? async (repoRoot, jdtls) => customOrphanRecovery(repoRoot, jdtls)
-      : ((repoRoot, jdtls) => recoverRecordedJdtlsAsync(repoRoot, jdtls));
   }
 
   lockPath(repoRoot: string): string {
@@ -209,7 +190,7 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
 
     for (let attempt = 0; attempt < 8; attempt += 1) {
       if (publishCandidateLock(this.baseDir, lockPath, metadata)) {
-        return new FileRepoOwnershipLease(lockPath, metadata, this.now);
+        return new FileRepoOwnershipLease(lockPath, metadata);
       }
 
       const current = readOwner(lockPath);
@@ -223,13 +204,13 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
         throw new Error(`Repository ownership key collision; refusing unsafe reuse: ${lockPath}`);
       }
       if (isSameOwner(current, metadata)) {
-        return new FileRepoOwnershipLease(lockPath, current, this.now);
+        return new FileRepoOwnershipLease(lockPath, current);
       }
       const liveness = this.ownerLiveness(current);
       if (liveness !== "dead") {
         throw new RepoOwnershipConflictError(root, current, liveness);
       }
-      const jdtlsLiveness = this.recoverOrInspectJdtls(root, current);
+      const jdtlsLiveness = this.inspectLegacyChild(root, current);
       if (jdtlsLiveness !== "dead") {
         throw new RepoOwnershipOrphanJdtlsError(root, jdtlsLiveness);
       }
@@ -261,7 +242,7 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
         return undefined;
       }
       if (publishCandidateLock(this.baseDir, lockPath, metadata)) {
-        return new FileRepoOwnershipLease(lockPath, metadata, this.now);
+        return new FileRepoOwnershipLease(lockPath, metadata);
       }
       return undefined;
     });
@@ -292,7 +273,7 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
         });
         try {
           await rename(candidate, lockPath);
-          return new FileRepoOwnershipLease(lockPath, metadata, this.now);
+          return new FileRepoOwnershipLease(lockPath, metadata);
         } catch (error) {
           if (!isExistingDestination(error)) {
             throw error;
@@ -313,13 +294,13 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
         throw new Error(`Repository ownership key collision; refusing unsafe reuse: ${lockPath}`);
       }
       if (isSameOwner(current, metadata)) {
-        return new FileRepoOwnershipLease(lockPath, current, this.now);
+        return new FileRepoOwnershipLease(lockPath, current);
       }
       const liveness = await this.ownerLivenessAsync(current);
       if (liveness !== "dead") {
         throw new RepoOwnershipConflictError(root, current, liveness);
       }
-      const jdtlsLiveness = await this.recoverOrInspectJdtlsAsync(root, current);
+      const jdtlsLiveness = await this.inspectLegacyChildAsync(root, current);
       if (jdtlsLiveness !== "dead") {
         throw new RepoOwnershipOrphanJdtlsError(root, jdtlsLiveness);
       }
@@ -332,28 +313,28 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
     throw new Error(`Unable to acquire repository ownership after concurrent retries: ${root}`);
   }
 
-  private recoverOrInspectJdtls(repoRoot: string, owner: RepoOwnershipMetadata): RepoOwnerLiveness {
+  private inspectLegacyChild(repoRoot: string, owner: RepoOwnershipMetadata): RepoOwnerLiveness {
     const jdtls = owner.jdtls;
     if (!jdtls) {
-      return this.orphanJdtlsLiveness(repoRoot);
+      return recordedJdtlsLiveness(repoRoot, this.cacheBase);
     }
     if (jdtls.state === "starting") {
       // The prior process may have died between spawn() and recording a child PID.
       // Reclaiming here would permit a second JVM to reuse the same Eclipse workspace.
       return "unknown";
     }
-    return this.orphanJdtlsRecovery(repoRoot, jdtls);
+    return processLiveness(jdtls.pid, jdtls.processStartIdentity);
   }
 
-  private async recoverOrInspectJdtlsAsync(repoRoot: string, owner: RepoOwnershipMetadata): Promise<RepoOwnerLiveness> {
+  private async inspectLegacyChildAsync(repoRoot: string, owner: RepoOwnershipMetadata): Promise<RepoOwnerLiveness> {
     const jdtls = owner.jdtls;
     if (!jdtls) {
-      return this.orphanJdtlsLivenessAsync(repoRoot);
+      return recordedJdtlsLivenessAsync(repoRoot, this.cacheBase);
     }
     if (jdtls.state === "starting") {
       return "unknown";
     }
-    return this.orphanJdtlsRecoveryAsync(repoRoot, jdtls);
+    return processLivenessAsync(jdtls.pid, jdtls.processStartIdentity);
   }
 }
 
@@ -380,29 +361,9 @@ class FileRepoOwnershipLease implements RepoOwnershipLease {
 
   constructor(
     readonly lockPath: string,
-    readonly metadata: RepoOwnershipMetadata,
-    private readonly now: () => Date
+    readonly metadata: RepoOwnershipMetadata
   ) {}
 
-  markJdtlsStarting(): void {
-    this.updateJdtlsState({ state: "starting", updatedAt: this.now().toISOString() });
-  }
-
-  markJdtlsRunning(pid: number, processStartIdentity: string): void {
-    if (!Number.isInteger(pid) || pid <= 0 || !processStartIdentity) {
-      throw new Error("JDT LS ownership requires a positive PID and process start identity.");
-    }
-    this.updateJdtlsState({
-      state: "running",
-      pid,
-      processStartIdentity,
-      updatedAt: this.now().toISOString()
-    });
-  }
-
-  clearJdtlsState(): void {
-    this.updateJdtlsState(undefined);
-  }
 
   release(): void {
     if (this.released) {
@@ -435,28 +396,6 @@ class FileRepoOwnershipLease implements RepoOwnershipLease {
     });
   }
 
-  private updateJdtlsState(jdtls: RepoOwnershipJdtlsState | undefined): void {
-    if (this.released) {
-      throw new Error(`Repository ownership has already been released: ${this.lockPath}`);
-    }
-    const current = readOwner(this.lockPath);
-    if (!current
-      || current.ownerToken !== this.metadata.ownerToken
-      || current.pid !== this.metadata.pid
-      || current.processStartIdentity !== this.metadata.processStartIdentity) {
-      throw new Error(`Repository ownership changed; refusing to update JDT LS state: ${this.lockPath}`);
-    }
-    const next: RepoOwnershipMetadata = { ...current, ...(jdtls ? { jdtls } : {}) };
-    if (!jdtls) {
-      delete next.jdtls;
-    }
-    writeOwnerAtomically(this.lockPath, next);
-    if (jdtls) {
-      this.metadata.jdtls = jdtls;
-    } else {
-      delete this.metadata.jdtls;
-    }
-  }
 }
 
 function readOwner(lockPath: string): RepoOwnershipMetadata | undefined {
@@ -507,10 +446,6 @@ function isJdtlsState(value: unknown): value is RepoOwnershipJdtlsState {
     && typeof state.processStartIdentity === "string"
     && state.processStartIdentity.length > 0
     && typeof state.updatedAt === "string";
-}
-
-function writeOwnerAtomically(lockPath: string, metadata: RepoOwnershipMetadata): void {
-  writeFileAtomicSync(path.join(lockPath, OWNER_FILE), `${JSON.stringify(metadata, null, 2)}\n`, 0o600);
 }
 
 function withOwnershipMutex<T>(baseDir: string, fn: () => T): T {
@@ -778,90 +713,6 @@ export async function processLivenessAsync(pid: number, expectedIdentity?: strin
     return probe;
   }
   return classifyProcessLiveness(pid, expectedIdentity, await readProcessStatusAsync(pid));
-}
-
-function recoverRecordedJdtls(
-  _repoRoot: string,
-  jdtls: Extract<RepoOwnershipJdtlsState, { state: "running" }>
-): RepoOwnerLiveness {
-  let liveness = processLiveness(jdtls.pid, jdtls.processStartIdentity);
-  if (liveness !== "alive") {
-    return liveness;
-  }
-  try {
-    process.kill(jdtls.pid, "SIGTERM");
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
-  }
-  liveness = waitForExactProcessExit(jdtls.pid, jdtls.processStartIdentity, 1500);
-  if (liveness !== "alive") {
-    return liveness;
-  }
-  try {
-    process.kill(jdtls.pid, "SIGKILL");
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
-  }
-  return waitForExactProcessExit(jdtls.pid, jdtls.processStartIdentity, 1500);
-}
-
-async function recoverRecordedJdtlsAsync(
-  _repoRoot: string,
-  jdtls: Extract<RepoOwnershipJdtlsState, { state: "running" }>
-): Promise<RepoOwnerLiveness> {
-  let liveness = await processLivenessAsync(jdtls.pid, jdtls.processStartIdentity);
-  if (liveness !== "alive") {
-    return liveness;
-  }
-  try {
-    process.kill(jdtls.pid, "SIGTERM");
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
-  }
-  liveness = await waitForExactProcessExitAsync(jdtls.pid, jdtls.processStartIdentity, 1500);
-  if (liveness !== "alive") {
-    return liveness;
-  }
-  try {
-    process.kill(jdtls.pid, "SIGKILL");
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
-  }
-  return waitForExactProcessExitAsync(jdtls.pid, jdtls.processStartIdentity, 1500);
-}
-
-function waitForExactProcessExit(pid: number, identity: string, deadlineMs: number): RepoOwnerLiveness {
-  const deadline = Date.now() + deadlineMs;
-  let liveness = processLiveness(pid, identity);
-  while (liveness === "alive" && Date.now() < deadline) {
-    sleepSynchronously(Math.min(25, Math.max(1, deadline - Date.now())));
-    liveness = processLiveness(pid, identity);
-  }
-  return liveness;
-}
-
-async function waitForExactProcessExitAsync(pid: number, identity: string, deadlineMs: number): Promise<RepoOwnerLiveness> {
-  const deadline = Date.now() + deadlineMs;
-  let liveness = await processLivenessAsync(pid, identity);
-  while (liveness === "alive" && Date.now() < deadline) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      break;
-    }
-    await delayAsync(Math.min(25, remaining));
-    liveness = await processLivenessAsync(pid, identity);
-  }
-  return liveness;
-}
-
-function delayAsync(ms: number): Promise<void> {
-  return new Promise(resolve => {
-    setTimeout(resolve, ms);
-  });
-}
-
-function sleepSynchronously(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 function isExistingDestination(error: unknown): boolean {

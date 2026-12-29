@@ -64,7 +64,7 @@ type CandidateSnapshot = {
 
 /**
  * Runs the stages that preceded naming recall in the original shared-map
- * pipeline: persisted edges -> type graph -> import graph -> lexical recall.
+ * pipeline: type graph -> import graph -> lexical recall.
  */
 export async function collectStaticStructureEvidence(input: ProviderInput): Promise<ProviderOutcome> {
   const startedAt = Date.now();

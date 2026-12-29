@@ -219,7 +219,7 @@ export async function openProductSession({ serverJs, corpusRoot, workDir, readyT
   const { startOwnerDaemon } = await import("./owner-daemon.mjs");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
-  const env = { PATH: `/opt/homebrew/bin:${process.env.PATH ?? "/usr/bin:/bin"}`, TMPDIR: workDir, JDTLS_BIN: "/usr/bin/false", ...extraEnv };
+  const env = { PATH: `/opt/homebrew/bin:${process.env.PATH ?? "/usr/bin:/bin"}`, TMPDIR: workDir, ...extraEnv };
   const owner = await startOwnerDaemon({ serverJs, cacheRoot: path.join(workDir, "cache"), env, ephemeralCache: false });
   const client = new Client({ name: "ilv2-ranking-diagnosis", version: "1.0.0" });
   try {

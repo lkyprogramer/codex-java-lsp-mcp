@@ -55,15 +55,6 @@ export function seedZeroStubs(repoRoot: string, paths: readonly string[]): Map<s
   return map;
 }
 
-/**
- * A touched candidate is one a provider's wrapped collector actually merged
- * evidence into. Providers project only those private collector entries into
- * EvidenceSignal metadata; untouched zero stubs never cross that boundary.
- */
-export function isTouchedCandidate(candidate: CandidateFile): boolean {
-  return candidate.score !== 0 || candidate.reasons.length > 0 || candidate.matchCount !== 0;
-}
-
 let signalSequence = 0;
 
 export function nextSignalId(providerId: string): string {

@@ -46,7 +46,7 @@ export async function loadPinRoots(projectsJson, distRoot = path.join(projectRoo
   await registry.reloadIfChanged();
   return new Set(
     registry.aliases()
-      .filter(alias => alias.lspEnabled)
+      .filter(alias => alias.pinned ?? alias.lspEnabled ?? false)
       .map(alias => alias.root)
   );
 }

@@ -8,12 +8,10 @@ import { RepoOwnershipManager, type RepoOwnershipProvider, type RepoOwnerTranspo
 import { canonicalPath, repoHash } from "./path-utils.js";
 import {
   cleanupStaleWorktreeCachesAsync,
-  reapAbandonedWorkspaceJdtls,
   type WorktreeCacheCleanupOptions,
   type WorktreeCacheCleanupResult
 } from "./worktree-cache-cleanup.js";
-import { validateJdtlsTransportEnvironment } from "./jdtls-session.js";
-import { warmupInstalledJdks } from "./project-jdk.js";
+import { DeadlineBudget } from "./runtime/deadline-budget.js";
 
 
 export type JavaLspApplicationState = "created" | "ready" | "draining" | "closed";
@@ -32,7 +30,7 @@ export type JavaLspApplicationOptions = {
   ownership?: RepoOwnershipProvider;
   cleanup?: (options: WorktreeCacheCleanupOptions) => WorktreeCacheCleanupResult | Promise<WorktreeCacheCleanupResult>;
   cacheJanitorIntervalMs?: number;
-  /** The index owner source for the default runtime manager (false: no index, for JDT-only tests). */
+  /** The index owner source for the default runtime manager (false disables the index for isolated tests). */
   index?: IndexOwnerSource;
 };
 
@@ -67,8 +65,7 @@ export class JavaLspApplication {
     this.runtimes = options.runtimes ?? new RepoRuntimeManager(
       this.resolver,
       {
-        transportMode: this.transportMode,
-        isProtectedRepo: root => this.lspEnabledPinRoots().has(canonicalPath(root)),
+        isProtectedRepo: root => this.pinnedRepoRoots().has(canonicalPath(root)),
         ...(idleMode === "observe" || idleMode === "enforce" ? { worktreeIdle: {
           mode: idleMode, isUnpinned: (root: string) => this.registry.isUnpinnedForReclaim(root)
         } } : {}),
@@ -97,14 +94,8 @@ export class JavaLspApplication {
     }
     if (!this.initializePromise) {
       this.initializePromise = Promise.resolve().then(async () => {
-        validateJdtlsTransportEnvironment(this.transportMode);
         await this.runtimes.initialize?.();
         await this.registry.reloadIfChanged();
-        try {
-          reapAbandonedWorkspaceJdtls();
-        } catch (error) {
-          console.error("[codex-java-lsp] abandoned JDT reap failed", error);
-        }
         const result = await this.runCacheJanitor();
         if (this.currentState === "created" && !this.closePromise && !this.forceClosePromise) {
           this.currentState = "ready";
@@ -116,7 +107,7 @@ export class JavaLspApplication {
     return this.initializePromise;
   }
 
-  /** HTTP daemon only. JDK cache first, then one pinned repo at a time, no JDT. */
+  /** HTTP daemon only. Start static prewarm of one pinned repo at a time. */
   startPinnedRepoPrewarm(): Promise<void> {
     if (this.transportMode !== "streamable_http") return Promise.resolve();
     if (this.prewarmStopped || this.currentState !== "ready") return Promise.resolve();
@@ -213,9 +204,8 @@ export class JavaLspApplication {
       const releaseOwnership = requestedOwnershipRelease && activeAtClose === 0;
       this.closePromise = (async () => {
         try {
-          await this.prewarmPromise?.catch(() => undefined);
           await this.cacheJanitorInFlight?.catch(() => undefined);
-          await this.runtimes.shutdownAll({ releaseOwnership, terminal: true });
+          await this.runtimes.shutdownAll({ releaseOwnership });
           if (requestedOwnershipRelease && !releaseOwnership) {
             throw new Error(`Refusing to release repository ownership while ${activeAtClose} MCP request(s) are active.`);
           }
@@ -242,8 +232,9 @@ export class JavaLspApplication {
       this.forceClosePromise = (async () => {
         try {
           // A forced HTTP shutdown must not wait for a non-cooperative tool promise.
-          // Keep ownership leases until process exit, but prove our JDT children are gone.
-          await this.runtimes.forceTerminateOwnedJdtls(Math.floor(deadlineMs));
+          // Keep ownership leases until process exit and stop the static owner's children.
+          await DeadlineBudget.fromTimeout(Math.max(1, Math.floor(deadlineMs)))
+            .race("application.force-close", this.runtimes.stopIndexOwner());
         } finally {
           this.currentState = "closed";
           for (const resolve of this.idleWaiters) {
@@ -258,20 +249,9 @@ export class JavaLspApplication {
 
   private async prewarmPinnedRepos(): Promise<void> {
     try {
-      await warmupInstalledJdks();
       if (this.prewarmStopped || this.currentState !== "ready") return;
       await this.registry.reloadIfChanged();
-      const aliases = this.registry.aliases();
-      const seen = new Set<string>();
-      const pins: Array<{ id: string }> = [];
-      for (const alias of aliases) {
-        if (this.prewarmStopped || this.currentState !== "ready") return;
-        if (!alias.lspEnabled) continue;
-        const root = canonicalPath(alias.root);
-        if (seen.has(root)) continue;
-        seen.add(root);
-        pins.push({ id: alias.id });
-      }
+      const pins = this.registry.pinnedAliases();
       for (const pin of pins) {
         if (this.prewarmStopped || this.currentState !== "ready") return;
         try {
@@ -298,7 +278,7 @@ export class JavaLspApplication {
       try {
         const retained = this.retainedRepoRoots();
         return await this.cleanup({
-          protectedRepoRoots: this.lspEnabledPinRoots(),
+          protectedRepoRoots: this.pinnedRepoRoots(),
           protectedCacheDirNames: this.activeCacheDirNames(retained),
           transport: this.transportMode
         });
@@ -321,14 +301,8 @@ export class JavaLspApplication {
     return typeof runtimes.retainedRepoRoots === "function" ? runtimes.retainedRepoRoots() : new Set();
   }
 
-  private lspEnabledPinRoots(): Set<string> {
-    const pins = new Set<string>();
-    for (const alias of this.registry.aliases()) {
-      if (alias.lspEnabled) {
-        pins.add(canonicalPath(alias.root));
-      }
-    }
-    return pins;
+  private pinnedRepoRoots(): Set<string> {
+    return new Set(this.registry.pinnedAliases().map(alias => alias.root));
   }
 
   private activeCacheDirNames(retained: ReadonlySet<string>): Set<string> {

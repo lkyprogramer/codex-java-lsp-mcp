@@ -11,21 +11,19 @@ RUNTIME_DIR=""
 MODE="fast"
 REPO_ROOT=""
 PROJECT_ID=""
-REQUIRE_LSP="false"
 failures=0
 warnings=0
 
 usage() {
   cat <<'EOF'
 Usage:
-  ./check-codex-mcp.sh [--fast|--smoke|--stdio-smoke] [--runtime-dir <path>] [--repo-root <absolute-root> | --alias <id>] [--require-lsp]
+  ./check-codex-mcp.sh [--fast|--smoke|--stdio-smoke] [--runtime-dir <path>] [--repo-root <absolute-root> | --alias <id>]
 
 Modes:
   --fast          Verify the active registration without starting a process. Default.
   --smoke         For HTTP, connect to the already managed daemon. For stdio, run compatibility smoke.
   --stdio-smoke   Explicitly spawn the stdio compatibility smoke, even if HTTP is registered.
   --runtime-dir   Explicit runtime directory (overrides CODEX_JAVA_LSP_RUNTIME_DIR and auto-detection).
-  --require-lsp   In smoke mode, request java_status(start=true) for an explicit repo/alias.
 
 Runtime resolution (when --runtime-dir and CODEX_JAVA_LSP_RUNTIME_DIR are unset):
   1. $HOME/Library/Application Support/codex-java-lsp-ilv2 (preferred when state/daemon.env exists)
@@ -33,7 +31,7 @@ Runtime resolution (when --runtime-dir and CODEX_JAVA_LSP_RUNTIME_DIR are unset)
 
 Exit codes:
   0  The requested check passed.
-  2  The MCP/LSP capability is unavailable; fall back to rg/build/log evidence.
+  2  The MCP capability is unavailable; fall back to rg/build/log evidence.
 EOF
 }
 
@@ -52,7 +50,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --repo-root) REPO_ROOT="${2:-}"; shift 2 ;;
     --alias) PROJECT_ID="${2:-}"; shift 2 ;;
-    --require-lsp) REQUIRE_LSP="true"; shift ;;
+    --require-lsp)
+      echo "--require-lsp is retired. Use --smoke to validate the static MCP tools." >&2
+      exit 2
+      ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -106,10 +107,10 @@ run_stdio_smoke() {
     fail "stdio compatibility runtime is not built: $runtime"
     return
   fi
-  local env_args=("JDTLS_BIN=$JDTLS_BIN" "JAVA_LSP_SMOKE_START=$REQUIRE_LSP")
+  local env_args=()
   if [[ -n "$REPO_ROOT" ]]; then env_args+=("JAVA_LSP_SMOKE_REPO_ROOT=$REPO_ROOT"); fi
   if [[ -n "$PROJECT_ID" ]]; then env_args+=("JAVA_LSP_SMOKE_PROJECT_ID=$PROJECT_ID"); fi
-  if env "${env_args[@]}" "$NODE_BIN" "$runtime/dist/smoke.js"; then
+  if env ${env_args[@]+"${env_args[@]}"} "$NODE_BIN" "$runtime/dist/smoke.js"; then
     ok "stdio MCP compatibility smoke passed"
   else
     fail "stdio MCP compatibility smoke failed"
@@ -119,10 +120,6 @@ run_stdio_smoke() {
 if [[ -n "$REPO_ROOT" && -n "$PROJECT_ID" ]]; then
   fail "--repo-root and --alias are mutually exclusive"
 fi
-if [[ "$REQUIRE_LSP" == "true" && -z "$REPO_ROOT" && -z "$PROJECT_ID" ]]; then
-  fail "--require-lsp requires --repo-root or --alias"
-fi
-
 OS_NAME="$(uname -s 2>/dev/null || printf 'unknown')"
 if [[ "$OS_NAME" != "Darwin" ]]; then
   printf 'NOT READY: codex-java-lsp currently supports macOS only; detected %s.\n' "$OS_NAME"
@@ -131,21 +128,7 @@ fi
 ok "platform supported: macOS"
 
 for command_name in node codex curl; do check_command "$command_name"; done
-if [[ "$MODE" == "stdio-smoke" ]]; then check_command npm; fi
 NODE_BIN="$(command -v node 2>/dev/null || true)"
-
-JDTLS_BIN="${JDTLS_BIN:-$(command -v jdtls 2>/dev/null || true)}"
-if [[ -n "$JDTLS_BIN" && -x "$JDTLS_BIN" ]]; then
-  ok "jdtls found: $JDTLS_BIN"
-else
-  fail "jdtls not found or not executable; install with: brew install jdtls"
-fi
-
-if java_line="$(java -version 2>&1 | head -n 1)"; then
-  ok "java available: $java_line"
-else
-  fail "java is not available"
-fi
 
 if [[ -z "$NODE_BIN" ]] || ! command -v codex >/dev/null 2>&1; then
   fail "Cannot inspect Codex MCP registration without node and codex."
@@ -232,15 +215,10 @@ if [[ "$transport_type" == "streamable_http" ]]; then
       smoke_args=("$RUNTIME_DIR/current/dist/smoke-http.js" --url "$http_url" --expect-build "$expected_build")
       if [[ -n "$REPO_ROOT" ]]; then smoke_args+=(--repo-root "$REPO_ROOT"); fi
       if [[ -n "$PROJECT_ID" ]]; then smoke_args+=(--project-id "$PROJECT_ID"); fi
-      if [[ "$REQUIRE_LSP" == "true" ]]; then smoke_args+=(--start); fi
       if "$NODE_BIN" "${smoke_args[@]}"; then
         ok "managed HTTP MCP smoke passed"
       else
-        if [[ "$REQUIRE_LSP" == "true" ]]; then
-          fail "managed HTTP semantic smoke failed (JDT unavailable or selector rejected)"
-        else
-          fail "managed HTTP MCP smoke failed"
-        fi
+        fail "managed HTTP MCP smoke failed"
       fi
     fi
     if [[ "$MODE" == "stdio-smoke" && $failures -eq 0 ]]; then
@@ -277,8 +255,8 @@ if [[ "$transport_type" == "streamable_http" ]]; then
   printf 'Managed daemon control: %s status\n' "$(shell_quote "$RUNTIME_DIR/daemonctl.sh")"
 else
   if [[ -n "$RUNTIME_DIR" ]]; then
-    printf 'Enable a project with: %s --enable-lsp <id> <absolute-root>\n' "$(shell_quote "$RUNTIME_DIR/register-alias.sh")"
+    printf 'Pin a project for static warmup with: %s --pin <id> <absolute-root>\n' "$(shell_quote "$RUNTIME_DIR/register-alias.sh")"
   else
-    printf 'Enable a project with: ./register-alias.sh --enable-lsp <id> <absolute-root>\n'
+    printf 'Pin a project for static warmup with: ./register-alias.sh --pin <id> <absolute-root>\n'
   fi
 fi

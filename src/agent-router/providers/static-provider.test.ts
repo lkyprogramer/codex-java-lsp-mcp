@@ -16,7 +16,6 @@ const options: ImpactOptions = {
   mode: "balanced",
   profile: "auto",
   semanticPolicy: "fast",
-  semanticTimeoutMs: 1_500,
   testReadMode: "defer",
   focusModules: [],
   excludeModules: [],

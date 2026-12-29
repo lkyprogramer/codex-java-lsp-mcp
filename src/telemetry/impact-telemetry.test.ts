@@ -7,7 +7,6 @@ import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { repoHash } from "../path-utils.js";
-import { symbolNeedsJdt } from "../tools/symbol.js";
 import {
   buildImpactDetail,
   buildToolCounter,
@@ -423,11 +422,12 @@ test("a missing impact cost stays unknown instead of zero; semantic policy and u
   assert.equal("estimatedTokens" in used, false);
 });
 
-test("java_symbol counters record the backend the request needs, matching the tool's admission predicate", () => {
+test("java_symbol counters record requests for the static and legacy routes", () => {
   const operations = [undefined, "query", "position", "references", "evidence", "outline"];
   for (const operation of operations) for (const backend of [undefined, "static", "jdt"]) for (const query of [undefined, "Pay"]) {
     const args = { ...(operation ? { operation } : {}), ...(backend ? { backend } : {}), ...(query ? { query } : {}) };
-    const expected = symbolNeedsJdt(args as Parameters<typeof symbolNeedsJdt>[0]) ? "jdt" : "static";
+    const impliedOperation = operation ?? (query ? "query" : "position");
+    const expected = backend === "jdt" || ["position", "references"].includes(impliedOperation) ? "jdt" : "static";
     assert.equal(symbolBackend(args), expected, JSON.stringify(args));
   }
   const rows: Array<Record<string, unknown>> = [];

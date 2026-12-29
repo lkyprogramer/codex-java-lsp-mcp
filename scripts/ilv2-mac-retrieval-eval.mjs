@@ -231,7 +231,7 @@ export function productMcpDriver(config) {
       const { startOwnerDaemon } = await import("./owner-daemon.mjs");
       const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
       const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
-      const env = { PATH: `/opt/homebrew/bin:${process.env.PATH ?? "/usr/bin:/bin"}`, TMPDIR: workDir, JDTLS_BIN: "/usr/bin/false",
+      const env = { PATH: `/opt/homebrew/bin:${process.env.PATH ?? "/usr/bin:/bin"}`, TMPDIR: workDir,
         ...(config.kind === PAIRED_DRIVER ? { JAVA_LSP_TELEMETRY: "0" } : {}) };
       const owner = await startOwnerDaemon({ serverJs: config.serverJs, cacheRoot: path.join(workDir, "cache"), env, ephemeralCache: false });
       let client;

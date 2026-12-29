@@ -43,8 +43,8 @@ function removeTree(dir) {
 
 /**
  * Starts the owner for `cacheRoot` (created if missing). `env` is the driver's child env; the
- * daemon gets it with every state root (HOME, ownership, service state, Gradle home, projects)
- * moved under a private temp root, JDTLS_BIN defaulting to /usr/bin/false and a free port.
+ * daemon gets it with every state root (HOME, ownership, service state, projects)
+ * moved under a private temp root and a free port.
  * `ephemeralCache`: stop() also removes the cache (sealed snapshots are read-only by mode).
  */
 export async function startOwnerDaemon({ serverJs, cacheRoot, env = process.env, projects = { aliases: [], defaults: {} }, ephemeralCache = false }) {
@@ -58,10 +58,10 @@ export async function startOwnerDaemon({ serverJs, cacheRoot, env = process.env,
   const projectsJson = path.join(state, "projects.json");
   writeFileSync(projectsJson, `${JSON.stringify(projects)}\n`);
   const port = await freeLoopbackPort();
-  const daemonEnv = { ...env, HOME: path.join(state, "home"), TMPDIR: path.join(state, "tmp"),
-    JAVA_LSP_CACHE_ROOT: cache, JAVA_LSP_OWNERSHIP_BASE: path.join(state, "owner"), JAVA_LSP_PROJECTS_JSON: projectsJson,
-    JAVA_LSP_SERVICE_STATE_ROOT: path.join(state, "service-state"), GRADLE_USER_HOME: path.join(state, "service-state", "gradle-home"),
-    JDTLS_BIN: env.JDTLS_BIN || "/usr/bin/false", JAVA_LSP_ISOLATED_VALIDATION: "1", JAVA_LSP_HTTP_PORT: String(port) };
+  const privateEnv = { ...env, JAVA_LSP_CACHE_BASE: cache, JAVA_LSP_CACHE_ROOT: cache, JAVA_LSP_TELEMETRY_DIR: path.join(state, "telemetry") };
+  const daemonEnv = { ...privateEnv, HOME: path.join(state, "home"), TMPDIR: path.join(state, "tmp"),
+    JAVA_LSP_OWNERSHIP_BASE: path.join(state, "owner"), JAVA_LSP_PROJECTS_JSON: projectsJson,
+    JAVA_LSP_SERVICE_STATE_ROOT: path.join(state, "service-state"), JAVA_LSP_ISOLATED_VALIDATION: "1", JAVA_LSP_HTTP_PORT: String(port) };
   delete daemonEnv.JAVA_LSP_OWNER_ENDPOINT;
   const { ownerLaunchArguments } = await import(pathToFileURL(path.join(dist, "mac-platform", "owner-lock.js")).href);
   const launch = await ownerLaunchArguments(cache, entry);
@@ -105,7 +105,7 @@ export async function startOwnerDaemon({ serverJs, cacheRoot, env = process.env,
     return {
       url, pid: daemon.pid, cacheRoot: cache, stop, stderr: () => stderr, alive: () => Boolean(daemon.pid) && alive(daemon.pid),
       /** The env for dist/server.js: the relay goes to this owner and no other. */
-      relayEnv: { ...env, JAVA_LSP_CACHE_ROOT: cache, JAVA_LSP_OWNER_ENDPOINT: url }
+      relayEnv: { ...privateEnv, JAVA_LSP_OWNER_ENDPOINT: url }
     };
   } catch (error) {
     await stop();
