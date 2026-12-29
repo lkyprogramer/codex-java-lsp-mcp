@@ -24,7 +24,10 @@ import { forgetPrepared, prepareCached, type IndexDatabase } from "./driver.js";
 // Three independent v14 candidates used different layouts. Rebuild all of them.
 // v15 combines import/annotation markers, covering postings and edge location
 // indexes with file source sets and UTF-16BE path keys for bounded references.
-export const SCHEMA_VERSION = 15;
+// v16 adds declaration start_line and start_col on type and method tables so
+// implementers and methodsWithParameterTypes sort and bound rows in SQL before
+// decompressing blobs.
+export const SCHEMA_VERSION = 16;
 
 export const FACT_MARKER_KIND = {
   IMPORT: 0,
@@ -43,7 +46,8 @@ CREATE TABLE file(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, path_order 
 CREATE INDEX file_content_hash ON file(content_hash);
 CREATE INDEX file_source_root ON file(source_root);
 CREATE TABLE type(sym INTEGER PRIMARY KEY REFERENCES sym(id), file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
-  fqn TEXT, simple_name TEXT NOT NULL, kind TEXT NOT NULL, owner_sym INTEGER, facts BLOB NOT NULL);
+  fqn TEXT, simple_name TEXT NOT NULL, kind TEXT NOT NULL, owner_sym INTEGER,
+  start_line INTEGER NOT NULL DEFAULT 0, start_col INTEGER NOT NULL DEFAULT 0, facts BLOB NOT NULL);
 CREATE INDEX type_fqn ON type(fqn);
 CREATE INDEX type_simple ON type(simple_name);
 CREATE INDEX type_file ON type(file_id);
@@ -53,7 +57,8 @@ CREATE TABLE field(sym INTEGER PRIMARY KEY REFERENCES sym(id), owner_sym INTEGER
 CREATE INDEX field_owner ON field(owner_sym);
 CREATE INDEX field_file ON field(file_id);
 CREATE TABLE method(sym INTEGER PRIMARY KEY REFERENCES sym(id), owner_sym INTEGER NOT NULL, file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
-  name TEXT NOT NULL, is_ctor INTEGER NOT NULL, arity INTEGER NOT NULL, facts BLOB NOT NULL);
+  name TEXT NOT NULL, is_ctor INTEGER NOT NULL, arity INTEGER NOT NULL,
+  start_line INTEGER NOT NULL DEFAULT 0, start_col INTEGER NOT NULL DEFAULT 0, facts BLOB NOT NULL);
 CREATE INDEX method_owner_name ON method(owner_sym, name);
 CREATE INDEX method_file ON method(file_id);
 CREATE TABLE edge(id INTEGER PRIMARY KEY, kind_sym INTEGER NOT NULL, from_sym INTEGER NOT NULL, to_sym INTEGER NOT NULL,

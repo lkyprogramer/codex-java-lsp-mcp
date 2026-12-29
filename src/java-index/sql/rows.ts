@@ -40,6 +40,8 @@ export type TypeRow = {
   simpleName: string;
   kind: string;
   ownerTypeId: string | null;
+  startLine: number;
+  startCol: number;
   facts: JavaTypeFacts;
 };
 
@@ -56,6 +58,8 @@ export type MethodRow = {
   name: string;
   isCtor: number;
   arity: number;
+  startLine: number;
+  startCol: number;
   facts: JavaMethodFacts;
 };
 
@@ -202,6 +206,8 @@ export function typeRows(bundle: JavaFileBundle): TypeRow[] {
     simpleName: type.simpleName,
     kind: type.kind,
     ownerTypeId: type.enclosingTypeId ?? null,
+    startLine: type.range.start.line,
+    startCol: type.range.start.column,
     facts: type
   }));
 }
@@ -222,6 +228,8 @@ export function methodRows(bundle: JavaFileBundle): MethodRow[] {
     name: method.name,
     isCtor: method.constructor ? 1 : 0,
     arity: method.parameters.length,
+    startLine: method.range.start.line,
+    startCol: method.range.start.column,
     facts: method
   }));
 }
@@ -298,16 +306,21 @@ export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: 
     }
     const insertType = prepareCached(
       db,
-      `INSERT INTO type(sym, file_id, fqn, simple_name, kind, owner_sym, facts)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO type(sym, file_id, fqn, simple_name, kind, owner_sym, start_line, start_col, facts)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(sym) DO UPDATE SET
          file_id=excluded.file_id, fqn=excluded.fqn, simple_name=excluded.simple_name,
-         kind=excluded.kind, owner_sym=excluded.owner_sym, facts=excluded.facts
+         kind=excluded.kind, owner_sym=excluded.owner_sym, start_line=excluded.start_line,
+         start_col=excluded.start_col, facts=excluded.facts
        WHERE type.file_id IS NOT excluded.file_id OR type.fqn IS NOT excluded.fqn OR type.simple_name IS NOT excluded.simple_name
-         OR type.kind IS NOT excluded.kind OR type.owner_sym IS NOT excluded.owner_sym OR type.facts IS NOT excluded.facts`
+         OR type.kind IS NOT excluded.kind OR type.owner_sym IS NOT excluded.owner_sym
+         OR type.start_line IS NOT excluded.start_line OR type.start_col IS NOT excluded.start_col OR type.facts IS NOT excluded.facts`
     );
     for (const type of types) {
-      insertType.run(type.sym, id, type.fqn, type.simpleName, type.kind, internSymNullable(db, type.ownerTypeId), encodeFacts(type.facts));
+      insertType.run(
+        type.sym, id, type.fqn, type.simpleName, type.kind,
+        internSymNullable(db, type.ownerTypeId), type.startLine, type.startCol, encodeFacts(type.facts)
+      );
     }
     const insertField = prepareCached(
       db,
@@ -322,16 +335,21 @@ export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: 
     }
     const insertMethod = prepareCached(
       db,
-      `INSERT INTO method(sym, owner_sym, file_id, name, is_ctor, arity, facts)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO method(sym, owner_sym, file_id, name, is_ctor, arity, start_line, start_col, facts)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(sym) DO UPDATE SET
          owner_sym=excluded.owner_sym, file_id=excluded.file_id, name=excluded.name,
-         is_ctor=excluded.is_ctor, arity=excluded.arity, facts=excluded.facts
+         is_ctor=excluded.is_ctor, arity=excluded.arity, start_line=excluded.start_line,
+         start_col=excluded.start_col, facts=excluded.facts
        WHERE method.owner_sym IS NOT excluded.owner_sym OR method.file_id IS NOT excluded.file_id OR method.name IS NOT excluded.name
-         OR method.is_ctor IS NOT excluded.is_ctor OR method.arity IS NOT excluded.arity OR method.facts IS NOT excluded.facts`
+         OR method.is_ctor IS NOT excluded.is_ctor OR method.arity IS NOT excluded.arity
+         OR method.start_line IS NOT excluded.start_line OR method.start_col IS NOT excluded.start_col OR method.facts IS NOT excluded.facts`
     );
     for (const method of methods) {
-      insertMethod.run(method.sym, internSym(db, method.ownerTypeId), id, method.name, method.isCtor, method.arity, encodeFacts(method.facts));
+      insertMethod.run(
+        method.sym, internSym(db, method.ownerTypeId), id, method.name,
+        method.isCtor, method.arity, method.startLine, method.startCol, encodeFacts(method.facts)
+      );
     }
     const synced = existing && options.edges === "keep"
       ? undefined
@@ -543,20 +561,26 @@ export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): bo
       row.sourceSet,
       row.parseState
     ));
-    const updateType = prepareCached(db, "UPDATE type SET facts=?, fqn=? WHERE sym=? AND (facts IS NOT ? OR fqn IS NOT ?)");
+    const updateType = prepareCached(
+      db,
+      "UPDATE type SET facts=?, fqn=?, start_line=?, start_col=? WHERE sym=? AND (facts IS NOT ? OR fqn IS NOT ? OR start_line IS NOT ? OR start_col IS NOT ?)"
+    );
     for (const type of typeRows(bundle)) {
       const blob = encodeFacts(type.facts);
-      count(updateType.run(blob, type.fqn, internSym(db, type.typeId), blob, type.fqn));
+      count(updateType.run(blob, type.fqn, type.startLine, type.startCol, internSym(db, type.typeId), blob, type.fqn, type.startLine, type.startCol));
     }
     const updateField = prepareCached(db, "UPDATE field SET facts=? WHERE sym=? AND facts IS NOT ?");
     for (const field of fieldRows(bundle)) {
       const blob = encodeFacts(field.facts);
       count(updateField.run(blob, internSym(db, field.fieldId), blob));
     }
-    const updateMethod = prepareCached(db, "UPDATE method SET facts=?, arity=? WHERE sym=? AND (facts IS NOT ? OR arity IS NOT ?)");
+    const updateMethod = prepareCached(
+      db,
+      "UPDATE method SET facts=?, arity=?, start_line=?, start_col=? WHERE sym=? AND (facts IS NOT ? OR arity IS NOT ? OR start_line IS NOT ? OR start_col IS NOT ?)"
+    );
     for (const method of methodRows(bundle)) {
       const blob = encodeFacts(method.facts);
-      count(updateMethod.run(blob, method.arity, internSym(db, method.methodId), blob, method.arity));
+      count(updateMethod.run(blob, method.arity, method.startLine, method.startCol, internSym(db, method.methodId), blob, method.arity, method.startLine, method.startCol));
     }
     const markersChanged = syncBundleFactMarkers(db, id, bundle, true);
     if (memo) {

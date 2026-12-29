@@ -8,7 +8,7 @@ import test from "node:test";
 import { buildStaticEdges, resolveFileRefs } from "../edge-builder.js";
 import type { FactsIter, FactsReader } from "../facts-reader.js";
 
-import type { IndexedReference, JavaFileBundle, JavaSourceSet, JavaTypeFacts, JavaTypeRef, StaticEdgeKind } from "../index-types.js";
+import type { IndexedReference, JavaFileBundle, JavaMethodFacts, JavaSourceSet, JavaTypeFacts, JavaTypeRef, StaticEdgeKind } from "../index-types.js";
 import { parseJavaSourceFile } from "../java-index-file-parse.js";
 import { createJavaParserBackend } from "../java-parser-backend.js";
 import { myBatisQualifiedId, type MyBatisMapperResourceFacts } from "../mybatis-types.js";
@@ -1100,7 +1100,7 @@ function fullScanFactMarkersOracle(
 }
 
 test("repositoryFactMarkers stays in parity across incremental edits, updates, edge replacements, and deletions", async t => {
-  assert.equal(SCHEMA_VERSION, 15);
+  assert.equal(SCHEMA_VERSION, 16);
   const bundles = await loadResolvedBundles();
   const base = bundles.find(bundle => bundle.types.length > 0 && bundle.methods.length > 0);
   assert.ok(base);
@@ -1112,7 +1112,7 @@ test("repositoryFactMarkers stays in parity across incremental edits, updates, e
     ensureSchema(db);
     assert.equal(
       (db.prepare("SELECT value FROM meta WHERE key='schemaVersion'").get() as { value?: string } | undefined)?.value,
-      "15"
+      "16"
     );
 
     const store = new SqlFactsStore(db);
@@ -1329,6 +1329,371 @@ test("repositoryFactMarkers stays in parity across incremental edits, updates, e
       store.repositoryFactMarkers(["org.mybatis."], ["org.apache.ibatis.", "org.param."]),
       { importPrefixFound: false, annotationPrefixFound: false }
     );
+  } finally {
+    t.mock.restoreAll();
+    close(db);
+  }
+});
+
+test("schema v16 rebuilds v15 databases with start_line and start_col columns on type and method", () => {
+  assert.equal(SCHEMA_VERSION, 16);
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    db.exec("UPDATE meta SET value='15' WHERE key='schemaVersion'");
+    ensureSchema(db);
+    assert.equal(
+      (db.prepare("SELECT value FROM meta WHERE key='schemaVersion'").get() as { value?: string } | undefined)?.value,
+      "16"
+    );
+    const typeCols = new Set(
+      (db.prepare("PRAGMA table_info(type)").all() as Array<{ name?: string }>).map(row => row.name)
+    );
+    const methodCols = new Set(
+      (db.prepare("PRAGMA table_info(method)").all() as Array<{ name?: string }>).map(row => row.name)
+    );
+    assert.ok(typeCols.has("start_line") && typeCols.has("start_col"));
+    assert.ok(methodCols.has("start_line") && methodCols.has("start_col"));
+  } finally {
+    close(db);
+  }
+});
+
+test("implementers and methodsWithParameterTypes match full-scan order across ties, unicode paths, limits, missing owners, and updateBundleFacts", () => {
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const ifaceId = "type:v2:src/Core.java#demo.Core";
+    const eventAId = "type:v2:src/EventA.java#demo.EventA";
+    const eventBId = "type:v2:src/EventB.java#demo.EventB";
+
+    const makeType = (typeId: string, filePath: string, simpleName: string, line: number, col: number, methodIds: string[] = []): JavaTypeFacts => ({
+      typeId,
+      fqn: `demo.${simpleName}`,
+      simpleName,
+      kind: "class",
+      fileId: javaFileId(filePath),
+      range: { start: { line, column: col }, end: { line, column: col + 10 } },
+      modifiers: ["public"],
+      annotations: [],
+      typeParameters: [],
+      extends: [],
+      implements: [],
+      permits: [],
+      fieldIds: [],
+      methodIds,
+      confidence: 1
+    });
+
+    const makeMethod = (methodId: string, ownerTypeId: string, name: string, line: number, col: number): JavaMethodFacts => ({
+      methodId,
+      ownerTypeId,
+      name,
+      constructor: false,
+      signatureKey: `${name}(Event)`,
+      range: { start: { line, column: col }, end: { line, column: col + 10 } },
+      modifiers: ["public"],
+      annotations: [],
+      typeParameters: [],
+      parameters: [],
+      throws: [],
+      callSites: [],
+      localTypes: []
+    });
+
+    const makeEdge = (edgeId: string, fromId: string, toId: string, kind: StaticEdgeKind, sourceFile: string, line: number, col: number) => ({
+      edgeId,
+      fromId,
+      toId,
+      kind,
+      confidence: 1,
+      range: { start: { line, column: col }, end: { line, column: col + 4 } },
+      sourceFile,
+      generation: 1,
+      resolution: { kind: "TYPE_REFERENCE" as const }
+    });
+
+    const makeBundle = (
+      filePath: string,
+      types: JavaTypeFacts[],
+      methods: JavaMethodFacts[],
+      edges: ReturnType<typeof makeEdge>[]
+    ): JavaFileBundle => ({
+      file: {
+        fileId: javaFileId(filePath),
+        relativePath: filePath,
+        sourceRoot: "src",
+        module: "root",
+        sourceSet: "main",
+        packageName: "demo",
+        imports: [],
+        topLevelTypeIds: types.map(item => item.typeId),
+        allTypeIds: types.map(item => item.typeId),
+        contentHash: `hash-${filePath}`,
+        size: 100,
+        parseState: "COMPLETE",
+        parseErrorCount: 0,
+        generation: 1
+      },
+      types,
+      fields: [],
+      methods,
+      edges
+    });
+
+    // SQLite UTF-8 puts Ａ before 𠀀; JS UTF-16 puts 𠀀 before Ａ.
+    const bundles: JavaFileBundle[] = [
+      makeBundle("src/Core.java", [
+        makeType(ifaceId, "src/Core.java", "Core", 1, 1),
+        makeType(eventAId, "src/Core.java", "EventA", 2, 1),
+        makeType(eventBId, "src/Core.java", "EventB", 3, 1)
+      ], [], []),
+      makeBundle("unicode/Ａ.java", [
+        makeType("type:v2:uA", "unicode/Ａ.java", "FullA", 5, 2, ["method:v3:uA#h()"])
+      ], [
+        makeMethod("method:v3:uA#h()", "type:v2:uA", "h", 6, 3)
+      ], [
+        makeEdge("e:uA:i", "type:v2:uA", ifaceId, "IMPLEMENTS", "unicode/Ａ.java", 5, 2),
+        makeEdge("e:uA:p", "method:v3:uA#h()", eventAId, "PARAM_TYPE", "unicode/Ａ.java", 6, 3)
+      ]),
+      makeBundle("unicode/𠀀.java", [
+        makeType("type:v2:uSurrogate", "unicode/𠀀.java", "Surrogate", 5, 2, ["method:v3:uSurrogate#h()"])
+      ], [
+        makeMethod("method:v3:uSurrogate#h()", "type:v2:uSurrogate", "h", 6, 3)
+      ], [
+        makeEdge("e:uS:i", "type:v2:uSurrogate", ifaceId, "EXTENDS", "unicode/𠀀.java", 5, 2),
+        makeEdge("e:uS:p", "method:v3:uSurrogate#h()", eventBId, "PARAM_TYPE", "unicode/𠀀.java", 6, 3)
+      ]),
+      makeBundle("unicode/Ｂ.java", [
+        makeType("type:v2:uB", "unicode/Ｂ.java", "FullB", 5, 2, ["method:v3:uB#h()"])
+      ], [
+        makeMethod("method:v3:uB#h()", "type:v2:uB", "h", 6, 3)
+      ], [
+        makeEdge("e:uB:i", "type:v2:uB", ifaceId, "IMPLEMENTS", "unicode/Ｂ.java", 5, 2),
+        makeEdge("e:uB:p", "method:v3:uB#h()", eventAId, "PARAM_TYPE", "unicode/Ｂ.java", 6, 3)
+      ]),
+      // Five types and five methods tied at exact (path, line=10, col=4) inserted in reverse ID order.
+      makeBundle("src/Ties.java", [
+        makeType("type:v2:t5", "src/Ties.java", "T5", 10, 4, ["method:v3:t5#m()"]),
+        makeType("type:v2:t4", "src/Ties.java", "T4", 10, 4, ["method:v3:t4#m()"]),
+        makeType("type:v2:t3", "src/Ties.java", "T3", 10, 4, ["method:v3:t3#m()"]),
+        makeType("type:v2:t2", "src/Ties.java", "T2", 10, 4, ["method:v3:t2#m()"]),
+        makeType("type:v2:t1", "src/Ties.java", "T1", 10, 4, ["method:v3:t1#m()"]),
+        makeType("type:v2:later", "src/Ties.java", "Later", 20, 1, ["method:v3:later#m()"])
+      ], [
+        makeMethod("method:v3:t5#m()", "type:v2:t5", "m", 10, 4),
+        makeMethod("method:v3:t4#m()", "type:v2:t4", "m", 10, 4),
+        makeMethod("method:v3:t3#m()", "type:v2:t3", "m", 10, 4),
+        makeMethod("method:v3:t2#m()", "type:v2:t2", "m", 10, 4),
+        makeMethod("method:v3:t1#m()", "type:v2:t1", "m", 10, 4),
+        makeMethod("method:v3:later#m()", "type:v2:later", "m", 20, 1),
+        // Orphaned ownerTypeId (no matching type row) must sort under "" before all file paths.
+        makeMethod("method:v3:orphan#z()", "type:v2:missingOwner", "z", 3, 2),
+        makeMethod("method:v3:orphan#a()", "type:v2:missingOwner", "a", 3, 2)
+      ], [
+        // Include duplicate IMPLEMENTS+EXTENDS edges to verify deduplication.
+        makeEdge("e:t5:i", "type:v2:t5", ifaceId, "IMPLEMENTS", "src/Ties.java", 10, 4),
+        makeEdge("e:t5:e", "type:v2:t5", ifaceId, "EXTENDS", "src/Ties.java", 10, 5),
+        makeEdge("e:t4:i", "type:v2:t4", ifaceId, "IMPLEMENTS", "src/Ties.java", 10, 4),
+        makeEdge("e:t3:i", "type:v2:t3", ifaceId, "IMPLEMENTS", "src/Ties.java", 10, 4),
+        makeEdge("e:t2:i", "type:v2:t2", ifaceId, "IMPLEMENTS", "src/Ties.java", 10, 4),
+        makeEdge("e:t1:i", "type:v2:t1", ifaceId, "IMPLEMENTS", "src/Ties.java", 10, 4),
+        makeEdge("e:l:i", "type:v2:later", ifaceId, "IMPLEMENTS", "src/Ties.java", 20, 1),
+        // Include duplicate PARAM_TYPE edges across eventA and eventB to verify deduplication.
+        makeEdge("e:m5:a", "method:v3:t5#m()", eventAId, "PARAM_TYPE", "src/Ties.java", 10, 4),
+        makeEdge("e:m5:b", "method:v3:t5#m()", eventBId, "PARAM_TYPE", "src/Ties.java", 10, 5),
+        makeEdge("e:m4:a", "method:v3:t4#m()", eventAId, "PARAM_TYPE", "src/Ties.java", 10, 4),
+        makeEdge("e:m3:a", "method:v3:t3#m()", eventBId, "PARAM_TYPE", "src/Ties.java", 10, 4),
+        makeEdge("e:m2:a", "method:v3:t2#m()", eventAId, "PARAM_TYPE", "src/Ties.java", 10, 4),
+        makeEdge("e:m1:a", "method:v3:t1#m()", eventBId, "PARAM_TYPE", "src/Ties.java", 10, 4),
+        makeEdge("e:ml:a", "method:v3:later#m()", eventAId, "PARAM_TYPE", "src/Ties.java", 20, 1),
+        makeEdge("e:oz:a", "method:v3:orphan#z()", eventAId, "PARAM_TYPE", "src/Ties.java", 3, 2),
+        makeEdge("e:oa:b", "method:v3:orphan#a()", eventBId, "PARAM_TYPE", "src/Ties.java", 3, 2)
+      ])
+    ];
+
+    for (const bundle of bundles) writeBundle(db, bundle);
+
+    // Move type:v2:later and method:v3:later#m() via updateBundleFacts to line 2, col 1 (before line 10 ties).
+    const tiesBundle = bundles[bundles.length - 1];
+    assert.ok(tiesBundle);
+    const updatedTies: JavaFileBundle = {
+      ...tiesBundle,
+      types: tiesBundle.types.map(item =>
+        item.typeId === "type:v2:later" ? { ...item, range: { start: { line: 2, column: 1 }, end: { line: 2, column: 11 } } } : item
+      ),
+      methods: tiesBundle.methods.map(item =>
+        item.methodId === "method:v3:later#m()" ? { ...item, range: { start: { line: 2, column: 1 }, end: { line: 2, column: 11 } } } : item
+      )
+    };
+    assert.equal(updateBundleFacts(db, updatedTies), true);
+
+    const store = new SqlFactsStore(db);
+    const allTypes = new Map([...store.iterTypes()].map(item => [item.typeId, item] as const));
+    const allMethods = new Map([...store.iterMethods()].map(item => [item.methodId, item] as const));
+    const expectedImplementers = [
+      "type:v2:later", "type:v2:t1", "type:v2:t2", "type:v2:t3", "type:v2:t4", "type:v2:t5",
+      "type:v2:uSurrogate", "type:v2:uA", "type:v2:uB"
+    ].map(id => {
+      const found = allTypes.get(id);
+      assert.ok(found, `missing expected type ${id}`);
+      return found;
+    });
+    const expectedMethods = [
+      "method:v3:orphan#a()", "method:v3:orphan#z()",
+      "method:v3:later#m()", "method:v3:t1#m()", "method:v3:t2#m()", "method:v3:t3#m()", "method:v3:t4#m()", "method:v3:t5#m()",
+      "method:v3:uSurrogate#h()", "method:v3:uA#h()", "method:v3:uB#h()"
+    ];
+    assert.equal(expectedImplementers.length, 9);
+    assert.equal(expectedMethods.length, 11);
+    assert.equal(allMethods.size, 11);
+
+    // Edge cases: limit <= 0, empty input, non-finite limit.
+    assert.deepEqual(store.implementers(ifaceId, 0), []);
+    assert.deepEqual(store.implementers(ifaceId, -3), []);
+    assert.deepEqual(store.implementers(ifaceId, Number.POSITIVE_INFINITY), expectedImplementers);
+    assert.deepEqual(store.methodsWithParameterTypes([eventAId, eventBId], 0), []);
+    assert.deepEqual(store.methodsWithParameterTypes([eventAId, eventBId], -3), []);
+    assert.deepEqual(store.methodsWithParameterTypes([eventAId, eventBId], Number.POSITIVE_INFINITY), expectedMethods);
+
+    // Every prefix length 1..(N+2) must match exact location order across tie boundaries.
+    for (let limit = 1; limit <= expectedImplementers.length + 2; limit += 1) {
+      assert.deepEqual(
+        store.implementers(ifaceId, limit).map(item => item.typeId),
+        expectedImplementers.slice(0, limit).map(item => item.typeId),
+        `implementers limit=${limit}`
+      );
+    }
+    for (let limit = 1; limit <= expectedMethods.length + 2; limit += 1) {
+      assert.deepEqual(
+        store.methodsWithParameterTypes([eventAId, eventBId, eventAId], limit),
+        expectedMethods.slice(0, limit),
+        `methodsWithParameterTypes limit=${limit}`
+      );
+    }
+  } finally {
+    close(db);
+  }
+});
+
+test("implementers decompresses O(limit) blobs and methodsWithParameterTypes decompresses zero blobs on high fan-in", t => {
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const total = 250;
+    const ifacePath = "src/Core.java";
+    const ifaceId = "type:v2:src/Core.java#demo.Core";
+    const eventId = "type:v2:src/Core.java#demo.Event";
+    const baseRange = { start: { line: 1, column: 1 }, end: { line: 5, column: 1 } };
+    writeBundle(db, {
+      file: {
+        fileId: javaFileId(ifacePath),
+        relativePath: ifacePath,
+        sourceRoot: "src",
+        module: "root",
+        sourceSet: "main",
+        packageName: "demo",
+        imports: [],
+        topLevelTypeIds: [ifaceId, eventId],
+        allTypeIds: [ifaceId, eventId],
+        contentHash: "core",
+        size: 100,
+        parseState: "COMPLETE",
+        parseErrorCount: 0,
+        generation: 1
+      },
+      types: [
+        {
+          typeId: ifaceId, fqn: "demo.Core", simpleName: "Core", kind: "interface",
+          fileId: javaFileId(ifacePath), range: baseRange, modifiers: ["public"], annotations: [],
+          typeParameters: [], extends: [], implements: [], permits: [], fieldIds: [], methodIds: [], confidence: 1
+        },
+        {
+          typeId: eventId, fqn: "demo.Event", simpleName: "Event", kind: "class",
+          fileId: javaFileId(ifacePath), range: { start: { line: 6, column: 1 }, end: { line: 10, column: 1 } },
+          modifiers: ["public"], annotations: [], typeParameters: [], extends: [], implements: [], permits: [],
+          fieldIds: [], methodIds: [], confidence: 1
+        }
+      ],
+      fields: [],
+      methods: [],
+      edges: []
+    });
+
+    const expectedTypeIds: string[] = [];
+    const expectedMethodIds: string[] = [];
+    for (let i = 0; i < total; i += 1) {
+      const idx = String(i).padStart(4, "0");
+      const filePath = `src/impl/Impl${idx}.java`;
+      const typeId = `type:v2:${filePath}#demo.Impl${idx}`;
+      const methodId = `method:v3:${typeId}#handle(Event)`;
+      expectedTypeIds.push(typeId);
+      expectedMethodIds.push(methodId);
+      const typeRange = { start: { line: 3, column: 1 }, end: { line: 20, column: 1 } };
+      const methodRange = { start: { line: 8, column: 3 }, end: { line: 12, column: 3 } };
+      writeBundle(db, {
+        file: {
+          fileId: javaFileId(filePath),
+          relativePath: filePath,
+          sourceRoot: "src",
+          module: "root",
+          sourceSet: "main",
+          packageName: "demo",
+          imports: [],
+          topLevelTypeIds: [typeId],
+          allTypeIds: [typeId],
+          contentHash: `h-${idx}`,
+          size: 200,
+          parseState: "COMPLETE",
+          parseErrorCount: 0,
+          generation: 1
+        },
+        types: [{
+          typeId, fqn: `demo.Impl${idx}`, simpleName: `Impl${idx}`, kind: "class",
+          fileId: javaFileId(filePath), range: typeRange, modifiers: ["public"], annotations: [],
+          typeParameters: [], extends: [], implements: [], permits: [], fieldIds: [], methodIds: [methodId], confidence: 1
+        }],
+        fields: [],
+        methods: [{
+          methodId, ownerTypeId: typeId, name: "handle", constructor: false, signatureKey: "handle(Event)",
+          range: methodRange, modifiers: ["public"], annotations: [], typeParameters: [], parameters: [],
+          throws: [], callSites: [], localTypes: []
+        }],
+        edges: [
+          {
+            edgeId: `e:i:${idx}`, fromId: typeId, toId: ifaceId, kind: "IMPLEMENTS",
+            confidence: 1, range: typeRange, sourceFile: filePath, generation: 1,
+            resolution: { kind: "TYPE_REFERENCE" }
+          },
+          {
+            edgeId: `e:p:${idx}`, fromId: methodId, toId: eventId, kind: "PARAM_TYPE",
+            confidence: 1, range: methodRange, sourceFile: filePath, generation: 1,
+            resolution: { kind: "TYPE_REFERENCE" }
+          }
+        ]
+      });
+    }
+
+    // Corrupt all type.facts outside the top 8 implementers: if implementers(ifaceId, 8)
+    // tried to decompress more than 8 blobs, inflateRawSync would throw.
+    db.exec(`UPDATE type SET facts=x'00' WHERE sym IN (
+      SELECT s.id FROM sym s WHERE s.text >= 'type:v2:src/impl/Impl0008.java#demo.Impl0008'
+        AND s.text LIKE 'type:v2:src/impl/Impl%'
+    )`);
+    const store = new SqlFactsStore(db);
+    const typeLookupSpy = t.mock.method(store.typesById, "get");
+    const methodLookupSpy = t.mock.method(store.methodsById, "get");
+
+    const top8 = store.implementers(ifaceId, 8);
+    assert.deepEqual(top8.map(item => item.typeId), expectedTypeIds.slice(0, 8));
+    assert.equal(typeLookupSpy.mock.callCount(), 0, "implementers must decode t.facts directly without N+1 typesById.get");
+
+    // Corrupt ALL facts blobs (file, type, method) to prove methodsWithParameterTypes decompresses zero blobs.
+    db.exec("UPDATE file SET facts=x'00'; UPDATE type SET facts=x'00'; UPDATE method SET facts=x'00'");
+    const top32 = store.methodsWithParameterTypes([eventId], 32);
+    assert.deepEqual(top32, expectedMethodIds.slice(0, 32));
+    assert.equal(typeLookupSpy.mock.callCount(), 0, "methodsWithParameterTypes must perform zero owner type lookups");
+    assert.equal(methodLookupSpy.mock.callCount(), 0, "methodsWithParameterTypes must perform zero method blob lookups");
   } finally {
     t.mock.restoreAll();
     close(db);

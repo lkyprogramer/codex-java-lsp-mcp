@@ -79,6 +79,29 @@ function compareTypes(a: JavaTypeFacts, b: JavaTypeFacts): number {
   return compareByLocation(a.fileId, a.range, a.typeId, b.fileId, b.range, b.typeId);
 }
 
+type BoundedMethodRow = {
+  ownerPath: string;
+  startLine: number;
+  startCol: number;
+  id: string;
+};
+
+function compareBoundedMethods(a: BoundedMethodRow, b: BoundedMethodRow): number {
+  if (a.ownerPath !== b.ownerPath) return a.ownerPath < b.ownerPath ? -1 : 1;
+  if (a.startLine !== b.startLine) return a.startLine - b.startLine;
+  if (a.startCol !== b.startCol) return a.startCol - b.startCol;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function normalizeSqlLimit(limit: number): { empty: true } | { empty: false; sqlLimit: number | undefined } {
+  if (Number.isNaN(limit) || limit <= 0) return { empty: true };
+  if (!Number.isFinite(limit) || limit >= Number.MAX_SAFE_INTEGER) {
+    return { empty: false, sqlLimit: undefined };
+  }
+  const bounded = Math.floor(limit);
+  return bounded <= 0 ? { empty: true } : { empty: false, sqlLimit: bounded };
+}
+
 function compareReferences(a: IndexedReference, b: IndexedReference): number {
   const rangeA = a.range ?? { start: { line: 0, column: 0 }, end: { line: 0, column: 0 } };
   const rangeB = b.range ?? { start: { line: 0, column: 0 }, end: { line: 0, column: 0 } };
@@ -308,29 +331,87 @@ export class SqlFactsStore {
   }
 
   implementers(typeId: string, limit = 40): JavaTypeFacts[] {
-    // Range lives in zlib facts, so ORDER BY/LIMIT cannot match compareTypes; sort then slice.
-    const results: JavaTypeFacts[] = [];
-    const seen = new Set<string>();
+    const normalized = normalizeSqlLimit(limit);
+    if (normalized.empty) return [];
     const toSym = symId(this.db, typeId);
     const kindIds = this.existingSymIds(["IMPLEMENTS", "EXTENDS"]);
     if (toSym === undefined || kindIds.length === 0) {
       this.clearIfMutable();
       return [];
     }
-    for (const row of prepareCached(
-      this.db,
-      `SELECT DISTINCT fs.text AS id FROM edge e JOIN sym fs ON fs.id=e.from_sym
-       WHERE e.to_sym=? AND e.kind_sym IN ${inClause(kindIds.length)}`
-    ).all(toSym, ...kindIds)) {
-      if (typeof row.id !== "string" || seen.has(row.id)) continue;
-      const type = this.typesById.get(row.id);
-      if (!type) continue;
-      seen.add(row.id);
-      results.push(type);
+    const kindsIn = inClause(kindIds.length);
+    const sqlLimit = normalized.sqlLimit;
+    if (sqlLimit === undefined) {
+      const sql = `SELECT DISTINCT t.sym AS sym, t.facts AS facts
+        FROM edge e
+        JOIN type t ON t.sym=e.from_sym
+        WHERE e.to_sym=? AND e.kind_sym IN ${kindsIn}`;
+      const results = prepareCached(this.db, sql)
+        .all(toSym, ...kindIds)
+        .map(row => decodeFacts<JavaTypeFacts>(row.facts));
+      results.sort(compareTypes);
+      this.clearIfMutable();
+      return results;
+    }
+    const sql = `WITH matched AS (
+        SELECT DISTINCT e.from_sym AS sym
+        FROM edge e
+        WHERE e.to_sym=? AND e.kind_sym IN ${kindsIn}
+      ),
+      top_types AS MATERIALIZED (
+        SELECT t.sym AS sym, t.file_id AS file_id, f.path_order AS path_order,
+          t.start_line AS start_line, t.start_col AS start_col
+        FROM matched m
+        JOIN type t ON t.sym=m.sym
+        JOIN file f ON f.id=t.file_id
+        ORDER BY f.path_order, t.start_line, t.start_col, t.sym
+        LIMIT ?
+      )
+      SELECT t.sym AS sym, t.file_id AS file_id, tt.start_line AS start_line, tt.start_col AS start_col,
+        t.facts AS facts
+      FROM top_types tt
+      CROSS JOIN type t ON t.sym=tt.sym
+      ORDER BY tt.path_order, tt.start_line, tt.start_col, tt.sym`;
+    const rows = prepareCached(this.db, sql).all(toSym, ...kindIds, sqlLimit + 1);
+    const boundary = rows[sqlLimit - 1];
+    const overflow = rows[sqlLimit];
+    const hasTieAtBoundary = rows.length === sqlLimit + 1
+      && boundary !== undefined
+      && overflow !== undefined
+      && toSafeInt(boundary.file_id) === toSafeInt(overflow.file_id)
+      && toSafeInt(boundary.start_line) === toSafeInt(overflow.start_line)
+      && toSafeInt(boundary.start_col) === toSafeInt(overflow.start_col);
+    const initialRows = hasTieAtBoundary ? rows : rows.slice(0, sqlLimit);
+    const results: JavaTypeFacts[] = [];
+    const seenSyms = new Set<number>();
+    for (const row of initialRows) {
+      seenSyms.add(toSafeInt(row.sym));
+      results.push(decodeFacts<JavaTypeFacts>(row.facts));
+    }
+    if (hasTieAtBoundary && boundary !== undefined) {
+      const tieSql = `SELECT DISTINCT t.sym AS sym, t.facts AS facts
+        FROM edge e
+        JOIN type t ON t.sym=e.from_sym
+        WHERE e.to_sym=? AND e.kind_sym IN ${kindsIn}
+          AND t.file_id=? AND t.start_line=? AND t.start_col=?`;
+      const tieRows = prepareCached(this.db, tieSql).all(
+        toSym,
+        ...kindIds,
+        toSafeInt(boundary.file_id),
+        toSafeInt(boundary.start_line),
+        toSafeInt(boundary.start_col)
+      );
+      for (const row of tieRows) {
+        const typeSym = toSafeInt(row.sym);
+        if (seenSyms.has(typeSym)) continue;
+        seenSyms.add(typeSym);
+        results.push(decodeFacts<JavaTypeFacts>(row.facts));
+      }
     }
     results.sort(compareTypes);
+    const sliced = results.slice(0, sqlLimit);
     this.clearIfMutable();
-    return results.slice(0, limit);
+    return sliced;
   }
 
   callers(methodId: string, limit = 80, callSitesOnly = false): IndexedReference[] {
@@ -379,37 +460,102 @@ export class SqlFactsStore {
   }
 
   methodsWithParameterTypes(typeIds: readonly string[], limit = 64): string[] {
-    if (typeIds.length === 0) return [];
+    const normalized = normalizeSqlLimit(limit);
+    if (typeIds.length === 0 || normalized.empty) return [];
     const paramKind = symId(this.db, "PARAM_TYPE");
-    const toIds = this.existingSymIds(typeIds);
+    const toIds = [...new Set(this.existingSymIds(typeIds))];
     if (paramKind === undefined || toIds.length === 0) {
       this.clearIfMutable();
       return [];
     }
-    const rows: Array<Record<string, unknown>> = [];
-    for (const chunk of bindChunks(toIds, 1)) {
-      rows.push(
-        ...this.db.prepare(
-          `SELECT DISTINCT fs.text AS id FROM edge e
-           JOIN sym fs ON fs.id=e.from_sym
-           WHERE e.kind_sym=? AND e.to_sym IN ${inClause(chunk.length)}
-             AND EXISTS (SELECT 1 FROM method m WHERE m.sym=e.from_sym)`
-        ).all(paramKind, ...chunk)
-      );
+    const toIdsJson = JSON.stringify(toIds);
+    const sqlLimit = normalized.sqlLimit;
+    const toBoundedRow = (row: Record<string, SQLOutputValue>): BoundedMethodRow => ({
+      ownerPath: String(row.owner_path ?? ""),
+      startLine: toSafeInt(row.start_line),
+      startCol: toSafeInt(row.start_col),
+      id: String(row.id)
+    });
+    if (sqlLimit === undefined) {
+      const sql = `SELECT DISTINCT m.sym AS sym, COALESCE(f.path, '') AS owner_path,
+          m.start_line AS start_line, m.start_col AS start_col, s.text AS id
+        FROM edge e
+        JOIN method m ON m.sym=e.from_sym
+        LEFT JOIN type owner ON owner.sym=m.owner_sym
+        LEFT JOIN file f ON f.id=owner.file_id
+        JOIN sym s ON s.id=m.sym
+        WHERE e.kind_sym=? AND e.to_sym IN (SELECT value FROM json_each(?))`;
+      const results = prepareCached(this.db, sql)
+        .all(paramKind, toIdsJson)
+        .map(toBoundedRow);
+      results.sort(compareBoundedMethods);
+      this.clearIfMutable();
+      return results.map(row => row.id);
     }
-    const methods = rows
-      .map(row => typeof row.id === "string" ? this.methodsById.get(row.id) : undefined)
-      .filter((method): method is JavaMethodFacts => method !== undefined)
-      .sort((left, right) => compareByLocation(
-        this.typesById.get(left.ownerTypeId)?.fileId ?? "",
-        left.range,
-        left.methodId,
-        this.typesById.get(right.ownerTypeId)?.fileId ?? "",
-        right.range,
-        right.methodId
-      ));
+    const sql = `WITH matched AS (
+        SELECT DISTINCT e.from_sym AS sym
+        FROM edge e
+        WHERE e.kind_sym=? AND e.to_sym IN (SELECT value FROM json_each(?))
+      ),
+      top_methods AS MATERIALIZED (
+        SELECT m.sym AS sym, COALESCE(f.path_order, x'') AS path_order, COALESCE(f.path, '') AS owner_path,
+          m.start_line AS start_line, m.start_col AS start_col
+        FROM matched hit
+        JOIN method m ON m.sym=hit.sym
+        LEFT JOIN type owner ON owner.sym=m.owner_sym
+        LEFT JOIN file f ON f.id=owner.file_id
+        ORDER BY COALESCE(f.path_order, x''), m.start_line, m.start_col, m.sym
+        LIMIT ?
+      )
+      SELECT tm.sym AS sym, tm.owner_path AS owner_path,
+        tm.start_line AS start_line, tm.start_col AS start_col, s.text AS id
+      FROM top_methods tm
+      JOIN sym s ON s.id=tm.sym
+      ORDER BY tm.path_order, tm.start_line, tm.start_col, tm.sym`;
+    const rows = prepareCached(this.db, sql).all(paramKind, toIdsJson, sqlLimit + 1);
+    const boundary = rows[sqlLimit - 1];
+    const overflow = rows[sqlLimit];
+    const hasTieAtBoundary = rows.length === sqlLimit + 1
+      && boundary !== undefined
+      && overflow !== undefined
+      && String(boundary.owner_path ?? "") === String(overflow.owner_path ?? "")
+      && toSafeInt(boundary.start_line) === toSafeInt(overflow.start_line)
+      && toSafeInt(boundary.start_col) === toSafeInt(overflow.start_col);
+    const initialRows = hasTieAtBoundary ? rows : rows.slice(0, sqlLimit);
+    const results: BoundedMethodRow[] = [];
+    const seenSyms = new Set<number>();
+    for (const row of initialRows) {
+      seenSyms.add(toSafeInt(row.sym));
+      results.push(toBoundedRow(row));
+    }
+    if (hasTieAtBoundary && boundary !== undefined) {
+      const tieSql = `SELECT DISTINCT m.sym AS sym, COALESCE(f.path, '') AS owner_path,
+          m.start_line AS start_line, m.start_col AS start_col, s.text AS id
+        FROM edge e
+        JOIN method m ON m.sym=e.from_sym
+        LEFT JOIN type owner ON owner.sym=m.owner_sym
+        LEFT JOIN file f ON f.id=owner.file_id
+        JOIN sym s ON s.id=m.sym
+        WHERE e.kind_sym=? AND e.to_sym IN (SELECT value FROM json_each(?))
+          AND COALESCE(f.path, '')=? AND m.start_line=? AND m.start_col=?`;
+      const tieRows = prepareCached(this.db, tieSql).all(
+        paramKind,
+        toIdsJson,
+        String(boundary.owner_path ?? ""),
+        toSafeInt(boundary.start_line),
+        toSafeInt(boundary.start_col)
+      );
+      for (const row of tieRows) {
+        const methodSym = toSafeInt(row.sym);
+        if (seenSyms.has(methodSym)) continue;
+        seenSyms.add(methodSym);
+        results.push(toBoundedRow(row));
+      }
+    }
+    results.sort(compareBoundedMethods);
+    const sliced = results.slice(0, sqlLimit).map(row => row.id);
     this.clearIfMutable();
-    return methods.slice(0, Math.max(0, limit)).map(method => method.methodId);
+    return sliced;
   }
 
   anchor(path: string, line: number, column: number): AnchorFacts | undefined {
