@@ -68,10 +68,13 @@ export async function readWindow(corpusRoot, relativePath, line, window = WINDOW
   return received(relativePath, lines, startLine, Math.min(lines.length, startLine + window.maxLines - 1, line + window.after));
 }
 /** An exact span (a read-plan range), capped at maxLines like every other read. */
-export async function readSpan(corpusRoot, relativePath, startLine, endLine, window = WINDOW_DEFAULT) {
+export async function readSpan(corpusRoot, relativePath, startLine, endLine, window = WINDOW_DEFAULT, { physicalEnd = false } = {}) {
   const lines = await corpusLines(corpusRoot, relativePath);
   const start = Math.max(1, Math.min(startLine, lines.length));
-  return received(relativePath, lines, start, Math.min(lines.length, Math.max(start, endLine), start + window.maxLines - 1));
+  // Impact ends at the last physical line. Dataset coordinates include the empty
+  // element after a final LF, so translate before applying the same window cap.
+  const end = physicalEnd && endLine === lines.length - 1 && lines.at(-1) === "" ? lines.length : endLine;
+  return received(relativePath, lines, start, Math.min(lines.length, Math.max(start, end), start + window.maxLines - 1));
 }
 
 /** Phase 3, per slot. */
@@ -313,7 +316,7 @@ async function readImpact({ call, corpusRoot, window, receipts }, candidates, { 
       if (delivery?.stopped()) break;
       for (const span of context.spans ?? []) {
         if (delivery?.stopped()) break;
-        const source = await readSpan(corpusRoot, context.path, span.s, span.e, window);
+        const source = await readSpan(corpusRoot, context.path, span.s, span.e, window, { physicalEnd: true });
         if (delivery) delivery.source("impact", source);
         else receipts.push(source);
       }

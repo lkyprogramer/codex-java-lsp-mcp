@@ -7,7 +7,7 @@ import path from "node:path";
 import { sha256 } from "./ilv2-mac-contracts.mjs";
 import { buildSchedule, convertDataset, readJsonl } from "./ilv2-mac-eval-dataset.mjs";
 import { FIX_TESTS, MOVED_FIX_TEST, evalFixture, removeTree } from "./ilv2-mac-eval-fixture.mjs";
-import { DRIVER_KINDS, SLOT_STATUS, aggregate, hasExactImpactAnchor, materializeCorpus, nearestRank, planQueries, runBudgetedSlot, runRetrieval, scoreSlot } from "./ilv2-mac-retrieval-eval.mjs";
+import { DRIVER_KINDS, SLOT_STATUS, aggregate, hasExactImpactAnchor, materializeCorpus, nearestRank, planQueries, readSpan, readWindow, runBudgetedSlot, runRetrieval, scoreSlot } from "./ilv2-mac-retrieval-eval.mjs";
 
 const RG = process.env.ILV2_RG_BIN ?? "/opt/homebrew/bin/rg";
 const text = lines => lines.join("\n");
@@ -148,6 +148,33 @@ test("materializeCorpus refuses an overlay or an evidence file that is not the f
     corpus: { ...corpus, evidenceFiles: corpus.evidenceFiles.map(row => row.path === corpus.overlays[0].path ? row : { ...row, sha256: "0".repeat(64) }) } }), /differs from the frozen input/);
   await assert.rejects(materializeCorpus({ record, oraclesRoot, target: path.join(root, "m-3"),
     corpus: { ...corpus, hidden: corpus.hidden.map((row, index) => index === 0 ? { ...row, sha256: "0".repeat(64) } : row) } }), /hidden test .* differs from the frozen input/);
+});
+
+test("paired retrieval charges identical UTF-8 bytes for the same physical EOF window", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "retrieval-eof-"));
+  t.after(() => removeTree(root));
+  for (const ending of ["", "\n", "\r\n"]) {
+    const text = "class C {\n  // 中文😀\n}" + ending;
+    await writeFile(path.join(root, "C.java"), text);
+    const ordinary = await readWindow(root, "C.java", 2);
+    const exact = await readSpan(root, "C.java", 1, 3, undefined, { physicalEnd: true });
+    assert.deepEqual(exact, ordinary);
+    assert.equal(exact.endLine, text.split("\n").length);
+    assert.equal(exact.endLine - Number(text.endsWith("\n")), 3);
+    assert.equal(exact.text, text);
+    assert.equal(exact.sha256, sha256(text));
+    const required = [{ path: "C.java", startLine: 1, endLine: text.split("\n").length, sha256: sha256(text) }];
+    const score = scoreSlot({ required, receipts: [ordinary, exact], status: "COMPLETE" });
+    assert.equal(score.credited, 1);
+    assert.equal(score.bytes, 2 * Buffer.byteLength(text));
+    assert.equal(score.duplicates, 1);
+    const limited = await readSpan(root, "C.java", 1, 3, { maxLines: 2 });
+    assert.equal(limited.text, "class C {\n  // 中文😀");
+    const single = await readSpan(root, "C.java", 3, 3, { maxLines: 1 });
+    assert.equal(single.endLine, 3);
+    assert.equal(single.text, text.split("\n")[2]);
+    assert.deepEqual(await readSpan(root, "C.java", 3, 3, { maxLines: 1 }, { physicalEnd: true }), single);
+  }
 });
 
 test("budgeted paired retrieval uses real rg, static symbol and impact on the same frozen task", { timeout: 300000 }, async t => {
