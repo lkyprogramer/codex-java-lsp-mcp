@@ -32,6 +32,91 @@ test("withLocalSelector makes stdio's local context explicit and keeps server-wi
   assert.equal(withLocalSelector(notification, cwd), notification);
 });
 
+test("withLocalSelector defers relative file resolution to the daemon when an explicit root is set", () => {
+  // Explicit absolute repoRoot preserves relative file, files, and anchors.
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_impact", { repoRoot: "/other/repo", file: "src/A.java" }), cwd)),
+    { repoRoot: "/other/repo", file: "src/A.java" }
+  );
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_diagnostics", { repoRoot: "/other/repo", files: ["src/A.java", "/other/repo/src/B.java"] }), cwd)),
+    { repoRoot: "/other/repo", files: ["src/A.java", "/other/repo/src/B.java"] }
+  );
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_impact", { repoRoot: "/other/repo", anchors: [{ file: "src/C.java", line: 3 }] }), cwd)),
+    { repoRoot: "/other/repo", anchors: [{ file: "src/C.java", line: 3 }] }
+  );
+
+  // Relative repoRoot is normalized against cwd while keeping relative file entries intact.
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_impact", {
+      repoRoot: "../other",
+      files: ["src/A.java", "/other/src/B.java"],
+      anchors: [{ file: "src/C.java", line: 1 }]
+    }), cwd)),
+    {
+      repoRoot: "/work/other",
+      files: ["src/A.java", "/other/src/B.java"],
+      anchors: [{ file: "src/C.java", line: 1 }]
+    }
+  );
+
+  // Explicit projectId preserves relative file, files, and anchors.
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_symbol", { projectId: "demo", file: "src/A.java" }), cwd)),
+    { projectId: "demo", file: "src/A.java" }
+  );
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_impact", {
+      projectId: "demo",
+      files: ["src/A.java", "/demo/src/B.java"],
+      anchors: [{ file: "src/C.java", line: 5 }]
+    }), cwd)),
+    {
+      projectId: "demo",
+      files: ["src/A.java", "/demo/src/B.java"],
+      anchors: [{ file: "src/C.java", line: 5 }]
+    }
+  );
+
+  // Subdirectory cwd with explicit parent repoRoot does not double the subdirectory segment.
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_impact", {
+      repoRoot: "/work/repo",
+      file: "module-a/src/Main.java"
+    }), "/work/repo/module-a")),
+    { repoRoot: "/work/repo", file: "module-a/src/Main.java" }
+  );
+
+  // Non-ASCII relative paths are preserved with an explicit root and resolved when rootless.
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_symbol", { repoRoot: "/other/repo", file: "src/订单/Main.java" }), cwd)),
+    { repoRoot: "/other/repo", file: "src/订单/Main.java" }
+  );
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_symbol", { file: "src/订单/Main.java" }), cwd)),
+    { file: "/work/repo/src/订单/Main.java" }
+  );
+
+  // Empty or whitespace-only repoRoot / projectId do not suppress cwd resolution.
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_impact", { repoRoot: "", file: "src/A.java" }), cwd)),
+    { repoRoot: "", file: "/work/repo/src/A.java" }
+  );
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_impact", { repoRoot: "   ", file: "src/A.java" }), cwd)),
+    { repoRoot: "   ", file: "/work/repo/src/A.java" }
+  );
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_impact", { projectId: "  ", file: "src/A.java" }), cwd)),
+    { projectId: "  ", file: "/work/repo/src/A.java" }
+  );
+  assert.deepEqual(
+    argsOf(withLocalSelector(toolCall("java_symbol", { repoRoot: "   ", query: "A" }), cwd)),
+    { repoRoot: cwd, query: "A" }
+  );
+});
+
 type Posted = { url: string; headers: Record<string, string>; body: JSONRPCMessage; signal: AbortSignal };
 function relayWith(reply: (posted: Posted) => Promise<Response> | Response, options: { endpoint?: () => string | undefined; maxRequestMs?: number } = {}) {
   const sent: JSONRPCMessage[] = [];
