@@ -9,9 +9,12 @@ import type {
   IndexedReference,
   JavaAnnotationFact,
   JavaCallSiteKind,
+  JavaFieldFacts,
   JavaFileBundle,
   JavaImportFact,
+  JavaMethodFacts,
   JavaSourceSet,
+  JavaTypeFacts,
   JavaTypeKind,
   JavaTypeRef,
   StaticEdge,
@@ -282,10 +285,46 @@ function resolvedFqnOfAnnotatedWithTarget(toId: string): string | undefined {
   return fqnOfTypeId(toId);
 }
 
+/** Deduplicates and bounds requested declaration ids and their addressable relative paths. */
+export function planDeclarationLookup(ids: readonly string[], maxPaths: number): {
+  boundedIds: string[];
+  overflowIds: string[];
+  boundedPaths: string[];
+  pathById: Map<string, string>;
+  truncated: boolean;
+} {
+  const uniqueIds = [...new Set(ids)];
+  const boundedIds = uniqueIds.slice(0, MAX_DECLARATION_IDS_PER_CALL);
+  const pathById = new Map<string, string>();
+  const boundedPaths = new Set<string>();
+  for (const id of boundedIds) {
+    const ownerTypeId = ownerTypeIdOf(id);
+    const relativePath = ownerTypeId && (relativePathOfLocalTypeId(ownerTypeId) ?? relativePathOfNamedTypeId(ownerTypeId));
+    if (!relativePath) continue;
+    if (boundedPaths.size < maxPaths || boundedPaths.has(relativePath)) {
+      boundedPaths.add(relativePath);
+      pathById.set(id, relativePath);
+    }
+  }
+  return {
+    boundedIds,
+    overflowIds: uniqueIds.slice(MAX_DECLARATION_IDS_PER_CALL),
+    boundedPaths: [...boundedPaths],
+    pathById,
+    truncated: uniqueIds.length > MAX_DECLARATION_IDS_PER_CALL
+  };
+}
+
+type AnnotatedWithEdgeLike = {
+  readonly fromId: string;
+  readonly toId: string;
+  readonly range?: SourceRange;
+};
+
 function toFrameworkAnnotations(
   ownerId: string,
   annotations: readonly JavaAnnotationFact[],
-  annotatedWithByFromId: ReadonlyMap<string, StaticEdge[]>
+  annotatedWithByFromId: ReadonlyMap<string, readonly AnnotatedWithEdgeLike[]>
 ): FrameworkAnnotation[] {
   const edges = annotatedWithByFromId.get(ownerId) ?? [];
   // annotationEdges() pushes at most one ANNOTATED_WITH edge per annotation,
@@ -347,7 +386,7 @@ export function bundleToFrameworkFileFacts(bundle: JavaFileBundle): FrameworkFil
  * are reported in missingIds instead of silently omitted.
  */
 export function bundlesToRequestedDeclarations(
-  bundles: readonly (JavaFileBundle | FrameworkFileFacts)[],
+  bundles: readonly (JavaFileBundle | FrameworkDeclarations)[],
   requestedIds: readonly string[]
 ): FrameworkDeclarations {
   const typesById = new Map<string, FrameworkTypeDeclaration>();
@@ -375,59 +414,83 @@ export function bundlesToRequestedDeclarations(
   return { types, methods, fields, missingIds, truncated: false };
 }
 
+export function toFrameworkTypeDeclaration(
+  type: JavaTypeFacts,
+  relativePath: string,
+  annotatedWithByFromId: ReadonlyMap<string, readonly AnnotatedWithEdgeLike[]>
+): FrameworkTypeDeclaration {
+  return {
+    typeId: type.typeId,
+    ...(type.fqn ? { fqn: type.fqn } : {}),
+    relativePath,
+    simpleName: type.simpleName,
+    kind: type.kind,
+    annotations: toFrameworkAnnotations(type.typeId, type.annotations, annotatedWithByFromId),
+    methodIds: type.methodIds,
+    fieldIds: type.fieldIds,
+    extends: type.extends.map(toFrameworkTypeRef),
+    implements: type.implements.map(toFrameworkTypeRef)
+  };
+}
+
+export function toFrameworkFieldDeclaration(
+  field: JavaFieldFacts,
+  relativePath: string,
+  annotatedWithByFromId: ReadonlyMap<string, readonly AnnotatedWithEdgeLike[]>
+): FrameworkFieldDeclaration {
+  return {
+    fieldId: field.fieldId,
+    ownerTypeId: field.ownerTypeId,
+    relativePath,
+    name: field.name,
+    type: toFrameworkTypeRef(field.type),
+    annotations: toFrameworkAnnotations(field.fieldId, field.annotations, annotatedWithByFromId)
+  };
+}
+
+export function toFrameworkMethodDeclaration(
+  method: JavaMethodFacts,
+  relativePath: string,
+  annotatedWithByFromId: ReadonlyMap<string, readonly AnnotatedWithEdgeLike[]>
+): FrameworkMethodDeclaration {
+  return {
+    methodId: method.methodId,
+    ownerTypeId: method.ownerTypeId,
+    relativePath,
+    name: method.name,
+    constructor: method.constructor,
+    range: method.range,
+    annotations: toFrameworkAnnotations(method.methodId, method.annotations, annotatedWithByFromId),
+    ...(method.returnType ? { returnType: toFrameworkTypeRef(method.returnType) } : {}),
+    parameters: method.parameters.map((param, index) => ({
+      name: param.name,
+      type: toFrameworkTypeRef(param.type),
+      varargs: param.varargs,
+      annotations: toFrameworkAnnotations(
+        javaParameterId(method.methodId, index),
+        param.annotations,
+        annotatedWithByFromId
+      )
+    })),
+    callSites: method.callSites.map(callSite => ({
+      kind: callSite.kind,
+      name: callSite.name,
+      arity: callSite.arity,
+      ...(callSite.receiverText ? { receiverText: callSite.receiverText } : {}),
+      ...(callSite.receiverDeclaredType ? { receiverDeclaredType: toFrameworkTypeRef(callSite.receiverDeclaredType) } : {}),
+      argumentTypeHints: callSite.argumentTypeHints.map(toFrameworkTypeRef),
+      range: callSite.range
+    }))
+  };
+}
+
 function bundleToDeclarations(bundle: JavaFileBundle): FrameworkDeclarations {
   const relativePath = bundle.file.relativePath;
   const annotatedWithByFromId = annotatedWithEdgesByFromId(bundle.edges);
   return {
-    types: bundle.types.map(type => ({
-      typeId: type.typeId,
-      ...(type.fqn ? { fqn: type.fqn } : {}),
-      relativePath,
-      simpleName: type.simpleName,
-      kind: type.kind,
-      annotations: toFrameworkAnnotations(type.typeId, type.annotations, annotatedWithByFromId),
-      methodIds: type.methodIds,
-      fieldIds: type.fieldIds,
-      extends: type.extends.map(toFrameworkTypeRef),
-      implements: type.implements.map(toFrameworkTypeRef)
-    })),
-    fields: bundle.fields.map(field => ({
-      fieldId: field.fieldId,
-      ownerTypeId: field.ownerTypeId,
-      relativePath,
-      name: field.name,
-      type: toFrameworkTypeRef(field.type),
-      annotations: toFrameworkAnnotations(field.fieldId, field.annotations, annotatedWithByFromId)
-    })),
-    methods: bundle.methods.map(method => ({
-      methodId: method.methodId,
-      ownerTypeId: method.ownerTypeId,
-      relativePath,
-      name: method.name,
-      constructor: method.constructor,
-      range: method.range,
-      annotations: toFrameworkAnnotations(method.methodId, method.annotations, annotatedWithByFromId),
-      ...(method.returnType ? { returnType: toFrameworkTypeRef(method.returnType) } : {}),
-      parameters: method.parameters.map((param, index) => ({
-        name: param.name,
-        type: toFrameworkTypeRef(param.type),
-        varargs: param.varargs,
-        annotations: toFrameworkAnnotations(
-          javaParameterId(method.methodId, index),
-          param.annotations,
-          annotatedWithByFromId
-        )
-      })),
-      callSites: method.callSites.map(callSite => ({
-        kind: callSite.kind,
-        name: callSite.name,
-        arity: callSite.arity,
-        ...(callSite.receiverText ? { receiverText: callSite.receiverText } : {}),
-        ...(callSite.receiverDeclaredType ? { receiverDeclaredType: toFrameworkTypeRef(callSite.receiverDeclaredType) } : {}),
-        argumentTypeHints: callSite.argumentTypeHints.map(toFrameworkTypeRef),
-        range: callSite.range
-      }))
-    })),
+    types: bundle.types.map(type => toFrameworkTypeDeclaration(type, relativePath, annotatedWithByFromId)),
+    fields: bundle.fields.map(field => toFrameworkFieldDeclaration(field, relativePath, annotatedWithByFromId)),
+    methods: bundle.methods.map(method => toFrameworkMethodDeclaration(method, relativePath, annotatedWithByFromId)),
     missingIds: [],
     truncated: false
   };

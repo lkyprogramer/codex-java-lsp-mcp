@@ -35,9 +35,7 @@ import {
   MAX_FRAMEWORK_MYBATIS_NAMESPACES,
   bundleToFrameworkFileFacts,
   bundlesToRequestedDeclarations,
-  ownerTypeIdOf,
-  relativePathOfLocalTypeId,
-  relativePathOfNamedTypeId,
+  planDeclarationLookup,
   type FrameworkCallees,
   type FrameworkDeclarations,
   type FrameworkFileFacts,
@@ -1192,25 +1190,25 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
   /** Bound ids before paths. Unaddressable and over-budget declarations stay in missingIds. */
   async declarationsById(ids: readonly string[]): Promise<FrameworkDeclarations> {
     await this.ensureOpened(this.generation);
-    const uniqueIds = unique([...ids]);
-    const boundedIds = uniqueIds.slice(0, MAX_DECLARATION_IDS_PER_CALL);
-    const relativePaths = new Set<string>();
-    for (const id of boundedIds) {
-      const ownerTypeId = ownerTypeIdOf(id);
-      const relativePath = ownerTypeId && (relativePathOfLocalTypeId(ownerTypeId) ?? relativePathOfNamedTypeId(ownerTypeId));
-      if (relativePath) relativePaths.add(relativePath);
-    }
-    const boundedPaths = [...relativePaths].slice(0, MAX_DECLARATION_PATHS);
+    const { boundedIds, overflowIds, boundedPaths, pathById, truncated } = planDeclarationLookup(ids, MAX_DECLARATION_PATHS);
     const absolutePaths = boundedPaths.map(relative => path.resolve(this.repoRoot, relative));
     const held = this.heldProjections(absolutePaths, this.frameworkFactsByPath);
-    const missing = absolutePaths.filter(file => !held.has(file));
-    const bundles = missing.length ? await this.queryFiles(missing) : [];
-    const result = bundlesToRequestedDeclarations([...held.values(), ...bundles], boundedIds);
-    return {
-      ...result,
-      missingIds: [...result.missingIds, ...uniqueIds.slice(MAX_DECLARATION_IDS_PER_CALL)],
-      truncated: uniqueIds.length > MAX_DECLARATION_IDS_PER_CALL
-    };
+    let result: FrameworkDeclarations;
+    if (this.client.snapshotId !== undefined && this.client.queryDeclarationsById) {
+      const uncachedIds = boundedIds.filter(id => {
+        const relativePath = pathById.get(id);
+        return relativePath !== undefined && !held.has(path.resolve(this.repoRoot, relativePath));
+      });
+      const fetched = uncachedIds.length > 0
+        ? await this.client.queryDeclarationsById(uncachedIds, this.currentRequestOptions())
+        : undefined;
+      result = bundlesToRequestedDeclarations([...held.values(), ...(fetched ? [fetched] : [])], boundedIds);
+    } else {
+      const missing = absolutePaths.filter(file => !held.has(file));
+      const bundles = missing.length ? await this.queryFiles(missing) : [];
+      result = bundlesToRequestedDeclarations([...held.values(), ...bundles], boundedIds);
+    }
+    return { ...result, missingIds: [...result.missingIds, ...overflowIds], truncated };
   }
 
   /**

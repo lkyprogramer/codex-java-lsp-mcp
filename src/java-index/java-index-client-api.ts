@@ -147,6 +147,11 @@ export interface JavaIndexClientApi {
   queryMethodsWithParameterTypes(typeIds: string[], limit: number, requestOptions?: JavaIndexRequestOptions): Promise<string[]>;
   /** Sealed snapshot workers can project both fact views before transferring a large dependency batch. */
   queryRouterFacts?(files: string[], requestOptions?: JavaIndexRequestOptions): Promise<RouterFileProjection[]>;
+  /** Sealed snapshot workers can resolve and project requested declarations without transferring full file bundles. */
+  queryDeclarationsById?(
+    ids: string[],
+    requestOptions?: JavaIndexRequestOptions
+  ): Promise<import("../agent-router/framework-index-view.js").FrameworkDeclarations>;
   queryFiles(files: string[], requestOptions?: JavaIndexRequestOptions): Promise<JavaFileBundle[]>;
   queryReadRanges(
     requests: IndexedReadRangeRequest[],

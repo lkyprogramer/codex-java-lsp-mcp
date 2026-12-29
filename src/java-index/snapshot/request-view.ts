@@ -5,6 +5,7 @@
 //      (≤ min(1000 ms, remaining)) → one acquire → query workers → hash-checked preview
 //      → release. A publish never changes a held view or its labels.
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { FrameworkDeclarations } from "../../agent-router/framework-index-view.js";
 import type { LayoutContext } from "../../layout-probe.js";
 import type { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { noteTelemetryRequest } from "../../telemetry/impact-telemetry.js";
@@ -357,6 +358,9 @@ export class SnapshotJavaIndexClient implements JavaIndexClientApi {
   async queryRouterFacts(files: string[], options?: JavaIndexRequestOptions) {
     const relativePaths = files.map(file => this.toRelative(file)).filter((value): value is string => value !== undefined);
     return this.run({ op: "routerFacts", args: { repoRoot: this.repoRoot, relativePaths } }, options);
+  }
+  async queryDeclarationsById(ids: string[], options?: JavaIndexRequestOptions): Promise<FrameworkDeclarations> {
+    return this.run({ op: "declarationsById", args: { ids } }, options);
   }
 
   /** The snapshot is sealed, so a bundle read once is reused; only paths not yet held go to a query worker. */

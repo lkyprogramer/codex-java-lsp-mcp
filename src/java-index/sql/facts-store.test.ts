@@ -14,15 +14,16 @@ import { createJavaParserBackend } from "../java-parser-backend.js";
 import { myBatisQualifiedId, type MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { extractMyBatisMapperFacts } from "../mybatis-xml-extractor.js";
 import { buildTypeRegistryView, JavaNameResolver } from "../name-resolver.js";
-import { javaFileId } from "../stable-id.js";
+import { javaFileId, javaParameterId } from "../stable-id.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
-import { close, openIndexDb, statementCacheSizeForTesting, type IndexDatabase } from "./driver.js";
+import { close, forgetPrepared, openIndexDb, statementCacheSizeForTesting, type IndexDatabase } from "./driver.js";
 import { dependentPaths, dispatchDependents, resolveHierarchyDependencies } from "../../index-builder/incremental-dependencies.js";
 import { loadOwnerMemberRows } from "./anchor-loader.js";
 import { BoundedCache } from "./bounded-cache.js";
 import { SqlFactsStore } from "./facts-store.js";
 import { ensureSchema, SCHEMA_VERSION } from "./schema.js";
-import { replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
+import { readBundle, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
+import { queryReadRanges, readRangesFor } from "./sql-read-ranges.js";
 
 const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
@@ -1331,6 +1332,125 @@ test("repositoryFactMarkers stays in parity across incremental edits, updates, e
     );
   } finally {
     t.mock.restoreAll();
+    close(db);
+  }
+});
+
+test("queryReadRanges touches only file, type, and method tables and matches full-bundle readRangesFor", async t => {
+  const bundles = await loadResolvedBundles();
+  const db = openIndexDb(":memory:");
+  try {
+    const store = fill(db, bundles);
+    const requests = bundles.map(bundle => {
+      const positions = [
+        ...(bundle.types[0] ? [bundle.types[0].range.start] : []),
+        ...(bundle.methods[0] ? [bundle.methods[0].range.start] : []),
+        ...(bundle.methods[1] ? [bundle.methods[1].range.start] : [])
+      ];
+      return {
+        file: path.join(fixturesRoot, bundle.file.relativePath),
+        positions: positions.length > 0 ? positions : [{ line: 1, column: 1 }]
+      };
+    });
+
+    // Baseline using full readBundle for parity comparison.
+    const expected = bundles.map((bundle, index) => {
+      const request = requests[index];
+      assert.ok(request);
+      const content = readFileSync(request.file, "utf8");
+      const fullBundle = readBundle(db, bundle.file.relativePath);
+      return { ...readRangesFor(fullBundle, undefined, content, request.positions), file: request.file };
+    });
+
+    // Clear statement cache and spy on db.prepare and store.files.
+    forgetPrepared(db);
+    const preparedSql: string[] = [];
+    const originalPrepare = db.prepare.bind(db);
+    t.mock.method(db, "prepare", (sql: string) => {
+      preparedSql.push(sql);
+      return originalPrepare(sql);
+    });
+    const filesSpy = t.mock.method(store, "files");
+
+    const actual = await queryReadRanges({
+      store,
+      repoRoot: fixturesRoot,
+      toRelative: input => path.relative(fixturesRoot, input).split(path.sep).join("/")
+    }, requests);
+
+    assert.deepEqual(actual, expected);
+    assert.equal(filesSpy.mock.callCount(), 0, "queryReadRanges must not call store.files / readBundle");
+    assert.ok(preparedSql.length > 0, "expected SQL statements to be prepared");
+    for (const sql of preparedSql) {
+      assert.ok(!/\bFROM\s+field\b|\bJOIN\s+field\b/i.test(sql), `queryReadRanges must not touch field table: ${sql}`);
+      assert.ok(!/\bFROM\s+edge\b|\bJOIN\s+edge\b/i.test(sql), `queryReadRanges must not touch edge table: ${sql}`);
+      assert.ok(/\bFROM\s+(file|type|method)\b/i.test(sql), `unexpected table in queryReadRanges SQL: ${sql}`);
+    }
+
+    // Corrupt file.facts and field.facts and delete all edges to prove they are never read.
+    db.exec("UPDATE file SET facts=x'00'; UPDATE field SET facts=x'00'; DELETE FROM edge");
+    const afterCorrupt = await queryReadRanges({
+      store,
+      repoRoot: fixturesRoot,
+      toRelative: input => path.relative(fixturesRoot, input).split(path.sep).join("/")
+    }, requests);
+    assert.deepEqual(afterCorrupt, expected);
+  } finally {
+    t.mock.restoreAll();
+    close(db);
+  }
+});
+
+test("annotatedWithEdgesFor uses edge_from_kind index and matches full-bundle ANNOTATED_WITH edges including parameter annotations", async () => {
+  const bundles = await loadResolvedBundles();
+  const db = openIndexDb(":memory:");
+  try {
+    const store = fill(db, bundles);
+    const planRows = db.prepare(
+      "EXPLAIN QUERY PLAN SELECT fs.text AS fromId, ts.text AS toId, e.sl, e.sc, e.el, e.ec FROM edge e JOIN sym fs ON fs.id=e.from_sym JOIN sym ts ON ts.id=e.to_sym WHERE e.from_sym IN (?,?) AND e.kind_sym=? ORDER BY e.id"
+    ).all(1, 2, 3) as Array<{ detail?: string }>;
+    assert.ok(
+      planRows.some(row => typeof row.detail === "string"
+        && /SEARCH e USING (?:COVERING )?INDEX (?:edge_from_kind|sqlite_autoindex_edge_1)/.test(row.detail)),
+      `expected indexed edge lookup on (from_sym, kind_sym), got ${JSON.stringify(planRows)}`
+    );
+
+    const ownerIds: string[] = [];
+    const expected = new Map<string, Array<{ fromId: string; toId: string; range?: unknown }>>();
+    for (const bundle of bundles) {
+      for (const type of bundle.types) {
+        const found = store.typeWithPath(type.typeId);
+        assert.equal(found?.relativePath, bundle.file.relativePath);
+        assert.deepEqual(found?.facts, jsonClone(type));
+        ownerIds.push(type.typeId);
+      }
+      for (const field of bundle.fields) {
+        const found = store.fieldWithPath(field.fieldId);
+        assert.equal(found?.relativePath, bundle.file.relativePath);
+        assert.deepEqual(found?.facts, jsonClone(field));
+        ownerIds.push(field.fieldId);
+      }
+      for (const method of bundle.methods) {
+        const found = store.methodWithPath(method.methodId);
+        assert.equal(found?.relativePath, bundle.file.relativePath);
+        assert.deepEqual(found?.facts, jsonClone(method));
+        ownerIds.push(method.methodId);
+        for (let index = 0; index < method.parameters.length; index += 1) {
+          ownerIds.push(javaParameterId(method.methodId, index));
+        }
+      }
+      for (const edge of bundle.edges) {
+        if (edge.kind !== "ANNOTATED_WITH") continue;
+        const entry = { fromId: edge.fromId, toId: edge.toId, ...(edge.range ? { range: edge.range } : {}) };
+        const list = expected.get(edge.fromId);
+        if (list) list.push(entry);
+        else expected.set(edge.fromId, [entry]);
+      }
+    }
+    const actual = store.annotatedWithEdgesFor(ownerIds);
+    assert.deepEqual(actual, expected);
+    assert.deepEqual(store.annotatedWithEdgesFor([]), new Map());
+  } finally {
     close(db);
   }
 });

@@ -15,6 +15,7 @@ import type {
   StaticEdge,
   StaticEdgeKind
 } from "../index-types.js";
+import type { JavaReadRangeFacts } from "../facts-reader.js";
 import { javaFileId, javaMethodId, splitOwnerMemberKey } from "../stable-id.js";
 import { JavaNameResolver, locationOfFile, type DeclarationLocation, type TypeRegistryView } from "../name-resolver.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
@@ -22,7 +23,7 @@ import { myBatisQualifiedId } from "../mybatis-types.js";
 import { BoundedCache } from "./bounded-cache.js";
 import { loadFileForAnchor, loadOwnerMemberRows, loadTypesForAnchor, resolveAnchorMember } from "./anchor-loader.js";
 import { bindChunks, inClause, prepareCached, toSafeInt, type IndexDatabase } from "./driver.js";
-import { decodeFacts, readBundle, STATIC_EDGE_SELECT, staticEdgeFromSqlRow } from "./rows.js";
+import { decodeFacts, readBundle, readRangeFacts, STATIC_EDGE_SELECT, staticEdgeFromSqlRow } from "./rows.js";
 import { FACT_MARKER_KIND, type FactMarkerKind } from "./schema.js";
 import { internSym, symId } from "./sym.js";
 
@@ -229,6 +230,59 @@ export class SqlFactsStore {
     }
     this.clearIfMutable();
     return results;
+  }
+
+  readRangeFacts(path: string): JavaReadRangeFacts | undefined {
+    const facts = readRangeFacts(this.db, path);
+    this.clearIfMutable();
+    return facts;
+  }
+
+  typeWithPath(id: string): { facts: JavaTypeFacts; relativePath: string } | undefined {
+    return this.selectMemberWithPath<JavaTypeFacts>("type", id);
+  }
+
+  methodWithPath(id: string): { facts: JavaMethodFacts; relativePath: string } | undefined {
+    return this.selectMemberWithPath<JavaMethodFacts>("method", id);
+  }
+
+  fieldWithPath(id: string): { facts: JavaFieldFacts; relativePath: string } | undefined {
+    return this.selectMemberWithPath<JavaFieldFacts>("field", id);
+  }
+
+  annotatedWithEdgesFor(fromIds: readonly string[]): Map<string, Array<{ fromId: string; toId: string; range?: SourceRange }>> {
+    const byFromId = new Map<string, Array<{ fromId: string; toId: string; range?: SourceRange }>>();
+    if (fromIds.length === 0) return byFromId;
+    const kindSym = symId(this.db, "ANNOTATED_WITH");
+    if (kindSym === undefined) return byFromId;
+    const fromSyms = this.existingSymIds(fromIds);
+    if (fromSyms.length === 0) return byFromId;
+    for (const chunk of bindChunks(fromSyms, 1)) {
+      const rows = this.db.prepare(
+        `SELECT fs.text AS fromId, ts.text AS toId, e.sl AS sl, e.sc AS sc, e.el AS el, e.ec AS ec
+         FROM edge e
+         JOIN sym fs ON fs.id=e.from_sym
+         JOIN sym ts ON ts.id=e.to_sym
+         WHERE e.from_sym IN ${inClause(chunk.length)} AND e.kind_sym=?
+         ORDER BY e.id`
+      ).all(...chunk, kindSym);
+      for (const row of rows) {
+        if (typeof row.fromId !== "string" || typeof row.toId !== "string") continue;
+        const sl = toSafeInt(row.sl);
+        const sc = toSafeInt(row.sc);
+        const el = toSafeInt(row.el);
+        const ec = toSafeInt(row.ec);
+        const range = sl === -1 && sc === -1 && el === -1 && ec === -1
+          ? undefined
+          : { start: { line: sl, column: sc }, end: { line: el, column: ec } };
+        const edge = { fromId: row.fromId, toId: row.toId, ...(range ? { range } : {}) };
+        const list = byFromId.get(row.fromId);
+        if (list) list.push(edge);
+        else byFromId.set(row.fromId, [edge]);
+      }
+    }
+    this.clearIfMutable();
+    return byFromId;
   }
 
   /** Every declaration of `fqn`, id order. */
@@ -657,6 +711,25 @@ export class SqlFactsStore {
     if (sym === undefined) return undefined;
     const row = prepareCached(this.db, `SELECT facts FROM ${table} WHERE sym=?`).get(sym);
     return row ? decodeFacts<T>(row.facts) : undefined;
+  }
+
+  private selectMemberWithPath<T>(table: "type" | "field" | "method", id: string): { facts: T; relativePath: string } | undefined {
+    const sym = symId(this.db, id);
+    if (sym === undefined) return undefined;
+    const cache = this.lruOf(table);
+    const hit = cache.get(id);
+    if (hit !== undefined) {
+      const pathRow = prepareCached(this.db, `SELECT f.path AS path FROM ${table} m JOIN file f ON f.id=m.file_id WHERE m.sym=?`).get(sym);
+      return typeof pathRow?.path === "string" ? { facts: hit as T, relativePath: pathRow.path } : undefined;
+    }
+    const row = prepareCached(
+      this.db,
+      `SELECT m.facts AS facts, f.path AS path FROM ${table} m JOIN file f ON f.id=m.file_id WHERE m.sym=?`
+    ).get(sym);
+    if (!row || typeof row.path !== "string") return undefined;
+    const facts = decodeFacts<T>(row.facts);
+    cache.set(id, facts);
+    return { facts, relativePath: row.path };
   }
 
   private existingSymIds(texts: readonly string[]): number[] {

@@ -14,6 +14,7 @@ import type {
   StaticEdgeResolutionKind,
   TypeResolutionStrategy
 } from "../index-types.js";
+import type { JavaReadRangeFacts } from "../facts-reader.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { javaEdgeId } from "../stable-id.js";
 import { BoundedCache } from "./bounded-cache.js";
@@ -804,6 +805,48 @@ export function readBundle(db: IndexDatabase, path: string): JavaFileBundle | un
   // A member read by id from another file's rows is not tracked: not kept.
   if (memo && !foreign) setMemoBundle(memo, path, bundle);
   return bundle;
+}
+
+function compareRangeOrder(left: SourceRange, leftId: string, right: SourceRange, rightId: string): number {
+  return (left.start.line - right.start.line)
+    || (left.start.column - right.start.column)
+    || (leftId < rightId ? -1 : leftId > rightId ? 1 : 0);
+}
+
+/** Narrow read-range loader: reads only file content_hash, type rows, and method rows (skips file.facts, field rows, and edges). */
+export function readRangeFacts(db: IndexDatabase, path: string): JavaReadRangeFacts | undefined {
+  const cached = memos.get(db)?.bundles.get(path);
+  if (cached !== undefined) {
+    return cached ? { contentHash: cached.file.contentHash, types: cached.types, methods: cached.methods } : undefined;
+  }
+  const file = prepareCached(db, "SELECT id, content_hash FROM file WHERE path=?").get(path);
+  if (!file || typeof file.content_hash !== "string") return undefined;
+  const fileId = asRowId(file.id as number | bigint);
+  const types = (prepareCached(db, "SELECT facts FROM type WHERE file_id=?").all(fileId) as Array<{ facts: SQLOutputValue }>)
+    .map(row => decodeFacts<JavaTypeFacts>(row.facts))
+    .sort((left, right) => compareRangeOrder(left.range, left.typeId, right.range, right.typeId));
+  const rawMethods = (prepareCached(db, "SELECT facts FROM method WHERE file_id=?").all(fileId) as Array<{ facts: SQLOutputValue }>)
+    .map(row => decodeFacts<JavaMethodFacts>(row.facts));
+  const methodById = new Map(rawMethods.map(method => [method.methodId, method] as const));
+  const methods: JavaMethodFacts[] = [];
+  const seen = new Set<string>();
+  for (const type of types) {
+    for (const methodId of type.methodIds) {
+      if (seen.has(methodId)) continue;
+      const method = methodById.get(methodId);
+      if (method) {
+        seen.add(methodId);
+        methods.push(method);
+      }
+    }
+  }
+  if (seen.size < rawMethods.length) {
+    const remaining = rawMethods
+      .filter(method => !seen.has(method.methodId))
+      .sort((left, right) => compareRangeOrder(left.range, left.methodId, right.range, right.methodId));
+    methods.push(...remaining);
+  }
+  return { contentHash: file.content_hash, types, methods };
 }
 
 function readBundleRows(db: IndexDatabase, path: string, onForeign: () => void): JavaFileBundle | undefined {

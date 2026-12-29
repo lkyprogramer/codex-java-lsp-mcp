@@ -17,6 +17,8 @@ import type {
 import type { FactsReader } from "../facts-reader.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 
+type JavaReadRangeSubject = Pick<JavaFileBundle, "types" | "methods">;
+
 export type ReadRangeDeps = {
   store: FactsReader;
   repoRoot: string;
@@ -53,9 +55,9 @@ export async function queryReadRanges(
       const readablePath = await resolvedPathWithinRepo(absolute, resolvedRepoRoot);
       if (!readablePath) return { file: request.file, ranges: [] };
       const content = await readFile(readablePath, "utf8");
-      const bundle = relative.endsWith(".java") ? deps.store.files([relative])[0] : undefined;
-      const resource = bundle ? undefined : deps.store.myBatisResource(relative);
-      return { ...readRangesFor(bundle, resource, content, request.positions, request.callerRanges), file: request.file };
+      const javaFacts = relative.endsWith(".java") ? deps.store.readRangeFacts(relative) : undefined;
+      const resource = javaFacts ? undefined : deps.store.myBatisResource(relative);
+      return { ...readRangesFor(javaFacts, resource, content, request.positions, request.callerRanges), file: request.file };
     } catch {
       return { file: request.file, ranges: [] };
     }
@@ -64,16 +66,16 @@ export async function queryReadRanges(
 
 /** Plans the ranges of one file from its facts and the given content (which the caller has already read). */
 export function readRangesFor(
-  bundle: JavaFileBundle | undefined,
+  javaFacts: JavaReadRangeSubject | undefined,
   resource: MyBatisMapperResourceFacts | undefined,
   content: string,
   requested: SourcePosition[],
   indexedCalls?: readonly SourceRange[]
 ): Omit<IndexedReadRangeResult, "file"> {
   const positions = requested.length > 0 ? requested : [{ line: 1, column: 1 }];
-  const java = bundle ? javaReadRanges(bundle, positions) : { ranges: [] as UnlocatedReadRange[], extremeMethod: false, anchorLines: [] as number[] };
+  const java = javaFacts ? javaReadRanges(javaFacts, positions) : { ranges: [] as UnlocatedReadRange[], extremeMethod: false, anchorLines: [] as number[] };
   const starts = lineStartOffsets(content);
-  const xmlRanges = !bundle && resource ? xmlReadRanges(resource, positions, content, starts) : [];
+  const xmlRanges = !javaFacts && resource ? xmlReadRanges(resource, positions, content, starts) : [];
   const unmerged = java.ranges.length > 0 || xmlRanges.length > 0
     ? [...java.ranges, ...xmlRanges]
     : positions.map(position => fallbackReadRange(position));
@@ -111,7 +113,7 @@ function projectCallerRanges(
   });
 }
 
-export function javaReadRanges(bundle: JavaFileBundle, positions: SourcePosition[]): { ranges: UnlocatedReadRange[]; extremeMethod: boolean; anchorLines: number[] } {
+export function javaReadRanges(bundle: JavaReadRangeSubject, positions: SourcePosition[]): { ranges: UnlocatedReadRange[]; extremeMethod: boolean; anchorLines: number[] } {
   const ranges: UnlocatedReadRange[] = [];
   const headerTypes = new Set<string>();
   const emittedMethods = new Set<string>();
@@ -184,7 +186,7 @@ export function javaReadRanges(bundle: JavaFileBundle, positions: SourcePosition
   return { ranges, extremeMethod, anchorLines };
 }
 
-function sameOwnerCallees(bundle: JavaFileBundle, method: JavaMethodFacts): JavaMethodFacts[] {
+function sameOwnerCallees(bundle: JavaReadRangeSubject, method: JavaMethodFacts): JavaMethodFacts[] {
   const selectedEnd = methodRangeEnd(method.range, method.bodyRange);
   const siblings = bundle.methods.filter(item =>
     item.methodId !== method.methodId
@@ -267,7 +269,7 @@ function methodRangeEnd(range: SourceRange, bodyRange: SourceRange | undefined):
   return Math.max(range.end.line, bodyRange?.end.line ?? 0);
 }
 
-function typeReadRange(bundle: JavaFileBundle, owner: JavaFileBundle["types"][number]): UnlocatedReadRange {
+function typeReadRange(bundle: JavaReadRangeSubject, owner: JavaReadRangeSubject["types"][number]): UnlocatedReadRange {
   const instanceMethods = bundle.methods.filter(method => method.ownerTypeId === owner.typeId && !method.constructor);
   if (instanceMethods.length === 0) {
     return {

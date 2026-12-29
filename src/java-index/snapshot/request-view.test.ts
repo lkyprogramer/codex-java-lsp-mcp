@@ -914,3 +914,123 @@ test("sealed lookup projections equal both raw projections and honor budget, can
     await assert.rejects(client.queryRouterFacts(paths, { budget: expired }), { code: "DEADLINE_EXCEEDED" });
   }).run;
 });
+
+test("sealed declarationsById resolves via worker point lookup without queryFiles and matches bundlesToRequestedDeclarations", async t => {
+  const fileOps: string[][] = [];
+  const declOps: string[][] = [];
+  const ctx = await setup(t, {
+    queryTestBlockMs: request => {
+      if (request.op === "files") fileOps.push([...(request as QueryRequest<"files">).args.relativePaths]);
+      if (request.op === "declarationsById") declOps.push([...(request as QueryRequest<"declarationsById">).args.ids]);
+      return undefined;
+    }
+  });
+  const { bundlesToRequestedDeclarations, MAX_DECLARATION_IDS_PER_CALL } = await import("../../agent-router/framework-index-view.js");
+  const { javaMethodId, javaParameterId, scopedNamedTypeId } = await import("../stable-id.js");
+
+  // Add a file with resolved type, field, method, and parameter annotations before initial build.
+  const annotatedRel = "src/main/java/demospring/AnnotatedHandler.java";
+  const annotatedAbs = path.join(ctx.repo, annotatedRel);
+  await writeFile(annotatedAbs, [
+    "package demospring;",
+    "import org.springframework.stereotype.Service;",
+    "import org.springframework.beans.factory.annotation.Autowired;",
+    "import org.springframework.beans.factory.annotation.Qualifier;",
+    "@Service",
+    "public class AnnotatedHandler {",
+    "  @Autowired private OrderService service;",
+    "  @Deprecated",
+    "  public void handle(@Qualifier(\"primary\") Order order) {}",
+    "}",
+    ""
+  ].join("\n"));
+  await bound(ctx);
+
+  await request(ctx, ctx.repo, 20_000, async view => {
+    assert.ok(view.snapshotId);
+    const status = snapshotIndexStatus(await view.snapshotStatus(), view.snapshotId);
+    const client = new SnapshotJavaIndexClient(view.owner, view.snapshotId, view.canonicalRoot, status, probeLayout(view.canonicalRoot));
+    const router = new RouterJavaIndex(ctx.repo, client);
+    await router.open(status.indexedGeneration);
+
+    const handlerTypeId = scopedNamedTypeId(annotatedRel, "demospring.AnnotatedHandler");
+    const handlerMethodId = javaMethodId(handlerTypeId, "handle(Order)");
+    const handlerFieldId = `field:${handlerTypeId}#service`;
+    const serviceTypeId = scopedNamedTypeId(serviceRel, "demospring.OrderService");
+    const paramId = javaParameterId(handlerMethodId, 0);
+    const preV2Id = "method:type:demospring.OrderService#createOrder()";
+    const absentNonAsciiId = scopedNamedTypeId("src/main/java/缺少/Missing.java", "demospring.Missing");
+    const unaddressableId = "not-a-declaration-id";
+    const requested = [
+      handlerMethodId,
+      handlerFieldId,
+      handlerTypeId,
+      serviceTypeId,
+      handlerMethodId,
+      paramId,
+      preV2Id,
+      absentNonAsciiId,
+      unaddressableId
+    ];
+
+    fileOps.length = 0;
+    declOps.length = 0;
+    const workerResult = await router.withRequestOptions({ budget: view.budget }, () => router.declarationsById(requested));
+    assert.deepEqual(fileOps, [], "sealed declarationsById must not call queryFiles");
+    assert.equal(declOps.length, 1, "expected one worker declarationsById RPC");
+    assert.deepEqual(declOps[0], [handlerMethodId, handlerFieldId, handlerTypeId, serviceTypeId, absentNonAsciiId]);
+
+    // Compare against full-bundle bundlesToRequestedDeclarations parity.
+    const rawBundles = await client.queryFiles([annotatedAbs, path.join(ctx.repo, serviceRel)], { budget: view.budget });
+    const uniqueRequested = [...new Set(requested)];
+    const expected = bundlesToRequestedDeclarations(rawBundles, uniqueRequested);
+    assert.deepEqual(workerResult, expected);
+    assert.equal(workerResult.methods[0]?.annotations[0]?.resolvedFqn, "java.lang.Deprecated");
+    assert.equal(
+      workerResult.methods[0]?.parameters[0]?.annotations[0]?.resolvedFqn,
+      "org.springframework.beans.factory.annotation.Qualifier"
+    );
+    assert.equal(workerResult.fields[0]?.annotations[0]?.resolvedFqn, "org.springframework.beans.factory.annotation.Autowired");
+    assert.equal(workerResult.types[0]?.annotations[0]?.resolvedFqn, "org.springframework.stereotype.Service");
+
+    // Once OrderService is cached in frameworkFactsByPath, only uncached IDs hit declarationsById.
+    await router.withRequestOptions({ budget: view.budget }, () => router.frameworkFactsFor(path.join(ctx.repo, serviceRel)));
+    fileOps.length = 0;
+    declOps.length = 0;
+    const mixed = await router.withRequestOptions({ budget: view.budget }, () => router.declarationsById([serviceTypeId, handlerTypeId]));
+    assert.deepEqual(fileOps, []);
+    assert.deepEqual(declOps, [[handlerTypeId]], "cached file must be served from heldProjections without worker RPC");
+    assert.deepEqual(mixed.types.map(item => item.typeId), [serviceTypeId, handlerTypeId]);
+
+    // Empty, cap (64), and cap+1 (65) boundaries.
+    const empty = await router.withRequestOptions({ budget: view.budget }, () => router.declarationsById([]));
+    assert.deepEqual(empty, { types: [], methods: [], fields: [], missingIds: [], truncated: false });
+
+    const atCapIds = Array.from({ length: MAX_DECLARATION_IDS_PER_CALL }, (_, i) =>
+      i === 0 ? handlerTypeId : scopedNamedTypeId(`src/main/java/demo/Cap${i}.java`, `demo.Cap${i}`));
+    const atCap = await router.withRequestOptions({ budget: view.budget }, () => router.declarationsById(atCapIds));
+    assert.equal(atCap.truncated, false);
+    assert.equal(atCap.types.length, 1);
+    assert.equal(atCap.missingIds.length, MAX_DECLARATION_IDS_PER_CALL - 1);
+
+    const overCapIds = [...atCapIds, scopedNamedTypeId("src/main/java/demo/CapOverflow.java", "demo.CapOverflow")];
+    const overCap = await router.withRequestOptions({ budget: view.budget }, () => router.declarationsById(overCapIds));
+    assert.equal(overCap.truncated, true);
+    assert.equal(overCap.types.length, 1);
+    assert.equal(overCap.missingIds.length, MAX_DECLARATION_IDS_PER_CALL);
+    assert.equal(overCap.missingIds.at(-1), overCapIds.at(-1));
+
+    // Cancellation and deadline enforcement.
+    await assert.rejects(
+      router.withRequestOptions({ budget: view.budget, signal: AbortSignal.abort() }, () => router.declarationsById([handlerTypeId])),
+      { code: "CANCELLED" }
+    );
+    let now = 0;
+    const expired = DeadlineBudget.fromTimeout(1, () => now);
+    now = 2;
+    await assert.rejects(
+      router.withRequestOptions({ budget: expired }, () => router.declarationsById([handlerTypeId])),
+      { code: "DEADLINE_EXCEEDED" }
+    );
+  }).run;
+});
