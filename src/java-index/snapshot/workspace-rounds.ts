@@ -19,6 +19,7 @@ export class WorkspaceRounds {
   }
 
   get speculative(): boolean { return this.background; }
+  get waitingForDemand(): boolean { return this.background && this.firstDone; }
   get stopped(): boolean { return this.closed; }
   get running(): boolean { return this.flight !== undefined; }
   get retryInMs(): number | undefined { return this.timer ? Math.max(0, Math.round(this.dueAt - performance.now())) : undefined; }
@@ -43,7 +44,7 @@ export class WorkspaceRounds {
 
   /** The earliest due time wins. Work owed after a speculative attempt waits for demand. */
   kick(delayMs: number): void {
-    if (this.closed || this.flight || (this.background && this.firstDone)) return;
+    if (this.closed || this.flight || this.waitingForDemand) return;
     const dueAt = performance.now() + delayMs;
     if (this.timer) {
       if (dueAt >= this.dueAt) return;

@@ -537,10 +537,16 @@ export class RepoRuntimeManager {
     await entry.runtimeLease?.release();
     entry.runtimeLease = undefined;
     retirement.step = "cache-flush";
-    // This process's PID would otherwise keep looking alive to the janitor's
-    // ownerPid fallback long after this repo's runtime (and its lease) is
-    // gone — a long-lived server process is not proof this repo is still in use.
-    touchRepoCache(entry.context.repoRoot, { ownerPid: undefined, ownerToken: undefined });
+    if (entry.cacheTouch) {
+      // Clear the PID fallback on a cache stamped by this runtime.
+      touchRepoCache(entry.context.repoRoot, { ownerPid: undefined, ownerToken: undefined });
+    } else if (!this.shuttingDown) {
+      // An unused checkout has no request stamp. Do not create one or keep the janitor out.
+      // Drop this handle first so another registered user of the lock still protects it.
+      const ownership = entry.ownership;
+      entry.ownership = undefined;
+      this.ownership.releaseUnregistered(ownership);
+    }
     entry.stoppedAt = Date.now();
     this.evictStoppedBeyondLimit();
   }
@@ -585,7 +591,7 @@ export class RepoRuntimeManager {
       try {
         await entry.runtimeLease?.release();
         entry.runtimeLease = undefined;
-        touchRepoCache(entry.context.repoRoot, { ownerPid: undefined, ownerToken: undefined });
+        if (entry.cacheTouch) touchRepoCache(entry.context.repoRoot, { ownerPid: undefined, ownerToken: undefined });
       } finally {
         if (options.releaseOwnership !== false) {
           try {

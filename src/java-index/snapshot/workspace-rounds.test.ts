@@ -14,13 +14,16 @@ test("S5b an unused tracker takes one turn, then only demand resumes pending and
     requireDueFullHash: () => { hashes++; due = true; return true; }
   }, true, async () => { runs++; due = false; }, () => { if (runs === 2) resumed.resolve(); });
   schedule.kick(0);
+  assert.equal(schedule.waitingForDemand, false);
   t.mock.timers.tick(1);
   await schedule.firstRoundSettled();
+  assert.equal(schedule.waitingForDemand, true);
   due = true;
   schedule.kick(0);
   t.mock.timers.tick(1_200_000);
   assert.deepEqual({ runs, hashes }, { runs: 1, hashes: 0 });
   schedule.adopt();
+  assert.equal(schedule.waitingForDemand, false);
   t.mock.timers.tick(1);
   await resumed.promise;
   t.mock.timers.tick(600_001);

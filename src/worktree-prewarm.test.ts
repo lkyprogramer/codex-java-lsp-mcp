@@ -4,8 +4,11 @@ import path from "node:path";
 import test from "node:test";
 import { JavaLspApplication } from "./application.js";
 import { JavaLspHttpServer } from "./http-server.js";
+import { IndexOwner } from "./java-index/snapshot/index-owner.js";
+import { DeadlineBudget } from "./runtime/deadline-budget.js";
 import { ownerEndpointFile } from "./stdio-owner-proxy.js";
 import { createGitWorktreeFamily } from "./test-support/git-worktree.test.js";
+import { javaStatusFromMemory } from "./tools/status.js";
 
 test("S5b advertises a private per-owner capability and rejects unsigned and browser worktree requests", async t => {
   const { primary, linked } = await createGitWorktreeFamily();
@@ -102,4 +105,50 @@ test("S5b a verified checkout refreshes a path cached before registration", asyn
   const current = (await app.resolver.resolve(selector)).worktree;
   assert.equal(current.familyHash, notice.familyHash);
   assert.equal(current.isLinkedWorktree, true);
+});
+
+test("S5b status directs a query after cold speculative preparation settles without a binding", async t => {
+  const { primary, linked } = await createGitWorktreeFamily();
+  const root = path.dirname(primary);
+  const cache = path.join(root, "cache");
+  const config = path.join(root, "projects.json");
+  const before = process.env.JAVA_LSP_CACHE_BASE;
+  process.env.JAVA_LSP_CACHE_BASE = cache;
+  const { worktreeNotice } = await import("./worktree-prewarm.js");
+  let application: JavaLspApplication | undefined;
+  let owner: IndexOwner | undefined;
+  t.after(async () => {
+    try { await application?.close(); } finally {
+      if (before === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+      else process.env.JAVA_LSP_CACHE_BASE = before;
+      await owner?.stop();
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "primary", root: primary, pinned: false }] }));
+  const notice = await worktreeNotice(linked);
+  assert.ok(notice);
+  const opened = await IndexOwner.open({ cacheRoot: cache, trackerSource: () => async () => ({
+    epoch: "a".repeat(32), fence: async () => {}, stop: async () => {}, closed: new Promise<void>(() => undefined)
+  }) });
+  owner = opened;
+  application = new JavaLspApplication({ projectsConfigPath: config, transportMode: "streamable_http", index: async () => opened });
+  await application.initialize();
+  const selector = { repoRoot: linked };
+  await DeadlineBudget.fromTimeout(30_000).race("speculative preparation", application.runtimes.prewarmRepo(selector, notice.workspaceId));
+  const workspace = opened.peek(linked);
+  assert.ok(workspace);
+  assert.equal(workspace.roundInFlight, false);
+  assert.equal(opened.store.binding(notice.workspaceId), undefined);
+  for (const start of [false, true]) {
+    const result: ReturnType<typeof javaStatusFromMemory> = await application.runtimes.statusOnly(
+      selector, async state => javaStatusFromMemory(state, { start }));
+    assert.deepEqual(result.indexView, { state: "NOT_READY" });
+    const preparation = result.indexPreparation;
+    assert.ok(preparation && typeof preparation === "object" && "state" in preparation && "instructions" in preparation);
+    assert.equal(preparation.state, "NOT_STARTED");
+    assert.match(String(preparation.instructions), /Run the intended static query now.*java_symbol.*java_impact/);
+    assert.equal("nextAction" in preparation, false);
+    assert.equal("retryAfterMs" in preparation, false);
+  }
 });

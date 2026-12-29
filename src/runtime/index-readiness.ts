@@ -61,7 +61,7 @@ export async function readMemoryIndexStatus<T>(input: {
     handler: async view => {
       const runtime = view.snapshotId ? entry.snapshots.get(view.snapshotId) : undefined;
       return handler({ resolved, context: entry.context, labels: view.labels, javaIndex: runtime?.status, layout: entry.shared.layout,
-        ...(view.labels.state === "NOT_READY" ? { indexPreparation: describeIndexPreparation(workspace.status()) } : {}) });
+        ...(view.labels.state === "NOT_READY" ? { indexPreparation: describeIndexPreparation(workspace.waitingForDemand ? undefined : workspace.status()) } : {}) });
     }
   });
 }

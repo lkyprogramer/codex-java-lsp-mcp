@@ -612,6 +612,43 @@ function recordingOwnership(lockPathFor: (repoRoot: string) => string = repoRoot
   return { provider, released };
 }
 
+for (const mode of ["unused", "shared", "adopted", "shutdown-all"] as const) {
+  test(`S5b checkout retirement preserves only ownership in use: ${mode}`, async t => {
+    const base = mkdtempSync(path.join(tmpdir(), "checkout-retirement-"));
+    const previous = process.env.JAVA_LSP_CACHE_BASE;
+    process.env.JAVA_LSP_CACHE_BASE = base;
+    const ownership = recordingOwnership(() => "/shared.lock");
+    const resolver = fakeResolver(false);
+    const manager = new RepoRuntimeManager({
+      async resolve(selector) {
+        const resolved = await resolver.resolve(selector);
+        return { ...resolved, worktree: { ...resolved.worktree, isLinkedWorktree: true } };
+      }
+    }, { index: false, pressureIntervalMs: 0 }, fakeContext, ownership.provider, new NoopCrossProcessLeaseStore());
+    t.after(async () => {
+      try { await manager.shutdownAll(); } finally {
+        if (previous === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+        else process.env.JAVA_LSP_CACHE_BASE = previous;
+        rmSync(base, { recursive: true, force: true });
+      }
+    });
+    const repoRoot = "/未查询";
+    const meta = path.join(repoCacheRoot(repoRoot), "repo-meta.json");
+    if (mode === "shared") await manager.contextFor({ repoRoot: "/live" });
+    await manager.prewarmRepo({ repoRoot }, "workspace-id");
+    assert(manager.retainedRepoRoots().has(repoRoot));
+    assert.equal(existsSync(meta), false);
+    if (mode === "adopted") await manager.contextFor({ repoRoot });
+    if (mode !== "shutdown-all") {
+      await manager.shutdown(repoRoot);
+      assert.deepEqual(ownership.released, mode === "unused" ? ["/shared.lock"] : []);
+    }
+    await manager.shutdownAll();
+    assert.deepEqual(ownership.released, ["/shared.lock"]);
+    assert.equal(existsSync(meta), mode === "adopted");
+  });
+}
+
 test("a runtime creation that fails after taking ownership releases it", async () => {
   const ownership = recordingOwnership();
   const manager = new RepoRuntimeManager(fakeResolver(),

@@ -637,6 +637,7 @@ export class WorkspaceIndex {
 
   get trackerEpoch(): string { return this.tracker.trackedState().trackerEpoch; }
   get roundInFlight(): boolean { return this.schedule.running; }
+  get waitingForDemand(): boolean { return this.schedule.waitingForDemand; }
 
   static async start(owner: IndexOwner, canonicalRoot: string, expectedWorkspaceId?: string): Promise<WorkspaceIndex> {
     let index: WorkspaceIndex | undefined;
