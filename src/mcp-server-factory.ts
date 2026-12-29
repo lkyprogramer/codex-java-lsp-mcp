@@ -17,7 +17,7 @@ import { JAVA_IMPACT_TOOL_DESCRIPTION, impactSchema, javaImpact } from "./tools/
 import { javaRuntime, runtimeSchemaFor, type RuntimeArgs } from "./tools/runtime.js";
 import { isDiagnosticDetail } from "./tools/shared.js";
 import { javaStatus, javaStatusFromMemory, statusSchema, summarizeResourceStatus } from "./tools/status.js";
-import { experimentalSymbolOpsFromEnvironment, javaSymbol, STATIC_QUERY_LIMIT_DESCRIPTION, symbolNeedsJdt, symbolSchemaFor } from "./tools/symbol.js";
+import { DEFAULT_SEMANTIC_TIMEOUT_MS, experimentalSymbolOpsFromEnvironment, javaSymbol, STATIC_QUERY_LIMIT_DESCRIPTION, symbolNeedsJdt, symbolSchemaFor } from "./tools/symbol.js";
 import { logToolFailure } from "./log.js";
 import { noteTelemetryRequest, recordToolInvocation, withTelemetryRequestScope } from "./telemetry/impact-telemetry.js";
 
@@ -130,7 +130,7 @@ export function createMcpServer(
       requestOptions: {
         mode: "balanced",
         semanticPolicy: needsJdt ? "required" : "auto",
-        deadlineMs: needsJdt ? args.semanticTimeoutMs : 15000
+        deadlineMs: needsJdt ? (args.semanticTimeoutMs ?? DEFAULT_SEMANTIC_TIMEOUT_MS) : 15000
       },
       signal
     });

@@ -349,7 +349,7 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
     assert.match(toolText(missingSelector), /requires an explicit repoRoot/);
     assert.deepEqual(missingSelector._meta, { errorCode: "INVALID_INPUT" });
 
-    const outsideRepo = await client.callTool({ name: "java_symbol", arguments: { repoRoot, query: "Sample", file: "../outside.java" } });
+    const outsideRepo = await client.callTool({ name: "java_symbol", arguments: { repoRoot, operation: "position", file: "../outside.java", line: 1, column: 1 } });
     assert.equal(outsideRepo.isError, true);
     assert.match(toolText(outsideRepo), /outside resolved repo root/);
     assert.deepEqual(outsideRepo._meta, { errorCode: "OUTSIDE_REPO" });
@@ -1165,6 +1165,108 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("java_symbol validates operation parameters and backends before JDT admission or runtime context", async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "java-lsp-symbol-validate-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repoRoot = path.join(root, "repo");
+  await mkdir(path.join(repoRoot, "src", "main", "java"), { recursive: true });
+  await writeFile(path.join(repoRoot, "pom.xml"), "<project></project>");
+  const config = path.join(root, "projects.json");
+  // lspEnabled is omitted (false), so any premature JDT admission would throw JDT_CONFIG_ERROR.
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "sample", root: repoRoot }] }));
+  const registry = new AliasRegistry(config);
+  const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
+  const runtimes = new RepoRuntimeManager(resolver, { index: false, gradleDomain: false, transportMode: "streamable_http" },
+    undefined, undefined, new NoopCrossProcessLeaseStore());
+  const application = new JavaLspApplication({ transportMode: "streamable_http", registry, resolver, runtimes,
+    cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] }) });
+  await application.initialize();
+
+  let runtimeCalls = 0;
+  for (const method of ["withContext", "withQuery", "withControl"] as const) {
+    t.mock.method(runtimes, method, async () => {
+      runtimeCalls += 1;
+      throw new Error(`unexpected ${method} call`);
+    });
+  }
+
+  const { client } = await connect(application, "symbol-validate", { experimentalSymbolOps: true });
+  try {
+    const cases: Array<{ args: Record<string, unknown>; expectedFields: string[]; note: string }> = [
+      {
+        args: { repoRoot, operation: "position", backend: "static", file: "A.java", line: 1, column: 1 },
+        expectedFields: ["backend=static"],
+        note: "position with backend=static fails with INVALID_INPUT, not JDT_CONFIG_ERROR"
+      },
+      {
+        args: { repoRoot, operation: "references", backend: "static", file: "A.java", line: 1, column: 1 },
+        expectedFields: ["backend=static"],
+        note: "references with backend=static fails with INVALID_INPUT, not JDT_CONFIG_ERROR"
+      },
+      {
+        args: { repoRoot, operation: "evidence", backend: "jdt", file: "A.java", line: 1, column: 1 },
+        expectedFields: ["backend=jdt"],
+        note: "evidence with backend=jdt fails before withContext"
+      },
+      {
+        args: { repoRoot, operation: "outline", backend: "jdt", file: "A.java" },
+        expectedFields: ["backend=jdt"],
+        note: "outline with backend=jdt fails before withContext"
+      },
+      {
+        args: { repoRoot, operation: "query", query: "OrderService", file: "A.java", line: 1, column: 2, layer: "service" },
+        expectedFields: ["file", "line", "column", "layer"],
+        note: "static query rejects coordinate and layer fields in one error"
+      },
+      {
+        args: { repoRoot, operation: "query", backend: "jdt", query: "OrderService", terms: ["pay"], searchMode: "exact", preview: "head", module: "core", layer: "service", sourceSet: "main" },
+        expectedFields: ["terms", "searchMode", "preview", "module", "layer", "sourceSet"],
+        note: "jdt query rejects static-only query fields before JDT admission"
+      },
+      {
+        args: { repoRoot, operation: "position", file: "A.java", line: 1, column: 1, query: "OrderService", terms: ["pay"], module: "core", limit: 5 },
+        expectedFields: ["query", "terms", "limit", "module"],
+        note: "position rejects query and scope fields in one error"
+      },
+      {
+        args: { repoRoot, operation: "references", file: "A.java", line: 1, column: 1, query: "OrderService", searchMode: "exact", preview: "window" },
+        expectedFields: ["query", "searchMode", "preview"],
+        note: "references rejects query-only fields before JDT admission"
+      },
+      {
+        args: { repoRoot, operation: "evidence", file: "A.java", line: 1, column: 1, query: "OrderService", module: "core", layer: "service", sourceSet: "main", limit: 5 },
+        expectedFields: ["query", "limit", "module", "layer", "sourceSet"],
+        note: "evidence rejects query and scope fields in one error"
+      },
+      {
+        args: { repoRoot, query: "OrderService", file: "A.java", line: 1, column: 1 },
+        expectedFields: ["file", "line", "column"],
+        note: "omitted operation refuses to guess when query and coordinates are combined"
+      },
+      {
+        args: { repoRoot, query: "OrderService", symbolId: "jsym:mac1:ws:abc" },
+        expectedFields: ["symbolId"],
+        note: "omitted operation refuses to guess when query and symbolId are combined"
+      }
+    ];
+
+    for (const testCase of cases) {
+      const result = await client.callTool({ name: "java_symbol", arguments: testCase.args });
+      assert.equal(result.isError, true, testCase.note);
+      assert.deepEqual(result._meta, { errorCode: "INVALID_INPUT" }, testCase.note);
+      const message = toolText(result);
+      for (const field of testCase.expectedFields) {
+        assert.ok(message.includes(field), `${testCase.note}: expected "${field}" in "${message}"`);
+      }
+      assert.match(message, /Example/, `${testCase.note}: expected an example in "${message}"`);
+    }
+    assert.equal(runtimeCalls, 0, "no rejected java_symbol call may enter withContext or JDT admission");
+  } finally {
+    await client.close();
+    await application.close();
   }
 });
 

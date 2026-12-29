@@ -424,11 +424,20 @@ test("a missing impact cost stays unknown instead of zero; semantic policy and u
 });
 
 test("java_symbol counters record the backend the request needs, matching the tool's admission predicate", () => {
-  const operations = [undefined, "query", "position", "references", "evidence", "outline"];
-  for (const operation of operations) for (const backend of [undefined, "static", "jdt"]) for (const query of [undefined, "Pay"]) {
+  const operations = [undefined, "query", "position", "references", "evidence", "outline"] as const;
+  for (const operation of operations) for (const backend of [undefined, "static", "jdt"] as const) for (const query of [undefined, "Pay"] as const) {
     const args = { ...(operation ? { operation } : {}), ...(backend ? { backend } : {}), ...(query ? { query } : {}) };
-    const expected = symbolNeedsJdt(args as Parameters<typeof symbolNeedsJdt>[0]) ? "jdt" : "static";
-    assert.equal(symbolBackend(args), expected, JSON.stringify(args));
+    const resolvedOp = operation ?? (query ? "query" : "position");
+    const isInvalid =
+      ((resolvedOp === "position" || resolvedOp === "references") && (backend === "static" || query !== undefined))
+      || ((resolvedOp === "evidence" || resolvedOp === "outline") && (backend === "jdt" || query !== undefined));
+    if (isInvalid) {
+      assert.throws(() => symbolNeedsJdt(args), { code: "INVALID_INPUT" }, JSON.stringify(args));
+      assert.ok(symbolBackend(args) === "static" || symbolBackend(args) === "jdt", JSON.stringify(args));
+    } else {
+      const expected = symbolNeedsJdt(args) ? "jdt" : "static";
+      assert.equal(symbolBackend(args), expected, JSON.stringify(args));
+    }
   }
   const rows: Array<Record<string, unknown>> = [];
   const sink = { record: (row: Record<string, unknown>) => { rows.push(row); }, flush: () => undefined };

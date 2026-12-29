@@ -25,16 +25,25 @@ import { CANONICAL_DETAIL_VALUES, compact, describeFile, describeLocation, isDia
 // SYMBOL_LIMIT_MAX); a static query outside 1..DISCOVERY_MAX_LIMIT is
 // rejected by discovery, never clamped, and the description says so.
 export const SYMBOL_LIMIT_MAX = 300;
+export const DEFAULT_SEMANTIC_TIMEOUT_MS = 3000;
+const DEFAULT_INCLUDE_DECLARATION = false;
+const DEFAULT_POSITIONS_PER_FILE = 3;
 export const STATIC_QUERY_LIMIT_DESCRIPTION =
   `limit 1..${DISCOVERY_MAX_LIMIT} (default ${DISCOVERY_DEFAULT_LIMIT}; larger is rejected; selectionLimited=true means more matched)`;
 const SYMBOL_QUERY_EXAMPLE =
   'Example: {"operation":"query","query":"OrderService#create"} or {"operation":"query","query":"OrderService","module":"order"}.';
+const SYMBOL_QUERY_JDT_EXAMPLE =
+  'Example: {"operation":"query","backend":"jdt","query":"OrderService"}.';
+const SYMBOL_POSITION_EXAMPLE =
+  'Example: {"operation":"position","file":"src/main/java/com/example/OrderService.java","line":12,"column":15} or {"operation":"position","symbolId":"jsym:mac1:..."}.';
 const SYMBOL_TARGET_EXAMPLE =
   'Examples: {"operation":"query","query":"OrderService#create"}, {"operation":"position","file":"src/main/java/com/example/OrderService.java","line":12,"column":15}, {"operation":"position","symbolId":"jsym:mac1:..."}, or {"operation":"references","symbolId":"jsym:mac1:..."}.';
 const SYMBOL_REFERENCES_EXAMPLE =
   'Example: {"operation":"references","file":"src/main/java/com/example/OrderService.java","line":12,"column":15} or {"operation":"references","symbolId":"jsym:mac1:..."}.';
 const SYMBOL_EVIDENCE_EXAMPLE =
   'Example: {"operation":"evidence","file":"src/main/java/com/example/OrderService.java","line":12,"column":15} or {"operation":"evidence","symbolId":"jsym:mac1:..."}.';
+const SYMBOL_OUTLINE_EXAMPLE =
+  'Example: {"operation":"outline","file":"src/main/java/demo/OrderService.java","nearLine":120}.';
 
 export const symbolSchema = {
   projectId: z.string().min(1).optional(),
@@ -50,9 +59,9 @@ export const symbolSchema = {
   column: z.number().int().positive().optional(),
   limit: z.number().int().positive().max(SYMBOL_LIMIT_MAX).optional()
     .describe(`1..${DISCOVERY_MAX_LIMIT} for static query/outline (default ${DISCOVERY_DEFAULT_LIMIT}); 1..${SYMBOL_LIMIT_MAX} for JDT query/references.`),
-  semanticTimeoutMs: z.number().int().positive().max(10000).default(3000),
-  includeDeclaration: z.boolean().default(false),
-  positionsPerFile: z.number().int().positive().max(20).default(3),
+  semanticTimeoutMs: z.number().int().positive().max(10000).optional(),
+  includeDeclaration: z.boolean().optional(),
+  positionsPerFile: z.number().int().positive().max(20).optional(),
   module: z.string().min(1).optional(),
   layer: z.string().min(1).optional(),
   sourceSet: z.enum(JAVA_LAYOUT_SOURCE_SETS).optional(),
@@ -94,20 +103,124 @@ export function symbolSchemaFor(experimentalOps: boolean): typeof symbolSchema {
 }
 
 type SymbolArgs = z.infer<z.ZodObject<typeof symbolSchema>>;
+type SymbolOperation = NonNullable<SymbolArgs["operation"]>;
+type SymbolBackend = NonNullable<SymbolArgs["backend"]>;
+type SymbolRouteKey = "query:static" | "query:jdt" | "position" | "references" | "evidence" | "outline";
 type SymbolRequest = Pick<RequestContext, "budget"> & Partial<Pick<RequestContext, "negativeLookupAllowed">>;
 
-/** T06: single JDT admission predicate shared by the public registration
- *  (mayStartLsp/requireLspEnabled) and the handler, so a static query can
- *  never be admitted by one layer and rejected by the other. */
-export function symbolNeedsJdt(args: Pick<SymbolArgs, "operation" | "query" | "backend" | "detail">): boolean {
-  const operation = args.operation ?? (args.query ? "query" : "position");
-  const isStaticOnlyOp = operation === "evidence" || operation === "outline";
-  const backend = args.backend ?? (operation === "query" ? "static" : "jdt");
-  const needsJdt = !isStaticOnlyOp && (operation !== "query" || backend === "jdt");
-  if (args.detail === "locate" && (needsJdt || operation !== "query")) {
-    throw new JavaIntelligenceError("INVALID_INPUT", 'detail=locate is only supported for static operation=query; use detail="compact", "summary", or "diagnostic" instead.');
+const SYMBOL_CONTRACT_FIELDS = [
+  "query", "terms", "searchMode", "preview",
+  "symbolId", "file", "line", "column", "nearLine",
+  "limit", "module", "layer", "sourceSet"
+] as const;
+type SymbolContractField = (typeof SYMBOL_CONTRACT_FIELDS)[number];
+
+type SymbolRouteContract = {
+  operation: SymbolOperation;
+  backend: SymbolBackend;
+  needsJdt: boolean;
+  allowedBackends: readonly SymbolBackend[];
+  allowedFields: ReadonlySet<SymbolContractField>;
+  summary: string;
+  example: string;
+};
+
+const SYMBOL_ROUTE_CONTRACTS: Record<SymbolRouteKey, SymbolRouteContract> = {
+  "query:static": {
+    operation: "query",
+    backend: "static",
+    needsJdt: false,
+    allowedBackends: ["static"],
+    allowedFields: new Set<SymbolContractField>(["query", "terms", "searchMode", "preview", "limit", "module", "sourceSet"]),
+    summary: "operation=query (static) takes query with optional terms/searchMode/preview/limit/module/sourceSet/detail",
+    example: SYMBOL_QUERY_EXAMPLE
+  },
+  "query:jdt": {
+    operation: "query",
+    backend: "jdt",
+    needsJdt: true,
+    allowedBackends: ["jdt"],
+    allowedFields: new Set<SymbolContractField>(["query", "limit"]),
+    summary: "operation=query backend=jdt takes query with optional limit/detail",
+    example: SYMBOL_QUERY_JDT_EXAMPLE
+  },
+  position: {
+    operation: "position",
+    backend: "jdt",
+    needsJdt: true,
+    allowedBackends: ["jdt"],
+    allowedFields: new Set<SymbolContractField>(["symbolId", "file", "line", "column"]),
+    summary: "operation=position requires JDT and takes file/line/column or symbolId with optional detail",
+    example: SYMBOL_POSITION_EXAMPLE
+  },
+  references: {
+    operation: "references",
+    backend: "jdt",
+    needsJdt: true,
+    allowedBackends: ["jdt"],
+    allowedFields: new Set<SymbolContractField>(["symbolId", "file", "line", "column", "limit", "module", "layer", "sourceSet"]),
+    summary: "operation=references requires JDT and takes file/line/column or symbolId with optional limit/module/layer/sourceSet/detail",
+    example: SYMBOL_REFERENCES_EXAMPLE
+  },
+  evidence: {
+    operation: "evidence",
+    backend: "static",
+    needsJdt: false,
+    allowedBackends: ["static"],
+    allowedFields: new Set<SymbolContractField>(["symbolId", "file", "line", "column"]),
+    summary: "operation=evidence uses the static index and takes file/line/column or symbolId with optional detail",
+    example: SYMBOL_EVIDENCE_EXAMPLE
+  },
+  outline: {
+    operation: "outline",
+    backend: "static",
+    needsJdt: false,
+    allowedBackends: ["static"],
+    allowedFields: new Set<SymbolContractField>(["file", "nearLine", "limit"]),
+    summary: "operation=outline uses the static index and takes file with optional nearLine/limit/detail",
+    example: SYMBOL_OUTLINE_EXAMPLE
   }
-  return needsJdt;
+};
+
+function validateSymbolRequest(args: Partial<SymbolArgs>): { operation: SymbolOperation; backend: SymbolBackend; needsJdt: boolean } {
+  const conflictingTargets = (["file", "line", "column", "symbolId"] as const).filter(key => args[key] !== undefined);
+  if (args.operation === undefined && args.query !== undefined && conflictingTargets.length > 0) {
+    throw new JavaIntelligenceError("INVALID_INPUT",
+      `java_symbol without operation cannot combine query with ${conflictingTargets.join(", ")}; pick one target type or set operation explicitly. ${SYMBOL_TARGET_EXAMPLE}`);
+  }
+  const operation: SymbolOperation = args.operation ?? (args.query !== undefined ? "query" : "position");
+  const routeKey: SymbolRouteKey = operation === "query"
+    ? (args.backend === "jdt" ? "query:jdt" : "query:static")
+    : operation;
+  const contract = SYMBOL_ROUTE_CONTRACTS[routeKey];
+  const foreign: string[] = SYMBOL_CONTRACT_FIELDS.filter(field => args[field] !== undefined && !contract.allowedFields.has(field));
+  if (args.backend !== undefined && !contract.allowedBackends.includes(args.backend)) {
+    foreign.push(`backend=${args.backend}`);
+  }
+  if (foreign.length > 0) {
+    const hints: string[] = [];
+    if (foreign.includes("layer")) hints.push("layer filters operation=references");
+    if (foreign.includes("nearLine")) hints.push("nearLine belongs to operation=outline");
+    const hintText = hints.length > 0 ? ` (${hints.join("; ")})` : "";
+    throw new JavaIntelligenceError("INVALID_INPUT",
+      `${contract.summary}; it does not combine with ${foreign.join(", ")}${hintText}. ${contract.example}`);
+  }
+  if (args.symbolId !== undefined && (args.file !== undefined || args.line !== undefined || args.column !== undefined)) {
+    throw new JavaIntelligenceError("INVALID_INPUT",
+      'symbolId replaces file/line/column for operation=references|position (and evidence when enabled), e.g. {"operation":"references","symbolId":"jsym:mac1:..."}; it does not combine with query or a position.');
+  }
+  if (args.detail === "locate" && routeKey !== "query:static") {
+    throw new JavaIntelligenceError("INVALID_INPUT",
+      'detail=locate is only supported for static operation=query; use detail="compact", "summary", or "diagnostic" instead.');
+  }
+  return { operation: contract.operation, backend: contract.backend, needsJdt: contract.needsJdt };
+}
+
+/** T06: single JDT admission predicate shared by the public registration
+ *  (mayStartLsp/requireLspEnabled) and the handler, so a static query or invalid
+ *  parameter combination can never be admitted by one layer and rejected by the other. */
+export function symbolNeedsJdt(args: Partial<SymbolArgs>): boolean {
+  return validateSymbolRequest(args).needsJdt;
 }
 
 export async function javaSymbol(
@@ -115,19 +228,9 @@ export async function javaSymbol(
   args: SymbolArgs,
   request?: SymbolRequest
 ): Promise<unknown> {
-  const operation = args.operation ?? (args.query ? "query" : "position");
-  if (args.detail === "locate" && (operation !== "query" || args.backend === "jdt")) {
-    throw new JavaIntelligenceError("INVALID_INPUT", 'detail=locate is only supported for static operation=query; use detail="compact", "summary", or "diagnostic" instead.');
-  }
+  const { operation, backend } = validateSymbolRequest(args);
   if (operation === "outline") return javaSymbolOutline(context, args, request);
-  if (args.nearLine !== undefined) {
-    throw new JavaIntelligenceError("INVALID_INPUT", "nearLine belongs to operation=outline only.");
-  }
   if (args.symbolId !== undefined) {
-    if (operation === "query" || args.file !== undefined || args.line !== undefined || args.column !== undefined) {
-      throw new JavaIntelligenceError("INVALID_INPUT",
-        'symbolId replaces file/line/column for operation=references|position (and evidence when enabled), e.g. {"operation":"references","symbolId":"jsym:mac1:..."}; it does not combine with query or a position.');
-    }
     if (!isSymbolIdLike(args.symbolId)) {
       throw new JavaIntelligenceError("INVALID_INPUT", 'symbolId takes an id from java_symbol results; to look a name up use {"operation":"query","query":"OrderService#create"}.');
     }
@@ -146,16 +249,6 @@ export async function javaSymbol(
   if (operation === "query") {
     if (!args.query) {
       throw new JavaIntelligenceError("INVALID_INPUT", `java_symbol operation=query requires query. ${SYMBOL_QUERY_EXAMPLE}`);
-    }
-    const backend = args.backend ?? "static";
-    // Scope is a static-index contract: refuse what a backend would silently ignore.
-    if (backend === "jdt" && (args.module !== undefined || args.layer !== undefined || args.sourceSet !== undefined)) {
-      throw new JavaIntelligenceError("INVALID_INPUT",
-        "java_symbol operation=query backend=jdt searches JDT workspace symbols and does not apply module/layer/sourceSet; drop them or use the default static backend.");
-    }
-    if (backend !== "jdt" && args.layer !== undefined) {
-      throw new JavaIntelligenceError("INVALID_INPUT",
-        "java_symbol operation=query (static) scopes by module and sourceSet only; layer filters operation=references.");
     }
     if (backend !== "jdt") {
       const client = context.javaIndexClient;
@@ -185,7 +278,7 @@ export async function javaSymbol(
       }), context, request, args.detail === "locate"), context, request, args.detail);
     }
     const limit = clampLimit(args.limit);
-    const result = await context.session.workspaceSymbols(args.query, limit, request?.budget ?? args.semanticTimeoutMs);
+    const result = await context.session.workspaceSymbols(args.query, limit, request?.budget ?? args.semanticTimeoutMs ?? DEFAULT_SEMANTIC_TIMEOUT_MS);
     return {
       mode: "query",
       query: args.query,
@@ -216,7 +309,7 @@ export async function javaSymbol(
   const file = normalizeRepoFile(context.repoRoot, args.file);
   // symbolContext() degrades every failure to an absent field: a closed semantic domain is reported, not hidden.
   context.session.assertSemanticAdmission?.();
-  const result = await context.session.symbolContext(file, args.line, args.column, request?.budget ?? args.semanticTimeoutMs);
+  const result = await context.session.symbolContext(file, args.line, args.column, request?.budget ?? args.semanticTimeoutMs ?? DEFAULT_SEMANTIC_TIMEOUT_MS);
   throwIfJdtImporting(context);
   return {
     mode: "position",
@@ -340,10 +433,6 @@ async function javaSymbolEvidence(context: ToolContext, args: SymbolArgs, reques
     throw new JavaIntelligenceError("INVALID_INPUT",
       `java_symbol operation=evidence requires file/line/column or symbolId of a located Java type or method. ${SYMBOL_EVIDENCE_EXAMPLE}`);
   }
-  if (args.backend === "jdt") {
-    throw new JavaIntelligenceError("INVALID_INPUT",
-      `java_symbol operation=evidence uses the static index, not backend=jdt; omit backend or pass backend="static". ${SYMBOL_EVIDENCE_EXAMPLE}`);
-  }
   const client = context.javaIndexClient;
   if (!client) {
     throw new JavaIntelligenceError("INDEX_PARTIAL",
@@ -364,13 +453,6 @@ async function javaSymbolEvidence(context: ToolContext, args: SymbolArgs, reques
  * Accepts file, nearLine, limit and detail; anything that names another route is refused.
  */
 async function javaSymbolOutline(context: ToolContext, args: SymbolArgs, request?: SymbolRequest): Promise<unknown> {
-  const foreign: string[] = (["query", "terms", "symbolId", "line", "column", "searchMode", "preview", "module", "layer", "sourceSet"] as const)
-    .filter(key => args[key] !== undefined);
-  if (args.backend === "jdt") foreign.push("backend=jdt");
-  if (foreign.length > 0) {
-    throw new JavaIntelligenceError("INVALID_INPUT",
-      `operation=outline takes file with optional nearLine/limit/detail; it does not combine with ${foreign.join(", ")}. Example: {"operation":"outline","file":"src/main/java/demo/OrderService.java","nearLine":120}`);
-  }
   if (!args.file) throw new JavaIntelligenceError("INVALID_INPUT", "java_symbol operation=outline requires file.");
   const limit = requireOutlineLimit(args.limit);
   requireOutlineNearLine(args.nearLine);
@@ -450,8 +532,8 @@ async function javaSymbolReferences(
       file,
       args.line,
       args.column,
-      args.includeDeclaration,
-      request?.budget ?? args.semanticTimeoutMs
+      args.includeDeclaration ?? DEFAULT_INCLUDE_DECLARATION,
+      request?.budget ?? args.semanticTimeoutMs ?? DEFAULT_SEMANTIC_TIMEOUT_MS
     );
   } catch (error) {
     if (error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED") {
@@ -474,7 +556,7 @@ async function javaSymbolReferences(
     returnedReferences: filtered.length,
     externalReferencesSuppressed: described.length - contained.length,
     truncated: result.truncated || matched.length > filtered.length,
-    groups: groupReferences(filtered, args.positionsPerFile)
+    groups: groupReferences(filtered, args.positionsPerFile ?? DEFAULT_POSITIONS_PER_FILE)
   };
 }
 

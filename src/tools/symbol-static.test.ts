@@ -494,7 +494,11 @@ test("K26: position/references keep the explicit JDT requirement", async () => {
     );
   }
   assert.equal(symbolNeedsJdt({ operation: "evidence" }), false, "explicit evidence never starts JDT");
-  assert.equal(symbolNeedsJdt({ operation: "evidence", backend: "jdt" }), false, "invalid evidence backend is rejected without starting JDT");
+  assert.throws(
+    () => symbolNeedsJdt({ operation: "evidence", backend: "jdt" }),
+    error => error instanceof JavaIntelligenceError && error.code === "INVALID_INPUT",
+    "invalid evidence backend is rejected with INVALID_INPUT without starting JDT"
+  );
   assert.equal(symbolNeedsJdt({ query: "OrderService" }), false, "omitted operation infers query");
 
   const fixture = await buildFixture();
