@@ -87,9 +87,13 @@
 
 ## 缓存维护
 
-生产 cache 不要 `rm -rf` cache base，也不要手删其中的 snapshot、job 或 WAL 文件：snapshot 由 owner 的 GC 按绑定和租约回收。janitor 只处理按 hash 命名或带 `repoRoot` meta 的仓库目录，拒绝把 `/`、`$HOME` 及其祖先、`~/Library`、`~/Library/Caches` 当作 cache base。一次性收割（默认 dry-run）：
+生产 cache 不要 `rm -rf` cache base，也不要手删其中的 snapshot、job 或 WAL 文件：snapshot 由 owner 的 GC 按绑定和租约回收。janitor 只处理按 hash 命名或带 `repoRoot` meta 的仓库目录，拒绝把 `/`、`$HOME` 及其祖先、`~/Library`、`~/Library/Caches` 当作 cache base。一次性收割默认 `--dry-run`，优先通过已安装的 immutable runtime 执行，在线 daemon 运行时无需在源码 checkout 中执行 `npm run build`：
 
 ```bash
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/daemonctl.sh" harvest-cache
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/daemonctl.sh" harvest-cache --apply
+
+# 在未构建的源码 checkout 中也可直接调用（自动解析已安装的 runtime dist/，默认扫描 ~/Library/Caches/codex-java-lsp-ilv2）
 npm run cache:harvest
 npm run cache:harvest -- --apply
 ```

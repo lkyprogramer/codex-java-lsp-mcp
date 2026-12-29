@@ -945,6 +945,37 @@ test("cleanupStaleWorktreeCachesAsync uses acquireAsync and async rm while prese
   assert.equal(existsSync(path.join(cacheBase, "corrupt-lock")), true);
 });
 
+test("cleanupStaleWorktreeCaches derives default leaseBase from custom cacheBase", async t => {
+  const defaultCacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-default-cache-"));
+  const customCacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-custom-cache-"));
+  t.after(() => Promise.all([
+    rm(defaultCacheBase, { recursive: true, force: true }),
+    rm(customCacheBase, { recursive: true, force: true })
+  ]));
+
+  const defaultDeadLease = path.join(defaultCacheBase, "leases", "runtime", "fam-def", "repo-def", "tok-def");
+  const customDeadLease = path.join(customCacheBase, "leases", "runtime", "fam-cust", "repo-cust", "tok-cust");
+  await mkdir(defaultDeadLease, { recursive: true });
+  await mkdir(customDeadLease, { recursive: true });
+  await writeFile(path.join(defaultDeadLease, "lease.json"), JSON.stringify({ pid: 999991, expiresAt: 0 }));
+  await writeFile(path.join(customDeadLease, "lease.json"), JSON.stringify({ pid: 999992, expiresAt: 0 }));
+
+  const previousCacheBase = process.env.JAVA_LSP_CACHE_BASE;
+  process.env.JAVA_LSP_CACHE_BASE = defaultCacheBase;
+  try {
+    const result = cleanupStaleWorktreeCaches({
+      cacheBase: customCacheBase,
+      isAlive: () => false
+    });
+    assert.equal(result.reclaimedLeases, 1);
+    assert.equal(existsSync(customDeadLease), false, "dead lease under custom cacheBase should be reclaimed");
+    assert.equal(existsSync(defaultDeadLease), true, "dead lease under default repoCacheBase must not be touched");
+  } finally {
+    if (previousCacheBase === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+    else process.env.JAVA_LSP_CACHE_BASE = previousCacheBase;
+  }
+});
+
 async function writeMeta(cacheBase: string, name: string, meta: Record<string, unknown>): Promise<void> {
   const dir = path.join(cacheBase, name);
   await mkdir(dir, { recursive: true });

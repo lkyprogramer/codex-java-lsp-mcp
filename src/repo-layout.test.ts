@@ -18,6 +18,21 @@ test("repoCacheBase honors JAVA_LSP_CACHE_ROOT for an isolated process", () => {
   }
 });
 
+test("repoCacheBase defaults to ~/Library/Caches/codex-java-lsp-ilv2 when unset", () => {
+  assert.equal(
+    repoCacheBase({ HOME: "/Users/dev" }),
+    path.join("/Users/dev", "Library", "Caches", "codex-java-lsp-ilv2")
+  );
+  assert.equal(
+    repoCacheBase({
+      HOME: "/Users/dev",
+      JAVA_LSP_CACHE_BASE: "~/custom-cache",
+      JAVA_LSP_CACHE_ROOT: "/tmp/ignored-root"
+    }),
+    path.join("/Users/dev", "custom-cache")
+  );
+});
+
 test("path classification treats integration tests as tests and can preserve the exact source set name", () => {
   const file = "/repo/modules/exam/src/integrationTest/java/ExamIT.java";
   assert.equal(classifyPath("/repo", file).sourceSet, "test");

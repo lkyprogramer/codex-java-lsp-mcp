@@ -259,7 +259,7 @@ function prepareCleanupContext(options: WorktreeCacheCleanupAsyncOptions): Prepa
   const noMetaGraceMs = options.noMetaGraceMs ?? HOUR_MS;
   const unpinnedMaxDirs = options.unpinnedMaxDirs ?? unpinnedMaxDirsFromEnv();
   const unpinnedMaxBytes = options.unpinnedMaxBytes ?? unpinnedMaxBytesFromEnv();
-  const leaseBase = options.leaseBase ?? path.join(repoCacheBase(), "leases");
+  const leaseBase = options.leaseBase ?? path.join(base, "leases");
   const isAlive = options.isAlive ?? isProcessAlive;
   const protectedRoots = new Set(
     [...(options.protectedRepoRoots ?? [])].map(root => canonicalPath(root))

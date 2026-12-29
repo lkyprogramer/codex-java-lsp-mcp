@@ -18,6 +18,9 @@ if [[ ! -f "$STATE_FILE" ]]; then
   exit 2
 fi
 
+CALLER_JAVA_LSP_CACHE_BASE="${JAVA_LSP_CACHE_BASE:-}"
+CALLER_JAVA_LSP_PROJECTS_JSON="${JAVA_LSP_PROJECTS_JSON:-}"
+
 # The installer owns this mode-0600 file and writes shell-escaped assignments only.
 # shellcheck disable=SC1090
 source "$STATE_FILE"
@@ -46,7 +49,7 @@ READY_URL="http://127.0.0.1:$JAVA_LSP_HTTP_PORT/readyz"
 
 usage() {
   cat <<'EOF'
-Usage: daemonctl.sh <status|start|stop|restart|wait-ready|smoke|stats|rollback-release>
+Usage: daemonctl.sh <status|start|stop|restart|wait-ready|smoke|stats|harvest-cache|rollback-release>
 
 Commands:
   status            Print LaunchAgent and health status without starting a daemon.
@@ -57,6 +60,8 @@ Commands:
   smoke             Connect to the already managed daemon and validate HTTP MCP tools.
   stats [--since 7d] [--json]
                     Summarize local tool telemetry; read-only, works whether or not the daemon runs.
+  harvest-cache [--dry-run|--apply] [--cache-base <dir>] [--projects-json <file>]
+                    Run one-off cache harvest against the installed runtime; defaults to --dry-run.
   rollback-release  Stop, atomically restore the previous release and its managed config, then start it.
 EOF
 }
@@ -449,6 +454,20 @@ case "$command_name" in
     shift
     "$NODE_BIN" "$RUNTIME_DIR/current/dist/telemetry/telemetry-stats.js" \
       --dir "${JAVA_LSP_TELEMETRY_DIR:-$JAVA_LSP_CACHE_BASE/telemetry}" "$@"
+    ;;
+  harvest-cache)
+    shift
+    cache_base="${CALLER_JAVA_LSP_CACHE_BASE:-${JAVA_LSP_CACHE_BASE:-}}"
+    projects_json="${CALLER_JAVA_LSP_PROJECTS_JSON:-${JAVA_LSP_PROJECTS_JSON:-}}"
+    env_args=("CODEX_JAVA_LSP_RUNTIME_DIR=$RUNTIME_DIR")
+    if [[ -n "$cache_base" ]]; then
+      env_args+=("JAVA_LSP_CACHE_BASE=$cache_base")
+    fi
+    if [[ -n "$projects_json" ]]; then
+      env_args+=("JAVA_LSP_PROJECTS_JSON=$projects_json")
+    fi
+    env "${env_args[@]}" "$NODE_BIN" "$RUNTIME_DIR/current/scripts/harvest-java-lsp-cache.mjs" \
+      --dist-root "$RUNTIME_DIR/current/dist" "$@"
     ;;
   rollback-release) rollback_release ;;
   --help|-h|"") usage ;;

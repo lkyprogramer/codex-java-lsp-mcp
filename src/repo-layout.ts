@@ -78,7 +78,7 @@ export function repoCacheBase(env: NodeJS.ProcessEnv = process.env): string {
   if (cacheRoot) {
     return path.resolve(cacheRoot);
   }
-  return path.join(env.HOME || homedir(), "Library", "Caches", "codex-java-lsp");
+  return path.join(env.HOME || homedir(), "Library", "Caches", "codex-java-lsp-ilv2");
 }
 
 export function resolveConfiguredBase(value: string, variableName: string, env: NodeJS.ProcessEnv = process.env): string {

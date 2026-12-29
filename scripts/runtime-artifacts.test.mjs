@@ -1043,3 +1043,110 @@ test("sealed upgrade presents the installed runtime manifest path unless given a
   assert.equal(await resolve(runtime, other), other, "a different manifest is kept, so the state check rejects it");
   assert.equal(await resolve(path.join(root, "absent"), frozenCopy), frozenCopy, "no installed copy: nothing to map to");
 });
+
+test("daemon controller harvest-cache runs installed runtime dist with state/daemon.env and honors overrides", async t => {
+  const fixture = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-daemonctl-harvest-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const stateDir = path.join(fixture, "state");
+  const binDir = path.join(fixture, "bin");
+  const distDir = path.join(fixture, "current", "dist");
+  const scriptsDir = path.join(fixture, "current", "scripts");
+  const managedCacheBase = path.join(fixture, "managed-cache");
+  const managedProjectsJson = path.join(fixture, "managed-projects.json");
+  const overrideCacheBase = path.join(fixture, "override-cache");
+  const overrideProjectsJson = path.join(fixture, "override-projects.json");
+
+  await mkdir(stateDir, { recursive: true });
+  await mkdir(binDir, { recursive: true });
+  await mkdir(distDir, { recursive: true });
+  await mkdir(scriptsDir, { recursive: true });
+
+  await writeFile(
+    path.join(scriptsDir, "harvest-java-lsp-cache.mjs"),
+    await readFile(path.join(projectRoot, "scripts", "harvest-java-lsp-cache.mjs"), "utf8")
+  );
+  await writeFile(
+    path.join(distDir, "alias-registry.js"),
+    `export class AliasRegistry {
+  constructor(configPath) { this.configPath = configPath ?? process.env.JAVA_LSP_PROJECTS_JSON; }
+  async reloadIfChanged() {}
+  aliases() { return this.configPath ? [{ root: this.configPath, lspEnabled: true }] : []; }
+}
+`
+  );
+  await writeFile(
+    path.join(distDir, "worktree-cache-cleanup.js"),
+    `export function cleanupStaleWorktreeCaches(options) {
+  return {
+    scanned: 1,
+    removed: options.dryRun ? 0 : 1,
+    skipped: options.protectedRepoRoots ? options.protectedRepoRoots.size : 0,
+    failures: 0,
+    removedDirs: [...(options.protectedRepoRoots ?? [])],
+    reclaimedFiles: 0
+  };
+}
+`
+  );
+  await writeFile(path.join(stateDir, "daemon.env"), [
+    `RUNTIME_DIR_FROM_STATE=${shellValue(fixture)}`,
+    "LAUNCH_AGENT_LABEL=com.example.codex-java-lsp",
+    `LAUNCH_AGENT_PLIST=${shellValue(path.join(fixture, "agent.plist"))}`,
+    "JAVA_LSP_HTTP_PORT=38456",
+    "JAVA_LSP_HTTP_INSTANCE_ID=managed-fixture",
+    `JAVA_LSP_CACHE_BASE=${shellValue(managedCacheBase)}`,
+    `JAVA_LSP_PROJECTS_JSON=${shellValue(managedProjectsJson)}`,
+    `NODE_BIN=${shellValue(process.execPath)}`
+  ].join("\n"));
+
+  const launchctl = path.join(binDir, "launchctl");
+  const curl = path.join(binDir, "curl");
+  await writeFile(launchctl, "#!/usr/bin/env bash\nexit 0\n");
+  await writeFile(curl, "#!/usr/bin/env bash\nexit 0\n");
+  await chmod(launchctl, 0o755);
+  await chmod(curl, 0o755);
+  await writeFile(path.join(fixture, "daemonctl.sh"), await readFile(path.join(projectRoot, "daemonctl.sh"), "utf8"));
+  await chmod(path.join(fixture, "daemonctl.sh"), 0o755);
+
+  const baseEnv = {
+    CODEX_JAVA_LSP_RUNTIME_DIR: "",
+    JAVA_LSP_CACHE_BASE: "",
+    JAVA_LSP_PROJECTS_JSON: "",
+    LAUNCHCTL_BIN: launchctl,
+    CURL_BIN: curl
+  };
+
+  const runHarvest = (args, extraEnv = {}) => JSON.parse(
+    execFileSync(path.join(fixture, "daemonctl.sh"), ["harvest-cache", ...args], {
+      env: { ...process.env, ...baseEnv, ...extraEnv },
+      encoding: "utf8"
+    })
+  );
+
+  // Default run uses state/daemon.env cacheBase and projects.json in dry-run mode.
+  const defaultReport = runHarvest([]);
+  assert.equal(defaultReport.dryRun, true);
+  assert.equal(defaultReport.cacheBase, managedCacheBase);
+  assert.deepEqual(defaultReport.removedDirs, [managedProjectsJson]);
+
+  // Caller env JAVA_LSP_CACHE_BASE overrides state/daemon.env.
+  const envOverrideReport = runHarvest([], {
+    JAVA_LSP_CACHE_BASE: overrideCacheBase
+  });
+  assert.equal(envOverrideReport.dryRun, true);
+  assert.equal(envOverrideReport.cacheBase, overrideCacheBase);
+
+  // Explicit CLI flags --apply, --cache-base, and --projects-json pass through and override state/daemon.env.
+  const cliReport = runHarvest([
+    "--apply",
+    "--cache-base",
+    overrideCacheBase,
+    "--projects-json",
+    overrideProjectsJson
+  ]);
+  assert.equal(cliReport.dryRun, false);
+  assert.equal(cliReport.cacheBase, overrideCacheBase);
+  assert.equal(cliReport.removed, 1);
+  assert.deepEqual(cliReport.removedDirs, [overrideProjectsJson]);
+});
+
