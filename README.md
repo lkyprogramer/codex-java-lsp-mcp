@@ -18,6 +18,7 @@
 - [环境要求](#环境要求)
 - [快速开始](#快速开始)
 - [项目预热](#项目预热)
+- [工作区预热](#工作区预热)
 - [Codex Hook](#codex-hook)
 - [Public MCP Tools](#public-mcp-tools)
 - [配置](#配置)
@@ -84,8 +85,22 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile co
 
 ### Worktree 规则
 
-- 预热和缓存保护按规范化绝对根生效。多个 alias 指向同一根时，任一选中即预热。需要预热独立 worktree 时，注册该 worktree 的绝对路径。
+- 预热和缓存保护按规范化绝对根生效。多个 alias 指向同一根时，任一选中即预热。需要长期保护独立 worktree 时，注册该 worktree 的绝对路径。
 - 每个 worktree 保有自己的 canonical `repoRoot`、`repoHash`、代次和 workspace binding。相容内容可按快照复用合同验证后复用。
+
+## 工作区预热
+
+在已登记 alias 的 Java 主仓目录中，用本项目提供的创建脚本检出工作区。主仓无需固定。下例适用于包含此功能的受管版本。
+
+```bash
+runtime="${CODEX_JAVA_LSP_RUNTIME_DIR:-$HOME/Library/Application Support/codex-java-lsp-ilv2}"
+"$runtime/current/scripts/new-java-worktree.sh" -b feature/demo "$HOME/.codex/worktrees/demo" HEAD
+```
+
+- 脚本优先使用 `git twig new`。在创建前检测到 Twig 不支持所需选项时，使用 `git worktree add`。创建命令失败时保留退出码，避免重复注册。
+- 成功检出后，后台通知进程先给立即查询留出 250 ms，再校验工作区并通知现有 owner。Git 不等待通知。仅注册、无已检出的 Java 文件、主仓未登记、owner 未启动或繁忙时，由首次查询按需准备。
+- 预热只核验本工作区，零差异时绑定已验证的快照。有差异或缺少兼容快照时，由首次查询接管并按原调度规则构建。未查询的跟踪器在首次尝试结束后最多保留 60 秒，期间不重复扫描。首次查询恢复正常闲置策略。
+- 直接使用 Git、Twig 或其他客户端创建工作区不会触发通知。脚本不改 Git 配置、Git hook 或目标仓库。设置 `JAVA_LSP_WORKTREE_PREWARM=0` 可只执行创建。自定义安装可指定 `CODEX_JAVA_LSP_RUNTIME_DIR` 或 `JAVA_LSP_CACHE_BASE`。
 
 ## Codex Hook
 

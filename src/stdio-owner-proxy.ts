@@ -15,12 +15,12 @@ export function ownerEndpointFile(env: NodeJS.ProcessEnv = process.env): string 
   return path.join(repoCacheBase(env), "owner-endpoint.json");
 }
 
-export type OwnerEndpointRecord = { url: string; pid: number; startedAt: string };
+export type OwnerEndpointRecord = { url: string; pid: number; startedAt: string; worktreeToken?: string };
 
 /** Daemon side: publish the endpoint after listen (atomic rename) and return its remover. */
-export async function advertiseOwnerEndpoint(url: string, env: NodeJS.ProcessEnv = process.env): Promise<() => Promise<void>> {
+export async function advertiseOwnerEndpoint(url: string, env: NodeJS.ProcessEnv = process.env, worktreeToken?: string): Promise<() => Promise<void>> {
   const file = ownerEndpointFile(env);
-  const record: OwnerEndpointRecord = { url, pid: process.pid, startedAt: new Date().toISOString() };
+  const record: OwnerEndpointRecord = { url, pid: process.pid, startedAt: new Date().toISOString(), worktreeToken };
   await writeFileAtomic(file, `${JSON.stringify(record)}\n`, 0o600);
   return async () => {
     // Only our own record is removed: a successor may already have advertised itself.

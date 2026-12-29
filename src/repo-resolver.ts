@@ -56,10 +56,12 @@ export class RepoResolver {
     return this.options.cwdFallback;
   }
 
-  async resolve(selector: RepoSelector): Promise<ResolvedRepo> {
+  async resolve(selector: RepoSelector, options: { refreshWorktree?: boolean } = {}): Promise<ResolvedRepo> {
     await this.registry.reloadIfChanged();
     const resolvedRoot = this.resolveRoot(selector);
     const repoRoot = canonicalPath(resolvedRoot.repoRoot);
+    // A status lookup can precede checkout or refer to the previous occupant of this path.
+    if (options.refreshWorktree) this.identities.invalidate(repoRoot);
     const worktree = await this.identities.resolve(repoRoot);
     const matchingAliases = this.registry.aliases().filter(alias => alias.root === repoRoot);
     return {

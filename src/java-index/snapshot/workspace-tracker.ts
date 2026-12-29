@@ -117,6 +117,7 @@ type Cached = { key: StatKey; hash: string };
 
 export type WorkspaceTrackerOptions = {
   canonicalRoot: string;
+  expectedWorkspaceId?: string;
   /** The generation to continue from (a restored binding's), default 1; a function is asked with this root's workspaceId. */
   workspaceGeneration?: number | ((workspaceId: string) => number | undefined);
   source: TrackerSourceFactory;
@@ -175,6 +176,9 @@ export class WorkspaceTracker {
   /** The watcher starts first; the startup full hash is then owed at seq 1 (§2.4). */
   static async start(options: WorkspaceTrackerOptions): Promise<WorkspaceTracker> {
     const tracker = new WorkspaceTracker(await rootIdentityOf(options.canonicalRoot), options);
+    if (options.expectedWorkspaceId && tracker.workspaceId !== options.expectedWorkspaceId) {
+      throw new TrackerRootInvalid("worktree workspace identity changed");
+    }
     await tracker.openStream();
     return tracker;
   }
@@ -395,7 +399,7 @@ export class WorkspaceTracker {
     this.judgeRoot(current);
   }
 
-  private recheckRootSync(): void {
+  recheckRootSync(): void {
     if (this.invalid) return;
     let current: RootIdentity | undefined;
     try {
@@ -547,10 +551,20 @@ export class WorkspaceTracker {
   }
 
   /** The confirmation a SnapshotStore publish or noop asks for, frozen at this round's dispatch. */
-  planFor(verification: TrackerVerification, contentManifestId = verification.contentManifestId): BindPlan {
+  planFor(verification: TrackerVerification, contentManifestId = verification.contentManifestId, speculative = false): BindPlan {
     const { round } = verification;
     return { workspaceId: this.workspaceId, workspaceGeneration: round.workspaceGeneration, trackerEpoch: round.epoch, bindingVersion: round.bindingVersion,
+      ...(this.options.expectedWorkspaceId && !this.confirmed ? { checkCheckout: () => this.checkCheckout(round, speculative) } : {}),
       coveredThroughSeq: round.cut, root: { ...round.root }, captureId: round.captureId, contentManifestId, buildKey: round.buildKey };
+  }
+
+  private checkCheckout(round: TrackerRound, speculative: boolean): void {
+    this.recheckRootSync();
+    if (this.invalid) throw this.invalid;
+    // Foreground builds may publish a consistent cut and keep later edits owed as STALE.
+    if (speculative && (this.streamLost || this.epoch !== round.epoch || this.work !== round.workMark)) {
+      throw new Error("worktree changed during initial verification");
+    }
   }
 
   /**

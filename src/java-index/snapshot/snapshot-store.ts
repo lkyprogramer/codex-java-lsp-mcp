@@ -35,6 +35,8 @@ export type TrackedWorkspace = { root: RootIdentity; workspaceGeneration: number
 
 /** The confirmation a publish, noop or zero-diff bind asks for, frozen at dispatch. */
 export type BindPlan = {
+  /** A checkout can change between speculative capture and the binding rename. */
+  checkCheckout?: () => void;
   workspaceId: string;
   workspaceGeneration: number;
   trackerEpoch: string;
@@ -607,7 +609,11 @@ export class SnapshotStore {
         bindingVersion: binding.bindingVersion, snapshotId: binding.snapshotId, cloneBaseSnapshotId, bindingResult });
     };
     try {
-      await writeBinding(this.layout, binding, this.options.faultAt, beforeBind);
+      await writeBinding(this.layout, binding, this.options.faultAt, plan.checkCheckout ? async () => {
+        await beforeBind?.();
+        plan.checkCheckout?.();
+        this.checkPlan(plan);
+      } : beforeBind);
     } catch (error) {
       // Past the rename the new binding is the commit even though a later sync failed: memory follows the disk.
       const onDisk = await readBinding(this.layout, plan.workspaceId).catch(() => undefined);

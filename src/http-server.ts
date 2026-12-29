@@ -2,6 +2,8 @@
 // output: Stateless Streamable HTTP MCP service backed by one shared JavaLspApplication.
 // pos: Production HTTP daemon entrypoint; never changes Codex MCP registration itself.
 import type { AddressInfo } from "node:net";
+import { randomBytes } from "node:crypto";
+import { worktreeNoticeSchema } from "./worktree-prewarm.js";
 import type { Server } from "node:http";
 import express, { type ErrorRequestHandler, type RequestHandler, type Response } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -66,6 +68,7 @@ export class JavaLspHttpServer {
   private startPromise?: Promise<JavaLspHttpServerAddress>;
   private shutdownPromise?: Promise<void>;
   private withdrawEndpoint?: () => Promise<void>;
+  private readonly worktreeToken = randomBytes(32).toString("hex");
 
   constructor(options: JavaLspHttpServerOptions = {}) {
     this.configuredPort = normalizePort(options.port ?? httpPortFromEnvironment(), options.port !== undefined);
@@ -130,7 +133,7 @@ export class JavaLspHttpServer {
       const port = (address as AddressInfo).port;
       const url = `http://${HTTP_LOOPBACK_HOST}:${port}/mcp`;
       // stdio entries find this owner here; they forward only (contract §1).
-      this.withdrawEndpoint = await advertiseOwnerEndpoint(url).catch(error => {
+      this.withdrawEndpoint = await advertiseOwnerEndpoint(url, process.env, this.worktreeToken).catch(error => {
         this.reportError("[codex-java-lsp] owner endpoint advertisement failed", error);
         return undefined;
       });
@@ -160,6 +163,7 @@ export class JavaLspHttpServer {
     outer.use(hostHeaderValidation(["127.0.0.1", "localhost", "[::1]"]));
     outer.use(originValidation(this.allowedOrigins));
     outer.use(contentLengthValidation);
+    this.installWorktreeRoute(outer);
     outer.use(express.json({ limit: HTTP_BODY_LIMIT_BYTES, strict: true }));
     outer.use(exactRouteValidation);
 
@@ -172,6 +176,28 @@ export class JavaLspHttpServer {
     outer.use((_request, response) => jsonRpcError(response, 404, -32004, "Not found."));
     outer.use(httpErrorHandler(this.reportError));
     return outer;
+  }
+
+  private installWorktreeRoute(app: express.Express): void {
+    const route = "/internal/worktree-ready";
+    app.post(route, (request, response, next) => {
+      if (request.originalUrl !== route) return response.sendStatus(404);
+      if (request.get("origin") !== undefined || request.get("authorization") !== "Bearer " + this.worktreeToken) {
+        return response.sendStatus(403);
+      }
+      next();
+    }, express.json({ limit: 2048, inflate: false }), async (request, response) => {
+      const notice = worktreeNoticeSchema.safeParse(request.body);
+      if (!notice.success) return response.sendStatus(400);
+      const leave = this.lifecycle.enterRequest();
+      if (!leave) return response.sendStatus(503);
+      try {
+        const accepted = await this.application.prewarmWorktree(notice.data);
+        response.status(accepted ? 202 : 204).end();
+      } finally {
+        leave();
+      }
+    });
   }
 
   private async handleMcpPost(request: express.Request, response: express.Response): Promise<void> {

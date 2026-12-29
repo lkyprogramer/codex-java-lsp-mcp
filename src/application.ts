@@ -2,6 +2,7 @@
 // output: One shared application lifecycle across protocol server instances.
 // pos: Transport-neutral owner of aliases, repo resolution, runtimes, drain, and shutdown.
 import { AliasRegistry } from "./alias-registry.js";
+import { registeredWorktree, type WorktreeNotice } from "./worktree-prewarm.js";
 import { RepoResolver, type RepoResolverOptions } from "./repo-resolver.js";
 import { RepoRuntimeManager, type IndexOwnerSource } from "./repo-runtime-manager.js";
 import { RepoOwnershipManager, type RepoOwnershipProvider, type RepoOwnerTransport } from "./repo-ownership-lease.js";
@@ -51,6 +52,7 @@ export class JavaLspApplication {
   private cacheJanitorInFlight?: Promise<WorktreeCacheCleanupResult>;
   private cacheJanitorTickInFlight = false;
   private prewarmStopped = false;
+  private preparingWorktree = false;
   private activeRequests = 0;
   private currentState: JavaLspApplicationState = "created";
   private cacheJanitorTimer?: NodeJS.Timeout;
@@ -115,6 +117,24 @@ export class JavaLspApplication {
       this.prewarmPromise = this.prewarmPinnedRepos();
     }
     return this.prewarmPromise;
+  }
+
+  /** A single speculative first round, never a waiting list or a pin. */
+  async prewarmWorktree(notice: WorktreeNotice): Promise<boolean> {
+    if (this.transportMode !== "streamable_http" || this.currentState !== "ready" || this.preparingWorktree || this.activeRequests) return false;
+    this.preparingWorktree = true;
+    let started = false;
+    try {
+      const repoRoot = await registeredWorktree(this.registry, notice);
+      if (!repoRoot || this.currentState !== "ready" || this.activeRequests) return false;
+      const pending = this.runtimes.prewarmRepo({ repoRoot }, notice.workspaceId);
+      started = true;
+      void pending.catch(error => console.error("[codex-java-lsp] worktree prewarm failed", error))
+        .finally(() => { this.preparingWorktree = false; });
+      return true;
+    } finally {
+      if (!started) this.preparingWorktree = false;
+    }
   }
 
   async runRequest<T>(operation: () => Promise<T>): Promise<T> {

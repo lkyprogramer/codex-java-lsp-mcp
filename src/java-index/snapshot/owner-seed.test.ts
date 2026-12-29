@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { chmod, cp, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -12,12 +12,13 @@ import type { BuildSchedulerEvent } from "../../index-builder/build-scheduler.js
 import type { BuilderJob } from "../../index-builder/incremental.js";
 import { close, openImmutableIndexDb } from "../sql/driver.js";
 import { logicalDigest } from "../sql/logical-export.js";
+import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { ownerFixture } from "../../test-support/owner-fixture.js";
 import { IndexOwner, MAX_SEED_CANDIDATES, type IndexOwnerOptions, type OwnerEvent } from "./index-owner.js";
 import { PUBLICATION_HISTORY_FILE, type SnapshotPublication } from "./publication-history.js";
 import { readSnapshotContent } from "./seal.js";
 import { SeedProbe } from "./seed-digest.js";
-import { FSEVENT_FLAGS, type TrackerSourceFactory } from "./workspace-tracker.js";
+import { FSEVENT_FLAGS, rootIdentityOf, workspaceIdFor, type TrackerSourceFactory } from "./workspace-tracker.js";
 
 const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
@@ -675,4 +676,124 @@ test("S5a multi-candidate probing reads only the verified cold exact sibling and
   probe.select(changed.binding.snapshotId);
   assert.equal(probe.result(exact.binding.snapshotId), undefined);
   await probe.close();
+});
+
+test("S5b rejects a stale worktree notice before dispatch and coalesces the current first query", async t => {
+  const { dir, owners } = await ownerFixture(t, "s5b-root-");
+  const root = await repo(dir, "linked");
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
+  const id = workspaceIdFor(await rootIdentityOf(root));
+  await assert.rejects(ctx.owner.workspace(root, id + "x"), /workspace identity/);
+  assert.equal(ctx.owner.peek(root), undefined);
+  const [early, demand] = await Promise.all([ctx.owner.workspace(root, id), ctx.owner.workspace(root)]);
+  assert.equal(early, demand);
+  await waitForFirst(early);
+  assert.equal(early.trackerStatus(), "FRESH");
+  assert.equal(rounds(ctx, id).length, 1);
+  assert.equal(ctx.jobsFor(root).length, 1);
+});
+
+function waitForFirst(workspace: Awaited<ReturnType<IndexOwner["workspace"]>>): Promise<void> {
+  return DeadlineBudget.fromTimeout(30_000).race("first round", workspace.firstRoundSettled());
+}
+
+test("S5b invalidation before the first dispatch releases admission and a replacement gets a new tracker", async t => {
+  const { dir, owners } = await ownerFixture(t, "s5b-replace-");
+  const root = await repo(dir, "linked");
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
+  const initialId = workspaceIdFor(await rootIdentityOf(root));
+  const initial = await ctx.owner.workspace(root, initialId);
+  renameSync(root, path.join(dir, "old"));
+  initial.tracker.onNativeSignal(FSEVENT_FLAGS.RootChanged, root);
+  await waitForFirst(initial);
+  assert.equal(initial.trackerStatus(), "INVALID_ROOT");
+  assert.equal(ctx.owner.store.binding(initialId), undefined);
+  await repo(dir, "linked");
+  const id = workspaceIdFor(await rootIdentityOf(root));
+  const [first, second] = await Promise.all([ctx.owner.workspace(root), ctx.owner.workspace(root)]);
+  assert.equal(first, second);
+  assert.notEqual(initialId, id);
+  assert.equal(first.workspaceId, id);
+  await waitForFirst(first);
+  assert.equal(first.trackerStatus(), "FRESH");
+});
+
+test("S5b an unqueried cold root cannot occupy the full slot or retry on a new signal", async t => {
+  const { dir, owners } = await ownerFixture(t, "s5b-unused-");
+  const root = await repo(dir, "unused");
+  const other = await repo(dir, "queried");
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
+  const id = workspaceIdFor(await rootIdentityOf(root));
+  const index = await ctx.owner.workspace(root, id);
+  await waitForFirst(index);
+  assert.equal(index.trackerStatus(), "STALE");
+  ctx.sources.emit(root, serviceRel);
+  const foreground = await bound(ctx, other);
+  assert.equal(ctx.jobsFor(other).length, 1);
+  assert.equal(ctx.jobsFor(root).length, 0);
+  assert.equal(ctx.owner.store.binding(id), undefined);
+  const adopted = await bound(ctx, root);
+  assert.equal(adopted.workspace, index);
+  assert.equal(adopted.binding.snapshotId, foreground.binding.snapshotId);
+});
+
+for (const mutation of ["edit", "branch", "replace"] as const) {
+  test("S5b blocks a checkout change before initial binding rename: " + mutation, async t => {
+    const { dir, owners } = await ownerFixture(t, "s5b-stale-");
+    const main = await repo(dir, "main");
+    const root = await repo(dir, "linked");
+    let armed = false;
+    const ctx = await openOwner(owners, path.join(dir, "cache"), { faultAt: async point => {
+      if (!armed || point !== "binding-tmp-written") return;
+      armed = false;
+      if (mutation === "replace") {
+        renameSync(root, path.join(dir, "old"));
+        await repo(dir, "linked");
+      } else if (mutation === "edit") {
+        await addMethod(root, "newCheckout");
+        ctx.sources.emit(root, serviceRel);
+      } else {
+        const current = ctx.owner.peek(root);
+        assert.ok(current);
+        current.tracker.onNativeSignal(FSEVENT_FLAGS.MustScanSubDirs, root);
+      }
+    } });
+    const baseline = await bound(ctx, main);
+    const id = workspaceIdFor(await rootIdentityOf(root));
+    armed = true;
+    const prewarm = await ctx.owner.workspace(root, id);
+    await waitForFirst(prewarm);
+    assert.equal(armed, false);
+    assert.equal(ctx.owner.store.binding(id), undefined);
+    assert.equal(rounds(ctx, id).length, 1);
+    const demanded = await bound(ctx, root);
+    if (mutation === "replace") assert.notEqual(demanded.workspace.workspaceId, id);
+    if (mutation === "edit") assert.notEqual(demanded.binding.snapshotId, baseline.binding.snapshotId);
+    assert.equal(demanded.workspace.trackerStatus(), "FRESH");
+  });
+}
+
+test("S5b a foreground build after cold prewarm publishes its cut and keeps a later edit pending", async t => {
+  const { dir, owners } = await ownerFixture(t, "s5b-adopt-");
+  const root = await repo(dir, "linked");
+  let edited = false;
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { faultAt: async point => {
+    if (!edited && point === "binding-tmp-written") {
+      edited = true;
+      await addMethod(root, "duringBuild");
+      ctx.sources.emit(root, serviceRel);
+    }
+  } });
+  const id = workspaceIdFor(await rootIdentityOf(root));
+  const warm = await ctx.owner.workspace(root, id);
+  await waitForFirst(warm);
+  assert.equal(ctx.jobsFor(root).length, 0);
+  let atPublication: string | undefined;
+  warm.onPublished(() => { atPublication ??= warm.trackerStatus(); });
+  const first = await bound(ctx, root);
+  assert.equal(first.workspace, warm);
+  assert.equal(edited, true);
+  assert.equal(rounds(ctx, id)[0].outcome, "published");
+  assert.equal(atPublication, "STALE");
+  assert.equal(first.workspace.trackerStatus(), "FRESH");
 });

@@ -4,6 +4,8 @@
 
 | 脚本 | 用途 | 入口 |
 |---|---|---|
+| `new-java-worktree.sh` | 从主仓创建 Java 工作区，检出成功后异步通知现有 owner | [工作区预热](../README.md#工作区预热) |
+| `notify-java-worktree.mjs` | 验证 linked worktree 并向受管本机 owner 发送一次通知 | `new-java-worktree.sh` |
 | `ilv2-mac-release.mjs` | 正式候选一次验收、复核和原地升级 | [发布流程](../docs/operations/mac-17-release.md) |
 | `check-repo-hygiene.mjs` | 仓库卫生门禁（基线模式） | `gate:pr`、AGENTS.md |
 | `ci-runtime-manifest.mjs` | CI 上为 runner 的 Node 生成 runtime manifest | `.github/workflows/gates.yml` |

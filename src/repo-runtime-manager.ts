@@ -257,27 +257,50 @@ export class RepoRuntimeManager {
    * budget expires). The next pin waits for this prewarm, so cold
    * full builds queue in the scheduler instead of all capturing at once.
    */
-  async prewarmRepo(selector: RepoSelector): Promise<void> {
-    const resolved = await this.resolver.resolve(selector);
-    if (!resolved.pinned) return;
+  async prewarmRepo(selector: RepoSelector, expectedWorkspaceId?: string): Promise<void> {
+    const resolved = await this.resolver.resolve(selector, { refreshWorktree: Boolean(expectedWorkspaceId) });
+    if (expectedWorkspaceId) {
+      if (resolved.repoRoot !== selector.repoRoot || !resolved.worktree.isLinkedWorktree || resolved.pinned) return;
+      if (!await this.canPrewarmWorktree(resolved.repoRoot, expectedWorkspaceId)) return;
+    } else if (!resolved.pinned) return;
     let entry = await this.getOrCreate(resolved);
+    if (expectedWorkspaceId && (entry.retiring || entry.stoppedAt !== undefined)) return;
     while (entry.retiring || entry.stoppedAt !== undefined) entry = await this.getOrCreate(resolved);
-    this.refreshResource(entry);
+    if (!expectedWorkspaceId) this.refreshResource(entry);
     entry.refCount += 1;
     try {
       const owner = await this.indexOwner();
       if (!owner) return;
+      if (expectedWorkspaceId) {
+        const scheduler = owner.scheduler.status();
+        if (scheduler.queued || scheduler.builders || this.shuttingDown) return;
+        const workspace = await owner.workspace(resolved.repoRoot, expectedWorkspaceId);
+        await workspace.firstRoundSettled();
+        return;
+      }
       const budget = DeadlineBudget.fromTimeout(PREWARM_INDEX_MS);
       const workspace = await budget.race("prewarm.create", owner.workspace(entry.context.repoRoot));
       while (!this.shuttingDown && !owner.store.binding(workspace.workspaceId) && !budget.expired()) {
         await new Promise(resolve => setTimeout(resolve, Math.min(PREWARM_POLL_MS, budget.remainingMs())));
       }
     } catch (error) {
-      console.error("[codex-java-lsp] pinned repo prewarm index wait failed", error);
+      console.error("[codex-java-lsp] repo prewarm index wait failed", error);
     } finally {
       entry.refCount = Math.max(0, entry.refCount - 1);
-      this.scheduleIdleShutdown(entry);
+      this.scheduleIdleShutdown(entry, Boolean(expectedWorkspaceId && !entry.cacheTouch));
     }
+  }
+
+  private async canPrewarmWorktree(root: string, workspaceId: string): Promise<boolean> {
+    const previous = (await this.openedOwner())?.peek(root);
+    if (previous && !previous.reusable() && previous.workspaceId !== workspaceId) {
+      const entry = this.runtimes.get(root);
+      if (entry && !entry.retiring && entry.refCount === 0) await this.retireIdleEntry(entry);
+    }
+    const existing = this.runtimes.get(root);
+    return !this.shuttingDown && !this.creating.size && (!existing || existing.stoppedAt !== undefined)
+      && this.retainedRepoRoots().size < this.options.maxRuntimeEntries
+      && ![...this.runtimes.values()].some(entry => entry.refCount > 0);
   }
 
   async withContext<T>(
@@ -725,16 +748,18 @@ export class RepoRuntimeManager {
     }
   }
 
-  private scheduleIdleShutdown(entry: RuntimeEntry): void {
+  private scheduleIdleShutdown(entry: RuntimeEntry, speculative = false): void {
     this.clearIdleTimers(entry);
     if (this.shuttingDown || entry.refCount !== 0 || entry.stoppedAt !== undefined) return;
     // An overflow left while every entry was in use is settled when one goes idle.
     this.retireOverflow(entry);
-    if (this.options.idleTtlMs > 0) {
+    // An unused checkout gets a short handoff window, never a periodic ten-minute rehash.
+    const ttl = speculative ? Math.min(this.options.idleTtlMs || 60_000, 60_000) : this.options.idleTtlMs;
+    if (ttl > 0) {
       entry.idleTimer = setTimeout(() => {
         if (this.shuttingDown || entry.refCount !== 0 || entry.stoppedAt !== undefined) return;
         void this.retireIdleEntry(entry);
-      }, this.options.idleTtlMs);
+      }, ttl);
       entry.idleTimer.unref?.();
     }
   }

@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import { readFile, rm, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { JavaLspApplication } from "./application.js";
+import { JavaLspHttpServer } from "./http-server.js";
+import { ownerEndpointFile } from "./stdio-owner-proxy.js";
+import { createGitWorktreeFamily } from "./test-support/git-worktree.test.js";
+
+test("S5b advertises a private per-owner capability and rejects unsigned and browser worktree requests", async t => {
+  const { primary, linked } = await createGitWorktreeFamily();
+  const root = path.dirname(primary);
+  const before = process.env.JAVA_LSP_CACHE_BASE;
+  process.env.JAVA_LSP_CACHE_BASE = path.join(root, "cache");
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "main", root: primary }] }));
+  const application = new JavaLspApplication({ projectsConfigPath: config, transportMode: "streamable_http", index: false });
+  const origin = "http://127.0.0.1:4123";
+  const server = new JavaLspHttpServer({ application, port: 0, allowedOrigins: [origin] });
+  t.after(async () => {
+    await server.shutdown();
+    if (before === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+    else process.env.JAVA_LSP_CACHE_BASE = before;
+    await rm(root, { recursive: true, force: true });
+  });
+  const { url } = await server.start();
+  const file = ownerEndpointFile();
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const record = JSON.parse(await readFile(file, "utf8"));
+  assert.match(record.worktreeToken ?? "", /^[0-9a-f]{64}$/);
+  const { worktreeNotice } = await import("./worktree-prewarm.js");
+  const notice = await worktreeNotice(linked);
+  assert.ok(notice);
+  const route = new URL("/internal/worktree-ready", url);
+  const auth = { authorization: "Bearer " + record.worktreeToken };
+  const post = async (headers: Record<string, string>, body: object = notice, suffix = "") =>
+    (await fetch(route.href + suffix, { method: "POST", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify(body) })).status;
+  assert.equal(await post({}), 403);
+  assert.equal(await post({ authorization: "Bearer wrong" }), 403);
+  assert.equal(await post({ ...auth, origin }), 403);
+  assert.equal(await post(auth, notice, "?unexpected"), 404);
+  assert.equal(await post(auth, { ...notice, slot: "../bad" }), 400);
+  assert.equal(await post(auth, { ...notice, repoRoot: linked }), 400);
+  assert.equal(await post(auth, { ...notice, familyHash: "f".repeat(12) }), 204);
+  assert.equal(application.runtimes.retainedRepoRoots().size, 0);
+  await server.drain();
+  assert.equal(await post(auth), 503);
+});
+
+test("S5b notification requires matching checkout identity, live registration, checked-out Java and current aliases", async t => {
+  const { primary, linked } = await createGitWorktreeFamily();
+  t.after(() => rm(path.dirname(primary), { recursive: true, force: true }));
+  const { registeredWorktree, worktreeNotice, worktreeNoticeSchema } = await import("./worktree-prewarm.js");
+  const { AliasRegistry } = await import("./alias-registry.js");
+  const root = await stat(linked);
+  assert.equal(await worktreeNotice(linked, "1:1"), undefined);
+  const notice = await worktreeNotice(linked, root.dev + ":" + root.ino);
+  assert.ok(notice);
+  assert.equal(await worktreeNotice(primary), undefined);
+  for (const slot of ["", "..", "/etc", "x/y", "x\\y", "x".repeat(256)]) {
+    assert.equal(worktreeNoticeSchema.safeParse({ ...notice, slot }).success, false);
+  }
+  assert.equal(worktreeNoticeSchema.safeParse({ ...notice, slot: "汉".repeat(255) }).success, true);
+  const config = path.join(primary, "projects.json");
+  const registry = new AliasRegistry(config);
+  assert.equal(await registeredWorktree(registry, notice), undefined);
+  const valid = JSON.stringify({ aliases: [{ id: "main", root: primary, pinned: false }] });
+  await writeFile(config, valid);
+  assert.equal(await registeredWorktree(registry, notice), linked);
+  assert.deepEqual(registry.pinnedAliases(), []);
+  assert.equal(await registeredWorktree(registry, { ...notice, workspaceId: "w-" + "a".repeat(40) }), undefined);
+  await writeFile(config, "{");
+  assert.equal(await registeredWorktree(registry, notice), undefined);
+  await writeFile(config, valid + "\n");
+  await rm(path.join(linked, "src/main/java/demo/A.java"));
+  assert.equal(await worktreeNotice(linked), undefined);
+  assert.equal(await registeredWorktree(registry, notice), undefined);
+  await rm(path.join(primary, ".git/worktrees", notice.slot, "gitdir"));
+  assert.equal(await registeredWorktree(registry, notice), undefined);
+});
+
+test("S5b a verified checkout refreshes a path cached before registration", async t => {
+  const { primary, linked } = await createGitWorktreeFamily();
+  const { rename } = await import("node:fs/promises");
+  const { worktreeNotice } = await import("./worktree-prewarm.js");
+  const config = path.join(primary, "aliases.json");
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "primary", root: primary }] }));
+  const app = new JavaLspApplication({ transportMode: "streamable_http", projectsConfigPath: config, index: false });
+  t.after(async () => {
+    await app.close();
+    await rm(path.dirname(primary), { recursive: true, force: true });
+  });
+  await app.initialize();
+  await rename(linked, linked + "-before");
+  const selector = { repoRoot: linked };
+  assert.equal((await app.resolver.resolve(selector)).worktree.isLinkedWorktree, false);
+  await rename(linked + "-before", linked);
+  const notice = await worktreeNotice(linked);
+  assert.ok(notice);
+  await app.runtimes.prewarmRepo(selector, notice.workspaceId);
+  const current = (await app.resolver.resolve(selector)).worktree;
+  assert.equal(current.familyHash, notice.familyHash);
+  assert.equal(current.isLinkedWorktree, true);
+});

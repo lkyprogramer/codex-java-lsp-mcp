@@ -199,3 +199,14 @@ export class WorktreeIdentityCache {
     else this.entries.clear();
   }
 }
+
+/** Only a materialized, tracked Java file qualifies, including sparse checkouts. */
+export async function hasCheckedOutJava(root: string): Promise<boolean> {
+  const { stdout } = await run("git", ["-C", root, "ls-files", "-z", "--", "*.java"],
+    { env: scrubbedGitEnv(), timeout: GIT_COMMAND_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
+  return stdout.split("\0").some(file => {
+    if (!file) return false;
+    const full = path.join(root, file);
+    return lstatSync(full, { throwIfNoEntry: false })?.isFile() && isWithin(root, full);
+  });
+}
