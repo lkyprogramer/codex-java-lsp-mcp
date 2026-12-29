@@ -13,7 +13,7 @@ import { builderJobFor, startBuildProcess, type BuilderHeartbeat } from "../../i
 import { BuildScheduler, DELTA_INPUT_LIMIT, type BuildAttempt, type BuildGrant, type BuildHint, type BuildSelection } from "../../index-builder/build-scheduler.js";
 import type { BuilderJob } from "../../index-builder/incremental.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
-import { JavaIntelligenceError, rethrowIfTerminal } from "../../runtime/intelligence-error.js";
+import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
 import { beginPrepareObservation } from "../../telemetry/impact-telemetry.js";
 import { isLinkedWorktreeRoot } from "../../worktree-identity.js";
 import { computeExtractorVersion } from "../build-fingerprint.js";
@@ -24,7 +24,8 @@ import type { QueryOpName, QueryOps, QueryRequest, SnapshotIndexStatus } from ".
 import { QueryPool, type QueryCompletion } from "./query-pool.js";
 import { queryOpTask, spawnQueryWorker } from "./query-process.js";
 import { PreparationWait, RoundPreparation, waitForRequestFence } from "./request-fence.js";
-import { hashSeedFile, type FaultHook, type SeedDigest } from "./seal.js";
+import type { FaultHook } from "./seal.js";
+import { SeedProbe } from "./seed-digest.js";
 import { SnapshotStore, type BuildJob, type LeasePurpose, type SnapshotLease, type SweepReport } from "./snapshot-store.js";
 import type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
 export type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
@@ -449,12 +450,15 @@ export class IndexOwner {
    * same buildKey whose content differs least from this capture, judged by hash. It is returned under a
    * candidate-scan lease, so no publish or GC can reclaim it before it is bound or cloned.
    */
-  async seedFor(workspaceId: string, verification: TrackerVerification, maxDiffExclusive = Infinity, observeCandidates?: (count: number) => void): Promise<SeedBase | undefined> {
+  async seedFor(workspaceId: string, verification: TrackerVerification, maxDiffExclusive = Infinity, observeCandidates?: (count: number) => void, probe?: SeedProbe): Promise<SeedBase | undefined> {
     const buildKey = verification.round.buildKey;
-    const candidates = this.store.seedCandidates(workspaceId, buildKey, verification.round.root, verification.contentManifestId);
+    const candidates = this.store.seedCandidates(workspaceId, buildKey, verification.round.root, verification.contentManifestId,
+      first => { if (!this.contents.has(first)) probe?.start(first); });
+    probe?.select(candidates[0]);
     observeCandidates?.(candidates.length);
     let best: (SeedBase & { size: number }) | undefined;
     for (const snapshotId of candidates.slice(0, MAX_SEED_CANDIDATES)) {
+      probe?.select(snapshotId);
       let lease: SnapshotLease | undefined;
       try { lease = this.store.acquire(snapshotId, "candidate-scan"); } catch { continue; } // being reclaimed: not a base
       try {
@@ -469,6 +473,7 @@ export class IndexOwner {
       } catch { /* unreadable: not a base */ } finally { lease?.release(); }
       if (best?.size === 0) break;
     }
+    probe?.select(best?.verification.noop ? best.snapshotId : undefined);
     return best;
   }
 
@@ -805,19 +810,13 @@ export class WorkspaceIndex {
     this.wakePrepareWaiters();
   }
 
-  private startSeedProbe(round: TrackerRound, bound: WorkspaceBinding | undefined, signal: AbortSignal): Promise<SeedDigest | undefined> | undefined {
+  private startSeedProbe(round: TrackerRound, bound: WorkspaceBinding | undefined, probe: SeedProbe): void {
     this.roundPreparation.dispatched = true;
     const candidates = bound ? [] : this.owner.store.seedCandidates(this.workspaceId, round.buildKey, round.root);
     if (!bound) this.roundPreparation.noteCandidates(candidates.length);
     this.firstBindingCanReuse = candidates.length > 0;
     const only = candidates.length === 1 ? candidates[0] : undefined;
-    if (only && this.owner.store.isVerified(only)) {
-      return hashSeedFile(this.owner.store.snapshotPath(only), signal).catch(error => {
-        // The normal bind path verifies the entire file if the speculative read did not finish.
-        if (!signal.aborted) rethrowIfTerminal(error);
-        return undefined;
-      });
-    }
+    if (only) probe.start(only);
   }
 
   private async runRound(): Promise<void> {
@@ -836,8 +835,7 @@ export class WorkspaceIndex {
     mode = round.mode;
     store.track(this.workspaceId, this.tracker.trackedState());
     let seed: SeedBase | undefined;
-    const digestAbort = new AbortController();
-    let digest: Promise<SeedDigest | undefined> | undefined;
+    const probe = new SeedProbe(store);
     let hint: BuildHint | undefined;
     const detail: RoundDetail = {};
     const timings: NonNullable<RoundDetail["timings"]> = {};
@@ -847,7 +845,7 @@ export class WorkspaceIndex {
     };
     try {
       const bound = store.binding(this.workspaceId);
-      digest = this.startSeedProbe(round, bound, digestAbort.signal);
+      this.startSeedProbe(round, bound, probe);
       // Fault seam: a dispatched round of a known mode, not yet confirmed (the workspace is not FRESH).
       await this.owner.options.faultAt?.(`round-${mode}`);
       const own = bound ? await this.baseOf(bound.snapshotId) : undefined;
@@ -862,7 +860,7 @@ export class WorkspaceIndex {
       // it. An ordinary edit's superseded snapshot is deleted as before.
       const switched = Boolean(bound) && ownDiff > DELTA_INPUT_LIMIT;
       if (!bound || keyChanged || tooFar) seed = await timed("seedMs", () => this.owner.seedFor(this.workspaceId, againstOwn, tooFar ? ownDiff : Infinity,
-        count => this.roundPreparation.noteCandidates(count)));
+        count => this.roundPreparation.noteCandidates(count), probe));
       const verification = seed?.verification ?? againstOwn;
       Object.assign(detail, { changed: verification.changed.length, deleted: verification.deleted.length, hashed: verification.hashed,
         statted: verification.statted, ...(seed ? { seedFrom: seed.snapshotId } : {}) });
@@ -871,10 +869,11 @@ export class WorkspaceIndex {
         // Zero diff: the own binding only moves its watermark; a seed binds the sibling's snapshot after a full manifest/file check.
         detail.actualBuildMode = "none";
         const plan = this.tracker.planFor(verification);
-        const binding = seed ? await timed("publishMs", async () => store.bindVerified(plan, seed!.snapshotId, {
-          indexedGeneration: seed!.status.indexedGeneration, plannedMode: "seed-bind",
-          actualBuildMode: "none", comparisonBaseSnapshotId: seed!.snapshotId
-        }, await digest)) : await store.confirmNoop(plan);
+        const selected = seed;
+        const binding = selected ? await timed("publishMs", async () => store.bindVerified(plan, selected.snapshotId, {
+          indexedGeneration: selected.status.indexedGeneration, plannedMode: "seed-bind",
+          actualBuildMode: "none", comparisonBaseSnapshotId: selected.snapshotId
+        }, await probe.result(selected.snapshotId))) : await store.confirmNoop(plan);
         this.tracker.complete(round, binding);
         Object.assign(detail, { kind: seed ? "seed-bind" : "noop", snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion, boundAt: Date.now() });
         this.finish("noop", mode, started, undefined, detail);
@@ -888,7 +887,7 @@ export class WorkspaceIndex {
         return;
       }
       this.roundPreparation.seedState = "building";
-      digestAbort.abort();
+      probe.cancel();
       this.endFirstBindingReuse();
       const baseId = seed?.snapshotId ?? bound?.snapshotId;
       // Census members only (Java sources, resource XML): a path delta reads exactly these; anything else rescans.
@@ -994,9 +993,8 @@ export class WorkspaceIndex {
       store.track(this.workspaceId, this.tracker.trackedState());
       this.finish("failed", mode, started, error, detail, round.workMark);
     } finally {
-      digestAbort.abort();
       seed?.lease.release();
-      await digest;
+      await probe.close();
     }
   }
 

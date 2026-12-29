@@ -16,6 +16,7 @@ import { ownerFixture } from "../../test-support/owner-fixture.js";
 import { IndexOwner, MAX_SEED_CANDIDATES, type IndexOwnerOptions, type OwnerEvent } from "./index-owner.js";
 import { PUBLICATION_HISTORY_FILE, type SnapshotPublication } from "./publication-history.js";
 import { readSnapshotContent } from "./seal.js";
+import { SeedProbe } from "./seed-digest.js";
 import { FSEVENT_FLAGS, type TrackerSourceFactory } from "./workspace-tracker.js";
 
 const dirname = import.meta.dirname;
@@ -645,4 +646,33 @@ test("owner teardown stops trackers before removing their cache directory", asyn
     assert.equal(cachePresentAtStop, true);
     assert.equal(existsSync(dir), false);
   });
+});
+
+test("S5a multi-candidate probing reads only the verified cold exact sibling and skips a warm manifest", async t => {
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-probe-");
+  const cache = path.join(dir, "cache");
+  const ctx = await openOwner(owners, cache);
+  const exact = await bound(ctx, await repo(dir, "源代码"));
+  const other = await repo(dir, "other");
+  await addMethod(other, "onlyOther");
+  const changed = await bound(ctx, other);
+  assert.notEqual(exact.binding.snapshotId, changed.binding.snapshotId);
+  await ctx.owner.stop();
+  const cold = await openOwner(owners, cache);
+  const store = cold.owner.store;
+  assert.equal(store.isVerified(exact.binding.snapshotId), true);
+  const prefetch = t.mock.method(store, "prefetchSeed");
+  for (const name of ["冷", "热"]) {
+    const twin = await repo(dir, name);
+    const result = await bound(cold, twin);
+    assert.equal(result.binding.snapshotId, exact.binding.snapshotId);
+    assert.equal(cold.jobsFor(twin).length, 0);
+    assert.equal(prefetch.mock.callCount(), 1, "a cached content map leaves no scan to overlap");
+    assert.equal(prefetch.mock.calls[0]?.arguments[0], exact.binding.snapshotId);
+  }
+  const probe = new SeedProbe(store);
+  probe.start(exact.binding.snapshotId);
+  probe.select(changed.binding.snapshotId);
+  assert.equal(probe.result(exact.binding.snapshotId), undefined);
+  await probe.close();
 });

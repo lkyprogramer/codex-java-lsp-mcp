@@ -42,9 +42,16 @@ export function newSnapshotId(): string {
 // Moved to src/atomic-file.ts; re-exported so snapshot modules keep one import site.
 export { syncDir, syncFile, writeFileAtomic } from "../../atomic-file.js";
 
-async function fileSha256(file: string, signal?: AbortSignal): Promise<string> {
+export async function fileSha256(file: string, signal?: AbortSignal, afterFirstChunk?: (bytesRead: number) => Promise<void>): Promise<string> {
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file, { signal, highWaterMark: 1024 * 1024 })) hash.update(chunk as Buffer);
+  for await (const chunk of createReadStream(file, { signal, highWaterMark: 1024 * 1024 })) {
+    const bytes = chunk as Buffer;
+    hash.update(bytes);
+    if (afterFirstChunk) {
+      await afterFirstChunk(bytes.byteLength);
+      afterFirstChunk = undefined;
+    }
+  }
   return hash.digest("hex");
 }
 
@@ -252,8 +259,10 @@ export async function hashSeedFile(file: string, signal: AbortSignal): Promise<S
   return runSealStep<SeedDigest>({ step: "seed-digest", file }, signal);
 }
 
+type Verified = Extract<VerificationRecord, { result: "VERIFIED" }>;
+
 /** Strictly read a sealed snapshot's manifest; `verifyFile` also requires its VERIFIED record and re-hashes the database against it. */
-export async function readSealedManifest(layout: Mac1Layout, snapshotId: string, options: { verifyFile?: boolean; seedDigest?: SeedDigest } = {}): Promise<SnapshotManifest> {
+export async function readSealedManifest(layout: Mac1Layout, snapshotId: string, options: { verifyFile?: boolean; seedDigest?: SeedDigest; expected?: Verified } = {}): Promise<SnapshotManifest> {
   assertId("snapshotId", snapshotId);
   const directory = path.join(layout.snapshots, snapshotId);
   const manifest = parseSnapshotManifest(JSON.parse(await readFile(path.join(directory, MANIFEST_FILE), "utf8")));
@@ -268,8 +277,16 @@ export async function readSealedManifest(layout: Mac1Layout, snapshotId: string,
     const record = await readVerification(layout, snapshotId);
     if (record?.result !== "VERIFIED") throw new Error(`snapshot ${snapshotId}: not verified`);
     const prior = options.seedDigest;
-    const digest = prior?.file === file && prior.key === statKey(await stat(file, { bigint: true }))
-      ? prior.sha256 : await fileSha256(file);
+    const expected = options.expected;
+    if (expected && (record.at !== expected.at || record.bytes !== expected.bytes || record.sha256 !== expected.sha256)) {
+      throw new Error(`snapshot ${snapshotId}: verification changed`);
+    }
+    const key = statKey(await stat(file, { bigint: true }));
+    const matches = prior?.file === file && prior.key === key;
+    // Store commits must never start a new full read while holding the serialization queue.
+    if (expected && !matches) throw new Error(`snapshot ${snapshotId}: database changed after digest`);
+    const digest = matches ? prior.sha256 : await fileSha256(file);
+    if (!matches && statKey(await stat(file, { bigint: true })) !== key) throw new Error(`snapshot ${snapshotId}: database changed during digest`);
     if (record.bytes !== info.size || digest !== record.sha256) throw new Error(`snapshot ${snapshotId}: database digest mismatch`);
   }
   return manifest;
