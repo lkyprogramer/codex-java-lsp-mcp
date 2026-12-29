@@ -1,7 +1,7 @@
 // input: MCP tool requests that need Java semantic information.
 // output: Managed Eclipse JDT LS requests and normalized raw LSP responses.
 // pos: Stateful LSP client and process manager for the generic Java LSP MCP bridge.
-import { createWriteStream, existsSync, rmSync } from "node:fs";
+import { createWriteStream, existsSync, rmSync, type WriteStream } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -876,6 +876,9 @@ export class JdtlsSession extends JdtlsLspClient {
     this.attachAttemptLogging(attempt);
 
     try {
+      if (childHasExited(attempt.child) && !this.terminallyStopped && this.lifecycleState === "BROKEN") {
+        throw new JavaIntelligenceError("JDT_BROKEN", `JDT LS exited before initialization (code=${attempt.child.exitCode ?? ""} signal=${attempt.child.signalCode ?? ""})`);
+      }
       this.assertStartPending();
       if (this.pendingLease && attempt.child.pid !== undefined) {
         const recorded = await this.pendingLease.recordJdtlsPid(attempt.child.pid);
@@ -1019,17 +1022,18 @@ export class JdtlsSession extends JdtlsLspClient {
   }
 
   private attachAttemptLogging(attempt: JdtlsTransportAttempt): void {
-    const logStream = createWriteStream(this.logFile, { flags: "a" });
-    attempt.child.stderr.on("data", (chunk: Buffer) => {
-      logStream.write(chunk);
-    });
-    attempt.child.once("exit", (code, signal) => {
-      logStream.write(`\n[jdtls exited] code=${code ?? ""} signal=${signal ?? ""}\n`);
-      logStream.end();
-      this.liveAttempts.delete(attempt);
-      if (this.liveAttempts.size === 0) {
-        touchRepoCache(this.repoRoot, { jdtlsPid: undefined });
+    let logStream: WriteStream | undefined = createWriteStream(this.logFile, { flags: "a" });
+    // A failing log file never crashes the MCP server: stop writing on error.
+    logStream.on("error", () => { logStream = undefined; });
+    const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      const stream = logStream;
+      logStream = undefined;
+      if (stream && !stream.destroyed && !stream.writableEnded) {
+        stream.write(`\n[jdtls exited] code=${code ?? ""} signal=${signal ?? ""}\n`);
+        stream.end();
       }
+      this.liveAttempts.delete(attempt);
+      if (this.liveAttempts.size === 0) touchRepoCache(this.repoRoot, { jdtlsPid: undefined });
       // Identity guards: a stopped or superseded child's exit must never
       // overwrite the state of the session that replaced it.
       const ownsReadyProcess = this.process === attempt.child;
@@ -1046,10 +1050,7 @@ export class JdtlsSession extends JdtlsLspClient {
       }
       if (ownsReadyProcess) {
         this.importState = this.lifecycleState === "STOPPED" ? "NOT_STARTED" : "FAILED";
-        if (this.readyStableTimer) {
-          clearTimeout(this.readyStableTimer);
-          this.readyStableTimer = undefined;
-        }
+        if (this.readyStableTimer) { clearTimeout(this.readyStableTimer); this.readyStableTimer = undefined; }
         // A STARTING attempt's failure is recorded once by the shared start
         // promise catch, so only a READY child's death is counted here. The
         // same is true of the lease release: a STARTING attempt's failure
@@ -1057,18 +1058,17 @@ export class JdtlsSession extends JdtlsLspClient {
         this.restartBackoff.recordFailure("JDT_BROKEN");
         void this.releasePendingLease();
       }
-      try {
-        attempt.connection.dispose();
-      } catch {
-        // Disposing an already-dead connection must not break exit handling.
-      }
+      try { attempt.connection.dispose(); } catch { /* Disposing an already-dead connection must not break exit handling. */ }
       this.process = undefined;
       this.connection = undefined;
       this.startAttempt = undefined;
       this.startedAt = undefined;
       if (this.lifecycleState !== "STARTING") void this.releasePendingLease();
       this.transition(this.lifecycleState === "STOPPED" ? "STOPPED" : "BROKEN", true);
-    });
+    };
+    if (childHasExited(attempt.child)) { onExit(attempt.child.exitCode, attempt.child.signalCode); return; }
+    attempt.child.stderr.on("data", (chunk: Buffer) => { if (logStream && !logStream.destroyed && !logStream.writableEnded) logStream.write(chunk); });
+    attempt.child.once("exit", onExit);
   }
 
   private armReadyStabilityReset(attempt: JdtlsTransportAttempt): void {

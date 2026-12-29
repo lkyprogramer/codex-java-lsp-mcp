@@ -2045,3 +2045,101 @@ test("public position and references report an incomplete import instead of succ
     assert.equal(factory.connections[0]!.count("textDocument/implementation"), 1);
   } finally { await session.stop(); await ready.catch(() => undefined); }
 });
+
+test("unwritable jdtls logFile (EISDIR) degrades without crashing the server", async () => {
+  const { session, factory } = harness(fakeTransportFactory({ initializeResult: { capabilities: {} } }));
+  const logFile = session.status().logFile;
+  const scratch = path.dirname(path.dirname(logFile));
+  mkdirSync(logFile, { recursive: true });
+  try {
+    await session.ensureStarted(DeadlineBudget.fromTimeout(5000));
+    assert.equal(session.status().state, "READY");
+    const child = factory.children[0];
+    assert.ok(child);
+    child.stderr.write(Buffer.from("stderr while logFile is a directory\n"));
+    await delay(30);
+    assert.equal(session.status().state, "READY");
+    await session.stop();
+    assert.equal(session.status().state, "STOPPED");
+  } finally {
+    await session.stop();
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("late stderr chunks after child exit do not throw ERR_STREAM_WRITE_AFTER_END", async () => {
+  const { session, factory } = harness(fakeTransportFactory({ initializeResult: { capabilities: {} } }));
+  const logFile = session.status().logFile;
+  const scratch = path.dirname(path.dirname(logFile));
+  try {
+    await session.ensureStarted(DeadlineBudget.fromTimeout(5000));
+    const child = factory.children[0];
+    assert.ok(child);
+    child.stderr.write(Buffer.from("before exit\n"));
+    child.exit(1, null);
+    child.stderr.write(Buffer.from("after exit\n"));
+    await delay(30);
+    assert.equal(session.status().state, "BROKEN");
+    const logText = readFileSync(logFile, "utf8");
+    assert.match(logText, /\[jdtls exited\] code=1 signal=/);
+    assert.doesNotMatch(logText, /after exit/);
+  } finally {
+    await session.stop();
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("early child exit during trackSpawnedChild closes logStream and cleans up attempt", async () => {
+  const inner = sequenceTransportFactory([
+    { initializeResult: { capabilities: {} } },
+    { initializeResult: { capabilities: {} } }
+  ]);
+  let exitListenerCallsOnFirstChild = 0;
+  const factory: FakeJdtlsTransportFactory = Object.assign(Object.create(Object.getPrototypeOf(inner)), inner, {
+    spawn(input: Parameters<FakeJdtlsTransportFactory["spawn"]>[0]) {
+      const attempt = inner.spawn(input);
+      if (inner.spawnCalls === 1) {
+        const originalOnce = attempt.child.once.bind(attempt.child);
+        attempt.child.once = (event, listener) => {
+          if (event === "exit") exitListenerCallsOnFirstChild += 1;
+          return originalOnce(event, listener);
+        };
+        queueMicrotask(() => {
+          inner.children[0]?.exit(1, null);
+        });
+      }
+      return attempt;
+    }
+  });
+  const { session, advance } = harness(factory);
+  const logFile = session.status().logFile;
+  const scratch = path.dirname(path.dirname(logFile));
+  try {
+    await assert.rejects(
+      () => session.ensureStarted(DeadlineBudget.fromTimeout(5000)),
+      (error: unknown) => error instanceof JavaIntelligenceError && error.code === "JDT_BROKEN"
+    );
+    assert.equal(session.status().state, "BROKEN");
+    assert.equal(session.status().started, false);
+    assert.equal(exitListenerCallsOnFirstChild, 0, "must not register an unfired exit listener on an already-exited child");
+    let logText = "";
+    for (let i = 0; i < 100; i += 1) {
+      try {
+        logText = readFileSync(logFile, "utf8");
+        if (logText.includes("[jdtls exited]")) break;
+      } catch {
+        // wait for async stream flush
+      }
+      await delay(5);
+    }
+    assert.match(logText, /\[jdtls exited\] code=1 signal=/);
+
+    // No stale liveAttempts entry should block a subsequent clean restart.
+    advance(60_000);
+    await session.ensureStarted(DeadlineBudget.fromTimeout(5000));
+    assert.equal(session.status().state, "READY");
+  } finally {
+    await session.stop();
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
