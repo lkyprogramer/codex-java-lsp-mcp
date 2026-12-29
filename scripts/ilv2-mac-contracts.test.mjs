@@ -30,10 +30,25 @@ test("isMain runs a script started through a symlinked directory and stays false
   const real = path.join(root, "real");
   await mkdir(real);
   const contracts = new URL("./ilv2-mac-contracts.mjs", import.meta.url).href;
-  await writeFile(path.join(real, "entry.mjs"), `import { isMain } from ${JSON.stringify(contracts)};\nprocess.stdout.write(String(isMain(import.meta.url)));\n`);
+  await writeFile(path.join(real, "entry.mjs"), `import { isMain } from ${JSON.stringify(contracts)};\nprocess.stdout.write(String(isMain(import.meta.filename)));\n`);
   await writeFile(path.join(real, "importer.mjs"), `import "./entry.mjs";\n`);
   await symlink(real, path.join(root, "link"));
   for (const [file, expected] of [[path.join(real, "entry.mjs"), "true"], [path.join(root, "link", "entry.mjs"), "true"], [path.join(root, "link", "importer.mjs"), "false"]]) {
+    assert.equal((await execute(process.execPath, [file])).stdout, expected, file);
+  }
+});
+test("isMain handles paths containing # and % directly and through symlinks", async t => {
+  const root = await directory(t, "ilv2-is-main-special-");
+  const real = path.join(root, "real#100%");
+  const link = path.join(root, "link#50%");
+  await mkdir(real);
+  const contracts = new URL("./ilv2-mac-contracts.mjs", import.meta.url).href;
+  const entry = path.join(real, "entry#1%.mjs");
+  const importer = path.join(real, "importer#1%.mjs");
+  await writeFile(entry, `import { isMain } from ${JSON.stringify(contracts)};\nprocess.stdout.write(String(isMain(import.meta.filename)));\n`);
+  await writeFile(importer, `import "./entry%231%25.mjs";\n`);
+  await symlink(real, link);
+  for (const [file, expected] of [[entry, "true"], [path.join(link, "entry#1%.mjs"), "true"], [path.join(link, "importer#1%.mjs"), "false"]]) {
     assert.equal((await execute(process.execPath, [file])).stdout, expected, file);
   }
 });

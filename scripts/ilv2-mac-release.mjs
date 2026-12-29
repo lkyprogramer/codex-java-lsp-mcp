@@ -183,4 +183,4 @@ export async function runRelease([mode, sha, digest, ...rest], signal) {
   console.log(JSON.stringify({ action, gitSha: sha, receipt: file, sealedRelease: proof, installed, tap: accepted.tap }));
 }
 
-if (isMain(import.meta.url)) runCli(({ signal }) => runRelease(process.argv.slice(2), signal));
+if (isMain(import.meta.filename)) runCli(({ signal }) => runRelease(process.argv.slice(2), signal));

@@ -108,7 +108,7 @@ async function main(argv) {
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main(process.argv.slice(2)).catch(error => {
     console.error("[codex-java-lsp] cache harvest failed", error instanceof Error ? error.message : error);
     process.exitCode = 1;

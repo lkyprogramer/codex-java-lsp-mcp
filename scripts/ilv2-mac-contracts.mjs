@@ -6,7 +6,6 @@ import { realpathSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 export const CONTRACT_VERSION = "ilv2-mac-run/v1";
 // User-approved absolute timing-window admission limit (2026-10-21).
@@ -27,15 +26,16 @@ export const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 export const readJson = async file => JSON.parse(await readFile(file, "utf8"));
 export const writeJson = (file, value) => writeFile(file, `${JSON.stringify(value, null, 2)}\n`);
 export function requireValue(condition, message) { if (!condition) throw new Error(message); }
-// Node resolves symlinks in the entry module's URL but not in argv[1] (/var -> /private/var on macOS),
+// Node resolves symlinks in the entry module's filename but not in argv[1] (/var -> /private/var on macOS),
 // so compare real paths; otherwise a script started through a link silently does nothing.
-export function isMain(meta) {
+export function isMain(moduleFilename) {
   if (!process.argv[1]) return false;
   const entry = path.resolve(process.argv[1]);
-  try { return realpathSync(entry) === realpathSync(fileURLToPath(meta)); }
+  const target = path.resolve(moduleFilename);
+  try { return realpathSync(entry) === realpathSync(target); }
   catch (error) {
     if (error.code !== "ENOENT") throw error;
-    return entry === fileURLToPath(meta);
+    return entry === target;
   }
 }
 export function cliOptions(args, names) {

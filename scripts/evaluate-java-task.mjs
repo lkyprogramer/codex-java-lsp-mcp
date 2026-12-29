@@ -1527,7 +1527,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
   main().then(code => process.exit(code)).catch(error => {
     console.error(String(error?.stack ?? error));
     process.exit(1);

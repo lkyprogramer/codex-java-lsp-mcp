@@ -149,7 +149,7 @@ export async function validateCloseout(manifest) {
   return { status: unregisteredPaths.length || expiredResidualPaths.length ? "FAIL" : "PASS", unregisteredPaths, expiredResidualPaths, expiredResidualBytes,
     carryOver: manifest.artifacts.filter(row => row.carryOver) };
 }
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   const options = cliOptions(process.argv.slice(2), ["--manifest", "--finish"]);
   requireValue(Boolean(options.manifest) !== Boolean(options.finish), "choose --manifest or --finish");
   const manifest = await readJson(options.manifest ?? options.finish);

@@ -82,7 +82,7 @@ export function summarize(plan, calls, { since = -Infinity, until = Infinity } =
 export async function readCalls(file) {
   return (await readFile(file, "utf8")).split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
 }
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   const options = cliOptions(process.argv.slice(2), ["--telemetry", "--calls", "--plan", "--since", "--until", "--out"]);
   const runtime = await verifyRuntime();
   const since = Date.parse(options.since), until = Date.parse(options.until);

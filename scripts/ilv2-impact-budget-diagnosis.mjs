@@ -285,4 +285,4 @@ async function main(args) {
   console.log(JSON.stringify(summary, null, 2));
 }
 
-if (isMain(import.meta.url)) runCli(() => main(process.argv.slice(2)));
+if (isMain(import.meta.filename)) runCli(() => main(process.argv.slice(2)));

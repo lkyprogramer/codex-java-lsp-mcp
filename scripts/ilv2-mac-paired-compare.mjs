@@ -109,4 +109,4 @@ async function main(args) {
   process.exitCode = result.status === "COMPARED" ? 0 : result.status === "INCOMPLETE" ? 1 : 2;
 }
 
-if (isMain(import.meta.url)) runCli(() => main(process.argv.slice(2)));
+if (isMain(import.meta.filename)) runCli(() => main(process.argv.slice(2)));

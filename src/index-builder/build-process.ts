@@ -5,7 +5,6 @@
 //      "report") so the full waits for the scheduler's full slot.
 import { fork } from "node:child_process";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { ownerChildStdio } from "../mac-platform/owner-lock.js";
 import type { BuildAttempt, BuildGrant, BuildHint, BuildOutcome } from "./build-scheduler.js";
 import type { BuilderJob, BuilderJobResult } from "./incremental.js";
@@ -111,7 +110,7 @@ async function runWorker(): Promise<void> {
 }
 
 const entry = process.argv[1];
-if (entry && typeof process.send === "function" && import.meta.url === pathToFileURL(path.resolve(entry)).href) {
+if (entry && typeof process.send === "function" && path.resolve(entry) === workerPath) {
   runWorker().catch(error => {
     process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
     process.exit(1);

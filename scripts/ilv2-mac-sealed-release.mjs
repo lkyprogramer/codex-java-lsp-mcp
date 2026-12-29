@@ -132,7 +132,7 @@ export async function validateUpgradeTarget([runtime, plist, logs, cache, owners
   return release;
 }
 
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   if (process.argv[2] === "--validate-upgrade-target") {
     requireValue(process.argv.length === 11, "invalid upgrade target arguments");
     console.log(await validateUpgradeTarget(process.argv.slice(3)));

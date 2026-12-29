@@ -475,7 +475,7 @@ export async function runFullDelta({repo,history,out,work=out,changes=GATE_CHANG
   throw error;
  }
 }
-if(isMain(import.meta.url)) runCli(async()=>{
+if(isMain(import.meta.filename)) runCli(async()=>{
  const options=cliOptions(process.argv.slice(2),['--repo','--history','--out','--work','--changes','--resume-base','--cost-only','--correctness-only','--diagnostic']);
  // Defaults keep the copy in the run's tmp and the evidence in its raw tree.
  const name=path.basename(options.history??'');

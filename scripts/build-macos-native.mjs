@@ -81,7 +81,7 @@ export async function buildMacNative(repoRoot = root) {
   } catch (error) { await rm(output, { recursive: true, force: true }); throw error; }
 }
 
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   if (process.argv.length > 3 || (process.argv[2] && process.argv[2] !== "--build")) throw new Error("expected optional --build");
   await verifyRuntime();
   if (process.argv[2] === "--build") {

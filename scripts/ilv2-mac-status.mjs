@@ -96,7 +96,7 @@ export async function checkStatus({ statusFile = STATUS_FILE, manualFile = MANUA
   return { status: errors.length ? "FAIL" : "PASS", errors, summary };
 }
 
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   const options = cliOptions(process.argv.slice(2), ["--status", "--manual", "--manual-dir"]);
   const result = await checkStatus({ statusFile: options.status ?? STATUS_FILE, manualFile: options.manual ?? MANUAL_FILE,
     manualDir: options["manual-dir"] ?? MANUAL_DIR });

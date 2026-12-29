@@ -83,7 +83,7 @@ export async function replaceOwnerBundle(prepared, destination, options) {
   if (present) await rm(displaced, { recursive: true });
 }
 
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   const [command, first, second, ...rest] = process.argv.slice(2);
   if (rest.length || !first || !["prepare", "verify", "replace"].includes(command) || (command !== "verify" && !second)) throw new Error("usage: managed-owner-launcher.mjs prepare <release> <bundle> | verify <bundle> [previous-bundle] | replace <prepared> <fixed>");
   if (command === "prepare") await prepareOwnerBundle(first, second);

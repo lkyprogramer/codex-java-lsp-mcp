@@ -141,7 +141,7 @@ export async function probeEnvironment({ timeoutMs, readTarget, toolchains } = {
   return { schema: "ilv2-mac-env-probe/v1", status, runtime: { execPath: runtime.execPath, runtimeManifestSha256: runtime.runtimeManifestSha256 }, checks, elapsedMs: performance.now() - started };
 }
 
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   const options = cliOptions(process.argv.slice(2), ["--timeout-ms", "--read", "--toolchains"]);
   const result = await probeEnvironment({ timeoutMs: options["timeout-ms"] ? Number(options["timeout-ms"]) : 5000, readTarget: options.read, toolchains: options.toolchains });
   if (process.env.ILV2_EVIDENCE_ROOT) await writeJson(path.join(process.env.ILV2_EVIDENCE_ROOT, "env-probe.json"), result);

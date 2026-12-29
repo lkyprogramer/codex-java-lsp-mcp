@@ -82,7 +82,7 @@ async function main(args) {
   process.exitCode = await runFixtureProcess(binary, ["owner", cache, entry]);
 }
 
-if (isMain(import.meta.url)) main(process.argv.slice(2)).catch(error => {
+if (isMain(import.meta.filename)) main(process.argv.slice(2)).catch(error => {
   console.error("[ilv2-mac-fixture-exec]", error);
   process.exitCode = 1;
 });

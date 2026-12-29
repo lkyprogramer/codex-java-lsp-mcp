@@ -223,7 +223,7 @@ export async function composeTaskResult({ runRoot, verdictFile, outFile, statusF
   return { result, statusCheck: await checkStatus({ statusFile, manualFile, manualDir }) };
 }
 
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   const [command, ...args] = process.argv.slice(2);
   if (command === "manifest") {
     const options = cliOptions(args, ["--run-root", "--gate", "--extra"]);

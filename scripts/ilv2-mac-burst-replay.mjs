@@ -79,7 +79,7 @@ export async function replay(plan, driver, { out, runRoot, signal } = {}) {
   if (failure) throw failure.reason;
   return result;
 }
-if (isMain(import.meta.url)) runCli(async ({ signal }) => {
+if (isMain(import.meta.filename)) runCli(async ({ signal }) => {
   const options = cliOptions(process.argv.slice(2), ["--mode", "--driver", "--frozen", "--plan", "--out", "--port", "--service-work", "--url", "--expected-instance", "--expected-source"]);
   const runtime = await verifyRuntime();
   const plan = validatePlan(await readJson(options.plan));

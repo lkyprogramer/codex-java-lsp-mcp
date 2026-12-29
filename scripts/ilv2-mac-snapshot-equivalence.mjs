@@ -180,7 +180,7 @@ export async function selfTest({ out, files = 1000, changes = [20, 200] }) {
   return report;
 }
 
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   const [command, ...args] = process.argv.slice(2);
   if (command === "digest") {
     const options = cliOptions(args, ["--db"]);

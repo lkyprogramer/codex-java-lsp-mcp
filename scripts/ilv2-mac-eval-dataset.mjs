@@ -407,4 +407,4 @@ async function main(args) {
   } else throw new Error("usage: ilv2-mac-eval-dataset.mjs convert --curation F --inputs F --candidates F,F --out DIR | verify --dataset MANIFEST | schedule --tasks F --drivers a,b --repeats N --seed S --deadline-ms N --out F");
 }
 
-if (isMain(import.meta.url)) runCli(() => main(process.argv.slice(2)));
+if (isMain(import.meta.filename)) runCli(() => main(process.argv.slice(2)));

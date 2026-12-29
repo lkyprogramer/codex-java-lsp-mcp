@@ -149,7 +149,7 @@ export async function reanalyzeWithSupplements(primaryDir, supplementDirs, candi
   return { ...combineMeasurements(reports), provenance, source: current.identity.source };
 }
 
-if (isMain(import.meta.url)) {
+if (isMain(import.meta.filename)) {
   const options = cliOptions(process.argv.slice(2), ["--evidence", "--supplements", "--out"]);
   requireValue(options.evidence, "--evidence DIR required");
   const result = options.supplements ? await reanalyzeWithSupplements(options.evidence, JSON.parse(await readFile(options.supplements))) : await reanalyze(path.resolve(options.evidence));

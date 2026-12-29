@@ -10,7 +10,7 @@
 //         形状映射与计划完整性（缺行补 MISSING、重复行直接报错），不打分。
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 
 export const FROZEN_RESULTS_SCHEMA = "java-specialist-results/v1";
 
@@ -295,7 +295,7 @@ async function main(argv = process.argv.slice(2)) {
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
   main().then(code => process.exit(code)).catch(error => {
     console.error(String(error?.stack ?? error));
     process.exit(1);

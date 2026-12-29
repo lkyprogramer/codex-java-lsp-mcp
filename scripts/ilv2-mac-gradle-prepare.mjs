@@ -314,7 +314,7 @@ export async function prepareGradle(planFile, formal = false) {
   return out;
 }
 
-if (isMain(import.meta.url)) {
+if (isMain(import.meta.filename)) {
   const args = process.argv.slice(2);
   const validation = ["--validate-install", "--validate-sealed-install", "--validate-formal-install"];
   const formalPrepare = args[0] === "--prepare-formal";

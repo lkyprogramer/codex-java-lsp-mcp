@@ -53,7 +53,7 @@ async function checkNativeDependencies(repoRoot) {
   return { schema: "ilv2-mac-dependency-load/v1", status: "PASS", node: { execPath: process.execPath, version: process.version, arch: process.arch }, loader: path.relative(dependencies, loaderPath), bindings, parse: { rootType: tree.rootNode.type, hasError: tree.rootNode.hasError } };
 }
 
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   const [operation, ...args] = process.argv.slice(2);
   let result;
   if (operation === "check") {

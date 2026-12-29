@@ -11,7 +11,6 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { writeFileAtomic } from "../atomic-file.js";
 import {
@@ -587,9 +586,9 @@ function anchorFor(cli: SemanticFirstTouchCli): FirstTouchAnchor {
   };
 }
 
-export function isMainModule(argvPath: string | undefined, moduleUrl: string): boolean {
+export function isMainModule(argvPath: string | undefined, moduleFilename: string): boolean {
   if (!argvPath) return false;
-  return canonicalPath(argvPath) === canonicalPath(fileURLToPath(moduleUrl));
+  return canonicalPath(argvPath) === canonicalPath(moduleFilename);
 }
 
 function canonicalPath(value: string): string {
@@ -600,7 +599,7 @@ function canonicalPath(value: string): string {
   }
 }
 
-const isMain = isMainModule(process.argv[1], import.meta.url);
+const isMain = isMainModule(process.argv[1], import.meta.filename);
 if (isMain) {
   main().catch(error => {
     console.error(error instanceof Error ? error.stack ?? error.message : error);

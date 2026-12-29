@@ -5,7 +5,6 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 
 const TEST_ROOT_PREFIX = "codex-java-lsp-test-";
 
@@ -88,7 +87,7 @@ export function runIsolatedTests(arguments_ = process.argv.slice(2)) {
 }
 
 function isMainModule() {
-  return process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+  return process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename;
 }
 
 if (isMainModule()) {

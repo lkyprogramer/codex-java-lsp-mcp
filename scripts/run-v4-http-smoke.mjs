@@ -113,7 +113,7 @@ export async function runOwnedHttpSmoke({ port = 0, timeoutMs = 60000, signal } 
   }
 }
 
-if (isMain(import.meta.url)) runCli(async ({ signal }) => {
+if (isMain(import.meta.filename)) runCli(async ({ signal }) => {
   if (process.argv[2] === "--serve") {
     if (process.argv.length !== 5) throw new Error("invalid serve arguments");
     await serve(Number(process.argv[3]), process.argv[4]);

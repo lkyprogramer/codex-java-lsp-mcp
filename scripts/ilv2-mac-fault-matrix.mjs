@@ -39,7 +39,7 @@ export async function runFaultCase(driver, scenario, { signal } = {}) {
     phase: scenario.phase, action: scenario.action, startMonoNs: String(started), injectedMonoNs: String(injected), endMonoNs: String(end),
     recoveryMs, ack, checks };
 }
-if (isMain(import.meta.url)) runCli(async ({ signal }) => {
+if (isMain(import.meta.filename)) runCli(async ({ signal }) => {
   const options = cliOptions(process.argv.slice(2), ["--driver", "--plan", "--out"]);
   const runtime = await verifyRuntime();
   const plan = await readJson(options.plan);

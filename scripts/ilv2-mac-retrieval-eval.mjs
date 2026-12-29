@@ -612,4 +612,4 @@ async function main(args, { signal }) {
   process.exitCode = report.status === "MEASURED" ? 0 : 1;
 }
 
-if (isMain(import.meta.url)) runCli(context => main(process.argv.slice(2), context));
+if (isMain(import.meta.filename)) runCli(context => main(process.argv.slice(2), context));

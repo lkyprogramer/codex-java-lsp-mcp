@@ -49,7 +49,7 @@ export async function scanStaged(repoRoot, { rules = [], exclusions = [] } = {})
   requireValue(exclusions.every((_, index) => usedExclusions.has(index)), "unused or stale scan exclusion");
   return { status: findings.length ? "FAIL" : "PASS", files: blobs, findings };
 }
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   const options = cliOptions(process.argv.slice(2), ["--repo", "--policy"]);
   const policy = options.policy ? JSON.parse(await readFile(options.policy, "utf8")) : {};
   const result = await scanStaged(path.resolve(options.repo ?? "."), policy);

@@ -226,7 +226,7 @@ export async function runDev({ name, keepRuns, environment, command }) {
   return report;
 }
 
-if (isMain(import.meta.url)) runCli(async () => {
+if (isMain(import.meta.filename)) runCli(async () => {
   const report = await runDev(parseDevCli(process.argv.slice(2)));
   console.error(JSON.stringify({ dev: report.name, runRoot: report.runRoot, exitCode: report.exitCode, error: report.error ?? null, native: report.native,
     dependencies: report.dependencies, prunedDist: report.prunedDist?.length ?? 0, residual: report.residual?.status ?? null, timings: report.timings,

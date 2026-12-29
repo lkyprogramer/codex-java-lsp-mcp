@@ -23,7 +23,28 @@ test("isMainModule recognizes an entrypoint reached through a filesystem symlink
   symlinkSync(realDirectory, aliasDirectory, process.platform === "win32" ? "junction" : "dir");
 
   try {
-    assert.equal(isMainModule(path.join(aliasDirectory, "semantic-first-touch.js"), pathToFileURL(entrypoint).toString()), true);
+    assert.equal(isMainModule(path.join(aliasDirectory, "semantic-first-touch.js"), entrypoint), true);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("isMainModule handles paths containing # and % directly and through symlinks", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "first-touch-special-#%20-"));
+  const realDirectory = path.join(directory, "real#100%");
+  const aliasDirectory = path.join(directory, "alias#50%");
+  const entrypoint = path.join(realDirectory, "semantic-first-touch#1%.js");
+  const other = path.join(realDirectory, "other.js");
+  mkdirSync(realDirectory);
+  writeFileSync(entrypoint, "// fixture\n");
+  writeFileSync(other, "// other\n");
+  symlinkSync(realDirectory, aliasDirectory, process.platform === "win32" ? "junction" : "dir");
+
+  try {
+    assert.equal(isMainModule(entrypoint, entrypoint), true);
+    assert.equal(isMainModule(path.join(aliasDirectory, "semantic-first-touch#1%.js"), entrypoint), true);
+    assert.equal(isMainModule(other, entrypoint), false);
+    assert.equal(isMainModule(undefined, entrypoint), false);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

@@ -7,7 +7,6 @@
 import { fork, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { pathToFileURL } from "node:url";
 import { ownerChildStdio } from "../../mac-platform/owner-lock.js";
 import type { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import type { QueryOpName, QueryOps, QueryRequest, SnapshotConnection } from "./query-ops.js";
@@ -120,6 +119,6 @@ function runWorker(): void {
 }
 
 const entry = process.argv[1];
-if (entry && typeof process.send === "function" && import.meta.url === pathToFileURL(path.resolve(entry)).href) {
+if (entry && typeof process.send === "function" && path.resolve(entry) === workerPath) {
   runWorker();
 }
