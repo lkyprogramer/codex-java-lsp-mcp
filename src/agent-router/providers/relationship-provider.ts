@@ -3,6 +3,7 @@
 // pos: Task 25 production relationship-evidence provider. Relationship strength
 //      extraction is isolated from final ranking in relationship-deltas.ts.
 import type { CandidateFile, ResolvedAnchor } from "../../agent-types.js";
+import { MAX_QUERY_WORKERS } from "../../java-index/snapshot/query-pool.js";
 import type { FrameworkCallSite, FrameworkFileFacts, FrameworkMethodDeclaration, FrameworkTypeRef } from "../framework-index-view.js";
 import {
   MAX_FACTS_FOR_FILES,
@@ -18,6 +19,7 @@ import {
   methodRelationDelta,
   structuralDeltas
 } from "../relationship-deltas.js";
+import { mapConcurrent } from "../runtime.js";
 import { nextSignalId } from "./shared.js";
 
 export const RELATIONSHIP_PROVIDER_ID = "relationship";
@@ -131,29 +133,26 @@ export async function collectRelationshipEvidence(input: RelationshipProviderInp
   // Keep any evidence already materialized by earlier stages, but do not issue
   // framework/definition/facts calls after the batch reports a terminal state.
   if (!batch?.deadlineExceeded && !batch?.cancelled) {
-    for (const anchor of input.anchors) {
-      if (input.budget?.expired()) {
-        legacyTerminal = "DEADLINE_EXCEEDED";
-        break;
-      }
+    let stopScheduling = false;
+    const perAnchor = await mapConcurrent(input.anchors, MAX_QUERY_WORKERS, async anchor => {
+      if (stopScheduling || input.budget?.expired()) { stopScheduling = true; return { kind: "terminal" as const, terminal: "DEADLINE_EXCEEDED" as const }; }
       try {
-        evidence.push(...await collectRelationshipEvidenceForAnchor(
-          input,
-          anchor,
-          batch?.cache
-        ));
-        if (input.budget?.expired()) {
-          legacyTerminal = "DEADLINE_EXCEEDED";
-          break;
-        }
+        const anchorEvidence = await collectRelationshipEvidenceForAnchor(input, anchor, batch?.cache ? new Map(batch.cache) : undefined);
+        if (input.budget?.expired()) { stopScheduling = true; return { kind: "ok" as const, evidence: anchorEvidence, terminal: "DEADLINE_EXCEEDED" as const }; }
+        return { kind: "ok" as const, evidence: anchorEvidence };
       } catch (error) {
         const terminal = terminalErrorCode(error);
-        if (terminal) {
-          legacyTerminal = terminal;
-          break;
-        }
-        failedAnchors.push(anchor.id);
+        if (terminal) { stopScheduling = true; return { kind: "terminal" as const, terminal }; }
+        // Non-terminal per-anchor relationship failures degrade to a failed anchor so remaining anchors still run.
+        return { kind: "failed" as const, anchorId: anchor.id };
       }
+    });
+    for (const result of perAnchor) {
+      if (result.kind === "ok") {
+        evidence.push(...result.evidence);
+        if (result.terminal && legacyTerminal !== "CANCELLED") legacyTerminal = result.terminal;
+      } else if (result.kind === "failed") failedAnchors.push(result.anchorId);
+      else if (legacyTerminal !== "CANCELLED") legacyTerminal = result.terminal;
     }
   }
   const cancelled = batch?.cancelled || legacyTerminal === "CANCELLED";
@@ -300,20 +299,15 @@ async function collectRelationshipEvidenceForAnchor(
   for (const [absolutePath, positions] of indexedCalls) {
     pushIfPositive(evidence, input, anchor.id, { absolutePath, positions }, "CALLS", 120, 0, "anchor");
   }
-  const directCallCandidates = await resolvedDirectCallCandidates(input, anchoredFrameworkMethod);
+  const [directCallCandidates, implementationCallCandidates, helperCallCandidates, signatureCandidates] = await Promise.all([
+    resolvedDirectCallCandidates(input, anchoredFrameworkMethod),
+    resolvedImplementationCallCandidates(input, anchoredFrameworkMethod),
+    resolvedSameOwnerHelperCallCandidates(input, anchoredFrameworkMethod),
+    resolvedSignatureCandidates(input, anchoredFrameworkMethod)
+  ]);
   throwIfRelationshipBudgetExpired(input);
-  const implementationCallCandidates = await resolvedImplementationCallCandidates(input, anchoredFrameworkMethod);
-  throwIfRelationshipBudgetExpired(input);
-  const helperCallCandidates = await resolvedSameOwnerHelperCallCandidates(input, anchoredFrameworkMethod);
-  throwIfRelationshipBudgetExpired(input);
-  const callCandidates = mergeCallCandidates(
-    directCallCandidates,
-    implementationCallCandidates,
-    helperCallCandidates
-  );
-  const signatureCandidates = await resolvedSignatureCandidates(input, anchoredFrameworkMethod);
-  throwIfRelationshipBudgetExpired(input);
-  const candidates = new Map(input.staticVerifiedCandidates.map(candidate => [candidate.absolutePath, candidate]));
+  const callCandidates = mergeCallCandidates(directCallCandidates, implementationCallCandidates, helperCallCandidates);
+  const candidates = new Map(input.staticVerifiedCandidates.map(candidate => [candidate.absolutePath, { ...candidate, positions: [...candidate.positions] }]));
   const staticVerifiedPaths = new Set(candidates.keys());
   for (const directCall of callCandidates.values()) {
     candidates.set(directCall.candidate.absolutePath, directCall.candidate);

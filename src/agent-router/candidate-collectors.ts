@@ -3,7 +3,9 @@
 // pos: Static candidate collectors for AgentRouter (Task 22: async JavaIndex V2; Task 33
 //      moved collectPersistedSemanticCandidates onto the versioned semantic edge snapshot).
 import path from "node:path";
+import { MAX_QUERY_WORKERS } from "../java-index/snapshot/query-pool.js";
 import { rethrowIfTerminal } from "../runtime/intelligence-error.js";
+import { mapConcurrent } from "./runtime.js";
 import { classifyPath } from "../repo-layout.js";
 import type { RoutingPolicy } from "../routing-policy.js";
 import type { RouterIndex } from "./java-index-router.js";
@@ -80,10 +82,9 @@ export function candidateFromAnchor(anchor: ResolvedAnchor): CandidateFile {
  */
 export async function collectTypeGraphCandidates(input: CollectCandidatesInput): Promise<JavaSourceFacts[]> {
   const { candidates, anchors, options, javaIndex, routingPolicy, generation } = input;
-  const implementations: JavaSourceFacts[] = [];
-  for (const anchor of anchors) {
+  const perAnchor = await mapConcurrent(anchors, MAX_QUERY_WORKERS, async anchor => {
     if (!shouldUseTypeGraph(anchor)) {
-      continue;
+      return undefined;
     }
     let isInterface = anchor.profile === "port";
     let anchorTypeId: string | undefined;
@@ -106,6 +107,12 @@ export async function collectTypeGraphCandidates(input: CollectCandidatesInput):
       anchor.absolutePath,
       { typeId: anchorTypeId, hydrate: true }
     ));
+    return { anchor, isInterface, calleeNames, listed };
+  });
+  const implementations: JavaSourceFacts[] = [];
+  for (const entry of perAnchor) {
+    if (!entry) continue;
+    const { anchor, isInterface, calleeNames, listed } = entry;
     // Listing an interface's implementations is not bean resolution: every
     // main-source implementer of an interface anchor is a candidate (D18/D19).
     // The @Primary choice alone is returned: it drives dependency fan-out and
@@ -138,19 +145,33 @@ export async function collectImportGraphCandidates(input: CollectImportGraphInpu
   if (options.semanticPolicy === "required") {
     return;
   }
-  for (const anchor of anchors) {
+  const perAnchor = await mapConcurrent(anchors, MAX_QUERY_WORKERS, async anchor => {
     let anchorFacts: JavaSourceFacts;
     try {
       anchorFacts = await javaIndex.factsFor(anchor.absolutePath, generation);
     } catch (error) {
       rethrowIfTerminal(error);
       // Unavailable imports affect this anchor only.
-      continue;
+      return undefined;
     }
-    metrics.scannedAnchors += 1;
     const localImports = projectLocalImports(anchorFacts.imports, anchorFacts.packageName);
+    const typeName = anchor.className || path.basename(anchor.absolutePath, ".java");
+    const importerLookupName = anchorFacts.packageName ? `${anchorFacts.packageName}.${typeName}` : typeName;
+    const [definitions, importers] = await Promise.all([
+      javaIndex.findTypeDefinitions(localImports, 40, true),
+      javaIndex.findImporters(importerLookupName, 20, {
+        typeId: anchorFacts.typeId,
+        hydrate: true
+      })
+    ]);
+    return { anchor, definitions, importers };
+  });
+  for (const entry of perAnchor) {
+    if (!entry) continue;
+    const { anchor, definitions, importers } = entry;
+    metrics.scannedAnchors += 1;
     const positionHint = { methodName: anchor.methodName, typeName: anchor.className };
-    for (const facts of await javaIndex.findTypeDefinitions(localImports, 40, true)) {
+    for (const facts of definitions) {
       if (facts.absolutePath === anchor.absolutePath) {
         continue;
       }
@@ -166,12 +187,7 @@ export async function collectImportGraphCandidates(input: CollectImportGraphInpu
         metrics.addedCandidates += 1;
       }
     }
-    const typeName = anchor.className || path.basename(anchor.absolutePath, ".java");
-    const importerLookupName = anchorFacts.packageName ? `${anchorFacts.packageName}.${typeName}` : typeName;
-    for (const facts of await javaIndex.findImporters(importerLookupName, 20, {
-      typeId: anchorFacts.typeId,
-      hydrate: true
-    })) {
+    for (const facts of importers) {
       if (facts.absolutePath === anchor.absolutePath) {
         continue;
       }
@@ -201,21 +217,26 @@ export async function collectPersistedSemanticCandidates(
   if (options.semanticPolicy === "required") {
     return { failedAnchors: [] };
   }
-  const failedAnchors: string[] = [];
-  for (const anchor of anchors) {
-    const anchorCandidates = input.candidateMapForAnchor?.(anchor) ?? candidates;
-    let anchorSymbol: { symbolId: string } | undefined;
+  const perAnchor = await mapConcurrent(anchors, MAX_QUERY_WORKERS, async anchor => {
     try {
-      anchorSymbol = await javaIndex.queryAnchor(anchor.absolutePath, anchor.line, anchor.column);
+      const anchorSymbol = await javaIndex.queryAnchor(anchor.absolutePath, anchor.line, anchor.column);
+      return { anchor, anchorSymbol, failed: false };
     } catch (error) {
       rethrowIfTerminal(error);
       // Record a missing semantic binding without suppressing other anchors.
+      return { anchor, anchorSymbol: undefined, failed: true };
+    }
+  });
+  const failedAnchors: string[] = [];
+  for (const { anchor, anchorSymbol, failed } of perAnchor) {
+    if (failed) {
       failedAnchors.push(anchor.id);
       continue;
     }
     if (!anchorSymbol) {
       continue;
     }
+    const anchorCandidates = input.candidateMapForAnchor?.(anchor) ?? candidates;
     const seenEdges = new Set<string>();
     let uniqueEdges = 0;
     for (const edge of edgeStoreV2.findFrom(anchorSymbol.symbolId, generation)) {

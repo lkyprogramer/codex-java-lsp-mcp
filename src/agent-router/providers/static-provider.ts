@@ -2,22 +2,23 @@
 // output: ProviderOutcome carrying static-structure EvidenceSignal[] and typed candidate metadata.
 // pos: Task 24 Step 5 - wraps candidate-collectors.ts/type-reference.ts unchanged behind the evidence contract.
 import type { CandidateFile, ResolvedAnchor } from "../../agent-types.js";
+import { MAX_QUERY_WORKERS } from "../../java-index/snapshot/query-pool.js";
 import type { RouterIndexStatus } from "../java-index-router.js";
-import type { JavaSourceFacts } from "../router-facts.js";
+import { MAX_FACTS_FOR_FILES, type JavaSourceFacts } from "../router-facts.js";
 import type { EvidenceFamily, EvidenceProvenance, EvidenceSignal, ProviderInput, ProviderOutcome } from "../evidence.js";
 import {
   collectImportGraphCandidates,
   collectTypeGraphCandidates
 } from "../candidate-collectors.js";
-import { candidateFromFacts, mergeCandidate, scoreBase } from "../candidate-helpers.js";
+import { candidateFromFacts, scoreBase } from "../candidate-helpers.js";
 import {
   collectTypeReferenceSignals,
   type TypeReferenceSignalResult
 } from "../type-reference.js";
-import { timed } from "../runtime.js";
-import { rethrowIfTerminal } from "../../runtime/intelligence-error.js";
+import { mapConcurrent, timed } from "../runtime.js";
+import { JavaIntelligenceError, rethrowIfTerminal } from "../../runtime/intelligence-error.js";
 import { updateTypeReferenceCacheMetrics } from "../impact-metrics.js";
-import { candidateMetadata, nextSignalId, seedZeroStubs } from "./shared.js";
+import { candidateMetadata, nextSignalId } from "./shared.js";
 
 export const STATIC_PROVIDER_ID = "static";
 export const STATIC_PROVIDER_VERSION = "1";
@@ -54,73 +55,34 @@ const STAGE_REASONS: Record<StaticStage, readonly string[]> = {
   importGraph: ["importGraph", "importGraph:reverse"]
 };
 
-type CandidateSnapshot = {
-  score: number;
-  matchCount: number;
-  positions: number;
-  reasons: readonly string[];
-  verifiedBy: readonly string[];
-};
-
 /**
  * Runs the stages that preceded naming recall in the original shared-map
  * pipeline: persisted edges -> type graph -> import graph -> lexical recall.
  */
 export async function collectStaticStructureEvidence(input: ProviderInput): Promise<ProviderOutcome> {
   const startedAt = Date.now();
-  const candidates = seedZeroStubs(input.repoRoot, input.existingCandidatePaths);
-  const evidence: EvidenceSignal[] = [];
-  const implementationPathsByAnchor = new Map<string, Set<string>>();
-  const alternativeImplementationPaths = new Set<string>();
-  const failedAnchors = new Set<string>();
+  const [typeGraphAndDeps, importGraphResult] = await Promise.all([
+    collectTypeGraphAndDependencies(input),
+    collectImportGraphEvidence(input)
+  ]);
 
-  await timed(input.phaseMs, "typeGraph", async () => {
-    await collectPerAnchor(input, candidates, evidence, failedAnchors, "typeGraph", async anchor => {
-      const implementations = await collectTypeGraphCandidates({
-        candidates,
-        anchors: [anchor],
-        options: input.options,
-        javaIndex: input.javaIndex,
-        routingPolicy: input.routingPolicy,
-        generation: input.generation,
-        alternativeImplementationPaths
-      });
-      // Defer-mode test implementations remain visible as ordinary recall,
-      // but must not fan their fixtures/mocks into the main-source core.
-      const paths = new Set(implementations
-        .filter(implementation => implementation.sourceSet !== "test" || input.options.testReadMode !== "defer")
-        .map(implementation => implementation.absolutePath));
-      if (paths.size > 0) {
-        implementationPathsByAnchor.set(anchor.id, paths);
-      }
-    });
-  });
-  await timed(input.phaseMs, "implementationDependencies", async () => {
-    for (const anchorId of await collectImplementationDependencies(input, candidates, evidence, implementationPathsByAnchor)) {
-      failedAnchors.add(anchorId);
-    }
-  });
-  await timed(input.phaseMs, "importGraph", async () => {
-    await collectPerAnchor(input, candidates, evidence, failedAnchors, "importGraph", async anchor => {
-      await collectImportGraphCandidates({
-        candidates,
-        anchors: [anchor],
-        options: input.options,
-        javaIndex: input.javaIndex,
-        routingPolicy: input.routingPolicy,
-        metrics: input.metrics.importGraph,
-        generation: input.generation
-      });
-    });
-  });
+  const evidence: EvidenceSignal[] = [
+    ...typeGraphAndDeps.typeGraphEvidence,
+    ...typeGraphAndDeps.implDepsEvidence,
+    ...importGraphResult.evidence
+  ];
+  const failedAnchors = new Set<string>([
+    ...typeGraphAndDeps.failedAnchors,
+    ...importGraphResult.failedAnchors
+  ]);
 
-  for (const paths of implementationPathsByAnchor.values()) {
-    for (const preferred of paths) alternativeImplementationPaths.delete(preferred);
+  for (const paths of typeGraphAndDeps.implementationPathsByAnchor.values()) {
+    for (const preferred of paths) typeGraphAndDeps.alternativeImplementationPaths.delete(preferred);
   }
   // The single carrier of the alternative role: read plan and call
   // continuation both read it from planner evidence.
   for (const signal of evidence) {
-    if (signal.kind === "IMPLEMENTS" && alternativeImplementationPaths.has(signal.candidateFile)) {
+    if (signal.kind === "IMPLEMENTS" && typeGraphAndDeps.alternativeImplementationPaths.has(signal.candidateFile)) {
       signal.implementationRole = "alternative";
     }
   }
@@ -185,31 +147,199 @@ export async function collectStaticEvidence(input: ProviderInput): Promise<Provi
   };
 }
 
-async function collectPerAnchor(
-  input: ProviderInput,
-  candidates: Map<string, CandidateFile>,
-  evidence: EvidenceSignal[],
-  failedAnchors: Set<string>,
-  stage: StaticStage,
-  collect: (anchor: ResolvedAnchor) => Promise<void>
-): Promise<void> {
-  for (const anchor of input.anchors) {
-    const before = snapshotCandidates(candidates);
-    try {
-      await collect(anchor);
-    } catch (error) {
-      rethrowIfTerminal(error);
-      // Non-terminal per-anchor lookup failures degrade to a failed anchor so remaining anchors still run.
-      failedAnchors.add(anchor.id);
-    }
-    for (const candidate of candidates.values()) {
-      const prior = before.get(candidate.absolutePath);
-      if (!changedSince(candidate, prior)) {
-        continue;
+async function collectTypeGraphAndDependencies(input: ProviderInput): Promise<{
+  typeGraphEvidence: EvidenceSignal[];
+  implDepsEvidence: EvidenceSignal[];
+  implementationPathsByAnchor: Map<string, Set<string>>;
+  alternativeImplementationPaths: Set<string>;
+  failedAnchors: Set<string>;
+}> {
+  const typeGraphEvidence: EvidenceSignal[] = [];
+  const implDepsEvidence: EvidenceSignal[] = [];
+  const implementationPathsByAnchor = new Map<string, Set<string>>();
+  const alternativeImplementationPaths = new Set<string>();
+  const failedAnchors = new Set<string>();
+
+  await timed(input.phaseMs, "typeGraph", async () => {
+    const perAnchor = await mapConcurrent(input.anchors, MAX_QUERY_WORKERS, async anchor => {
+      const anchorCandidates = new Map<string, CandidateFile>();
+      const anchorAltPaths = new Set<string>();
+      let implementations: JavaSourceFacts[] = [];
+      let failed = false;
+      try {
+        implementations = await collectTypeGraphCandidates({
+          candidates: anchorCandidates,
+          anchors: [anchor],
+          options: input.options,
+          javaIndex: input.javaIndex,
+          routingPolicy: input.routingPolicy,
+          generation: input.generation,
+          alternativeImplementationPaths: anchorAltPaths
+        });
+      } catch (error) {
+        rethrowIfTerminal(error);
+        // Non-terminal per-anchor lookup failures degrade to a failed anchor so remaining anchors still run.
+        failed = true;
       }
-      evidence.push(...evidenceForCandidate(input, candidate, anchor, stage, prior));
+      return { anchor, anchorCandidates, implementations, anchorAltPaths, failed };
+    });
+
+    for (const entry of perAnchor) {
+      if (entry.failed) {
+        failedAnchors.add(entry.anchor.id);
+      }
+      // Defer-mode test implementations remain visible as ordinary recall,
+      // but must not fan their fixtures/mocks into the main-source core.
+      const paths = new Set(entry.implementations
+        .filter(implementation => implementation.sourceSet !== "test" || input.options.testReadMode !== "defer")
+        .map(implementation => implementation.absolutePath));
+      if (paths.size > 0) {
+        implementationPathsByAnchor.set(entry.anchor.id, paths);
+      }
+      for (const altPath of entry.anchorAltPaths) {
+        alternativeImplementationPaths.add(altPath);
+      }
+      for (const candidate of entry.anchorCandidates.values()) {
+        typeGraphEvidence.push(...evidenceForCandidate(input, candidate, entry.anchor, "typeGraph"));
+      }
+    }
+  });
+
+  await timed(input.phaseMs, "implementationDependencies", async () => {
+    for (const anchorId of await collectImplementationDependencies(input, implDepsEvidence, implementationPathsByAnchor)) {
+      failedAnchors.add(anchorId);
+    }
+  });
+
+  return {
+    typeGraphEvidence,
+    implDepsEvidence,
+    implementationPathsByAnchor,
+    alternativeImplementationPaths,
+    failedAnchors
+  };
+}
+
+async function collectImportGraphEvidence(input: ProviderInput): Promise<{
+  evidence: EvidenceSignal[];
+  failedAnchors: Set<string>;
+}> {
+  const evidence: EvidenceSignal[] = [];
+  const failedAnchors = new Set<string>();
+
+  await timed(input.phaseMs, "importGraph", async () => {
+    const perAnchor = await mapConcurrent(input.anchors, MAX_QUERY_WORKERS, async anchor => {
+      const anchorCandidates = new Map<string, CandidateFile>();
+      const anchorMetrics = { scannedAnchors: 0, addedCandidates: 0, skippedExisting: 0, elapsedMs: 0 };
+      let failed = false;
+      try {
+        await collectImportGraphCandidates({
+          candidates: anchorCandidates,
+          anchors: [anchor],
+          options: input.options,
+          javaIndex: input.javaIndex,
+          routingPolicy: input.routingPolicy,
+          metrics: anchorMetrics,
+          generation: input.generation
+        });
+      } catch (error) {
+        rethrowIfTerminal(error);
+        // Non-terminal per-anchor lookup failures degrade to a failed anchor so remaining anchors still run.
+        failed = true;
+      }
+      return { anchor, anchorCandidates, anchorMetrics, failed };
+    });
+
+    const seenPaths = new Set(input.existingCandidatePaths);
+    for (const entry of perAnchor) {
+      if (entry.failed) {
+        failedAnchors.add(entry.anchor.id);
+      }
+      input.metrics.importGraph.scannedAnchors += entry.anchorMetrics.scannedAnchors;
+      for (const candidate of entry.anchorCandidates.values()) {
+        if (seenPaths.has(candidate.absolutePath)) {
+          input.metrics.importGraph.skippedExisting += 1;
+        } else {
+          seenPaths.add(candidate.absolutePath);
+          input.metrics.importGraph.addedCandidates += 1;
+        }
+        evidence.push(...evidenceForCandidate(input, candidate, entry.anchor, "importGraph"));
+      }
+    }
+  });
+
+  return { evidence, failedAnchors };
+}
+
+type AnchorImplementationPaths = {
+  readonly anchor: ResolvedAnchor;
+  readonly implementationPaths: readonly string[];
+};
+
+async function loadImplementationFacts(
+  input: ProviderInput,
+  anchorImplementations: readonly AnchorImplementationPaths[],
+  failedAnchors: Set<string>
+): Promise<Map<string, JavaSourceFacts>> {
+  const factsByPath = new Map<string, JavaSourceFacts>();
+  const pathToAnchorIds = new Map<string, string[]>();
+  for (const { anchor, implementationPaths } of anchorImplementations) {
+    for (const implementationPath of implementationPaths) {
+      const anchorIds = pathToAnchorIds.get(implementationPath) ?? [];
+      anchorIds.push(anchor.id);
+      pathToAnchorIds.set(implementationPath, anchorIds);
     }
   }
+  const uniquePaths = [...pathToAnchorIds.keys()];
+  if (uniquePaths.length === 0 || input.budget.expired()) {
+    return factsByPath;
+  }
+  const markPathFailed = (implementationPath: string): void => {
+    for (const anchorId of pathToAnchorIds.get(implementationPath) ?? []) {
+      failedAnchors.add(anchorId);
+    }
+  };
+
+  if (input.javaIndex.factsForFiles) {
+    for (let offset = 0; offset < uniquePaths.length; offset += MAX_FACTS_FOR_FILES) {
+      if (input.budget.expired()) break;
+      const chunk = uniquePaths.slice(offset, offset + MAX_FACTS_FOR_FILES);
+      try {
+        const result = await input.javaIndex.factsForFiles(chunk, input.generation);
+        for (let index = 0; index < chunk.length; index += 1) {
+          const implementationPath = chunk[index];
+          const item = result.items[index];
+          if (item?.state === "FOUND") {
+            factsByPath.set(implementationPath, item.facts);
+          } else if (item?.state === "DEGRADED" && (item.reason === "DEADLINE_EXCEEDED" || item.reason === "CANCELLED")) {
+            throw new JavaIntelligenceError(item.reason, item.detail ?? `implementation facts ${item.reason}`);
+          } else {
+            markPathFailed(implementationPath);
+          }
+        }
+      } catch (error) {
+        rethrowIfTerminal(error);
+        // Non-terminal batch implementation fact lookup failures degrade affected anchors and skip this chunk.
+        for (const implementationPath of chunk) {
+          markPathFailed(implementationPath);
+        }
+      }
+    }
+    return factsByPath;
+  }
+
+  await mapConcurrent(uniquePaths, MAX_QUERY_WORKERS, async implementationPath => {
+    if (input.budget.expired()) return;
+    try {
+      const implementation = await input.javaIndex.factsFor(implementationPath, input.generation);
+      factsByPath.set(implementationPath, implementation);
+    } catch (error) {
+      rethrowIfTerminal(error);
+      // Non-terminal implementation fact lookup failures degrade to a failed anchor and skip this implementation.
+      markPathFailed(implementationPath);
+    }
+  });
+  return factsByPath;
 }
 
 /**
@@ -221,27 +351,26 @@ async function collectPerAnchor(
  */
 async function collectImplementationDependencies(
   input: ProviderInput,
-  candidates: Map<string, CandidateFile>,
   evidence: EvidenceSignal[],
   implementationPathsByAnchor: ReadonlyMap<string, ReadonlySet<string>>
 ): Promise<Set<string>> {
   const dependencies: ImplementationDependency[] = [];
   const failedAnchors = new Set<string>();
+  const anchorImplementations: AnchorImplementationPaths[] = [];
   for (const anchor of input.anchors) {
     if (!anchor.methodName || input.budget.expired()) continue;
     const implementationPaths = [...(implementationPathsByAnchor.get(anchor.id) ?? [])]
       .slice(0, MAX_IMPLEMENTATIONS_PER_ANCHOR);
+    if (implementationPaths.length > 0) {
+      anchorImplementations.push({ anchor, implementationPaths });
+    }
+  }
+  const factsByPath = await loadImplementationFacts(input, anchorImplementations, failedAnchors);
+  for (const { anchor, implementationPaths } of anchorImplementations) {
+    if (input.budget.expired()) break;
     for (const implementationPath of implementationPaths) {
-      if (input.budget.expired()) break;
-      let implementation;
-      try {
-        implementation = await input.javaIndex.factsFor(implementationPath, input.generation);
-      } catch (error) {
-        rethrowIfTerminal(error);
-        // Non-terminal implementation fact lookup failures degrade to a failed anchor and skip this implementation.
-        failedAnchors.add(anchor.id);
-        continue;
-      }
+      const implementation = factsByPath.get(implementationPath);
+      if (!implementation) continue;
       for (const field of implementation.fieldTypes ?? []) {
         if (field.qualifiedName && field.typeId) {
           dependencies.push({
@@ -296,7 +425,6 @@ async function collectImplementationDependencies(
         scoreBase(input.routingPolicy, "semantic", definition, dependency.anchor, input.options) + weight,
         dependency.kind === "FIELD_TYPE" ? "implementationField" : "implementationMethodType"
       );
-      mergeCandidate(candidates, candidate);
       evidence.push({
         signalId: nextSignalId(STATIC_PROVIDER_ID),
         candidateFile: definition.absolutePath,
@@ -428,41 +556,15 @@ async function safeRouterStatus(input: ProviderInput): Promise<RouterIndexStatus
   }
 }
 
-function snapshotCandidates(candidates: ReadonlyMap<string, CandidateFile>): Map<string, CandidateSnapshot> {
-  return new Map([...candidates].map(([absolutePath, candidate]) => [absolutePath, {
-    score: candidate.score,
-    matchCount: candidate.matchCount,
-    positions: candidate.positions.length,
-    reasons: [...candidate.reasons],
-    verifiedBy: [...(candidate.verifiedBy || [])]
-  }]));
-}
-
-function changedSince(candidate: CandidateFile, prior: CandidateSnapshot | undefined): boolean {
-  return !prior
-    || candidate.score !== prior.score
-    || candidate.matchCount !== prior.matchCount
-    || candidate.positions.length !== prior.positions
-    || candidate.reasons.length !== prior.reasons.length
-    || (candidate.verifiedBy || []).length !== prior.verifiedBy.length;
-}
-
 function evidenceForCandidate(
   input: ProviderInput,
   candidate: CandidateFile,
   anchor: ResolvedAnchor,
-  stage: StaticStage,
-  prior: CandidateSnapshot | undefined
+  stage: StaticStage
 ): EvidenceSignal[] {
   const allowedReasons = STAGE_REASONS[stage];
   const currentReasons = candidate.reasons.length > 0 ? candidate.reasons : (candidate.verifiedBy ?? []);
-  const addedReasons = currentReasons.filter(reason => allowedReasons.includes(reason) && !prior?.reasons.includes(reason));
-  // Repeated evidence of the same kind from a second anchor is still a
-  // distinct relationship. `anchorId` is part of normalizer identity, so use
-  // the stage reason when an earlier anchor already added the same label.
-  const reasons = addedReasons.length > 0
-    ? addedReasons
-    : currentReasons.filter(reason => allowedReasons.includes(reason));
+  const reasons = currentReasons.filter(reason => allowedReasons.includes(reason));
   const seen = new Set<string>();
   const signals: EvidenceSignal[] = [];
   for (const reason of reasons) {

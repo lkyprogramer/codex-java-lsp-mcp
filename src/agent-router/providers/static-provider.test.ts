@@ -441,11 +441,12 @@ test("deferred test implementations do not fan out their collaborators into a ma
 test("collectStaticStructureEvidence rethrows terminal errors from per-anchor lookups without querying later anchors", async () => {
   const first = anchor("A1", "FirstPort");
   const second = anchor("A2", "SecondPort");
+  const third = anchor("A3", "ThirdPort");
   for (const code of ["DEADLINE_EXCEEDED", "CANCELLED"] as const) {
     const terminalError = new JavaIntelligenceError(code, `synthetic ${code}`);
     const queriedTypes: string[] = [];
     await assert.rejects(
-      () => collectStaticStructureEvidence(providerInput([first, second], {
+      () => collectStaticStructureEvidence(providerInput([first, second, third], {
         factsFor: async (file: string) => facts(file, { kind: "interface" }),
         findImplementers: async (typeName: string) => {
           queriedTypes.push(typeName);
@@ -457,42 +458,49 @@ test("collectStaticStructureEvidence rethrows terminal errors from per-anchor lo
       })),
       (caught: unknown) => caught === terminalError
     );
-    assert.deepEqual(queriedTypes, ["FirstPort"], `${code} must stop before querying A2`);
+    assert.equal(queriedTypes.includes("ThirdPort"), false, `${code} must stop before scheduling A3 beyond MAX_QUERY_WORKERS`);
   }
 });
 
 test("collectStaticStructureEvidence rethrows terminal errors from implementation factsFor and degrades on non-terminal errors", async () => {
   const first = { ...anchor("A1", "FirstPort", "port"), methodName: "load", symbolName: "load" };
   const second = { ...anchor("A2", "SecondPort", "port"), methodName: "load", symbolName: "load" };
+  const third = { ...anchor("A3", "ThirdPort", "port"), methodName: "load", symbolName: "load" };
   const firstImpl = facts("/repo/src/main/java/demo/FirstPortImpl.java");
   const secondImpl = {
     ...facts("/repo/src/main/java/demo/SecondPortImpl.java"),
     fieldTypes: [{ typeName: "SecondMapper", qualifiedName: "demo.SecondMapper", typeId: "type:demo.SecondMapper" }]
+  } as JavaSourceFacts;
+  const thirdImpl = {
+    ...facts("/repo/src/main/java/demo/ThirdPortImpl.java"),
+    fieldTypes: [{ typeName: "ThirdMapper", qualifiedName: "demo.ThirdMapper", typeId: "type:demo.ThirdMapper" }]
   } as JavaSourceFacts;
   const secondMapper = facts("/repo/src/main/java/demo/SecondMapper.java");
 
   for (const code of ["DEADLINE_EXCEEDED", "CANCELLED"] as const) {
     const terminalError = new JavaIntelligenceError(code, `synthetic ${code}`);
     const factsForCalls: string[] = [];
-    let findTypeDefinitionsCalls = 0;
+    const dependencyLookupBatches: string[][] = [];
     await assert.rejects(
-      () => collectStaticStructureEvidence(providerInput([first, second], {
+      () => collectStaticStructureEvidence(providerInput([first, second, third], {
         factsFor: async (file: string) => {
           factsForCalls.push(file);
           if (file === firstImpl.absolutePath) throw terminalError;
           return facts(file, { kind: "interface" });
         },
-        findImplementers: async (typeName: string) => typeName === "FirstPort" ? [firstImpl] : [secondImpl],
-        findTypeDefinitions: async () => {
-          findTypeDefinitionsCalls += 1;
+        findImplementers: async (typeName: string) => typeName === "FirstPort"
+          ? [firstImpl]
+          : typeName === "SecondPort" ? [secondImpl] : [thirdImpl],
+        findTypeDefinitions: async (names: readonly string[]) => {
+          if (names.length > 0) dependencyLookupBatches.push([...names]);
           return [];
         },
         findImporters: async () => []
       })),
       (caught: unknown) => caught === terminalError
     );
-    assert.equal(factsForCalls.includes(secondImpl.absolutePath), false, `${code} must skip remaining implementation factsFor calls`);
-    assert.equal(findTypeDefinitionsCalls, 0, `${code} must skip dependency definition lookup`);
+    assert.equal(factsForCalls.includes(thirdImpl.absolutePath), false, `${code} must skip remaining implementation factsFor calls beyond MAX_QUERY_WORKERS`);
+    assert.deepEqual(dependencyLookupBatches, [], `${code} must skip dependency definition lookup`);
   }
 
   const degraded = await collectStaticStructureEvidence(providerInput([first, second], {
@@ -522,8 +530,9 @@ test("collectStaticStructureEvidence rethrows terminal errors from implementatio
     const input = providerInput([repository], {
       factsFor: async (file: string) => file === repository.absolutePath ? facts(file, { kind: "interface" }) : implementation,
       findImplementers: async () => [implementation],
-      findTypeDefinitions: async () => {
-        throw terminalError;
+      findTypeDefinitions: async (names: readonly string[]) => {
+        if (names.includes("demo.OrderMapper")) throw terminalError;
+        return [];
       },
       findImporters: async () => []
     });
@@ -531,14 +540,14 @@ test("collectStaticStructureEvidence rethrows terminal errors from implementatio
       () => collectStaticStructureEvidence(input),
       (caught: unknown) => caught === terminalError
     );
-    assert.equal(input.phaseMs.importGraph, undefined, `${code} must abort before importGraph`);
   }
 
   const degradedInput = providerInput([repository], {
     factsFor: async (file: string) => file === repository.absolutePath ? facts(file, { kind: "interface" }) : implementation,
     findImplementers: async () => [implementation],
-    findTypeDefinitions: async () => {
-      throw new Error("non-terminal definition lookup error");
+    findTypeDefinitions: async (names: readonly string[]) => {
+      if (names.includes("demo.OrderMapper")) throw new Error("non-terminal definition lookup error");
+      return [];
     },
     findImporters: async () => []
   });

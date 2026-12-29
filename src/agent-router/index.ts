@@ -534,12 +534,17 @@ async function collectInitialEvidence(
   anchorPaths: readonly string[],
   enrichment: DeadlineBudget
 ): ReturnType<typeof collectLexicalEvidence> {
+  const initialInput: ProviderInput = { ...input, existingCandidatePaths: anchorPaths };
   noteImpactStage("impact.persisted", input.budget);
-  ledger.append(await collectPersistedSemanticEvidence({ ...input, existingCandidatePaths: anchorPaths }));
   noteImpactStage("impact.structure", input.budget);
-  ledger.append(await collectStaticStructureEvidence({ ...input, existingCandidatePaths: ledger.paths() }));
   noteImpactStage("impact.lexical", input.budget);
-  const lexical = await collectLexicalEvidence({ ...input, existingCandidatePaths: ledger.paths() });
+  const [persisted, structure, lexical] = await Promise.all([
+    collectPersistedSemanticEvidence(initialInput),
+    collectStaticStructureEvidence(initialInput),
+    collectLexicalEvidence(initialInput)
+  ]);
+  ledger.append(persisted);
+  ledger.append(structure);
   ledger.append(lexical);
   noteImpactStage("impact.type-reference", input.budget);
   ledger.append(await collectTypeReferenceEvidence({ ...input, budget: enrichment, existingCandidatePaths: ledger.paths() }));

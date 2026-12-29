@@ -30,14 +30,28 @@ export type FrameworkRunResult = {
  * an adapter's fail-soft retry opportunity must remain independent.
  */
 function requestMemoizedFrameworkFacts(index: FrameworkIndexView) {
-  const factsByRequest = new Map<string, Promise<Awaited<ReturnType<FrameworkIndexView["frameworkFactsForFiles"]>>>>();
-  return (files: readonly string[], generation?: number) => {
+  type FrameworkFactsPromise = ReturnType<FrameworkIndexView["frameworkFactsForFiles"]>;
+  const factsByRequest = new Map<string, FrameworkFactsPromise>();
+  return (files: readonly string[], generation?: number): FrameworkFactsPromise => {
     const key = `${generation ?? ""}\0${files.join("\0")}`;
     const cached = factsByRequest.get(key);
-    if (cached) return cached;
+    if (cached) {
+      return cached.catch(error => {
+        rethrowIfTerminal(error);
+        // A piggybacking adapter's fail-soft retry opportunity stays independent of an earlier adapter's transient failure.
+        if (factsByRequest.get(key) === cached) {
+          factsByRequest.delete(key);
+        }
+        return index.frameworkFactsForFiles(files, generation);
+      });
+    }
     const request = index.frameworkFactsForFiles(files, generation);
     factsByRequest.set(key, request);
-    void request.catch(() => factsByRequest.delete(key));
+    void request.catch(() => {
+      if (factsByRequest.get(key) === request) {
+        factsByRequest.delete(key);
+      }
+    });
     return request;
   };
 }
@@ -107,42 +121,22 @@ export async function runFrameworkAdapters(
   const diagnostics: string[] = [];
   let completion: Completion = "COMPLETE";
 
-  for (const adapter of adapters) {
-    if (context.budget.expired()) {
-      completion = worseCompletion(completion, "PARTIAL_TIMEOUT");
-      diagnostics.push(`framework adapter runner: deadline exhausted before adapter "${adapter.id}" ran`);
-      break;
-    }
-    let active: boolean;
-    try {
-      active = await adapter.isActive(boundedContext);
-    } catch (error) {
-      rethrowIfTerminal(error);
-      // Unknown activation must keep the bounded collector eligible.
-      diagnostics.push(`framework adapter "${adapter.id}" isActive() threw: ${errorMessage(error)}`);
-      completion = worseCompletion(completion, "FAILED");
-      active = !context.budget.expired();
-      if (active) {
-        diagnostics.push(`framework adapter "${adapter.id}" is running conservatively after activation failure`);
+  if (context.budget.expired()) {
+    completion = worseCompletion(completion, "PARTIAL_TIMEOUT");
+    diagnostics.push(`framework adapter runner: deadline exhausted before adapter "${adapters[0].id}" ran`);
+  } else {
+    const adapterResults = await Promise.all(
+      adapters.map(adapter => runFrameworkAdapter(adapter, boundedContext))
+    );
+    for (let index = 0; index < adapters.length; index += 1) {
+      const adapter = adapters[index];
+      const result = adapterResults[index];
+      evidence.push(...result.evidence);
+      if (result.metadata !== undefined) {
+        metadata[adapter.id] = result.metadata;
       }
-    }
-    if (context.budget.expired()) {
-      completion = worseCompletion(completion, "PARTIAL_TIMEOUT");
-      diagnostics.push(`framework adapter runner: deadline exhausted while adapter "${adapter.id}" was activating`);
-      break;
-    }
-    if (!active) continue;
-    try {
-      const result = await adapter.collect(boundedContext);
-      evidence.push(...result.outcome.evidence);
-      metadata[adapter.id] = result.metadata;
       diagnostics.push(...result.diagnostics);
-      completion = worseCompletion(completion, result.outcome.completion);
-    } catch (error) {
-      rethrowIfTerminal(error);
-      // An adapter failure leaves independent framework evidence usable.
-      diagnostics.push(`framework adapter "${adapter.id}" collect() threw: ${errorMessage(error)}`);
-      completion = worseCompletion(completion, "FAILED");
+      completion = worseCompletion(completion, result.completion);
     }
   }
 
@@ -162,4 +156,68 @@ export async function runFrameworkAdapters(
     metadata,
     diagnostics
   };
+}
+
+type SingleAdapterResult = {
+  readonly evidence: ProviderOutcome["evidence"];
+  readonly metadata?: FrameworkAdapterMetadata;
+  readonly diagnostics: readonly string[];
+  readonly completion: Completion;
+};
+
+async function runFrameworkAdapter(
+  adapter: FrameworkAdapter,
+  boundedContext: FrameworkAdapterContext
+): Promise<SingleAdapterResult> {
+  const diagnostics: string[] = [];
+  let completion: Completion = "COMPLETE";
+  if (boundedContext.budget.expired()) {
+    return {
+      evidence: [],
+      diagnostics: [`framework adapter runner: deadline exhausted before adapter "${adapter.id}" ran`],
+      completion: "PARTIAL_TIMEOUT"
+    };
+  }
+  let active: boolean;
+  try {
+    active = await adapter.isActive(boundedContext);
+  } catch (error) {
+    rethrowIfTerminal(error);
+    // Unknown activation must keep the bounded collector eligible.
+    diagnostics.push(`framework adapter "${adapter.id}" isActive() threw: ${errorMessage(error)}`);
+    completion = worseCompletion(completion, "FAILED");
+    active = !boundedContext.budget.expired();
+    if (active) {
+      diagnostics.push(`framework adapter "${adapter.id}" is running conservatively after activation failure`);
+    }
+  }
+  if (boundedContext.budget.expired()) {
+    diagnostics.push(`framework adapter runner: deadline exhausted while adapter "${adapter.id}" was activating`);
+    return {
+      evidence: [],
+      diagnostics,
+      completion: worseCompletion(completion, "PARTIAL_TIMEOUT")
+    };
+  }
+  if (!active) {
+    return { evidence: [], diagnostics, completion };
+  }
+  try {
+    const result = await adapter.collect(boundedContext);
+    return {
+      evidence: result.outcome.evidence,
+      metadata: result.metadata,
+      diagnostics: [...diagnostics, ...result.diagnostics],
+      completion: worseCompletion(completion, result.outcome.completion)
+    };
+  } catch (error) {
+    rethrowIfTerminal(error);
+    // An adapter failure leaves independent framework evidence usable.
+    diagnostics.push(`framework adapter "${adapter.id}" collect() threw: ${errorMessage(error)}`);
+    return {
+      evidence: [],
+      diagnostics,
+      completion: worseCompletion(completion, "FAILED")
+    };
+  }
 }

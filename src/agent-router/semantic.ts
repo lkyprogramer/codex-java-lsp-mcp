@@ -1,5 +1,6 @@
 import { classifyPath } from "../repo-layout.js";
 import { normalizeRepoLocation } from "../semantic-location.js";
+import type { Completion } from "../runtime/completion.js";
 import { classifySemanticError, isExpectedSemanticOutcome } from "../runtime/intelligence-error.js";
 import type { JdtlsSession, LspLocation, LspLocationLink } from "../jdtls-session.js";
 import type { RoutingPolicy } from "../routing-policy.js";
@@ -14,6 +15,9 @@ import {
 import type { CandidateFile, ImpactMode, ImpactOptions, ResolvedAnchor, SemanticPolicy } from "../agent-types.js";
 import { breakdown, mergeCandidate, scoreBase } from "./candidate-helpers.js";
 import { rankReferenceFiles, referenceFileLimit, type ReferenceLocation } from "./reference-ranking.js";
+import { mapConcurrent } from "./runtime.js";
+
+const MAX_SEMANTIC_ANCHOR_CONCURRENCY = 2;
 
 type SemanticSuppressed = {
   /** Locations JDT returned that resolve outside this repository. */
@@ -95,6 +99,86 @@ type LocationCandidateInput = {
   readonly suppressed: SemanticSuppressed;
 };
 
+type SemanticSeedAnchorOutcome = {
+  readonly anchor: ResolvedAnchor;
+  readonly candidates: readonly CandidateFile[];
+  readonly externalLocations: number;
+  readonly budgetExpiredBeforeCall: boolean;
+  readonly budgetExpiredAfterCall: boolean;
+  readonly failureError?: unknown;
+};
+
+type SemanticVerifyAnchorOutcome = {
+  readonly anchor: ResolvedAnchor;
+  readonly candidates: readonly CandidateFile[];
+  readonly edgeCandidatesForPersistence: readonly RawSemanticEdgeCandidate[];
+  readonly externalLocations: number;
+  readonly referenceRawLocations: number;
+  readonly referenceCollapsedFiles: number;
+  readonly referenceReturnedFiles: number;
+  readonly referenceTruncatedByLimit: boolean;
+  readonly referenceRankingMs: number;
+  readonly budgetExpiredBeforeCall: boolean;
+  readonly budgetExpiredAfterCall: boolean;
+  readonly hierarchyCompletion?: Completion;
+  readonly failureError?: unknown;
+};
+
+async function collectSemanticSeedForAnchor(
+  input: SemanticSeedInput,
+  anchor: ResolvedAnchor
+): Promise<SemanticSeedAnchorOutcome> {
+  if (input.budget.expired()) {
+    return { anchor, candidates: [], externalLocations: 0, budgetExpiredBeforeCall: true, budgetExpiredAfterCall: false };
+  }
+  const suppressed: SemanticSuppressed = { externalLocations: 0 };
+  const candidates: CandidateFile[] = [];
+  try {
+    // semanticLocations() degrades every failure to absent: a closed semantic domain fails this anchor instead.
+    input.session.assertSemanticAdmission?.();
+    const context = await input.session.semanticLocations(
+      anchor.absolutePath,
+      anchor.line,
+      anchor.column,
+      input.budget,
+      shouldIncludeImplementations(anchor)
+    );
+    const budgetExpiredAfterCall = input.budget.expired();
+    for (const location of [...context.definitions, ...context.implementations]) {
+      const described = locationCandidate({
+        location,
+        reason: context.implementations.includes(location) ? "implementation" : "definition",
+        anchor,
+        options: input.options,
+        repoRoot: input.repoRoot,
+        routingPolicy: input.routingPolicy,
+        suppressed
+      });
+      if (described) {
+        candidates.push(described);
+      }
+    }
+    return {
+      anchor,
+      candidates,
+      externalLocations: suppressed.externalLocations,
+      budgetExpiredBeforeCall: false,
+      budgetExpiredAfterCall
+    };
+  } catch (error) {
+    // Semantic evidence is an enhancement. A backed-off, misconfigured or
+    // still-starting JDT must degrade this stage, not fail the request.
+    return {
+      anchor,
+      candidates,
+      externalLocations: suppressed.externalLocations,
+      budgetExpiredBeforeCall: false,
+      budgetExpiredAfterCall: false,
+      failureError: error
+    };
+  }
+}
+
 export async function collectSemanticSeed(input: SemanticSeedInput): Promise<SemanticStageResult> {
   if (!shouldUseSemantic(input.options.semanticPolicy, input.options.mode, input.anchors)) {
     input.semantic.skipped = true;
@@ -106,48 +190,35 @@ export async function collectSemanticSeed(input: SemanticSeedInput): Promise<Sem
   const cancelledAnchors: string[] = [];
   const timeoutAnchors: string[] = [];
   await timed(input.phaseMs, "semantic", async () => {
-    for (let anchorIndex = 0; anchorIndex < input.anchors.length; anchorIndex += 1) {
-      const anchor = input.anchors[anchorIndex]!;
-      if (input.budget.expired()) {
-        recordSemanticBudgetExpiry(input.semantic);
-        timeoutAnchors.push(...input.anchors.slice(anchorIndex).map(candidate => candidate.id));
-        break;
+    const outcomes = await mapConcurrent(
+      input.anchors,
+      MAX_SEMANTIC_ANCHOR_CONCURRENCY,
+      anchor => collectSemanticSeedForAnchor(input, anchor)
+    );
+    const hasExplicitTimeout = outcomes.some(
+      outcome => outcome.failureError !== undefined && classifySemanticError(outcome.failureError).code === "DEADLINE_EXCEEDED"
+    );
+    for (const outcome of outcomes) {
+      suppressed.externalLocations += outcome.externalLocations;
+      if (outcome.failureError !== undefined) {
+        const failure = recordSemanticFailure(input.semantic, outcome.failureError);
+        if (failure === "timeout") timeoutAnchors.push(outcome.anchor.id);
+        else if (failure === "cancelled") cancelledAnchors.push(outcome.anchor.id);
+        else failedAnchors.push(outcome.anchor.id);
+        continue;
       }
-      try {
-        // semanticLocations() degrades every failure to absent: a closed semantic domain fails this anchor instead.
-        input.session.assertSemanticAdmission?.();
-        const context = await input.session.semanticLocations(
-          anchor.absolutePath,
-          anchor.line,
-          anchor.column,
-          input.budget,
-          shouldIncludeImplementations(anchor)
-        );
-        if (input.budget.expired()) {
-          recordSemanticBudgetExpiry(input.semantic);
-          timeoutAnchors.push(anchor.id);
+      if (outcome.budgetExpiredBeforeCall) {
+        recordSemanticBudgetExpiry(input.semantic);
+        timeoutAnchors.push(outcome.anchor.id);
+      } else if (outcome.budgetExpiredAfterCall) {
+        recordSemanticBudgetExpiry(input.semantic);
+        if (!hasExplicitTimeout || outcome.candidates.length === 0) {
+          timeoutAnchors.push(outcome.anchor.id);
         }
-        for (const location of [...context.definitions, ...context.implementations]) {
-          const described = locationCandidate({
-            location,
-            reason: context.implementations.includes(location) ? "implementation" : "definition",
-            anchor,
-            options: input.options,
-            repoRoot: input.repoRoot,
-            routingPolicy: input.routingPolicy,
-            suppressed
-          });
-          if (described) {
-            mergeCandidate(input.candidateMapForAnchor?.(anchor) ?? input.candidates, described);
-          }
-        }
-      } catch (error) {
-        // Semantic evidence is an enhancement. A backed-off, misconfigured or
-        // still-starting JDT must degrade this stage, not fail the request.
-        const failure = recordSemanticFailure(input.semantic, error);
-        if (failure === "timeout") timeoutAnchors.push(anchor.id);
-        else if (failure === "cancelled") cancelledAnchors.push(anchor.id);
-        else failedAnchors.push(anchor.id);
+      }
+      const targetMap = input.candidateMapForAnchor?.(outcome.anchor) ?? input.candidates;
+      for (const described of outcome.candidates) {
+        mergeCandidate(targetMap, described);
       }
     }
   });
@@ -173,6 +244,171 @@ function recordSemanticFailure(
 function recordSemanticBudgetExpiry(state: { timeout: boolean; errorCode?: string }): void {
   state.timeout = true;
   state.errorCode ??= "DEADLINE_EXCEEDED";
+}
+
+async function semanticVerifyForAnchor(
+  input: SemanticVerifyInput,
+  anchor: ResolvedAnchor
+): Promise<SemanticVerifyAnchorOutcome> {
+  if (input.budget.expired()) {
+    return {
+      anchor,
+      candidates: [],
+      edgeCandidatesForPersistence: [],
+      externalLocations: 0,
+      referenceRawLocations: 0,
+      referenceCollapsedFiles: 0,
+      referenceReturnedFiles: 0,
+      referenceTruncatedByLimit: false,
+      referenceRankingMs: 0,
+      budgetExpiredBeforeCall: true,
+      budgetExpiredAfterCall: false
+    };
+  }
+  const suppressed: SemanticSuppressed = { externalLocations: 0 };
+  const candidates: CandidateFile[] = [];
+  const edgeCandidatesForPersistence: RawSemanticEdgeCandidate[] = [];
+  let referenceRawLocations = 0;
+  let referenceCollapsedFiles = 0;
+  let referenceReturnedFiles = 0;
+  let referenceTruncatedByLimit = false;
+  let referenceRankingMs = 0;
+  let budgetExpiredAfterCall = false;
+  let hierarchyCompletion: Completion | undefined;
+  try {
+    const references = await input.session.references(
+      anchor.absolutePath,
+      anchor.line,
+      anchor.column,
+      false,
+      input.budget
+    );
+    budgetExpiredAfterCall = input.budget.expired();
+    const referenceRankingStarted = Date.now();
+    const rawLocations: ReferenceLocation[] = [];
+    const rawItems = references.items.slice(0, MAX_RAW_REFERENCE_LOCATIONS);
+    const truncatedRaw = references.items.length > MAX_RAW_REFERENCE_LOCATIONS;
+    for (const location of rawItems) {
+      const normalized = containedReferenceLocation(input.repoRoot, location, suppressed);
+      if (normalized) {
+        rawLocations.push(normalized);
+      }
+    }
+    const rankedFiles = rankReferenceFiles(rawLocations, {
+      anchorModule: anchor.module,
+      focusModules: input.options.focusModules,
+      taskKeywords: input.options.taskKeywords,
+      testReadMode: input.options.testReadMode,
+      limitFiles: referenceFileLimit(input.options.mode)
+    });
+    referenceRawLocations = rawItems.length;
+    referenceCollapsedFiles = new Set(rawLocations.map(location => location.absolutePath)).size;
+    referenceReturnedFiles = rankedFiles.length;
+    referenceTruncatedByLimit = truncatedRaw;
+    referenceRankingMs = Date.now() - referenceRankingStarted;
+    for (const file of rankedFiles) {
+      const candidate = candidateFromRankedReference(file, anchor, input.options, input.repoRoot, input.routingPolicy);
+      candidate.confidence = "high";
+      candidate.verifiedBy = ["reference"];
+      candidates.push(candidate);
+      // maxRawLocations truncation means this outcome did not see every
+      // reference JDT has - persisting it as a complete edge would let a
+      // later request trust an incomplete reference set from cache.
+      if (!truncatedRaw && candidate.absolutePath !== anchor.absolutePath) {
+        const line = candidate.positions[0]?.line || 1;
+        const column = candidate.positions[0]?.column || 1;
+        // references() throws on any non-COMPLETE outcome (Task 33 cutover),
+        // so reaching here already proves this batch was COMPLETE.
+        edgeCandidatesForPersistence.push({
+          sourceFile: anchor.absolutePath,
+          sourceLine: anchor.line,
+          sourceColumn: anchor.column,
+          targetFile: candidate.absolutePath,
+          targetLine: line,
+          targetColumn: column,
+          targetRanges: [{ start: { line, column }, end: { line, column } }],
+          relation: "JDT_REFERENCE",
+          completion: "COMPLETE",
+          buildFingerprint: input.buildFingerprint,
+          generation: input.generation
+        });
+      }
+    }
+    if (shouldUseTypeHierarchyVerify(anchor, input.options)) {
+      // The hierarchy walk shares the request budget instead of falling back
+      // to its own 120s default.
+      const hierarchy = await input.session.typeHierarchy(
+        anchor.absolutePath,
+        anchor.line,
+        anchor.column,
+        "subtypes",
+        2,
+        40,
+        input.budget
+      );
+      hierarchyCompletion = hierarchy.completion;
+      for (const edge of hierarchy.edges.slice(0, 40)) {
+        const location = hierarchyItemLocation(edge.from);
+        const candidate = location ? locationCandidate({ location, reason: "typeHierarchy", anchor, options: input.options, repoRoot: input.repoRoot, routingPolicy: input.routingPolicy, suppressed }) : undefined;
+        if (candidate) {
+          candidate.confidence = "high";
+          candidate.verifiedBy = ["typeHierarchy"];
+          candidates.push(candidate);
+          if (candidate.absolutePath !== anchor.absolutePath) {
+            const line = candidate.positions[0]?.line || 1;
+            const column = candidate.positions[0]?.column || 1;
+            // Unlike references() above, typeHierarchy() resolves (never
+            // throws) on a caller-deadline timeout, so completion varies
+            // per anchor - mapSemanticEdgeForPersistence itself rejects
+            // anything but COMPLETE.
+            edgeCandidatesForPersistence.push({
+              sourceFile: anchor.absolutePath,
+              sourceLine: anchor.line,
+              sourceColumn: anchor.column,
+              targetFile: candidate.absolutePath,
+              targetLine: line,
+              targetColumn: column,
+              targetRanges: [{ start: { line, column }, end: { line, column } }],
+              relation: "JDT_TYPE_HIERARCHY",
+              completion: hierarchy.completion,
+              buildFingerprint: input.buildFingerprint,
+              generation: input.generation
+            });
+          }
+        }
+      }
+    }
+    return {
+      anchor,
+      candidates,
+      edgeCandidatesForPersistence,
+      externalLocations: suppressed.externalLocations,
+      referenceRawLocations,
+      referenceCollapsedFiles,
+      referenceReturnedFiles,
+      referenceTruncatedByLimit,
+      referenceRankingMs,
+      budgetExpiredBeforeCall: false,
+      budgetExpiredAfterCall,
+      hierarchyCompletion
+    };
+  } catch (error) {
+    return {
+      anchor,
+      candidates,
+      edgeCandidatesForPersistence,
+      externalLocations: suppressed.externalLocations,
+      referenceRawLocations,
+      referenceCollapsedFiles,
+      referenceReturnedFiles,
+      referenceTruncatedByLimit,
+      referenceRankingMs,
+      budgetExpiredBeforeCall: false,
+      budgetExpiredAfterCall,
+      hierarchyCompletion,
+      failureError: error
+    };
+  }
 }
 
 export async function semanticVerify(input: SemanticVerifyInput): Promise<SemanticStageResult> {
@@ -203,139 +439,58 @@ export async function semanticVerify(input: SemanticVerifyInput): Promise<Semant
   // gateway cutover (see v3-iteration-e-status memory).
   const resolveAnchorSymbol = createMemoizedAnchorResolver(input.javaIndex);
   await timed(input.phaseMs, "semanticVerify", async () => {
-    for (let anchorIndex = 0; anchorIndex < input.anchors.length; anchorIndex += 1) {
-      const anchor = input.anchors[anchorIndex]!;
-      if (input.budget.expired()) {
+    const outcomes = await mapConcurrent(
+      input.anchors,
+      MAX_SEMANTIC_ANCHOR_CONCURRENCY,
+      anchor => semanticVerifyForAnchor(input, anchor)
+    );
+    const hasExplicitTimeout = outcomes.some(
+      outcome => outcome.failureError !== undefined && classifySemanticError(outcome.failureError).code === "DEADLINE_EXCEEDED"
+    );
+    for (const outcome of outcomes) {
+      suppressed.externalLocations += outcome.externalLocations;
+      input.semantic.referenceRawLocations += outcome.referenceRawLocations;
+      input.semantic.referenceCollapsedFiles += outcome.referenceCollapsedFiles;
+      input.semantic.referenceReturnedFiles += outcome.referenceReturnedFiles;
+      input.semantic.referenceTruncatedByLimit ||= outcome.referenceTruncatedByLimit;
+      input.semantic.referenceRankingMs += outcome.referenceRankingMs;
+      if (outcome.budgetExpiredBeforeCall) {
         recordSemanticBudgetExpiry(input.semantic);
-        timeoutAnchors.push(...input.anchors.slice(anchorIndex).map(candidate => candidate.id));
-        break;
+        timeoutAnchors.push(outcome.anchor.id);
+      } else if (outcome.budgetExpiredAfterCall) {
+        recordSemanticBudgetExpiry(input.semantic);
+        if (!hasExplicitTimeout || outcome.candidates.length === 0) {
+          timeoutAnchors.push(outcome.anchor.id);
+        }
       }
-      const edgeCandidatesForPersistence: RawSemanticEdgeCandidate[] = [];
-      try {
-        const references = await input.session.references(
-          anchor.absolutePath,
-          anchor.line,
-          anchor.column,
-          false,
-          input.budget
-        );
-        if (input.budget.expired()) {
-          recordSemanticBudgetExpiry(input.semantic);
-          timeoutAnchors.push(anchor.id);
-        }
-        const referenceRankingStarted = Date.now();
-        const rawLocations: ReferenceLocation[] = [];
-        const rawItems = references.items.slice(0, MAX_RAW_REFERENCE_LOCATIONS);
-        const truncatedRaw = references.items.length > MAX_RAW_REFERENCE_LOCATIONS;
-        for (const location of rawItems) {
-          const normalized = containedReferenceLocation(input.repoRoot, location, suppressed);
-          if (normalized) {
-            rawLocations.push(normalized);
-          }
-        }
-        const rankedFiles = rankReferenceFiles(rawLocations, {
-          anchorModule: anchor.module,
-          focusModules: input.options.focusModules,
-          taskKeywords: input.options.taskKeywords,
-          testReadMode: input.options.testReadMode,
-          limitFiles: referenceFileLimit(input.options.mode)
-        });
-        input.semantic.referenceRawLocations += rawItems.length;
-        input.semantic.referenceCollapsedFiles += new Set(rawLocations.map(location => location.absolutePath)).size;
-        input.semantic.referenceReturnedFiles += rankedFiles.length;
-        input.semantic.referenceTruncatedByLimit ||= truncatedRaw;
-        if (truncatedRaw) limitedAnchors.push(anchor.id);
-        input.semantic.referenceRankingMs += Date.now() - referenceRankingStarted;
-        for (const file of rankedFiles) {
-          const candidate = candidateFromRankedReference(file, anchor, input.options, input.repoRoot, input.routingPolicy);
-          candidate.confidence = "high";
-          candidate.verifiedBy = ["reference"];
-          mergeCandidate(input.candidateMapForAnchor?.(anchor) ?? input.candidates, candidate);
-          // maxRawLocations truncation means this outcome did not see every
-          // reference JDT has - persisting it as a complete edge would let a
-          // later request trust an incomplete reference set from cache.
-          if (!truncatedRaw && candidate.absolutePath !== anchor.absolutePath) {
-            const line = candidate.positions[0]?.line || 1;
-            const column = candidate.positions[0]?.column || 1;
-            // references() throws on any non-COMPLETE outcome (Task 33 cutover),
-            // so reaching here already proves this batch was COMPLETE.
-            edgeCandidatesForPersistence.push({
-              sourceFile: anchor.absolutePath,
-              sourceLine: anchor.line,
-              sourceColumn: anchor.column,
-              targetFile: candidate.absolutePath,
-              targetLine: line,
-              targetColumn: column,
-              targetRanges: [{ start: { line, column }, end: { line, column } }],
-              relation: "JDT_REFERENCE",
-              completion: "COMPLETE",
-              buildFingerprint: input.buildFingerprint,
-              generation: input.generation
-            });
-          }
-        }
-        if (shouldUseTypeHierarchyVerify(anchor, input.options)) {
-          // The hierarchy walk shares the request budget instead of falling back
-          // to its own 120s default.
-          const hierarchy = await input.session.typeHierarchy(
-            anchor.absolutePath,
-            anchor.line,
-            anchor.column,
-            "subtypes",
-            2,
-            40,
-            input.budget
-          );
-          if (hierarchy.completion === "PARTIAL_TIMEOUT") {
-            input.semantic.timeout = true;
-            timeoutAnchors.push(anchor.id);
-          } else if (hierarchy.completion === "PARTIAL_LIMIT") {
-            limitedAnchors.push(anchor.id);
-          } else if (hierarchy.completion === "CANCELLED") {
-            cancelledAnchors.push(anchor.id);
-          } else if (hierarchy.completion === "FAILED") {
-            failedAnchors.push(anchor.id);
-          }
-          for (const edge of hierarchy.edges.slice(0, 40)) {
-            const location = hierarchyItemLocation(edge.from);
-            const candidate = location ? locationCandidate({ location, reason: "typeHierarchy", anchor, options: input.options, repoRoot: input.repoRoot, routingPolicy: input.routingPolicy, suppressed }) : undefined;
-            if (candidate) {
-              candidate.confidence = "high";
-              candidate.verifiedBy = ["typeHierarchy"];
-              mergeCandidate(input.candidateMapForAnchor?.(anchor) ?? input.candidates, candidate);
-              if (candidate.absolutePath !== anchor.absolutePath) {
-                const line = candidate.positions[0]?.line || 1;
-                const column = candidate.positions[0]?.column || 1;
-                // Unlike references() above, typeHierarchy() resolves (never
-                // throws) on a caller-deadline timeout, so completion varies
-                // per anchor - mapSemanticEdgeForPersistence itself rejects
-                // anything but COMPLETE.
-                edgeCandidatesForPersistence.push({
-                  sourceFile: anchor.absolutePath,
-                  sourceLine: anchor.line,
-                  sourceColumn: anchor.column,
-                  targetFile: candidate.absolutePath,
-                  targetLine: line,
-                  targetColumn: column,
-                  targetRanges: [{ start: { line, column }, end: { line, column } }],
-                  relation: "JDT_TYPE_HIERARCHY",
-                  completion: hierarchy.completion,
-                  buildFingerprint: input.buildFingerprint,
-                  generation: input.generation
-                });
-              }
-            }
-          }
-        }
-      } catch (error) {
-        const failure = recordSemanticFailure(input.semantic, error);
-        if (failure === "timeout") timeoutAnchors.push(anchor.id);
-        else if (failure === "cancelled") cancelledAnchors.push(anchor.id);
-        else failedAnchors.push(anchor.id);
+      if (outcome.referenceTruncatedByLimit) {
+        limitedAnchors.push(outcome.anchor.id);
       }
-      if (edgeCandidatesForPersistence.length > 0 && !input.budget.expired()) {
+      if (outcome.hierarchyCompletion === "PARTIAL_TIMEOUT") {
+        input.semantic.timeout = true;
+        timeoutAnchors.push(outcome.anchor.id);
+      } else if (outcome.hierarchyCompletion === "PARTIAL_LIMIT") {
+        limitedAnchors.push(outcome.anchor.id);
+      } else if (outcome.hierarchyCompletion === "CANCELLED") {
+        cancelledAnchors.push(outcome.anchor.id);
+      } else if (outcome.hierarchyCompletion === "FAILED") {
+        failedAnchors.push(outcome.anchor.id);
+      }
+      if (outcome.failureError !== undefined) {
+        const failure = recordSemanticFailure(input.semantic, outcome.failureError);
+        if (failure === "timeout") timeoutAnchors.push(outcome.anchor.id);
+        else if (failure === "cancelled") cancelledAnchors.push(outcome.anchor.id);
+        else failedAnchors.push(outcome.anchor.id);
+      }
+      const targetMap = input.candidateMapForAnchor?.(outcome.anchor) ?? input.candidates;
+      for (const candidate of outcome.candidates) {
+        mergeCandidate(targetMap, candidate);
+      }
+    }
+    for (const outcome of outcomes) {
+      if (outcome.edgeCandidatesForPersistence.length > 0 && !input.budget.expired()) {
         try {
-          const bounded = edgeCandidatesForPersistence.slice(0, MAX_PERSISTED_EDGES_PER_ANCHOR);
+          const bounded = outcome.edgeCandidatesForPersistence.slice(0, MAX_PERSISTED_EDGES_PER_ANCHOR);
           const mapped = await Promise.all(
             bounded.map(candidate => mapSemanticEdgeForPersistence(candidate, input.repoRoot, resolveAnchorSymbol))
           );

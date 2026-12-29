@@ -301,14 +301,8 @@
     }
   },
   "src/agent-router/semantic.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
-    },
-    "complexity": {
-      "count": 1
-    },
     "max-lines-per-function": {
-      "count": 2
+      "count": 1
     }
   },
   "src/agent-router/type-reference.test.ts": {

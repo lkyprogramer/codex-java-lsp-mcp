@@ -2,6 +2,7 @@
 // output: Request-local preflight reuse and pure traversal helpers shared by adapter packs.
 // pos: V3.2-10 - removes repeated STATUS/marker queries without merging framework rules.
 import path from "node:path";
+import { rethrowIfTerminal } from "../../runtime/intelligence-error.js";
 import {
   MAX_DECLARATION_IDS_PER_CALL,
   type FrameworkIndexStatus,
@@ -191,10 +192,23 @@ function memoizeRetryable<T>(
   load: () => Promise<T>
 ): Promise<T> {
   const cached = cache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    return cached.catch(error => {
+      rethrowIfTerminal(error);
+      // A piggybacking adapter's fail-soft retry opportunity stays independent of an earlier adapter's transient failure.
+      if (cache.get(key) === cached) {
+        cache.delete(key);
+      }
+      return load();
+    });
+  }
   const request = load();
   cache.set(key, request);
-  void request.catch(() => cache.delete(key));
+  void request.catch(() => {
+    if (cache.get(key) === request) {
+      cache.delete(key);
+    }
+  });
   return request;
 }
 
