@@ -772,15 +772,58 @@ restore_previous_managed_configuration() {
   fi
 }
 
+managed_env_allowlist_path() {
+  if [[ -n "${RELEASE_DIR:-}" && -f "$RELEASE_DIR/scripts/daemon-env-allowlist.json" ]]; then
+    printf '%s\n' "$RELEASE_DIR/scripts/daemon-env-allowlist.json"
+  else
+    printf '%s\n' "$SCRIPT_DIR/scripts/daemon-env-allowlist.json"
+  fi
+}
+
+read_managed_env_allowlist() {
+  local manifest_path
+  manifest_path="$(managed_env_allowlist_path)"
+  "$NODE_BIN" -e '
+    const fs = require("node:fs");
+    const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    if (!Array.isArray(data.optionalVariables)) {
+      throw new Error("Invalid daemon env allowlist manifest.");
+    }
+    for (const key of data.optionalVariables) {
+      if (typeof key !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(key)) {
+        throw new Error(`Invalid daemon env allowlist key: ${String(key)}`);
+      }
+      process.stdout.write(`${key}\n`);
+    }
+  ' "$manifest_path"
+}
+
+validate_managed_env_value() {
+  local key="$1"
+  local value="$2"
+  if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+    echo "Managed daemon environment variable must not contain newlines or carriage returns: $key" >&2
+    return 1
+  fi
+}
+
 inherit_managed_environment() {
-  local key previous
+  local key previous allowlist_output
+  local keys=()
   if [[ ! -f "$STATE_DIR/daemon.env" ]]; then return; fi
-  for key in JAVA_LSP_IDLE_TTL_MS JAVA_HOME JDTLS_JAVA_HOME JAVA_LSP_GRADLE_DISTRIBUTIONS JAVA_LSP_PROJECTS_JSON JDTLS_EXTRA_ARGS JDTLS_INDEX_TIMEOUT_MS JAVA_LSP_JDTLS_XMX; do
-    if [[ -z "${!key:-}" ]]; then
-      previous="$(bash -c 'source "$1"; printf "%s" "${!2:-}"' _ "$STATE_DIR/daemon.env" "$key")"
-      if [[ -n "$previous" ]]; then printf -v "$key" '%s' "$previous"; export "$key"; fi
-    fi
-  done
+  allowlist_output="$(read_managed_env_allowlist)" || return 1
+  while IFS= read -r key; do
+    [[ -n "$key" ]] && keys+=("$key")
+  done <<<"$allowlist_output"
+  if (( ${#keys[@]} > 0 )); then
+    while IFS= read -r -d '' key && IFS= read -r -d '' previous; do
+      if [[ -z "${!key:-}" && -n "$previous" ]]; then
+        validate_managed_env_value "$key" "$previous" || return 1
+        printf -v "$key" '%s' "$previous"
+        export "$key"
+      fi
+    done < <(bash -c 'source "$1"; shift; for key in "$@"; do printf "%s\0%s\0" "$key" "${!key:-}"; done' _ "$STATE_DIR/daemon.env" "${keys[@]}")
+  fi
   local entry
   while IFS=$'\t' read -r key previous; do
     [[ -z "$key" ]] && continue
@@ -851,6 +894,14 @@ stage_sealed_upgrade_configuration() {
 
 write_state() {
   local staged="$STATE_DIR/daemon.env.next.$$"
+  local allowlist_output key
+  allowlist_output="$(read_managed_env_allowlist)" || return 1
+  while IFS= read -r key; do
+    [[ -z "$key" ]] && continue
+    if [[ -n "${!key:-}" ]]; then
+      validate_managed_env_value "$key" "${!key}" || return 1
+    fi
+  done <<<"$allowlist_output"
   (
     umask 077
     {
@@ -877,13 +928,13 @@ write_state() {
         printf 'JAVA_LSP_PREPARED_GRADLE_REPO=%q\n' "$JAVA_LSP_PREPARED_GRADLE_REPO"
         printf 'JAVA_LSP_PREPARED_GRADLE_PROXY_PORT=%q\n' "$GRADLE_PREPARATION_PROXY_PORT"
       fi
-      local key
-      for key in JAVA_HOME JDTLS_BIN JDTLS_JAVA_HOME JAVA_LSP_GRADLE_DISTRIBUTIONS JAVA_LSP_PROJECTS_JSON JDTLS_EXTRA_ARGS JDTLS_INDEX_TIMEOUT_MS JAVA_LSP_JDTLS_XMX; do
-        if [[ -n "${!key:-}" ]]; then printf '%s=%q\n' "$key" "${!key}"; fi
-      done
-      if [[ -n "${JAVA_LSP_IDLE_TTL_MS:-}" ]]; then
-        printf 'JAVA_LSP_IDLE_TTL_MS=%q\n' "$JAVA_LSP_IDLE_TTL_MS"
+      if [[ -n "${JDTLS_BIN:-}" ]]; then
+        printf 'JDTLS_BIN=%q\n' "$JDTLS_BIN"
       fi
+      while IFS= read -r key; do
+        [[ -z "$key" ]] && continue
+        if [[ -n "${!key:-}" ]]; then printf '%s=%q\n' "$key" "${!key}"; fi
+      done <<<"$allowlist_output"
       if (( ${#PROJECT_JDK_ENV[@]} > 0 )); then
         local entry
         for entry in "${PROJECT_JDK_ENV[@]}"; do
@@ -891,8 +942,8 @@ write_state() {
         done
       fi
     } >"$staged"
-  ) || return 1
-  chmod 600 "$staged" || return 1
+  ) || { rm -f "$staged"; return 1; }
+  chmod 600 "$staged" || { rm -f "$staged"; return 1; }
   mv -f "$staged" "${1:-$STATE_DIR/daemon.env}" || return 1
 }
 
@@ -931,38 +982,15 @@ write_launch_agent() {
       environment+=("JAVA_LSP_PREPARED_JAR_INDEX_DIR=$PREPARED_JAR_INDEX_DIR")
     fi
   fi
-  for env_name in \
-    JAVA_LSP_GRADLE_DISTRIBUTIONS \
-    JAVA_HOME \
-    JDTLS_JAVA_HOME \
-    JAVA_LSP_PROJECTS_JSON \
-    JDTLS_EXTRA_ARGS \
-    JDTLS_INDEX_TIMEOUT_MS \
-    JAVA_LSP_JDTLS_XMX \
-    JAVA_LSP_MAX_ACTIVE_REPOS \
-    JAVA_LSP_IDLE_TTL_MS \
-    JAVA_LSP_RUNTIME_ENTRY_TTL_MS \
-    JAVA_LSP_MAX_RUNTIME_ENTRIES \
-    JAVA_LSP_CACHE_JANITOR_INTERVAL_MS \
-    JAVA_LSP_WORKTREE_CACHE_TTL_DAYS \
-    JAVA_LSP_CACHE_UNPINNED_MAX_DIRS \
-    JAVA_LSP_CACHE_UNPINNED_MAX_BYTES \
-    JAVA_LSP_AUTOBUILD \
-    JAVA_LSP_IMPORT_CONCURRENCY \
-    JAVA_LSP_RG_CONCURRENCY \
-    JAVA_LSP_DOCUMENT_SYMBOL_TIMEOUT_MS \
-    JAVA_LSP_DOCUMENT_SYMBOL_ATTEMPT_TIMEOUT_MS \
-    JAVA_LSP_DOCUMENT_SYMBOL_GLOBAL_CONCURRENCY \
-    JAVA_LSP_DOCUMENT_SYMBOL_PER_REPO_CONCURRENCY \
-    JAVA_LSP_PROGRESS_IDLE_MS \
-    JAVA_LSP_MIN_SEMANTIC_WAIT_MS \
-    JAVA_LSP_LOMBOK_JAR \
-    JDTLS_FILEWATCH
-  do
+  local allowlist_output
+  allowlist_output="$(read_managed_env_allowlist)" || return 1
+  while IFS= read -r env_name; do
+    [[ -z "$env_name" ]] && continue
     if [[ -n "${!env_name:-}" ]]; then
+      validate_managed_env_value "$env_name" "${!env_name}" || return 1
       environment+=("$env_name=${!env_name}")
     fi
-  done
+  done <<<"$allowlist_output"
   if (( ${#PROJECT_JDK_ENV[@]} > 0 )); then
     environment+=("${PROJECT_JDK_ENV[@]}")
   fi

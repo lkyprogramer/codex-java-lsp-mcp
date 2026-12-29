@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { chmod, mkdtemp, mkdir, readFile, realpath, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1042,4 +1042,384 @@ test("sealed upgrade presents the installed runtime manifest path unless given a
   assert.equal(await resolve(runtime, frozenCopy), installed, "a byte-identical frozen manifest maps to the installed path");
   assert.equal(await resolve(runtime, other), other, "a different manifest is kept, so the state check rejects it");
   assert.equal(await resolve(path.join(root, "absent"), frozenCopy), frozenCopy, "no installed copy: nothing to map to");
+});
+
+const EXPECTED_OMITTED_VARIABLES = [
+  "JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS",
+  "JAVA_LSP_HTTP_ALLOWED_ORIGINS",
+  "JDTLS_START_TIMEOUT_MS",
+  "JAVA_LSP_SQLITE_CACHE_KB",
+  "JAVA_LSP_CONN_IDLE_MS",
+  "JAVA_LSP_BUILDER_PARALLELISM",
+  "JAVA_LSP_MAX_DELTA_LINEAGE",
+  "JAVA_LSP_RG_CACHE_TTL_MS",
+  "JAVA_LSP_TELEMETRY",
+  "JAVA_LSP_TELEMETRY_DIR"
+];
+
+const DOC_NON_MANIFEST_VARIABLES = new Set([
+  "CODEX_JAVA_LSP_RUNTIME_DIR",
+  "CODEX_JAVA_LSP_LAUNCH_AGENTS_DIR",
+  "CODEX_JAVA_LSP_LOG_DIR",
+  "CODEX_JAVA_LSP_LAUNCH_AGENT_LABEL",
+  "JAVA_LSP_SERVICE_STATE_ROOT",
+  "ILV2_CODESIGN_IDENTITY",
+  "JAVA_LSP_OWNER_ENDPOINT",
+  "JAVA_LSP_HTTP_PORT",
+  "JAVA_LSP_HTTP_INSTANCE_ID",
+  "JAVA_LSP_HTTP_CANARY_PORT",
+  "JDTLS_BIN",
+  "JAVA_LSP_PROJECT_JAVA_HOME",
+  "JAVA_LSP_CACHE_BASE",
+  "JAVA_LSP_OWNERSHIP_BASE"
+]);
+
+const SRC_NON_MANIFEST_VARIABLES = new Set([
+  // Core/installer-managed variables always set by install-runtime.sh or native owner.
+  "JAVA_LSP_HTTP_PORT",
+  "JAVA_LSP_HTTP_INSTANCE_ID",
+  "JAVA_LSP_CACHE_BASE",
+  "JAVA_LSP_CACHE_ROOT",
+  "JAVA_LSP_OWNERSHIP_BASE",
+  "JAVA_LSP_SERVICE_STATE_ROOT",
+  "JDTLS_BIN",
+  "JAVA_LSP_PROJECT_JAVA_HOME",
+  // Isolated validation and formal-install internal variables.
+  "JAVA_LSP_ISOLATED_VALIDATION",
+  "JAVA_LSP_ISOLATED_GRADLE_PROXY_PORT",
+  "JAVA_LSP_PREPARED_GRADLE_PROXY_PORT",
+  "JAVA_LSP_PREPARED_GRADLE_REPO",
+  "JAVA_LSP_PREPARED_JAR_INDEX_DIR",
+  // Explicitly rejected singleton directory overrides.
+  "JDTLS_DATA_DIR",
+  "JDTLS_LOG_DIR",
+  // Client, hook, benchmark, fault-injection, profiling, and internal-only variables.
+  "JAVA_LSP_OWNER_ENDPOINT",
+  "JAVA_LSP_ADVISOR",
+  "JAVA_LSP_AGENT_API_KEY",
+  "JAVA_LSP_AUTHORIZE_EXTERNAL",
+  "JAVA_LSP_FAULT_BARRIER_DIR",
+  "JAVA_LSP_FREEMEM_PRESSURE_BYTES",
+  "JAVA_LSP_FREEMEM_PRESSURE_INTERVAL_MS",
+  "JAVA_LSP_GC_CYCLE_MS",
+  "JAVA_LSP_GRADLE_RECOVERY_TRACE",
+  "JAVA_LSP_JDT_LEASE_HEARTBEAT_MS",
+  "JAVA_LSP_OWNER_CPU_PROFILE",
+  "JAVA_LSP_OWNER_TELEMETRY",
+  "JAVA_LSP_RESOURCE_INTERVAL_MS",
+  "JAVA_LSP_RESOURCE_TELEMETRY_FILE",
+  "JAVA_LSP_ROUTER_DEADLINE_MS",
+  "JAVA_LSP_ROUTING_POLICY",
+  "JAVA_LSP_STATIC_WORKTREE_GC",
+  "JDTLS_CACHE_TTL_MS",
+  "JDTLS_MAX_OPEN_DOCUMENTS",
+  "JDTLS_READY_STABILITY_MS",
+  "JDTLS_REQUEST_TIMEOUT_MS"
+]);
+
+function collectSrcEnvVariables(rootDir) {
+  const vars = new Set();
+  const walk = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) {
+        const text = readFileSync(full, "utf8");
+        for (const match of text.matchAll(/\b(?:process\.env|env)\.(JAVA_LSP_[A-Z0-9_]+|JDTLS_[A-Z0-9_]+|JAVA_HOME)\b/g)) {
+          vars.add(match[1]);
+        }
+        for (const match of text.matchAll(/\b(?:process\.env|env)\[["'](JAVA_LSP_[A-Z0-9_]+|JDTLS_[A-Z0-9_]+|JAVA_HOME)["']\]/g)) {
+          vars.add(match[1]);
+        }
+        for (const match of text.matchAll(/_ENV\s*=\s*["'](JAVA_LSP_[A-Z0-9_]+|JDTLS_[A-Z0-9_]+)["']/g)) {
+          vars.add(match[1]);
+        }
+      }
+    }
+  };
+  walk(rootDir);
+  return vars;
+}
+
+function parsePlistEnvironmentVariables(plistXml) {
+  const dictMatch = plistXml.match(/<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/);
+  assert.ok(dictMatch, "LaunchAgent plist should contain an EnvironmentVariables dictionary");
+  const unescapeXml = value => value
+    .replaceAll("&apos;", "'")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&gt;", ">")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&amp;", "&");
+  const result = {};
+  for (const match of dictMatch[1].matchAll(/<key>([^<]+)<\/key>\s*<string>([^<]*)<\/string>/g)) {
+    result[unescapeXml(match[1])] = unescapeXml(match[2]);
+  }
+  return result;
+}
+
+test("daemon env allowlist manifest stays in parity with install-runtime.sh, configuration docs, and src/ env reads", () => {
+  const manifest = JSON.parse(readFileSync(path.join(projectRoot, "scripts/daemon-env-allowlist.json"), "utf8"));
+  assert.equal(manifest.schema, "codex-java-lsp-daemon-env-allowlist/v1");
+  assert.ok(Array.isArray(manifest.optionalVariables));
+  const manifestSet = new Set(manifest.optionalVariables);
+  assert.equal(manifestSet.size, manifest.optionalVariables.length, "manifest must not contain duplicate keys");
+  assert.equal(manifest.optionalVariables.length, 36, "manifest must contain all 36 supported optional tuning variables");
+  for (const key of manifest.optionalVariables) {
+    assert.match(key, /^[A-Z][A-Z0-9_]*$/);
+  }
+  for (const key of EXPECTED_OMITTED_VARIABLES) {
+    assert.ok(manifestSet.has(key), `manifest must include previously omitted variable ${key}`);
+  }
+  for (const rejected of ["JDTLS_DATA_DIR", "JDTLS_LOG_DIR"]) {
+    assert.equal(manifestSet.has(rejected), false, `manifest must not forward rejected singleton override ${rejected}`);
+  }
+
+  const installer = readFileSync(path.join(projectRoot, "install-runtime.sh"), "utf8");
+  for (const fnName of ["inherit_managed_environment", "write_state", "write_launch_agent"]) {
+    const fn = extractBashFunction(installer, fnName);
+    assert.match(fn, /read_managed_env_allowlist/, `${fnName}() must load keys from the shared manifest`);
+    assert.match(fn, /validate_managed_env_value/, `${fnName}() must validate forwarded values`);
+  }
+
+  const configDoc = readFileSync(path.join(projectRoot, "docs/reference/configuration.md"), "utf8");
+  assert.match(configDoc, /^\|\s*`JDTLS_START_TIMEOUT_MS`\s*\|/m, "configuration.md must document JDTLS_START_TIMEOUT_MS");
+  const documentedVars = [...new Set([...configDoc.matchAll(/^\|\s*`([A-Z][A-Z0-9_]+)`\s*\|/gm)].map(m => m[1]))];
+  for (const key of documentedVars) {
+    if (DOC_NON_MANIFEST_VARIABLES.has(key)) continue;
+    assert.ok(manifestSet.has(key), `documented tuning variable ${key} in docs/reference/configuration.md must be in scripts/daemon-env-allowlist.json`);
+  }
+
+  const srcVars = collectSrcEnvVariables(path.join(projectRoot, "src"));
+  for (const key of EXPECTED_OMITTED_VARIABLES) {
+    assert.ok(srcVars.has(key), `expected runtime read for ${key} in src/`);
+  }
+  const unclassified = [...srcVars].filter(key => !manifestSet.has(key) && !SRC_NON_MANIFEST_VARIABLES.has(key)).sort();
+  assert.deepEqual(
+    unclassified,
+    [],
+    `src/ reads runtime env vars missing from scripts/daemon-env-allowlist.json: ${unclassified.join(", ")}`
+  );
+});
+
+test("installer propagates all 36 manifest tuning variables to daemon.env, LaunchAgent plist, reinstalls, and run-daemon.sh", async t => {
+  const fixture = await realpath(await mkdtemp(path.join(tmpdir(), "codex-java-lsp-env-allowlist-")));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const manifest = JSON.parse(readFileSync(path.join(projectRoot, "scripts/daemon-env-allowlist.json"), "utf8"));
+  const installer = readFileSync(path.join(projectRoot, "install-runtime.sh"), "utf8");
+
+  const stateDir = path.join(fixture, "state");
+  const logDir = path.join(fixture, "logs");
+  const cacheDir = path.join(fixture, "cache");
+  const ownershipDir = path.join(fixture, "ownership");
+  const gradleHome = path.join(stateDir, "jdt-gradle-home");
+  const plistPath = path.join(fixture, "com.lky.codex-java-lsp-ilv2.plist");
+  const releaseDir = path.join(fixture, "releases", "one");
+  await mkdir(stateDir, { recursive: true });
+  await mkdir(logDir, { recursive: true });
+  await mkdir(cacheDir, { recursive: true });
+  await mkdir(ownershipDir, { recursive: true });
+  await mkdir(path.join(releaseDir, "dist"), { recursive: true });
+  await mkdir(path.join(fixture, "launcher", "dist", "native"), { recursive: true });
+  await writeFile(path.join(releaseDir, "dist", "http-server.js"), "// fixture\n");
+  await symlink("releases/one", path.join(fixture, "current"));
+
+  const extractedFunctions = [
+    "merge_project_jdk_env",
+    "collect_project_jdk_env",
+    "managed_env_allowlist_path",
+    "read_managed_env_allowlist",
+    "validate_managed_env_value",
+    "inherit_managed_environment",
+    "write_state",
+    "write_launch_agent"
+  ].map(name => extractBashFunction(installer, name)).join("\n\n");
+
+  const runInstallerStage = (extraEnv = {}) => {
+    const script = [
+      "set -euo pipefail",
+      `SCRIPT_DIR=${shellValue(projectRoot)}`,
+      `RELEASE_DIR=${shellValue(projectRoot)}`,
+      `RUNTIME_DIR=${shellValue(fixture)}`,
+      `STATE_DIR=${shellValue(stateDir)}`,
+      `LOG_DIR=${shellValue(logDir)}`,
+      `LAUNCH_AGENT_LABEL="com.lky.codex-java-lsp-ilv2"`,
+      `LAUNCH_AGENT_PLIST=${shellValue(plistPath)}`,
+      `HTTP_PORT="38456"`,
+      `MANAGED_INSTANCE_ID="managed-allowlist-test"`,
+      `JAVA_LSP_CACHE_BASE=${shellValue(cacheDir)}`,
+      `JAVA_LSP_OWNERSHIP_BASE=${shellValue(ownershipDir)}`,
+      `MANAGED_GRADLE_HOME=${shellValue(gradleHome)}`,
+      `NODE_BIN=${shellValue(process.execPath)}`,
+      `ILV2_NODE_BIN=${shellValue(process.execPath)}`,
+      `ILV2_RUNTIME_MANIFEST=${shellValue(path.join(stateDir, "runtime.json"))}`,
+      `JDTLS_BIN="/opt/homebrew/bin/jdtls"`,
+      `GRADLE_PREPARATION_PROXY_PORT=""`,
+      `PREPARED_JAR_INDEX_DIR=""`,
+      `FORMAL_INSTALL="false"`,
+      `PROJECT_JDK_ENV=()`,
+      extractedFunctions,
+      "collect_project_jdk_env",
+      "inherit_managed_environment",
+      "write_state",
+      "write_launch_agent"
+    ].join("\n");
+    return execFileSync("/bin/bash", ["-c", script], {
+      env: { PATH: process.env.PATH, HOME: fixture, ...extraEnv },
+      encoding: "utf8"
+    });
+  };
+
+  const initialTuning = {};
+  for (const [index, key] of manifest.optionalVariables.entries()) {
+    initialTuning[key] = `val-${index}-${key.toLowerCase()}`;
+  }
+  initialTuning.JDTLS_EXTRA_ARGS = "--jvm-arg=-Dfoo=a&b --jvm-arg=-Dbar=1";
+  initialTuning.JAVA_LSP_HTTP_ALLOWED_ORIGINS = "http://127.0.0.1:3000,http://localhost:3000";
+  initialTuning.JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS = "1";
+  initialTuning.JDTLS_START_TIMEOUT_MS = "180000";
+  initialTuning.JAVA_LSP_TELEMETRY = "1";
+  initialTuning.JAVA_LSP_TELEMETRY_DIR = path.join(fixture, "custom telemetry");
+
+  const projectJdkVars = {
+    JAVA_LSP_PROJECT_JAVA_HOME: "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home",
+    JAVA_LSP_PROJECT_JAVA_HOME_DEMO_APP: "/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home"
+  };
+
+  runInstallerStage({
+    ...initialTuning,
+    ...projectJdkVars,
+    JDTLS_DATA_DIR: "/tmp/rejected-data-dir",
+    JDTLS_LOG_DIR: "/tmp/rejected-log-dir"
+  });
+
+  const daemonEnvPath = path.join(stateDir, "daemon.env");
+  assert.equal((await stat(daemonEnvPath)).mode & 0o777, 0o600, "state/daemon.env must stay mode 0600");
+  execFileSync("/bin/bash", ["-n", daemonEnvPath]);
+
+  const readSourcedEnv = keys => JSON.parse(execFileSync("/bin/bash", [
+    "-c",
+    'set -euo pipefail; set -a; source "$1"; set +a; shift; node_bin="$1"; shift; exec "$node_bin" -e \'const out={}; for (const k of process.argv.slice(1)) { if (k in process.env) out[k] = process.env[k]; } process.stdout.write(JSON.stringify(out));\' "$@"',
+    "_",
+    daemonEnvPath,
+    process.execPath,
+    ...keys
+  ], { env: { PATH: process.env.PATH }, encoding: "utf8" }));
+
+  const allExpectedKeys = [...manifest.optionalVariables, ...Object.keys(projectJdkVars)];
+  const freshStateEnv = readSourcedEnv([...allExpectedKeys, "JDTLS_DATA_DIR", "JDTLS_LOG_DIR"]);
+  const freshPlistEnv = parsePlistEnvironmentVariables(await readFile(plistPath, "utf8"));
+
+  for (const key of manifest.optionalVariables) {
+    assert.equal(freshStateEnv[key], initialTuning[key], `state/daemon.env should persist ${key}`);
+    assert.equal(freshPlistEnv[key], initialTuning[key], `LaunchAgent plist should include ${key}`);
+  }
+  for (const [key, value] of Object.entries(projectJdkVars)) {
+    assert.equal(freshStateEnv[key], value, `state/daemon.env should persist ${key}`);
+    assert.equal(freshPlistEnv[key], value, `LaunchAgent plist should include ${key}`);
+  }
+  assert.equal("JDTLS_DATA_DIR" in freshStateEnv, false, "state/daemon.env must not persist JDTLS_DATA_DIR");
+  assert.equal("JDTLS_LOG_DIR" in freshStateEnv, false, "state/daemon.env must not persist JDTLS_LOG_DIR");
+  assert.equal("JDTLS_DATA_DIR" in freshPlistEnv, false, "LaunchAgent plist must not include JDTLS_DATA_DIR");
+  assert.equal("JDTLS_LOG_DIR" in freshPlistEnv, false, "LaunchAgent plist must not include JDTLS_LOG_DIR");
+
+  // Non-sealed reinstall without re-exporting earlier tuning variables, overriding two keys.
+  runInstallerStage({
+    JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS: "0",
+    JDTLS_START_TIMEOUT_MS: "240000"
+  });
+
+  const expectedAfterReinstall = {
+    ...initialTuning,
+    JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS: "0",
+    JDTLS_START_TIMEOUT_MS: "240000"
+  };
+  assert.equal((await stat(daemonEnvPath)).mode & 0o777, 0o600, "state/daemon.env must stay mode 0600 after reinstall");
+  const reinstallStateEnv = readSourcedEnv(allExpectedKeys);
+  const reinstallPlistEnv = parsePlistEnvironmentVariables(await readFile(plistPath, "utf8"));
+
+  for (const key of manifest.optionalVariables) {
+    assert.equal(reinstallStateEnv[key], expectedAfterReinstall[key], `reinstall state/daemon.env should preserve ${key}`);
+    assert.equal(reinstallPlistEnv[key], expectedAfterReinstall[key], `reinstall LaunchAgent plist should preserve ${key}`);
+  }
+  for (const [key, value] of Object.entries(projectJdkVars)) {
+    assert.equal(reinstallStateEnv[key], value, `reinstall state/daemon.env should preserve ${key}`);
+    assert.equal(reinstallPlistEnv[key], value, `reinstall LaunchAgent plist should preserve ${key}`);
+  }
+
+  // Manual start via run-daemon.sh exposes the exact same tuning variables as the LaunchAgent plist.
+  const capturedEnvPath = path.join(fixture, "run-daemon-env.json");
+  const mockNative = path.join(fixture, "launcher", "dist", "native", "ilv2-mac");
+  await writeFile(
+    mockNative,
+    `#!/usr/bin/env bash\nexec ${shellValue(process.execPath)} -e 'require("node:fs").writeFileSync(process.argv[1], JSON.stringify(process.env))' ${shellValue(capturedEnvPath)}\n`
+  );
+  await chmod(mockNative, 0o755);
+  const runDaemonPath = path.join(fixture, "run-daemon.sh");
+  await writeFile(runDaemonPath, await readFile(path.join(projectRoot, "run-daemon.sh"), "utf8"));
+  await chmod(runDaemonPath, 0o755);
+  execFileSync("/bin/bash", [runDaemonPath], { env: { PATH: process.env.PATH, HOME: fixture } });
+  const runDaemonEnv = JSON.parse(await readFile(capturedEnvPath, "utf8"));
+
+  for (const key of allExpectedKeys) {
+    assert.equal(
+      runDaemonEnv[key],
+      reinstallPlistEnv[key],
+      `run-daemon.sh and LaunchAgent plist must match for ${key}`
+    );
+  }
+});
+
+test("installer rejects embedded newlines and carriage returns in managed daemon environment values", async t => {
+  const fixture = await realpath(await mkdtemp(path.join(tmpdir(), "codex-java-lsp-env-newline-")));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const installer = readFileSync(path.join(projectRoot, "install-runtime.sh"), "utf8");
+  const stateDir = path.join(fixture, "state");
+  await mkdir(stateDir, { recursive: true });
+  const plistPath = path.join(fixture, "agent.plist");
+  const extractedFunctions = [
+    "managed_env_allowlist_path",
+    "read_managed_env_allowlist",
+    "validate_managed_env_value",
+    "write_state",
+    "write_launch_agent"
+  ].map(name => extractBashFunction(installer, name)).join("\n\n");
+
+  for (const [label, badValue] of [
+    ["newline", "http://127.0.0.1:3000\nhttp://127.0.0.1:3001"],
+    ["carriage return", "http://127.0.0.1:3000\rhttp://127.0.0.1:3001"]
+  ]) {
+    for (const targetFn of ["write_state", "write_launch_agent"]) {
+      const script = [
+        "set -euo pipefail",
+        `SCRIPT_DIR=${shellValue(projectRoot)}`,
+        `RELEASE_DIR=${shellValue(projectRoot)}`,
+        `RUNTIME_DIR=${shellValue(fixture)}`,
+        `STATE_DIR=${shellValue(stateDir)}`,
+        `LOG_DIR=${shellValue(path.join(fixture, "logs"))}`,
+        `LAUNCH_AGENT_LABEL="com.lky.codex-java-lsp-ilv2"`,
+        `LAUNCH_AGENT_PLIST=${shellValue(plistPath)}`,
+        `HTTP_PORT="38456"`,
+        `MANAGED_INSTANCE_ID="managed-newline-test"`,
+        `JAVA_LSP_CACHE_BASE=${shellValue(path.join(fixture, "cache"))}`,
+        `JAVA_LSP_OWNERSHIP_BASE=${shellValue(path.join(fixture, "ownership"))}`,
+        `MANAGED_GRADLE_HOME=${shellValue(path.join(stateDir, "jdt-gradle-home"))}`,
+        `NODE_BIN=${shellValue(process.execPath)}`,
+        `ILV2_NODE_BIN=${shellValue(process.execPath)}`,
+        `ILV2_RUNTIME_MANIFEST=${shellValue(path.join(stateDir, "runtime.json"))}`,
+        `JDTLS_BIN="/opt/homebrew/bin/jdtls"`,
+        `GRADLE_PREPARATION_PROXY_PORT=""`,
+        `PREPARED_JAR_INDEX_DIR=""`,
+        `FORMAL_INSTALL="false"`,
+        `PROJECT_JDK_ENV=()`,
+        extractedFunctions,
+        targetFn
+      ].join("\n");
+      await assert.rejects(
+        run("/bin/bash", ["-c", script], { JAVA_LSP_HTTP_ALLOWED_ORIGINS: badValue }),
+        /must not contain newlines or carriage returns: JAVA_LSP_HTTP_ALLOWED_ORIGINS/,
+        `${targetFn} should reject ${label} values`
+      );
+    }
+  }
 });

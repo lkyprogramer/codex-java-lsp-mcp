@@ -49,6 +49,7 @@
 | `JDTLS_BIN` | 指定 `jdtls` 可执行文件。 |
 | `JDTLS_JAVA_HOME` | 指定运行 JDT LS 的 Java home。 |
 | `JDTLS_EXTRA_ARGS` | 追加传给在线 `jdtls` launcher 的参数，例如额外 `--jvm-arg=`；隔离 benchmark 会丢弃调用者提供的值，禁止用第二个 `-data` 覆盖私有 workspace。 |
+| `JDTLS_START_TIMEOUT_MS` | JDT 初始工程导入时限，默认 `120000`（120 秒）。 |
 | `JDTLS_INDEX_TIMEOUT_MS` | JDT 初次导入后等待搜索索引的独立时限，默认 `600000`（10 分钟）。请求超时后，索引可继续运行。用 `java_status(start=false)` 查看 `progress.indexBarrier`。 |
 | `JAVA_LSP_PROJECT_JAVA_HOME` | 指定默认项目 JDK。 |
 | `JAVA_LSP_PROJECT_JAVA_HOME_<ALIAS>` | 为某个 alias 指定项目 JDK，alias 会转成大写并把非字母数字替换成 `_`。 |
