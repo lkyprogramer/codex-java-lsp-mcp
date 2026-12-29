@@ -15,7 +15,8 @@ import { probeLayout } from "../../layout-probe.js";
 import { ownerChildStdio } from "../../mac-platform/owner-lock.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
-import { buildImpactDetail, withTelemetryRequestScope } from "../../telemetry/impact-telemetry.js";
+import { buildImpactDetail, noteImpactStage, noteTelemetryRequest, recordToolInvocation, withTelemetryRequestScope, type TelemetrySink } from "../../telemetry/impact-telemetry.js";
+import type { ImpactStage } from "../../telemetry/request-diagnostics.js";
 import { deferred } from "../../test-support/deferred.test.js";
 import { idleWorktreeBatch, IndexOwner, type IndexOwnerOptions, type OwnerEvent } from "./index-owner.js";
 import type { QueryRequest } from "./query-ops.js";
@@ -124,25 +125,141 @@ test("first query can wait longer for a compatible seed without taking a short r
   try {
     const cancelling = new AbortController();
     const long = request(ctx, twin, 10_000, async view => view.labels);
-    const cancelled = request(ctx, twin, 10_000, async () => assert.fail("cancelled query must not run"), { signal: cancelling.signal });
-    const cancelledResult = assert.rejects(cancelled.run, { code: "CANCELLED" });
+    const cancelledResult = withTelemetryRequestScope(async () => {
+      const cancelled = request(ctx, twin, 10_000, async () => assert.fail("cancelled query must not run"), { signal: cancelling.signal });
+      await assert.rejects(cancelled.run, { code: "CANCELLED" });
+      const row = buildImpactDetail({ args: {}, value: undefined, elapsedMs: 0, error: true, errorCode: "CANCELLED" });
+      assert.equal(row.failureStage, "request.prepare");
+      assert.equal(row.hadBinding, false);
+      assert.equal(row.seedState, "binding");
+      assert.equal(row.seedCandidateCount, 1);
+    });
     await Promise.race([enteringBind.promise, long.run.then(() => assert.fail("query returned before the seed was ready"))]);
     cancelling.abort();
     await cancelledResult;
-    const short = await request(ctx, twin, 200, async view => {
-      assert.ok(view.budget.remainingMs() > 0);
-      return view.labels;
-    }).run;
+    const short = await withTelemetryRequestScope(async () => {
+      const labels = await request(ctx, twin, 200, async view => {
+        assert.ok(view.budget.remainingMs() > 0);
+        return view.labels;
+      }).run;
+      const row = buildImpactDetail({ args: {}, value: undefined, elapsedMs: 0, error: false });
+      assert.equal(row.prepareOutcome, "capped");
+      assert.equal(row.sameRoundRepeat, true);
+      assert.equal(row.seedState, "binding");
+      return labels;
+    });
     assert.equal(short.state, "NOT_READY");
-    // Occupy precisely the old wait window while the commit is blocked.
-    const oldWindow = await request(ctx, twin, 2_000, async view => view.labels.state).run;
-    assert.equal(oldWindow, "NOT_READY");
+    // Wait past the ordinary cap while the commit is blocked, reserving half the request budget.
+    await withTelemetryRequestScope(async () => {
+      const state = await request(ctx, twin, 2_500, async view => view.labels.state).run;
+      assert.equal(state, "NOT_READY");
+      const row = buildImpactDetail({ args: {}, value: undefined, elapsedMs: 0, error: false });
+      assert.equal(row.prepareReason, "first-seed-cap");
+      assert.equal(row.seedState, "binding");
+    });
     finishBind.resolve();
     const ready = await long.run;
     assert.equal(ready.state, "FRESH");
     assert.equal(ready.snapshotId, binding.snapshotId);
   } finally {
     finishBind.resolve();
+  }
+});
+
+test("prepare distinguishes a pending dispatch from a confirmed empty seed list", { timeout: 15_000 }, async t => {
+  const enteringFence = deferred<void>();
+  const finishFence = deferred<void>();
+  const enteringVerification = deferred<void>();
+  const finishVerification = deferred<void>();
+  const ctx = await setup(t, { trackerSource: () => async () => ({
+    epoch: randomBytes(16).toString("hex"),
+    fence: async () => { enteringFence.resolve(); await finishFence.promise; },
+    stop: async () => {},
+    closed: new Promise(() => undefined)
+  }), faultAt: async point => {
+    if (point !== "round-full-hash") return;
+    enteringVerification.resolve();
+    await finishVerification.promise;
+  } });
+  try {
+    await withTelemetryRequestScope(async () => {
+      const labels = await request(ctx, ctx.repo, 300, async view => view.labels).run;
+      assert.equal(labels.state, "NOT_READY");
+      const row = buildImpactDetail({ args: {}, value: undefined, elapsedMs: 0, error: false });
+      assert.equal(row.prepareOutcome, "capped");
+      assert.equal(row.prepareReason, "not-dispatched");
+      assert.equal(row.hadBinding, false);
+      assert.equal(row.sameRoundRepeat, false);
+      assert.equal(row.seedState, "pending");
+      assert.equal(row.seedCandidateCount, undefined);
+    });
+    await enteringFence.promise;
+    finishFence.resolve();
+    await enteringVerification.promise;
+    await withTelemetryRequestScope(async () => {
+      const labels = await request(ctx, ctx.repo, 300, async view => view.labels).run;
+      assert.equal(labels.state, "NOT_READY");
+      const row = buildImpactDetail({ args: {}, value: undefined, elapsedMs: 0, error: false });
+      assert.equal(row.prepareReason, "ordinary-cap");
+      assert.equal(row.sameRoundRepeat, true);
+      assert.equal(row.seedState, "no-candidates");
+      assert.equal(row.seedCandidateCount, 0);
+    });
+  } finally {
+    finishFence.resolve();
+    finishVerification.resolve();
+  }
+});
+
+test("the outer request deadline seals active prepare telemetry before the shared round finishes", { timeout: 120_000 }, async t => {
+  const enteringVerification = deferred<void>();
+  const finishVerification = deferred<void>();
+  const ctx = await setup(t, { faultAt: async point => {
+    if (point !== "round-full-hash") return;
+    enteringVerification.resolve();
+    await finishVerification.promise;
+  } });
+  const workspace = await ctx.owner.workspace(ctx.repo);
+  const prepare = workspace.prepare.bind(workspace);
+  const initial = prepare(DeadlineBudget.fromTimeout(3_000));
+  try {
+    await Promise.race([enteringVerification.promise, initial.then(() => assert.fail("round did not reach verification"))]);
+    const late = deferred<Awaited<ReturnType<typeof prepare>>>();
+    workspace.prepare = (_budget, signal) => {
+      // Keep the inner cap from winning so the real outer guard can expire while prepare is observing the round.
+      const operation = prepare(DeadlineBudget.fromTimeout(10_000, () => 0), signal);
+      void operation.then(late.resolve, late.reject);
+      return operation;
+    };
+    await withTelemetryRequestScope(async () => {
+      const rows: Record<string, unknown>[] = [];
+      const sink = { record: (row: Record<string, unknown>) => rows.push(row), flush: () => undefined };
+      const invocation = { tool: "java_impact", args: {}, value: undefined, sink, env: { JAVA_LSP_TELEMETRY: "1" } };
+      const call = request(ctx, ctx.repo, 300, async () => assert.fail("expired request entered its handler"));
+      await assert.rejects(call.run.catch(failure => {
+        recordToolInvocation({ ...invocation, elapsedMs: performance.now() - call.started, error: true, failure });
+        throw failure;
+      }), { code: "DEADLINE_EXCEEDED", message: /during request\.prepare/ });
+      assert.equal(rows.length, 1);
+      const row = rows[0];
+      assert.ok(row);
+      assert.equal(row.errorCode, "DEADLINE_EXCEEDED");
+      assert.equal(row.failureStage, "request.prepare");
+      assert.ok(typeof row.prepareMs === "number" && row.prepareMs >= 150, "the unfinished wait contributes its elapsed time");
+      assert.equal(row.prepareOutcome, undefined);
+      assert.equal(row.hadBinding, false);
+      assert.equal(row.seedState, "no-candidates");
+      assert.equal(row.seedCandidateCount, 0);
+      const sealed = JSON.stringify(rows);
+
+      finishVerification.resolve();
+      assert.equal((await late.promise).outcome, "covered");
+      recordToolInvocation({ ...invocation, elapsedMs: performance.now() - call.started, error: false });
+      assert.equal(JSON.stringify(rows), sealed);
+    });
+  } finally {
+    finishVerification.resolve();
+    await Promise.allSettled([initial]);
   }
 });
 
@@ -525,13 +642,23 @@ test("a hint that lands during prepare does not extend the wait", { timeout: 180
 
 test("a workspace without its own verified binding is NOT_READY, never a sibling", { timeout: 180_000 }, async t => {
   let hold = false;
+  const verifyingSeed = deferred<void>();
+  const finishVerification = deferred<void>();
   const stuck = await stuckBuilders(t);
-  const ctx = await setup(t, { roots: 2, startBuild: input => hold ? stuck.start() : startBuildProcess(input) });
+  const ctx = await setup(t, {
+    roots: 2,
+    startBuild: input => hold ? stuck.start() : startBuildProcess(input),
+    faultAt: async point => {
+      if (!hold || point !== "round-full-hash") return;
+      verifyingSeed.resolve();
+      await finishVerification.promise;
+    }
+  });
   await bound(ctx, ctx.roots[0]);
   hold = true;
   const sibling = ctx.roots[1]!;
-  const outcome = await withTelemetryRequestScope(async () => {
-    const result = await request(ctx, sibling, 2000, async view => {
+  const outcome = withTelemetryRequestScope(async () => {
+    const result = await request(ctx, sibling, 10_000, async view => {
       const refused = await view.query({ op: "type", args: { typeText: "demospring.OrderService" } }).then(() => "served", error => (error as JavaIntelligenceError).code);
       return { labels: view.labels, refused };
     }).run;
@@ -540,13 +667,35 @@ test("a workspace without its own verified binding is NOT_READY, never a sibling
     assert.equal(row.bindingVersion, undefined);
     assert.equal(row.failureStage, "request.handler");
     assert.equal(row.prepareOutcome, "capped");
+    assert.equal(row.prepareReason, "seed-invalidated");
+    assert.equal(row.hadBinding, false);
+    assert.equal(row.sameRoundRepeat, false);
+    assert.equal(row.seedState, "building");
+    assert.equal(row.seedCandidateCount, 1);
     assert.ok(typeof row.prepareMs === "number" && row.prepareMs >= 0);
-    assert.ok(typeof row.prepareCapMs === "number" && row.prepareCapMs > 0 && row.prepareCapMs <= 1_000);
+    assert.equal(row.prepareCapMs, 4_000);
     return result;
   });
-  assert.equal(outcome.labels.state, "NOT_READY");
-  assert.equal(outcome.labels.snapshotId, undefined);
-  assert.equal(outcome.refused, "INDEX_PARTIAL");
+  try {
+    await Promise.race([verifyingSeed.promise, outcome.then(() => assert.fail("prepare returned before seed verification"))]);
+    // This request enters later and reaches its extended cap while the first still has time left.
+    await withTelemetryRequestScope(async () => {
+      const labels = await request(ctx, sibling, 2_500, async view => view.labels).run;
+      assert.equal(labels.state, "NOT_READY");
+      const row = buildImpactDetail({ args: {}, value: undefined, elapsedMs: 0, error: false });
+      assert.equal(row.prepareReason, "first-seed-cap");
+      assert.equal(row.seedState, "checking");
+      assert.equal(row.seedCandidateCount, 1);
+    });
+    finishVerification.resolve();
+    const result = await outcome;
+    assert.equal(result.labels.state, "NOT_READY");
+    assert.equal(result.labels.snapshotId, undefined);
+    assert.equal(result.refused, "INDEX_PARTIAL");
+  } finally {
+    finishVerification.resolve();
+    await Promise.allSettled([outcome]);
+  }
   // Status-only: an unknown root is NOT_READY without starting a workspace.
   const third = path.join(ctx.base, "never-started");
   await mkdir(third);
@@ -577,6 +726,11 @@ test("requests during a failed round's retry backoff answer STALE without forcin
       states.push(await request(ctx, ctx.repo, 3000, async view => view.labels.state).run);
       const row = buildImpactDetail({ args: {}, value: undefined, elapsedMs: 0, error: false });
       assert.equal(row.prepareOutcome, "backoff");
+      assert.equal(row.prepareReason, "backoff");
+      assert.equal(row.hadBinding, true);
+      assert.equal(row.sameRoundRepeat, undefined);
+      assert.equal(row.seedState, undefined);
+      assert.equal(row.seedCandidateCount, undefined);
       assert.equal(row.bindingVersion, binding.bindingVersion);
     });
   }
@@ -914,3 +1068,81 @@ test("sealed lookup projections equal both raw projections and honor budget, can
     await assert.rejects(client.queryRouterFacts(paths, { budget: expired }), { code: "DEADLINE_EXCEEDED" });
   }).run;
 });
+
+test("interleaved impact handlers record real request view cancellations and deadlines once", async t => {
+  const ctx = await setup(t);
+  for (const [cancelStage, deadlineStage] of [
+    ["impact.lexical", "impact.read-plan"],
+    ["impact.read-plan", "impact.lexical"]
+  ] as const) {
+    const rows: Record<string, unknown>[] = [];
+    const sink = { record: (row: Record<string, unknown>) => rows.push(row), flush() {} };
+    const cancel = new AbortController();
+    const cancelled = stalledImpactHandler(ctx, cancelStage, sink, cancel.signal);
+    const expired = stalledImpactHandler(ctx, deadlineStage, sink);
+    try {
+      await Promise.race([
+        Promise.all([cancelled.entered, expired.entered]),
+        cancelled.rejected.then(() => assert.fail("cancellable request failed before both handlers entered")),
+        expired.rejected.then(() => assert.fail("deadline elapsed before both handlers entered"))
+      ]);
+      await expired.rejected;
+      cancel.abort();
+      await cancelled.rejected;
+
+      assert.equal(rows.length, 2);
+      for (const [stage, code, timeoutMs] of [
+        [cancelStage, "CANCELLED", cancelled.timeoutMs],
+        [deadlineStage, "DEADLINE_EXCEEDED", expired.timeoutMs]
+      ] as const) {
+        const row = rows.find(item => item.errorCode === code);
+        assert.ok(row);
+        assert.equal(row.failureStage, stage);
+        assert.ok(typeof row.stageEntryRemainingMs === "number" && row.stageEntryRemainingMs > 0 && row.stageEntryRemainingMs <= timeoutMs);
+        assert.ok(row.impactStageMs && typeof row.impactStageMs === "object");
+        assert.deepEqual(Object.keys(row.impactStageMs), [stage]);
+        const [duration]: unknown[] = Object.values(row.impactStageMs);
+        assert.ok(typeof duration === "number" && duration > 0);
+      }
+      const sealed = JSON.stringify(rows);
+      cancelled.release();
+      expired.release();
+      await Promise.all([cancelled.late, expired.late]);
+      assert.equal(JSON.stringify(rows), sealed);
+    } finally {
+      cancel.abort();
+      cancelled.release();
+      expired.release();
+    }
+  }
+});
+
+function stalledImpactHandler(ctx: Ctx, stage: ImpactStage, sink: TelemetrySink, signal?: AbortSignal) {
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  const late = deferred<void>();
+  const timeoutMs = signal ? 5_000 : 250;
+  const request = withTelemetryRequestScope(async () => {
+    const budget = DeadlineBudget.fromTimeout(timeoutMs);
+    const started = performance.now();
+    const invocation = { tool: "java_impact", args: { repoRoot: ctx.repo }, sink, env: {} };
+    try {
+      await withRequestView({
+        owner: ctx.owner, budget, signal, start: false, resolve: async () => ctx.repo,
+        handler: async () => {
+          noteImpactStage(stage, budget);
+          entered.resolve();
+          await release.promise;
+          noteTelemetryRequest({ stage: "impact.finalize", planDegraded: true });
+          recordToolInvocation({ ...invocation, value: { status: "PLAN" }, elapsedMs: performance.now() - started, error: false });
+          late.resolve();
+        }
+      });
+    } catch (failure) {
+      recordToolInvocation({ ...invocation, value: undefined, elapsedMs: performance.now() - started, error: true, failure });
+      throw failure;
+    }
+  });
+  const rejected = assert.rejects(request, { code: signal ? "CANCELLED" : "DEADLINE_EXCEEDED" });
+  return { timeoutMs, entered: entered.promise, rejected, release: release.resolve, late: late.promise };
+}

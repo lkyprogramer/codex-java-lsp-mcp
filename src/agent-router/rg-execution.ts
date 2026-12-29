@@ -7,6 +7,7 @@ import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { RgRunner } from "../search/rg-runner.js";
 import type { RgQuery, SearchResult } from "../search/search-types.js";
+import { addImpactCount } from "../telemetry/impact-telemetry.js";
 import { mergeCandidate } from "./candidate-helpers.js";
 import { summaryFromSearchResult, type RgCommandSummary } from "./rg-plan.js";
 
@@ -66,6 +67,8 @@ export async function executeRgPlan(input: ExecuteRgPlanInput): Promise<RgExecut
       summary: await input.loadSummary(item, input.options, input.anchors)
     };
   });
+  // A completed batch confirms zero skips if no section recorded one.
+  addImpactCount("rgSectionsSkipped", 0);
   for (const { item, anchorId, summary } of results) {
     commandCount += 1;
     rawBytes += summary.rawBytes;
@@ -155,6 +158,7 @@ export function worstCompletion(values: readonly Completion[]): Completion {
 export async function runRgSection(input: RunRgSectionInput): Promise<SearchResult> {
   const paths = input.section.paths.filter(item => existsSync(path.resolve(input.repoRoot, item)));
   if (paths.length === 0) {
+    addImpactCount("rgSectionsSkipped", 1);
     return { files: [], completion: "COMPLETE", rawBytes: 0, totalMatches: 0, elapsedMs: 0 };
   }
   const query: RgQuery = {

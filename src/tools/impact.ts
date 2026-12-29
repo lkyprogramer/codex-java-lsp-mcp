@@ -5,7 +5,7 @@ import { z } from "zod";
 import { withConvergedCostV6 } from "../agent-router/output-v6.js";
 import { createRequestContext, MAX_REQUEST_DEADLINE_MS, type RequestContext } from "../runtime/request-context.js";
 import type { ViewLabels } from "../java-index/snapshot/request-view.js";
-import { noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
+import { noteImpactStage, noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { ToolContext } from "./context.js";
 import { detailSchema, type CanonicalDetail } from "./shared.js";
@@ -83,7 +83,7 @@ export function prepareJavaImpact(args: ImpactArgs): (context: ToolContext, requ
     throw new JavaIntelligenceError("INVALID_INPUT", `java_impact takes symbol or anchors/file; pass only one target. ${IMPACT_TARGET_EXAMPLE}`);
   }
   const inputAnchors = symbol === undefined ? normalizeAnchors(parsed, readLegacyAnchorRoles(args), legacyProfile) : undefined;
-  noteTelemetryRequest({ requestedPolicy: parsed.semanticPolicy });
+  noteTelemetryRequest({ requestedPolicy: parsed.semanticPolicy, detail: verbosity === "standard" ? "summary" : verbosity });
   if (parsed.semanticPolicy === "required") {
     throw new JavaIntelligenceError("JDT_REMOVED", "Exact JDT impact analysis is permanently retired. Use semanticPolicy=fast for static candidates and verify call sites in source.");
   }
@@ -101,7 +101,7 @@ export function prepareJavaImpact(args: ImpactArgs): (context: ToolContext, requ
     semanticPolicy: parsed.semanticPolicy,
     deadlineMs: parsed.deadlineMs
   })) => {
-    if (symbol !== undefined) noteTelemetryRequest({ stage: "impact.symbol" });
+    if (symbol !== undefined) noteImpactStage("impact.symbol", request.budget);
     if (context.javaIndexClient) await waitStaticIndexReady(context.javaIndexClient, request.budget, "java_impact");
     let anchors = inputAnchors ?? [];
     if (symbol !== undefined) {

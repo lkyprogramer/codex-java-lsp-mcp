@@ -8,6 +8,7 @@ import test from "node:test";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { repoHash } from "../path-utils.js";
 import {
+  beginRetireWait,
   buildImpactDetail,
   buildToolCounter,
   createImpactTelemetry,
@@ -480,6 +481,85 @@ test("impact failures retain the stage that exhausted the shared deadline", () =
     assert.equal(buildImpactDetail({ ...invocation, error: true }).failureStage, "impact.type-reference");
     assert.equal(buildImpactDetail({ ...invocation, error: false }).failureStage, undefined);
   });
+});
+
+test("interleaved deadlines and cancellations freeze unfinished impact stages exactly once", async () => {
+  for (const code of ["CANCELLED", "DEADLINE_EXCEEDED"]) {
+    const rows: Record<string, unknown>[] = [];
+    const sink = { record: (row: Record<string, unknown>) => rows.push(row), flush: () => undefined };
+    await Promise.all((["impact.lexical", "impact.read-plan"] as const).map((stage, index) => {
+      let now = 0;
+      const budget = DeadlineBudget.fromTimeout(100, () => now);
+      return withTelemetryRequestScope(async () => {
+        noteImpactStage("impact.anchor", budget);
+        now = 5;
+        noteImpactStage(stage, budget);
+        await Promise.resolve();
+        now = 10;
+        noteImpactStage("impact.anchor", budget);
+        now = 12;
+        noteImpactStage(stage, budget);
+        now = code === "CANCELLED" ? 14 + index : 100;
+        const invocation = { tool: "java_impact", args: { symbol: "中文路径/私有符号" }, elapsedMs: now, sink };
+        recordToolInvocation({ ...invocation, value: undefined, error: true, failure: { code, cause: "class Secret {}" } });
+        await Promise.resolve();
+        noteTelemetryRequest({ stage: "impact.finalize", planDegraded: true });
+        recordToolInvocation({ ...invocation, value: { status: "PLAN" }, error: false });
+      }, () => now);
+    }));
+    assert.equal(rows.length, 2);
+    for (const [index, stage] of (["impact.lexical", "impact.read-plan"] as const).entries()) {
+      const row = rows.find(item => item.failureStage === stage);
+      assert.ok(row);
+      assert.equal(row.errorCode, code);
+      assert.equal(row.stageEntryRemainingMs, 88);
+      assert.deepEqual(row.impactStageMs, { "impact.anchor": 7, [stage]: code === "CANCELLED" ? 7 + index : 93 });
+      assert.equal(row.phaseMs, undefined);
+      assert.equal(row.planDegraded, undefined);
+    }
+    assert.doesNotMatch(JSON.stringify(rows), /私有符号|中文路径|Secret|finalize|startedAt|clock/);
+  }
+});
+
+test("sealing uses the request end instant before serialization and sink initialization", () => {
+  const rows: Record<string, unknown>[] = [];
+  const sink = { record: (row: Record<string, unknown>) => rows.push(row), flush: () => undefined };
+  for (const tool of ["java_impact", "java_symbol"]) {
+    let now = 8;
+    withTelemetryRequestScope(() => {
+      if (tool === "java_impact") noteImpactStage("impact.finalize", DeadlineBudget.fromTimeout(100));
+      else beginRetireWait(() => "workspace-stop");
+      now = 200;
+      recordToolInvocation({ tool, args: {}, value: undefined, elapsedMs: 10, endedAt: 10, error: true, sink });
+    }, () => now);
+  }
+  assert.deepEqual(rows[0]?.impactStageMs, { "impact.finalize": 2 });
+  assert.equal(rows[1]?.retireWaitMs, 2);
+  assert.doesNotMatch(JSON.stringify(rows), /endedAt|started/);
+});
+
+test("no observed impact stage or validated input leaves no false measurement", () => {
+  const rows: Record<string, unknown>[] = [];
+  withTelemetryRequestScope(() => {
+    recordToolInvocation({ tool: "java_impact", args: { detail: "私有", mode: "/raw/path", symbol: "secret" },
+      elapsedMs: 2, error: true, failure: { code: "/private/class.java" }, value: undefined,
+      sink: { record: row => rows.push(row), flush: () => undefined } });
+  });
+  assert.equal(rows.length, 1);
+  assert.doesNotMatch(JSON.stringify(rows), /私有|secret|private|raw|impactStageMs|stageEntryRemainingMs|rangeRequests/);
+});
+
+test("arbitrary uppercase failure fields cannot become recorded error codes or symbol operations", () => {
+  const rows: Record<string, unknown>[] = [];
+  const sink = { record: (row: Record<string, unknown>) => rows.push(row), flush: () => undefined };
+  for (const code of ["PRIVATE_KEYWORD", "EACCES", "INDEX_PARTIAL"]) {
+    recordToolInvocation({
+      tool: "java_symbol", args: { operation: "PRIVATE_SYMBOL" }, error: true, elapsedMs: 1, sink,
+      value: { errorCode: "PRIVATE_RESULT", indexView: { state: "PRIVATE_STATE" } }, failure: { code }
+    });
+  }
+  assert.deepEqual(rows.map(row => row.errorCode), [undefined, "EACCES", "INDEX_PARTIAL"]);
+  assert.doesNotMatch(JSON.stringify(rows), /PRIVATE/);
 });
 
 test("static discovery telemetry records only exact outcome and usable source counts", () => {

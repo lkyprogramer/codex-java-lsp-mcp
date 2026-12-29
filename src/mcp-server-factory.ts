@@ -220,42 +220,40 @@ export function createMcpServer(
     config: { title: string; description: string; inputSchema: T | z.ZodObject<T> },
     handler: (args: z.infer<z.ZodObject<T>>, signal?: AbortSignal) => Promise<unknown>
   ): void {
-    const callback = async (args: unknown, extra: { signal?: AbortSignal }): Promise<ToolResult> => {
-      const operation = application.runRequest(() => withTelemetryRequestScope(async () => {
+    const callback = (args: unknown, extra: { signal?: AbortSignal }): Promise<ToolResult> =>
+      withTelemetryRequestScope(async () => {
         const started = performance.now();
         try {
-          // The signal reaches the request view: cancelling stops its waits and kills its query worker.
-          const value = await handler(args as z.infer<z.ZodObject<T>>, extra.signal);
-          const elapsedMs = performance.now() - started;
+          // Drain tracks the underlying work. Telemetry ends when the caller receives a result or cancellation.
+          const operation = application.runRequest(() => handler(args as z.infer<z.ZodObject<T>>, extra.signal));
+          void operation.catch(() => undefined);
+          const value = await raceRequestAbort(operation, extra.signal);
+          const endedAt = performance.now();
           const result = jsonResult(value);
           recordToolInvocation({
             tool: name,
             args,
             value,
-            elapsedMs,
+            endedAt,
+            elapsedMs: endedAt - started,
             error: false
           });
           return result;
         } catch (error) {
+          const endedAt = performance.now();
           recordToolInvocation({
             tool: name,
             args,
             value: undefined,
-            elapsedMs: performance.now() - started,
+            endedAt,
+            elapsedMs: endedAt - started,
             error: true,
             failure: error
           });
           logToolFailure(name, error);
-          throw error;
+          return errorResult(error);
         }
-      }));
-      void operation.catch(() => undefined);
-      try {
-        return await raceRequestAbort(operation, extra.signal);
-      } catch (error) {
-        return errorResult(error);
-      }
-    };
+      });
     server.registerTool(name, config as any, callback as any);
     const schema = config.inputSchema instanceof z.ZodObject ? config.inputSchema : z.object(config.inputSchema);
     toolHandlers.set(name, { schema, callback });

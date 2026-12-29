@@ -48,7 +48,8 @@ import {
   type RequestOptionsInput,
 } from "./runtime/request-context.js";
 import { RgRunner } from "./search/rg-runner.js";
-import { noteTelemetryRepoHash, noteTelemetryRequest } from "./telemetry/impact-telemetry.js";
+import { beginRetireWait, noteTelemetryRepoHash, noteTelemetryRequest } from "./telemetry/impact-telemetry.js";
+import type { RetireStep } from "./telemetry/request-diagnostics.js";
 import type { ToolContext } from "./tools/context.js";
 import { touchRepoCache } from "./worktree-cache-cleanup.js";
 import {
@@ -93,6 +94,11 @@ export type SharedRouterState = {
   rgRunner: RgRunner;
 };
 
+type RuntimeRetirement = {
+  step: RetireStep;
+  completion: Promise<void>;
+};
+
 type RuntimeEntry = {
   /** The NOT_READY context: a router whose index reads refuse. */
   context: ManagedToolContext;
@@ -104,7 +110,7 @@ type RuntimeEntry = {
   idleTimer?: NodeJS.Timeout;
   /** Set once `shutdown()` has retired this entry; undefined while active. */
   stoppedAt?: number;
-  retiring?: Promise<void>;
+  retiring?: RuntimeRetirement;
   /**
    * Best-effort: a degraded/unopened lease store must never block runtime
    * creation, so a failed acquire simply leaves this undefined and the repo
@@ -484,22 +490,30 @@ export class RepoRuntimeManager {
   async shutdown(repoRoot: string): Promise<void> {
     const entry = this.runtimes.get(repoRoot);
     if (!entry) return;
-    while (entry.retiring) await entry.retiring;
+    while (entry.retiring) await entry.retiring.completion;
     if (entry.stoppedAt !== undefined) return;
-    return this.beginRetirement(entry, () => this.shutdownEntry(entry));
+    return this.beginRetirement(entry, retirement => this.shutdownEntry(entry, retirement));
   }
 
-  private beginRetirement(entry: RuntimeEntry, operation: () => Promise<void>): Promise<void> {
-    // Publish the retirement before the operation can yield. Acquisitions wait on this same promise.
-    return entry.retiring ??= Promise.resolve().then(operation).finally(() => { entry.retiring = undefined; });
+  private beginRetirement(entry: RuntimeEntry, operation: (retirement: RuntimeRetirement) => Promise<void>): Promise<void> {
+    if (entry.retiring) return entry.retiring.completion;
+    // Publish one completion promise and its progress before the operation can run.
+    const retirement: RuntimeRetirement = {
+      step: "router-dispose",
+      completion: Promise.resolve().then(() => operation(retirement)).finally(() => { entry.retiring = undefined; })
+    };
+    entry.retiring = retirement;
+    return retirement.completion;
   }
 
-  private async shutdownEntry(entry: RuntimeEntry): Promise<void> {
+  private async shutdownEntry(entry: RuntimeEntry, retirement: RuntimeRetirement): Promise<void> {
     this.clearIdleTimers(entry);
     entry.context.router.dispose();
-    await this.retireIndex(entry);
+    await this.retireIndex(entry, retirement);
+    retirement.step = "lease-release";
     await entry.runtimeLease?.release();
     entry.runtimeLease = undefined;
+    retirement.step = "cache-flush";
     // This process's PID would otherwise keep looking alive to the janitor's
     // ownerPid fallback long after this repo's runtime (and its lease) is
     // gone — a long-lived server process is not proof this repo is still in use.
@@ -508,9 +522,10 @@ export class RepoRuntimeManager {
     this.evictStoppedBeyondLimit();
   }
 
-  private async retireIndex(entry: RuntimeEntry): Promise<void> {
+  private async retireIndex(entry: RuntimeEntry, retirement: RuntimeRetirement): Promise<void> {
     for (const runtime of entry.snapshots.values()) runtime.router.dispose();
     entry.snapshots.clear();
+    retirement.step = "workspace-stop";
     const owner = await this.openedOwner();
     await owner?.retire(entry.context.repoRoot).catch(() => undefined);
   }
@@ -540,7 +555,7 @@ export class RepoRuntimeManager {
   async shutdownAll(options: { releaseOwnership?: boolean } = {}): Promise<void> {
     await this.stopIndexOwner();
     const results = await Promise.allSettled([...this.runtimes.values()].map(async entry => {
-      await entry.retiring;
+      await entry.retiring?.completion;
       entry.context.router.dispose();
       for (const runtime of entry.snapshots.values()) runtime.router.dispose();
       entry.snapshots.clear();
@@ -568,10 +583,18 @@ export class RepoRuntimeManager {
     this.assertAcceptingRuntimes();
     const existing = this.runtimes.get(resolved.repoRoot);
     if (existing) {
-      if (existing.retiring) {
-        const pending = existing.retiring.catch(() => undefined);
-        if (budget) await budget.race("runtime.retire", pending);
-        else await pending;
+      const retirement = existing.retiring;
+      if (retirement) {
+        const endWait = beginRetireWait(() => retirement.step);
+        let succeeded = false;
+        try {
+          const pending = retirement.completion.catch(() => undefined);
+          if (budget) await budget.race("runtime.retire", pending);
+          else await pending;
+          succeeded = true;
+        } finally {
+          endWait(succeeded);
+        }
         return this.getOrCreate(resolved, budget);
       }
       if (existing.stoppedAt === undefined) {
@@ -721,9 +744,9 @@ export class RepoRuntimeManager {
 
   private retireIdleEntry(entry: RuntimeEntry): Promise<void> {
     if (this.options.isProtectedRepo?.(entry.context.repoRoot)) return Promise.resolve();
-    return this.beginRetirement(entry, async () => {
+    return this.beginRetirement(entry, async retirement => {
       try {
-        await this.shutdownEntry(entry);
+        await this.shutdownEntry(entry, retirement);
       } catch (error) { // Timer-triggered retirement logs failures without rejecting the event loop.
         console.error(`[codex-java-lsp] idle runtime retirement failed for ${entry.context.repoRoot}`, error);
       }

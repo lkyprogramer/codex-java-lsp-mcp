@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
@@ -19,6 +20,7 @@ import {
   type LeaseHandle
 } from "./cross-process-lease.js";
 import type { PublishEvent } from "./java-index/snapshot/index-owner.js";
+import { recordToolInvocation, withTelemetryRequestScope } from "./telemetry/impact-telemetry.js";
 
 test("requests wait for overflow retirement before acquiring a replacement runtime", async t => {
   const owner = new FakeOwner();
@@ -43,19 +45,116 @@ test("requests wait for overflow retirement before acquiring a replacement runti
   await manager.contextFor({ repoRoot: "/repo-b" });
   await started.promise;
 
-  await assert.rejects(
+  const timedOut = await recordRetirementRequest(selector, () =>
     manager.withContext(selector, async () => {}, {
       requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 50 }
-    }),
-    (error: unknown) => error instanceof JavaIntelligenceError
-      && error.code === "DEADLINE_EXCEEDED"
-      && /runtime\.retire/.test(error.message)
+    })
   );
+  assert.ok(timedOut.failure instanceof JavaIntelligenceError);
+  assert.match(timedOut.failure.message, /runtime\.retire/);
+  assert.equal(timedOut.row.errorCode, "DEADLINE_EXCEEDED");
+  assert.equal(timedOut.row.failureStage, "runtime.retire");
+  assert.equal(timedOut.row.retireStep, "workspace-stop");
+  assert.ok(typeof timedOut.row.retireWaitMs === "number" && timedOut.row.retireWaitMs > 0);
 
   release.resolve();
   assert.notEqual(await manager.contextFor(selector), victim);
   assert.equal(owner.retired[0], selector.repoRoot);
 });
+
+test("retirement waiters record shared progress independently when one request is cancelled", async t => {
+  const selector = { repoRoot: "/repo-退出证据" };
+  const owner = new FakeOwner();
+  const workspaceStarted = deferred<void>();
+  const workspaceRelease = deferred<void>();
+  const leaseStarted = deferred<void>();
+  const leaseRelease = deferred<void>();
+  const cancel = new AbortController();
+  const retire = owner.retire.bind(owner);
+  owner.retire = async root => {
+    workspaceStarted.resolve();
+    await workspaceRelease.promise;
+    await retire(root);
+  };
+  class BlockingLeaseStore extends NoopCrossProcessLeaseStore {
+    override async acquireRuntime(): Promise<LeaseHandle> {
+      return { ...fakeLeaseHandle(), async release() {
+        leaseStarted.resolve();
+        await leaseRelease.promise;
+      } };
+    }
+  }
+  const manager = new RepoRuntimeManager(fakeResolver(),
+    { index: owner.source(), idleTtlMs: 0, pressureIntervalMs: 0 },
+    fakeContext, recordingOwnership().provider, new BlockingLeaseStore());
+  t.after(async () => {
+    workspaceRelease.resolve();
+    leaseRelease.resolve();
+    cancel.abort();
+    await manager.shutdownAll();
+  });
+
+  owner.bindings.set("wsrepo", { snapshotId: "snap-1" });
+  await manager.prewarmRepo(selector);
+  const previous = await manager.contextFor(selector);
+  const retirement = manager.shutdown(selector.repoRoot);
+  await workspaceStarted.promise;
+  let background: Promise<ManagedToolContext> | undefined;
+  const cancellation = recordRetirementRequest(selector, () => {
+    background = manager.withContext(selector, async context => context, { signal: cancel.signal });
+    return Promise.race([
+      background,
+      once(cancel.signal, "abort").then(() => { throw new JavaIntelligenceError("CANCELLED", selector.repoRoot); })
+    ]);
+  });
+  const completion = recordRetirementRequest(selector, () => manager.contextFor(selector));
+  // Let both requests reach the pending retirement before advancing the shared operation.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  workspaceRelease.resolve();
+  await leaseStarted.promise;
+  cancel.abort();
+
+  const cancelled = await cancellation;
+  assert.equal(cancelled.row.errorCode, "CANCELLED");
+  assert.equal(cancelled.row.failureStage, "runtime.retire");
+  assert.equal(cancelled.row.retireStep, "lease-release");
+  assert.ok(typeof cancelled.row.retireWaitMs === "number" && cancelled.row.retireWaitMs >= 0);
+  assert.equal(JSON.stringify(cancelled.row).includes(selector.repoRoot), false);
+
+  leaseRelease.resolve();
+  await retirement;
+  const completed = await completion;
+  assert.ok(background);
+  await assert.rejects(background, { code: "CANCELLED" });
+  assert.equal(completed.failure, undefined);
+  assert.ok(completed.value);
+  assert.notEqual(completed.value, previous);
+  assert.equal(completed.row.failureStage, undefined);
+  assert.equal(completed.row.retireStep, "cache-flush");
+  assert.ok(typeof completed.row.retireWaitMs === "number" && completed.row.retireWaitMs >= 0);
+  assert.deepEqual(owner.retired, [selector.repoRoot]);
+});
+
+function recordRetirementRequest<T>(selector: { repoRoot: string }, operation: () => Promise<T>) {
+  return withTelemetryRequestScope(async () => {
+    let value: T | undefined;
+    let failure: unknown;
+    try {
+      value = await operation();
+    } catch (error) {
+      failure = error;
+    }
+    const rows: Record<string, unknown>[] = [];
+    recordToolInvocation({
+      tool: "java_impact", args: selector, value, elapsedMs: 0, error: failure !== undefined, failure, env: {},
+      sink: { record: row => rows.push(row), flush() {} }
+    });
+    const [row] = rows;
+    assert.equal(rows.length, 1);
+    assert.ok(row);
+    return { row, value, failure };
+  });
+}
 
 test("isJavaIndexPrewarmReady requires durable snapshot or complete coverage without background work", () => {
   const base = {

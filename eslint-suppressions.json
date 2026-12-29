@@ -1214,9 +1214,6 @@
   "src/telemetry/impact-telemetry.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
-    },
-    "@typescript-eslint/no-unused-vars": {
-      "count": 2
     }
   },
   "src/tools/impact.test.ts": {

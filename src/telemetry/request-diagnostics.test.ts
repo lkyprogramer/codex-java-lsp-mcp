@@ -3,6 +3,26 @@ import test from "node:test";
 import { parseRequestDiagnostics } from "./request-diagnostics.js";
 import { formatSummary, parseTelemetryRow, summarizeTelemetry } from "./telemetry-stats.js";
 
+test("stage observations allow only bounded metrics and known state, including zero and false", () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const valid = {
+    failureStage: "runtime.retire", retireStep: "workspace-stop", retireWaitMs: 0,
+    impactStageMs: { "impact.lexical": 0, "impact.read-plan": max }, stageEntryRemainingMs: 15000,
+    hadBinding: false, sameRoundRepeat: true, prepareReason: "not-dispatched", seedState: "checking",
+    seedCandidateCount: 0, detail: "summary", rgSectionsSkipped: max, rangeRequests: 0, planDegraded: false
+  };
+  assert.deepEqual(parseRequestDiagnostics(valid), valid);
+  assert.deepEqual(parseRequestDiagnostics({
+    failureStage: "runtime.秘密", retireStep: "/raw/path", retireWaitMs: -1,
+    impactStageMs: { "impact.lexical": -1, "impact.read-plan": max + 1, "impact.bad": 0, "request.handler": 2 },
+    stageEntryRemainingMs: 15001, hadBinding: "false", sameRoundRepeat: 0, prepareReason: "random", seedState: [],
+    seedCandidateCount: 1.5, detail: "raw", rgSectionsSkipped: Infinity, rangeRequests: max + 1, planDegraded: null
+  }), {});
+  assert.deepEqual(parseRequestDiagnostics({ impactStageMs: ["path"] }), {});
+  assert.deepEqual(parseRequestDiagnostics({ impactStageMs: { "impact.anchor": 0, unexpected: 1 } }),
+    { impactStageMs: { "impact.anchor": 0 } });
+});
+
 test("request diagnostics retain measured zero and keep optional legacy data unknown", () => {
   const base = { ts: "2026-11-20T00:00:00Z", tool: "java_impact", elapsedMs: 4, error: false };
   assert.deepEqual(parseRequestDiagnostics({}), {});

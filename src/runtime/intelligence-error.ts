@@ -1,17 +1,11 @@
 // input: Failures raised by tools, ripgrep, the index and request budgets.
 // output: One classified error type shared by every provider boundary.
 // pos: Error taxonomy; callers branch on `code`, never on message text.
-export type JavaIntelligenceErrorCode =
-  | "DEADLINE_EXCEEDED"
-  | "CANCELLED"
-  | "JDT_REMOVED"
-  | "SEARCH_TIMEOUT"
-  | "SEARCH_FAILED"
-  | "INDEX_PARTIAL"
-  | "INDEX_CORRUPT"
-  | "OUTSIDE_REPO"
-  | "INVALID_INPUT"
-  | "DISCOVERY_UNSUPPORTED";
+export const JAVA_INTELLIGENCE_ERROR_CODES = [
+  "DEADLINE_EXCEEDED", "CANCELLED", "JDT_REMOVED", "SEARCH_TIMEOUT", "SEARCH_FAILED",
+  "INDEX_PARTIAL", "INDEX_CORRUPT", "OUTSIDE_REPO", "INVALID_INPUT", "DISCOVERY_UNSUPPORTED"
+] as const;
+export type JavaIntelligenceErrorCode = typeof JAVA_INTELLIGENCE_ERROR_CODES[number];
 
 export class JavaIntelligenceError extends Error {
   constructor(

@@ -475,6 +475,8 @@ test("register wrapper records a counter line without changing java_status bytes
     assert.equal(impactLine.effectiveDeadlineMs, 15_000);
     assert.equal(impactLine.requestedPolicy, "fast");
     assert.equal(impactLine.effectivePolicy, "fast");
+    assert.equal(impactLine.detail, "compact");
+    assert.equal(impactLine.impactStageMs, undefined);
     assert.equal(impactLine.deadlineSource, "explicit");
     assert.equal(impactLine.failureStage, "runtime.repo-resolve");
     assert.equal(impactLine.errorCode, "INVALID_INPUT");
@@ -910,6 +912,24 @@ test("MAC13 public symbolId survives an unrelated publish, misses after a signat
 test("aborting an in-flight MCP request returns CANCELLED in _meta.errorCode", { timeout: 10000 }, async t => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "java-lsp-factory-cancel-")));
   t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = path.join(root, "telemetry");
+  const previous = { dir: process.env.JAVA_LSP_TELEMETRY_DIR, enabled: process.env.JAVA_LSP_TELEMETRY };
+  resetImpactTelemetryForTests();
+  process.env.JAVA_LSP_TELEMETRY_DIR = dir;
+  process.env.JAVA_LSP_TELEMETRY = "1";
+  t.after(() => {
+    resetImpactTelemetryForTests();
+    if (previous.dir === undefined) delete process.env.JAVA_LSP_TELEMETRY_DIR;
+    else process.env.JAVA_LSP_TELEMETRY_DIR = previous.dir;
+    if (previous.enabled === undefined) delete process.env.JAVA_LSP_TELEMETRY;
+    else process.env.JAVA_LSP_TELEMETRY = previous.enabled;
+  });
+  const observed = async () => {
+    resetImpactTelemetryForTests();
+    const files = await readdir(dir);
+    assert.equal(files.length, 1);
+    return (await readFile(path.join(dir, files[0] ?? ""), "utf8")).trim().split("\n");
+  };
   await writeFile(path.join(root, "pom.xml"), "<project></project>");
   const config = path.join(root, "projects.json");
   await writeFile(config, JSON.stringify({ aliases: [] }));
@@ -957,6 +977,13 @@ test("aborting an in-flight MCP request returns CANCELLED in _meta.errorCode", {
     assert.equal(result.isError, true);
     assert.equal(toolText(result), "MCP request was cancelled.");
     assert.deepEqual(result._meta, { errorCode: "CANCELLED" });
+    const first = await observed();
+    assert.equal(first.length, 1);
+    assert.match(first[0] ?? "", /"errorCode":"CANCELLED"/);
+    release.resolve();
+    await finished.promise;
+    while (application.state().activeRequests > 0) await Promise.resolve();
+    assert.deepEqual(await observed(), first);
   } finally {
     release.resolve();
     await finished.promise;

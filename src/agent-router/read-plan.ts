@@ -16,6 +16,7 @@ import type { IndexedReadRangeResult } from "../java-index/index-types.js";
 import type { RouterIndex } from "./java-index-router.js";
 import type { SourceRange } from "../runtime/source-range.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
+import { addImpactCount } from "../telemetry/impact-telemetry.js";
 import { hasProtectedStructuralSignal } from "./ranking-signals.js";
 import { selectWithEvidenceBudget } from "./read-plan-budget.js";
 import { evidenceKeys, hasNovelEvidence as fileHasNovelEvidence } from "./retrieval/evidence-features.js";
@@ -220,12 +221,15 @@ export async function buildReadPlan(input: BuildReadPlanInput): Promise<ReadPlan
       isAnchor: file => isAnchor(file, input.options)
     });
     locatedFiles = located.files;
+    addImpactCount("rangeRequests", located.requests.length);
     try {
       rangeResults = await input.javaIndex.queryReadRanges(located.requests, input.generation);
     } catch (error) {
       if (!(error instanceof JavaIntelligenceError) || error.code !== "DEADLINE_EXCEEDED") throw error;
       rangeDeadlineGap = "Read-range query exceeded the request deadline; returning a file-only plan.";
     }
+  } else {
+    addImpactCount("rangeRequests", 0);
   }
   const windows = materializeReadWindows(locatedFiles, rangeResults);
   const units = buildReadUnits({

@@ -1,14 +1,22 @@
 // Optional request-level fields shared by the JSONL recorder and stats reader.
+import { CANONICAL_DETAIL_VALUES, type CanonicalDetail } from "../tools/shared.js";
+
 export const REQUEST_SCOPES = ["repo", "daemon"] as const;
 export const REQUESTED_POLICIES = ["auto", "fast", "required"] as const;
 export const DEADLINE_SOURCES = ["default", "explicit", "route"] as const;
 export const PREPARE_OUTCOMES = ["none", "covered", "capped", "backoff", "aborted", "stopped"] as const;
-export const REQUEST_STAGES = [
-  "status.resolve", "status.view", "runtime.repo-resolve", "runtime.context", "runtime.index-owner",
-  "request.resolve", "request.admit", "request.create", "request.prepare", "request.acquire", "request.handler",
+const RETIRE_STEPS = ["router-dispose", "workspace-stop", "lease-release", "cache-flush"] as const;
+const PREPARE_REASONS = ["ordinary-cap", "first-seed-cap", "seed-invalidated", "not-dispatched", "same-round-repeat", "backoff"] as const;
+const SEED_STATES = ["pending", "no-candidates", "checking", "binding", "building"] as const;
+const IMPACT_STAGES = [
   "impact.symbol", "impact.anchor", "impact.persisted", "impact.structure", "impact.lexical",
   "impact.type-reference", "impact.framework", "impact.relationship", "impact.semantic", "impact.support",
   "impact.rank", "impact.read-plan", "impact.finalize"
+] as const;
+export const REQUEST_STAGES = [
+  "status.resolve", "status.view", "runtime.repo-resolve", "runtime.context", "runtime.retire", "runtime.index-owner",
+  "request.resolve", "request.admit", "request.create", "request.prepare", "request.acquire", "request.handler",
+  ...IMPACT_STAGES
 ] as const;
 export const IMPACT_RESULT_KINDS = ["PLAN", "NOT_READY", "AMBIGUOUS", "NOT_FOUND", "REJECTED"] as const;
 
@@ -16,7 +24,27 @@ export type PrepareOutcome = typeof PREPARE_OUTCOMES[number];
 export type RequestStage = typeof REQUEST_STAGES[number];
 export type ImpactResultKind = typeof IMPACT_RESULT_KINDS[number];
 
-export type RequestDiagnostics = {
+export type ImpactStage = typeof IMPACT_STAGES[number];
+export type RetireStep = typeof RETIRE_STEPS[number];
+export type PrepareReason = typeof PREPARE_REASONS[number];
+export type SeedState = typeof SEED_STATES[number];
+export type PrepareDiagnostics = {
+  prepareReason?: PrepareReason;
+  hadBinding?: boolean;
+  sameRoundRepeat?: boolean;
+  seedState?: SeedState;
+  seedCandidateCount?: number;
+};
+
+export type RequestDiagnostics = PrepareDiagnostics & {
+  retireStep?: RetireStep;
+  retireWaitMs?: number;
+  impactStageMs?: Partial<Record<ImpactStage, number>>;
+  stageEntryRemainingMs?: number;
+  detail?: CanonicalDetail;
+  rgSectionsSkipped?: number;
+  rangeRequests?: number;
+  planDegraded?: boolean;
   scope?: typeof REQUEST_SCOPES[number];
   requestedPolicy?: typeof REQUESTED_POLICIES[number];
   effectivePolicy?: "fast";
@@ -33,13 +61,38 @@ export type RequestDiagnostics = {
   resultKind?: ImpactResultKind;
 };
 
+function measured(value: unknown, max = Number.MAX_SAFE_INTEGER): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : undefined;
+}
+
+function parseImpactStages(value: unknown): RequestDiagnostics["impactStageMs"] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const result: Partial<Record<ImpactStage, number>> = {};
+  for (const stage of IMPACT_STAGES) {
+    const duration = measured((value as Record<string, unknown>)[stage]);
+    if (duration !== undefined) result[stage] = duration;
+  }
+  return Object.keys(result).length ? result : undefined;
+}
+
 export function parseRequestDiagnostics(row: Record<string, unknown>): RequestDiagnostics & { repoHash?: string } {
   const oneOf = <T extends string>(key: string, values: readonly T[]): T | undefined => values.find(value => value === row[key]);
-  const nonNegativeInt = (key: string, max = Number.MAX_SAFE_INTEGER): number | undefined => {
-    const value = row[key];
-    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : undefined;
-  };
+  const nonNegativeInt = (key: string, max?: number) => measured(row[key], max);
+  const flag = (value: unknown) => typeof value === "boolean" ? value : undefined;
   const fields = {
+    retireStep: oneOf("retireStep", RETIRE_STEPS),
+    retireWaitMs: nonNegativeInt("retireWaitMs"),
+    impactStageMs: parseImpactStages(row.impactStageMs),
+    stageEntryRemainingMs: nonNegativeInt("stageEntryRemainingMs", 15_000),
+    prepareReason: oneOf("prepareReason", PREPARE_REASONS),
+    hadBinding: flag(row.hadBinding),
+    sameRoundRepeat: flag(row.sameRoundRepeat),
+    seedState: oneOf("seedState", SEED_STATES),
+    seedCandidateCount: nonNegativeInt("seedCandidateCount"),
+    detail: oneOf("detail", CANONICAL_DETAIL_VALUES),
+    rgSectionsSkipped: nonNegativeInt("rgSectionsSkipped"),
+    rangeRequests: nonNegativeInt("rangeRequests"),
+    planDegraded: flag(row.planDegraded),
     scope: oneOf("scope", REQUEST_SCOPES),
     repoHash: typeof row.repoHash === "string" && /^[0-9a-f]{12}$/.test(row.repoHash) ? row.repoHash : undefined,
     requestedPolicy: oneOf("requestedPolicy", REQUESTED_POLICIES),

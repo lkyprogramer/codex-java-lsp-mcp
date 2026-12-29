@@ -31,7 +31,7 @@ import {
 } from "./impact-metrics.js";
 import { runRgSection } from "./rg-execution.js";
 import { summaryFromSearchResult, type RgCommandSummary } from "./rg-plan.js";
-import { noteImpactStage, noteTelemetryHydratePhases } from "../telemetry/impact-telemetry.js";
+import { noteImpactStage, noteTelemetryHydratePhases, noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import type { RequestContext } from "../runtime/request-context.js";
 import type { SourceRange } from "../runtime/source-range.js";
@@ -327,6 +327,13 @@ export class AgentRouter {
     ])];
     const lombok = await timed(phaseMs, "lombokCompleteness", async () =>
       lombokCompleteness(lombokScopePaths, this.javaIndex, generation, budget));
+    noteTelemetryRequest({
+      planDegraded: readPlanResult.evidenceGapLedger.length > 0
+        || readPlanBound.gap !== undefined
+        || evidenceLedger.outcomes().some(outcome => outcome.completion !== "COMPLETE" || outcome.degradation !== undefined)
+        || anchors.some(anchor => anchor.factSource === "fallback")
+        || lombok.taskGapDetected
+    });
     // Earlier request-scoped status consumers share sourceBefore. Force the
     // final probe after every request-time JavaIndex consumer (including
     // Lombok completeness) so generation/coverage changes remain observable.

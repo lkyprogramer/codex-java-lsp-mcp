@@ -8,6 +8,7 @@ import type { CandidateFile } from "../agent-types.js";
 import type { IndexedReadRangeRequest } from "../java-index/index-types.js";
 import { callerPositionsByPath, locateReadPlanCandidates } from "./retrieval/candidate-positions.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
+import { buildImpactDetail, withTelemetryRequestScope } from "../telemetry/impact-telemetry.js";
 
 function candidate(overrides: Partial<CandidateFile>): CandidateFile {
   return {
@@ -2407,6 +2408,40 @@ test("buildReadPlan still rejects INDEX_CORRUPT from the range query", async () 
     }),
     (error: unknown) => error instanceof JavaIntelligenceError && error.code === "INDEX_CORRUPT"
   );
+});
+
+test("read-plan telemetry counts files sent in the range batch and leaves unobserved counts absent", async () => {
+  const anchor = candidate({ reasons: ["target"], categories: ["target"] });
+  const other = candidate({ absolutePath: "/repo/src/main/java/demo/调用方.java", path: "src/main/java/demo/调用方.java" });
+  const options = optionsFor(anchor);
+  const javaIndex = {
+    ...fixedRangeIndex(),
+    async queryReadRanges(requests: readonly IndexedReadRangeRequest[]) {
+      assert.equal(requests.length, 2);
+      throw new JavaIntelligenceError("DEADLINE_EXCEEDED", "range request deadline");
+    }
+  };
+  const ids = new Map([[anchor.absolutePath, "F1"], [other.absolutePath, "F2"]]);
+  const diagnostics = (error = false) => buildImpactDetail({ args: {}, value: undefined, elapsedMs: 0, error });
+
+  await withTelemetryRequestScope(async () => {
+    const result = await buildReadPlan({ files: [anchor, other], ids, options, javaIndex });
+    assert.ok(result.evidenceGaps.some(gap => gap.includes("Read-range query exceeded")));
+    assert.equal(diagnostics().rangeRequests, 2);
+  });
+  await withTelemetryRequestScope(async () => {
+    await buildReadPlan({ files: [], ids, options, javaIndex });
+    assert.equal(diagnostics().rangeRequests, 0);
+  });
+  await withTelemetryRequestScope(async () => {
+    const cancelledIndex = {
+      ...javaIndex,
+      async queryCallers() { throw new JavaIntelligenceError("CANCELLED", "caller query cancelled"); }
+    };
+    await assert.rejects(buildReadPlan({ files: [anchor], ids, options, callerMethodIds: ["method:fixture"], javaIndex: cancelledIndex }),
+      (error: unknown) => error instanceof JavaIntelligenceError && error.code === "CANCELLED");
+    assert.equal(diagnostics(true).rangeRequests, undefined);
+  });
 });
 
 function optionsFor(anchor: CandidateFile, overrides: Partial<Parameters<typeof buildReadPlan>[0]["options"]> = {}): Parameters<typeof buildReadPlan>[0]["options"] {
