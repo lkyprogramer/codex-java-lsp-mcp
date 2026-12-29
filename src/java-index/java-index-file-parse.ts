@@ -1,5 +1,5 @@
 import { signatureText } from "./declaration-signature.js";
-import { captureSource, type SourceCapture } from "./source-capture.js";
+import { captureSourceWithin, type SourceCapture } from "./source-capture.js";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import type { LayoutContext } from "../layout-probe.js";
@@ -96,7 +96,7 @@ export async function parseJavaSourceFile(args: {
   } else {
     const readablePath = await resolvedPathWithinRepo(absolutePath, args.resolvedRepoRoot);
     if (!readablePath) throw new Error(`Java source resolves outside repo root: ${args.inputPath}`);
-    capture = await captureSource(args.resolvedRepoRoot, absolutePath);
+    capture = await captureSourceWithin(args.resolvedRepoRoot, absolutePath);
   }
   const { bytes, contentHash } = capture;
   try {

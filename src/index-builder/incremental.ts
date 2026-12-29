@@ -1,10 +1,10 @@
 import { computeExtractorVersion, computeInputFingerprints, DELTA_DEPTH_META, EXTRACTOR_VERSION_META, LAYOUT_FINGERPRINT_META } from "../java-index/build-fingerprint.js";
 import { currentBuildKey } from "../java-index/sql/snapshot-manifest.js";
 import { sqlStage, compatibleDeltaBase, pipelineMetrics, type PipelineMetrics } from "./execution-plan.js";
-import { runSqlColdBuild } from "./cold-build.js";
+import { CAPTURE_IO_CONCURRENCY, createAsyncLimiter, mapPool, runSqlColdBuild, type AsyncLimiter } from "./cold-build.js";
 import { changedExportIds, dependentPaths, dispatchDependents, resolveHierarchyDependencies, typeChanges, type TypeChange } from "./incremental-dependencies.js";
 import { DELTA_CLOSURE_LIMIT, DELTA_INPUT_LIMIT } from "./build-scheduler.js";
-import { captureSource, type SourceCapture } from "../java-index/source-capture.js";
+import { captureSourceWithin, type SourceCapture } from "../java-index/source-capture.js";
 import { captureCensus, finishCaptureCensus, type CaptureCensusEntry } from "./capture-census.js";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
@@ -83,7 +83,9 @@ function asRepoRel(repoRoot: string, abs: string): string {
   return rel.split(path.sep).join("/");
 }
 
-async function resolveInput(repoRoot: string, input: string): Promise<{ abs: string; rel: string; exists: boolean }> {
+type ResolvedInput = { abs: string; rel: string; exists: boolean };
+
+async function resolveInput(repoRoot: string, input: string): Promise<ResolvedInput> {
   const joined = path.resolve(path.isAbsolute(input) ? input : path.join(repoRoot, input));
   try {
     const abs = await realpath(joined);
@@ -474,11 +476,31 @@ async function parseChanged(
 ): Promise<{ bundles: JavaFileBundle[]; missing: string[] }> {
   const captureStart=performance.now();
   const fixed=captures ?? new Map<string,SourceCapture>();
+  const toCapture: string[] = [];
+  const queued = new Set<string>();
+  for (const input of absolutePaths) {
+    if (!fixed.has(input) && !queued.has(input)) {
+      queued.add(input);
+      toCapture.push(input);
+    }
+  }
+  const captureOutcomes = await mapPool(toCapture, CAPTURE_IO_CONCURRENCY, async input => {
+    try {
+      return { input, capture: await captureSourceWithin(repoRoot, input) };
+    } catch (error) {
+      if (errCode(error) === "ENOENT") return { input, missing: true as const };
+      throw error;
+    }
+  });
   const capturedMissing=new Set<string>();
   let capturedFiles=0;
-  for(const input of absolutePaths) if(!fixed.has(input)) {
-    try {fixed.set(input,await captureSource(repoRoot,input));capturedFiles++;}
-    catch(error) {if(errCode(error)==="ENOENT") capturedMissing.add(input);else throw error;}
+  for (const outcome of captureOutcomes) {
+    if ("missing" in outcome) {
+      capturedMissing.add(outcome.input);
+    } else {
+      fixed.set(outcome.input, outcome.capture);
+      capturedFiles++;
+    }
   }
   if(stages) {stages.capture.files+=capturedFiles;stages.capture.elapsedMs+=performance.now()-captureStart;}
   const parseStart=performance.now();
@@ -702,22 +724,44 @@ async function applyRefresh(
   // Java pass below publishes this generation. Only the named XML is read, so a
   // mapper edit costs its own files, not a walk of the whole census.
   const resources = { changed: [] as string[], deleted: [] as string[] };
+  const resolvedResourceInputs = new Map<string, ResolvedInput>();
   const deleted: string[] = [];
-  for (const input of deletedInputs) {
-    const rel = (await resolveInput(repoRoot, input)).rel;
-    if (resourceMemberRoot(rel, layout)) resources.deleted.push(input); else deleted.push(rel);
+  const limiter = createAsyncLimiter(CAPTURE_IO_CONCURRENCY);
+  const [resolvedDeleted, resolvedChanged] = await Promise.all([
+    mapPool(deletedInputs, CAPTURE_IO_CONCURRENCY, input => limiter(() => resolveInput(repoRoot, input))),
+    mapPool(changedInputs, CAPTURE_IO_CONCURRENCY, input => limiter(() => resolveInput(repoRoot, input)))
+  ]);
+  for (let i = 0; i < deletedInputs.length; i++) {
+    const input = deletedInputs[i];
+    const resolved = resolvedDeleted[i];
+    if (resourceMemberRoot(resolved.rel, layout)) {
+      resources.deleted.push(input);
+      resolvedResourceInputs.set(input, resolved);
+    } else {
+      deleted.push(resolved.rel);
+    }
   }
-  const javaInputs: string[] = [];
-  for (const input of changedInputs) {
-    if (resourceMemberRoot((await resolveInput(repoRoot, input)).rel, layout)) resources.changed.push(input); else javaInputs.push(input);
+  const resolvedJava: ResolvedInput[] = [];
+  for (let i = 0; i < changedInputs.length; i++) {
+    const input = changedInputs[i];
+    const resolved = resolvedChanged[i];
+    if (resourceMemberRoot(resolved.rel, layout)) {
+      resources.changed.push(input);
+      resolvedResourceInputs.set(input, resolved);
+    } else {
+      resolvedJava.push(resolved);
+    }
   }
   escalateOversizedInputs(changedInputs.length + deletedInputs.length);
   if (resources.changed.length > 0 || resources.deleted.length > 0) {
-    await applyResources(db, repoRoot, generation, resources.changed, resources.deleted, { publish: false, stages });
+    await applyResources(db, repoRoot, generation, resources.changed, resources.deleted, {
+      publish: false,
+      stages,
+      resolvedInputs: resolvedResourceInputs
+    });
   }
   const existing: string[] = [];
-  for (const input of javaInputs) {
-    const resolved = await resolveInput(repoRoot, input);
+  for (const resolved of resolvedJava) {
     const outsideCensus = resolved.rel.endsWith(".java") && javaSourceRoot(resolved.rel, layout) === undefined;
     if (resolved.exists && !outsideCensus) existing.push(resolved.abs);
     // Explicit watcher paths obey the same membership as a fresh full. Also
@@ -783,7 +827,7 @@ async function applyResources(
   generation: number,
   changedInputs: readonly string[],
   deletedInputs: readonly string[],
-  options: { publish?: boolean; captures?: Map<string, SourceCapture>; stages?: PipelineMetrics } = {}
+  options: { publish?: boolean; captures?: Map<string, SourceCapture>; stages?: PipelineMetrics; resolvedInputs?: ReadonlyMap<string, ResolvedInput> } = {}
 ): Promise<void> {
   const layout = probeLayout(repoRoot);
   if(changedInputs.length===0 && deletedInputs.length===0) {
@@ -793,8 +837,10 @@ async function applyResources(
   }
   writeBuildProgress(db, { phase: "declare", done: 0, total: Math.max(1, changedInputs.length + deletedInputs.length) });
   const namespaces = new Set<string>();
-  const deletePaths: string[] = [];
-  for (const input of deletedInputs) deletePaths.push((await resolveInput(repoRoot, input)).rel);
+  const resolvedDeleted = await mapPool(deletedInputs, CAPTURE_IO_CONCURRENCY, async input =>
+    options.resolvedInputs?.get(input) ?? await resolveInput(repoRoot, input)
+  );
+  const deletePaths: string[] = resolvedDeleted.map(resolved => resolved.rel);
   const writes: Array<{ relativePath: string; facts: ReturnType<typeof extractMyBatisMapperFacts> }> = [];
   const scans: StatRow[] = [];
   for (const relativePath of deletePaths) {
@@ -802,33 +848,40 @@ async function applyResources(
     if (before?.namespace) namespaces.add(before.namespace);
   }
   const captureStarted=performance.now();
-  let xmlParsed=0,xmlParseMs=0;
-  for (const input of changedInputs) {
-    const resolved = await resolveInput(repoRoot, input);
-    const relativePath = resolved.rel;
-    const before = readMyBatisResource(db, relativePath);
+  const capturedChanged = await mapPool(changedInputs, CAPTURE_IO_CONCURRENCY, async input => {
+    const resolved = options.resolvedInputs?.get(input) ?? await resolveInput(repoRoot, input);
     try {
-      const capture = options.captures?.get(resolved.abs) ?? await captureSource(repoRoot, resolved.abs);
-      const bytes = capture.bytes;
-      const content = bytes.toString("utf8");
-      const contentHash = capture.contentHash;
-      scans.push({ path: relativePath, contentHash, ...(capture.observed ?? {size:-1,mtimeNs:"-1",ctimeNs:"-1",ino:"0",dev:"0"}) });
-      if (before?.contentHash === contentHash) continue;
-      const parseStarted=performance.now();
-      const facts = extractMyBatisMapperFacts({ relativePath, content, contentHash, generation });
-      xmlParsed++;xmlParseMs+=performance.now()-parseStarted;
-      // A non-mapper XML that was never indexed stays a no-op (reconcile
-      // offers every resource XML; it must not rewrite df for each of them).
-      if (!facts && !before) continue;
-      writes.push({ relativePath, facts });
-      if (before?.namespace) namespaces.add(before.namespace);
+      const capture = options.captures?.get(resolved.abs) ?? await captureSourceWithin(repoRoot, resolved.abs);
+      return { relativePath: resolved.rel, capture };
     } catch (err) {
       if (errCode(err) !== "ENOENT") throw err;
+      return { relativePath: resolved.rel, missing: true as const };
+    }
+  });
+  let xmlParsed=0,xmlParseMs=0;
+  for (const item of capturedChanged) {
+    const relativePath = item.relativePath;
+    const before = readMyBatisResource(db, relativePath);
+    if ("missing" in item) {
       deletePaths.push(relativePath);
       if (before?.namespace) namespaces.add(before.namespace);
+      continue;
     }
+    const capture = item.capture;
+    const content = capture.bytes.toString("utf8");
+    const contentHash = capture.contentHash;
+    scans.push({ path: relativePath, contentHash, ...(capture.observed ?? {size:-1,mtimeNs:"-1",ctimeNs:"-1",ino:"0",dev:"0"}) });
+    if (before?.contentHash === contentHash) continue;
+    const parseStarted=performance.now();
+    const facts = extractMyBatisMapperFacts({ relativePath, content, contentHash, generation });
+    xmlParsed++;xmlParseMs+=performance.now()-parseStarted;
+    // A non-mapper XML that was never indexed stays a no-op (reconcile
+    // offers every resource XML; it must not rewrite df for each of them).
+    if (!facts && !before) continue;
+    writes.push({ relativePath, facts });
+    if (before?.namespace) namespaces.add(before.namespace);
   }
-  if(options.stages){if(!options.captures){options.stages.capture.files+=scans.length;options.stages.capture.xmlFiles=scans.length;}options.stages.capture.elapsedMs+=performance.now()-captureStarted-xmlParseMs;options.stages.parse.files+=xmlParsed;options.stages.parse.xmlFiles=xmlParsed;options.stages.parse.elapsedMs+=xmlParseMs;}
+  if(options.stages){if(!options.captures){options.stages.capture.files+=scans.length;options.stages.capture.xmlFiles=scans.length;}options.stages.capture.elapsedMs+=Math.max(0,performance.now()-captureStarted-xmlParseMs);options.stages.parse.files+=xmlParsed;options.stages.parse.xmlFiles=xmlParsed;options.stages.parse.elapsedMs+=xmlParseMs;}
   await options.stages?.onStage?.("resource-capture-parse");
   sqlStage(db,options.stages, () => {
     writeMeta(db,"pipelineComplete","0");
@@ -866,11 +919,12 @@ type IndexedFileRow = {
   parseState: string | null;
 };
 
-async function contentHashOf(repoRoot: string, absolutePath: string, captures?: Map<string, SourceCapture>): Promise<string> {
-  const capture = await captureSource(repoRoot, absolutePath);
-  captures?.set(absolutePath, capture);
-  return capture.contentHash;
-}
+type DeltaFile = { relativePath: string; absolutePath: string };
+type ResourceDeltaOutcome =
+  | { kind: "missing"; file: DeltaFile }
+  | { kind: "unchanged"; file: DeltaFile }
+  | { kind: "restamp"; file: DeltaFile; stamp?: StatRow }
+  | { kind: "changed"; file: DeltaFile; capture?: SourceCapture };
 
 /**
  * R08/K21: reconcile also covers resource XML. A worktree whose XML differs
@@ -883,7 +937,8 @@ async function contentHashOf(repoRoot: string, absolutePath: string, captures?: 
 export async function changedResources(
   db: IndexDatabase,
   repoRoot: string,
-  layout: LayoutContext
+  layout: LayoutContext,
+  options?: { canonicalRoot?: string; limiter?: AsyncLimiter }
 ): Promise<{ changed: string[]; deleted: string[]; stamps: StatRow[]; captures: Map<string, SourceCapture>; discoveredFiles:number }> {
   const scanned = new Map(
     (prepareCached(db, "SELECT path, content_hash AS contentHash FROM resource_scan").all() as Array<{ path: string; contentHash: string }>)
@@ -894,27 +949,50 @@ export async function changedResources(
     ...scanned.keys(),
     ...(prepareCached(db, "SELECT path FROM mybatis_resource").all() as Array<{ path: string }>).map(row => row.path)
   ]);
+  const canonicalRoot = options?.canonicalRoot ?? await realpath(repoRoot);
+  const discovered = await discoverMyBatisResourceFiles(canonicalRoot, layout);
+  const runLimited = options?.limiter;
+  const outcomes = await mapPool(discovered, CAPTURE_IO_CONCURRENCY, async (file): Promise<ResourceDeltaOutcome> => {
+    const previous = scanned.get(file.relativePath);
+    const stamp = stats.get(file.relativePath);
+    const check = async (): Promise<ResourceDeltaOutcome> => {
+      try {
+        const info = await stat(file.absolutePath, { bigint: true });
+        if (previous && stamp?.contentHash === previous && statUnchanged(stamp, info)) {
+          return { kind: "unchanged", file };
+        }
+        const capture = await captureSourceWithin(canonicalRoot, file.absolutePath);
+        if (previous && capture.contentHash === previous) {
+          return {
+            kind: "restamp",
+            file,
+            stamp: capture.observed ? { path: file.relativePath, contentHash: capture.contentHash, ...capture.observed } : undefined
+          };
+        }
+        return { kind: "changed", file, capture };
+      } catch (err) {
+        if (errCode(err) === "ENOENT") return { kind: "missing", file };
+        throw err;
+      }
+    };
+    return runLimited ? runLimited(check) : check();
+  });
   const captures = new Map<string, SourceCapture>();
   const changed: string[] = [];
   const stamps: StatRow[] = [];
   const seen = new Set<string>();
-  for (const file of await discoverMyBatisResourceFiles(repoRoot, layout)) {
-    seen.add(file.relativePath);
-    const previous = scanned.get(file.relativePath);
-    const info = await stat(file.absolutePath, { bigint: true });
-    const stamp = stats.get(file.relativePath);
-    if (previous && stamp?.contentHash === previous && statUnchanged(stamp, info)) continue;
-    const hash = await contentHashOf(repoRoot, file.absolutePath, captures);
-    if (previous && hash === previous) {
-      const observed = captures.get(file.absolutePath)?.observed;
-      if (observed) stamps.push({ path: file.relativePath, contentHash: hash, ...observed });
-      captures.delete(file.absolutePath);
-      continue;
+  for (const outcome of outcomes) {
+    if (outcome.kind === "missing") continue;
+    seen.add(outcome.file.relativePath);
+    if (outcome.kind === "restamp") {
+      if (outcome.stamp) stamps.push(outcome.stamp);
+    } else if (outcome.kind === "changed") {
+      if (outcome.capture) captures.set(outcome.file.absolutePath, outcome.capture);
+      changed.push(outcome.file.absolutePath);
     }
-    changed.push(file.absolutePath);
   }
   const deleted = [...known].filter(relativePath => !seen.has(relativePath));
-  return { changed, deleted, stamps, captures, discoveredFiles:seen.size };
+  return { changed, deleted, stamps, captures, discoveredFiles: seen.size };
 }
 
 async function applyReconcile(db: IndexDatabase, repoRoot: string, generation: number, stages?: PipelineMetrics, parallelism?: number): Promise<void> {
@@ -924,8 +1002,11 @@ async function applyReconcile(db: IndexDatabase, repoRoot: string, generation: n
   // XML first, unpublished: the Java pass below is what publishes this
   // generation, so no reader sees generation N with the old XML evidence.
   const captureStart=performance.now();
-  const resources = await changedResources(db, repoRoot, layout);
-  const javaCapture=await captureJavaDelta(db,repoRoot,layout);
+  const limiter = createAsyncLimiter(CAPTURE_IO_CONCURRENCY);
+  const [resources, javaCapture] = await Promise.all([
+    changedResources(db, repoRoot, layout, { canonicalRoot: repoRoot, limiter }),
+    captureJavaDelta(db, repoRoot, layout, limiter)
+  ]);
   if(stages) stages.capture={files:javaCapture.discovered.length+resources.discoveredFiles,javaFiles:javaCapture.discovered.length,xmlFiles:resources.discoveredFiles,elapsedMs:performance.now()-captureStart};
   await stages?.onStage?.("capture");
   escalateOversizedInputs(javaCapture.changed.length + javaCapture.deleted.length + resources.changed.length + resources.deleted.length);
@@ -937,8 +1018,7 @@ async function applyReconcile(db: IndexDatabase, repoRoot: string, generation: n
 }
 
 type JavaDeltaCapture = { discovered: Awaited<ReturnType<typeof discoverJavaFiles>>; changed:string[];deleted:string[];stamps:StatRow[];captures:Map<string,SourceCapture> };
-async function captureJavaDelta(db:IndexDatabase,repoRoot:string,layout:LayoutContext):Promise<JavaDeltaCapture> {
-  const discovered = await discoverJavaFiles(repoRoot, layout);
+async function captureJavaDelta(db:IndexDatabase,repoRoot:string,layout:LayoutContext,limiter?:AsyncLimiter):Promise<JavaDeltaCapture> {
   const indexed = new Map(
     (prepareCached(
       db,
@@ -946,30 +1026,50 @@ async function captureJavaDelta(db:IndexDatabase,repoRoot:string,layout:LayoutCo
     ).all() as IndexedFileRow[]).map(row => [row.path, row])
   );
   const stats = readStats(db, "java");
+  const discovered = await discoverJavaFiles(repoRoot, layout);
+  const outcomes = await mapPool(discovered, CAPTURE_IO_CONCURRENCY, async (file): Promise<ResourceDeltaOutcome> => {
+    const previous = indexed.get(file.relativePath);
+    if (!previous || previous.parseState === "FAILED") {
+      return { kind: "changed", file };
+    }
+    const stamp = stats.get(file.relativePath);
+    const check = async (): Promise<ResourceDeltaOutcome> => {
+      try {
+        const info = await stat(file.absolutePath, { bigint: true });
+        // The stamp only stands in for hashing when it vouches for the hash the facts hold.
+        if (stamp?.contentHash === previous.contentHash && statUnchanged(stamp, info)) {
+          return { kind: "unchanged", file };
+        }
+        // git worktree add rewrites mtimes; an identical hash is restamped, not reparsed.
+        const capture = await captureSourceWithin(repoRoot, file.absolutePath);
+        if (Number(previous.size) === Number(info.size) && capture.contentHash === previous.contentHash) {
+          return {
+            kind: "restamp",
+            file,
+            stamp: capture.observed ? { path: file.relativePath, contentHash: previous.contentHash, ...capture.observed } : undefined
+          };
+        }
+        return { kind: "changed", file, capture };
+      } catch (err) {
+        if (errCode(err) === "ENOENT") return { kind: "missing", file };
+        throw err;
+      }
+    };
+    return limiter ? limiter(check) : check();
+  });
   const captures = new Map<string, SourceCapture>();
   const changed: string[] = [];
   const stamps: StatRow[] = [];
   const seen = new Set<string>();
-  for (const file of discovered) {
-    seen.add(file.relativePath);
-    const previous = indexed.get(file.relativePath);
-    if (!previous || previous.parseState === "FAILED") {
-      changed.push(file.absolutePath);
-      continue;
+  for (const outcome of outcomes) {
+    if (outcome.kind === "missing") continue;
+    seen.add(outcome.file.relativePath);
+    if (outcome.kind === "restamp") {
+      if (outcome.stamp) stamps.push(outcome.stamp);
+    } else if (outcome.kind === "changed") {
+      if (outcome.capture) captures.set(outcome.file.absolutePath, outcome.capture);
+      changed.push(outcome.file.absolutePath);
     }
-    const info = await stat(file.absolutePath, { bigint: true });
-    const stamp = stats.get(file.relativePath);
-    // The stamp only stands in for hashing when it vouches for the hash the facts hold.
-    if (stamp?.contentHash === previous.contentHash && statUnchanged(stamp, info)) continue;
-    // git worktree add rewrites mtimes; an identical hash is restamped, not reparsed.
-    const capturedHash = await contentHashOf(repoRoot, file.absolutePath, captures);
-    if (Number(previous.size) === Number(info.size) && capturedHash === previous.contentHash) {
-      const observed = captures.get(file.absolutePath)?.observed;
-      if (observed) stamps.push({ path: file.relativePath, contentHash: previous.contentHash, ...observed });
-      captures.delete(file.absolutePath);
-      continue;
-    }
-    changed.push(file.absolutePath);
   }
   const deleted = [...indexed.keys()].filter(relativePath => !seen.has(relativePath));
   return {discovered,changed,deleted,stamps,captures};

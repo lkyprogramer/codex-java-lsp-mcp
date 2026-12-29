@@ -1,6 +1,6 @@
 import { computeExtractorVersion, computeInputFingerprints, DELTA_DEPTH_META, EXTRACTOR_VERSION_META, LAYOUT_FINGERPRINT_META } from "../java-index/build-fingerprint.js";
 import { sqlStage, pipelineMetrics, type PipelineMetrics } from "./execution-plan.js";
-import { captureSource, type SourceCapture } from "../java-index/source-capture.js";
+import { captureSourceWithin, type SourceCapture } from "../java-index/source-capture.js";
 import { captureCensus, finishCaptureCensus, type CaptureCensusEntry } from "./capture-census.js";
 import { realpath } from "node:fs/promises";
 import { cpus } from "node:os";
@@ -83,7 +83,30 @@ export function builderParallelism(override?: number): number {
   return Math.max(1, Math.min(4, cpus().length - 1));
 }
 
-async function mapPool<T, R>(
+/** Maximum concurrent file I/O operations for source capture, matching VERIFY_READS in workspace-tracker.ts. */
+export const CAPTURE_IO_CONCURRENCY = 16;
+
+export type AsyncLimiter = <R>(fn: () => Promise<R>) => Promise<R>;
+
+export function createAsyncLimiter(limit: number): AsyncLimiter {
+  const max = Math.max(1, Math.floor(limit));
+  let active = 0;
+  const queue: Array<() => void> = [];
+  return async <R>(fn: () => Promise<R>): Promise<R> => {
+    if (active >= max) {
+      await new Promise<void>(resolve => queue.push(resolve));
+    }
+    active += 1;
+    try {
+      return await fn();
+    } finally {
+      active -= 1;
+      queue.shift()?.();
+    }
+  };
+}
+
+export async function mapPool<T, R>(
   items: readonly T[],
   concurrency: number,
   fn: (item: T, workerId: number) => Promise<R>
@@ -91,15 +114,21 @@ async function mapPool<T, R>(
   if (items.length === 0) return [];
   const results = new Array<R>(items.length);
   let next = 0;
-  const workers = Math.min(Math.max(1, concurrency), items.length);
+  let failure: { error: unknown } | undefined;
+  const workers = Math.min(Math.max(1, Math.floor(concurrency)), items.length);
   await Promise.all(Array.from({ length: workers }, async (_, workerId) => {
-    for (;;) {
+    while (!failure) {
       const index = next;
-      next += 1;
       if (index >= items.length) return;
-      results[index] = await fn(items[index]!, workerId);
+      next += 1;
+      try {
+        results[index] = await fn(items[index], workerId);
+      } catch (error) {
+        failure ??= { error };
+      }
     }
   }));
+  if (failure) throw failure.error;
   return results;
 }
 
@@ -153,7 +182,7 @@ async function captureAndParseMyBatisXml(args: {
 }> {
   const xmlStart = performance.now();
   const xmlResults = await mapPool(args.xmlFiles, args.parallelism, async file => {
-    const capture = await captureSource(args.resolvedRepoRoot, file.absolutePath);
+    const capture = await captureSourceWithin(args.resolvedRepoRoot, file.absolutePath);
     const content = capture.bytes.toString("utf8");
     const contentHash = capture.contentHash;
     const xmlParseStart = performance.now();
@@ -395,7 +424,7 @@ async function runSqlColdBuildBody(options: SqlColdBuildOptions): Promise<SqlCol
   const captures = new Map<string, SourceCapture>();
   const captureErrors = new Map<string, unknown>();
   await mapPool(discovered, parallelism, async file => {
-    try {captures.set(file.relativePath, await captureSource(resolvedRepoRoot,file.absolutePath));}
+    try {captures.set(file.relativePath, await captureSourceWithin(resolvedRepoRoot,file.absolutePath));}
     catch(error) {if(isFatalIndexIoError(error)) throw error;captureErrors.set(file.relativePath,error);}
   });
   const xmlFiles = await discoverMyBatisResourceFiles(resolvedRepoRoot, layout);
