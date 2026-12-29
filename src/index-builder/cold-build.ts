@@ -26,11 +26,11 @@ import {
   rebuildSearchDocDf,
   replaceSearchDocuments
 } from "../java-index/sql/search-docs.js";
-import { buildSearchDocuments } from "../discovery/search-document.js";
+import { buildSearchDocuments, indexMyBatisResourcesByNamespace } from "../discovery/search-document.js";
 import { SqlFactsStore } from "../java-index/sql/facts-store.js";
 import { SqlKnowledgeGraph } from "../java-index/sql/knowledge-graph.js";
 import { buildSqlRegistryView } from "../java-index/sql/registry-view.js";
-import { beginBundleMemo, endBundleMemo, readBundle, readMyBatisResource, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
+import { beginBundleMemo, endBundleMemo, readBundle, readMyBatisResources, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
 import { attachWorkspaceStat, clearStats, observedStats, recordStats, type StatRow } from "../java-index/sql/workspace-stat.js";
 import {
   clearIndexData,
@@ -555,7 +555,7 @@ export function writeKnowledgeAndEntities(db: IndexDatabase, generation: number,
     db.exec("DELETE FROM search_doc_token; DELETE FROM search_doc; DELETE FROM search_doc_df;");
     db.prepare("DELETE FROM meta WHERE key=?").run("searchDocStats");
   });
-  const resources = listMyBatisResources(db);
+  const resources = indexMyBatisResourcesByNamespace(readMyBatisResources(db));
   const bindsMyBatis = myBatisBindingFilter(db);
   // Paths are read up front: a cursor left open across the per-file write
   // transactions would turn each BEGIN IMMEDIATE into an upgrade of a stale
@@ -579,13 +579,4 @@ export function writeKnowledgeAndEntities(db: IndexDatabase, generation: number,
   rebuildSearchDocDf(db);
   commitSearchDocStats(db);
   graph.flushMeta();
-}
-
-function listMyBatisResources(db: IndexDatabase): MyBatisMapperResourceFacts[] {
-  const out: MyBatisMapperResourceFacts[] = [];
-  for (const row of db.prepare("SELECT path FROM mybatis_resource").iterate() as Iterable<{ path: string }>) {
-    const resource = readMyBatisResource(db, row.path);
-    if (resource) out.push(resource);
-  }
-  return out;
 }

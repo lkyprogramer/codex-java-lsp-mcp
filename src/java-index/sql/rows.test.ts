@@ -11,9 +11,9 @@ import type { JavaFileBundle } from "../index-types.js";
 import { extractMyBatisMapperFacts } from "../mybatis-xml-extractor.js";
 import { createJavaParserBackend } from "../java-parser-backend.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
-import { close, openIndexDb, withTransaction } from "./driver.js";
-import { ensureSchema } from "./schema.js";
-import { beginBundleMemo, endBundleMemo, forgetBundle, readBundle, readMyBatisResource, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
+import { close, openIndexDb, SQLITE_MAX_VARIABLE_NUMBER, withTransaction } from "./driver.js";
+import { ensureSchema, SCHEMA_VERSION } from "./schema.js";
+import { beginBundleMemo, endBundleMemo, forgetBundle, readBundle, readMyBatisResource, readMyBatisResources, readMyBatisResourcesByNamespaces, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
 
 const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
@@ -755,5 +755,77 @@ test("duplicate members and nested declarations keep the same markers and order 
     endBundleMemo(db);
     close(db);
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("readMyBatisResources and readMyBatisResourcesByNamespaces use mybatis_ns index, preserve path order, and chunk past SQLITE_MAX_VARIABLE_NUMBER", () => {
+  assert.equal(SCHEMA_VERSION, 15, "schema version must remain unchanged");
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    assert.deepEqual(readMyBatisResources(db), []);
+    assert.equal(readMyBatisResourcesByNamespaces(db, []).size, 0);
+    assert.equal(readMyBatisResourcesByNamespaces(db, ["", "missing.Mapper"]).size, 0);
+
+    const make = (relativePath: string, namespace: string) => ({
+      resourceId: `mybatis-resource:${relativePath}`,
+      relativePath,
+      namespace,
+      statements: [{
+        statementId: `mybatis-statement:${namespace}.find`,
+        namespace,
+        id: "find",
+        kind: "select" as const,
+        range: { start: { line: 3, column: 1 }, end: { line: 4, column: 1 } }
+      }],
+      resultMaps: [],
+      includes: [],
+      contentHash: `hash:${relativePath}`,
+      generation: 1,
+      parseState: "COMPLETE" as const
+    });
+
+    const resources = [
+      make("mappers/z-shared.xml", "demo.SharedMapper"),
+      make("mappers/a-shared.xml", "demo.SharedMapper"),
+      make("mappers/非ASCII.xml", "demo.订单Mapper"),
+      make("mappers/tail.xml", "demo.TailMapper")
+    ];
+    for (const resource of resources) writeMyBatisResource(db, resource);
+
+    assert.deepEqual(
+      readMyBatisResources(db).map(resource => resource.relativePath),
+      ["mappers/a-shared.xml", "mappers/tail.xml", "mappers/z-shared.xml", "mappers/非ASCII.xml"]
+    );
+
+    const single = readMyBatisResourcesByNamespaces(db, ["demo.SharedMapper", "demo.SharedMapper"]);
+    assert.deepEqual(
+      single.get("demo.SharedMapper")?.map(resource => resource.relativePath),
+      ["mappers/a-shared.xml", "mappers/z-shared.xml"]
+    );
+
+    const multi = readMyBatisResourcesByNamespaces(db, ["demo.订单Mapper", "demo.Missing", "demo.SharedMapper"]);
+    assert.equal(multi.size, 2);
+    assert.deepEqual(multi.get("demo.订单Mapper")?.map(resource => resource.relativePath), ["mappers/非ASCII.xml"]);
+    assert.deepEqual(multi.get("demo.SharedMapper")?.map(resource => resource.relativePath), ["mappers/a-shared.xml", "mappers/z-shared.xml"]);
+
+    const planSingle = (db.prepare("EXPLAIN QUERY PLAN SELECT facts FROM mybatis_resource WHERE namespace=? ORDER BY path").all("demo.SharedMapper") as Array<{ detail: string }>)
+      .map(row => row.detail).join(" | ");
+    const planMulti = (db.prepare("EXPLAIN QUERY PLAN SELECT facts FROM mybatis_resource WHERE namespace IN (?,?) ORDER BY path").all("demo.SharedMapper", "demo.TailMapper") as Array<{ detail: string }>)
+      .map(row => row.detail).join(" | ");
+    assert.match(planSingle, /USING INDEX mybatis_ns/);
+    assert.match(planMulti, /USING INDEX mybatis_ns/);
+
+    const exactLimit = Array.from({ length: SQLITE_MAX_VARIABLE_NUMBER - 1 }, (_, i) => `demo.Synthetic${i}`);
+    exactLimit.push("demo.TailMapper");
+    assert.equal(exactLimit.length, SQLITE_MAX_VARIABLE_NUMBER);
+    assert.equal(readMyBatisResourcesByNamespaces(db, exactLimit).get("demo.TailMapper")?.length, 1);
+
+    const overLimit = Array.from({ length: SQLITE_MAX_VARIABLE_NUMBER }, (_, i) => `demo.Synthetic${i}`);
+    overLimit.push("demo.TailMapper");
+    assert.equal(overLimit.length, SQLITE_MAX_VARIABLE_NUMBER + 1);
+    assert.equal(readMyBatisResourcesByNamespaces(db, overLimit).get("demo.TailMapper")?.length, 1);
+  } finally {
+    close(db);
   }
 });

@@ -17,7 +17,7 @@ import type {
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { javaEdgeId } from "../stable-id.js";
 import { BoundedCache } from "./bounded-cache.js";
-import { onRollback, prepareCached, runInWriteTx, toSafeInt, type IndexDatabase } from "./driver.js";
+import { bindChunks, inClause, onRollback, prepareCached, runInWriteTx, toSafeInt, type IndexDatabase } from "./driver.js";
 import { FACT_MARKER_KIND, type FactMarkerKind } from "./schema.js";
 import { internSym, internSymNullable, rememberSyms, symId } from "./sym.js";
 
@@ -886,4 +886,41 @@ export function readMyBatisResource(db: IndexDatabase, path: string): MyBatisMap
   const row = prepareCached(db, "SELECT facts FROM mybatis_resource WHERE path=?").get(path);
   if (!row) return undefined;
   return decodeFacts<MyBatisMapperResourceFacts>(row.facts);
+}
+
+export function readMyBatisResources(db: IndexDatabase): MyBatisMapperResourceFacts[] {
+  const out: MyBatisMapperResourceFacts[] = [];
+  for (const row of prepareCached(db, "SELECT facts FROM mybatis_resource ORDER BY path").iterate()) {
+    out.push(decodeFacts<MyBatisMapperResourceFacts>(row.facts));
+  }
+  return out;
+}
+
+export function readMyBatisResourcesByNamespaces(
+  db: IndexDatabase,
+  namespaces: Iterable<string>
+): Map<string, MyBatisMapperResourceFacts[]> {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const namespace of namespaces) {
+    if (!namespace || seen.has(namespace)) continue;
+    seen.add(namespace);
+    unique.push(namespace);
+  }
+  const byNamespace = new Map<string, MyBatisMapperResourceFacts[]>();
+  if (unique.length === 0) return byNamespace;
+  for (const chunk of bindChunks(unique, 0)) {
+    const sql = chunk.length === 1
+      ? "SELECT facts FROM mybatis_resource WHERE namespace=? ORDER BY path"
+      : `SELECT facts FROM mybatis_resource WHERE namespace IN ${inClause(chunk.length)} ORDER BY path`;
+    const stmt = chunk.length === 1 ? prepareCached(db, sql) : db.prepare(sql);
+    for (const row of stmt.iterate(...chunk)) {
+      const resource = decodeFacts<MyBatisMapperResourceFacts>(row.facts);
+      if (!resource.namespace) continue;
+      const bucket = byNamespace.get(resource.namespace);
+      if (bucket) bucket.push(resource);
+      else byNamespace.set(resource.namespace, [resource]);
+    }
+  }
+  return byNamespace;
 }

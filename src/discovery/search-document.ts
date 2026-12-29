@@ -136,10 +136,40 @@ const ROUTE_ANNOTATIONS = new Set([
  *  namespace (module visibility, see myBatisBindingFilter); default: yes. */
 export type MyBatisBindingFilter = (resource: MyBatisMapperResourceFacts, bundle: JavaFileBundle) => boolean;
 
+export type MyBatisResourcesByNamespace = ReadonlyMap<string, readonly MyBatisMapperResourceFacts[]>;
+type MyBatisResourceInput = readonly MyBatisMapperResourceFacts[] | MyBatisResourcesByNamespace;
+
+export function indexMyBatisResourcesByNamespace(
+  resources: Iterable<MyBatisMapperResourceFacts>
+): Map<string, MyBatisMapperResourceFacts[]> {
+  const byNamespace = new Map<string, MyBatisMapperResourceFacts[]>();
+  for (const resource of resources) {
+    if (!resource.namespace) continue;
+    const bucket = byNamespace.get(resource.namespace);
+    if (bucket) bucket.push(resource);
+    else byNamespace.set(resource.namespace, [resource]);
+  }
+  return byNamespace;
+}
+
+function isMyBatisResourceMap(resources: MyBatisResourceInput): resources is MyBatisResourcesByNamespace {
+  return !Array.isArray(resources);
+}
+
+function normalizeMyBatisResources(
+  resources: MyBatisResourceInput | undefined,
+  types: readonly JavaTypeFacts[]
+): MyBatisResourcesByNamespace | undefined {
+  if (!resources) return undefined;
+  if (isMyBatisResourceMap(resources)) return resources;
+  if (resources.length === 0 || !types.some(type => Boolean(type.fqn))) return undefined;
+  return indexMyBatisResourcesByNamespace(resources);
+}
+
 type DocBuilderArgs = {
   bundle: JavaFileBundle;
   content?: string;
-  myBatisResources?: readonly MyBatisMapperResourceFacts[];
+  myBatisResources?: MyBatisResourceInput;
   bindsMyBatis?: MyBatisBindingFilter;
 };
 
@@ -162,12 +192,14 @@ function pushMyBatisDocuments(
   bundle: JavaFileBundle,
   type: JavaTypeFacts,
   methods: ReadonlyMap<string, JavaMethodFacts[]>,
-  resources: readonly MyBatisMapperResourceFacts[],
+  resourcesByNamespace: MyBatisResourcesByNamespace | undefined,
   push: (input: DocInput) => void,
   bindsMyBatis?: MyBatisBindingFilter
 ): void {
-  if (!type.fqn) return;
-  for (const resource of resources) {
+  if (!type.fqn || !resourcesByNamespace) return;
+  const matching = resourcesByNamespace.get(type.fqn);
+  if (!matching) return;
+  for (const resource of matching) {
     if (resource.namespace !== type.fqn) continue;
     if (bindsMyBatis && !bindsMyBatis(resource, bundle)) continue;
     for (const statement of resource.statements) {
@@ -263,17 +295,18 @@ function collector(): { docs: SearchDocument[]; push: (input: DocInput) => void 
  *  changes while the Java file (and its own documents) did not. */
 export function buildMyBatisSearchDocuments(args: {
   bundle: JavaFileBundle;
-  myBatisResources: readonly MyBatisMapperResourceFacts[];
+  myBatisResources: MyBatisResourceInput;
   bindsMyBatis?: MyBatisBindingFilter;
 }): SearchDocument[] {
   const { docs, push } = collector();
   const methods = methodsByOwnerAndName(args.bundle);
-  for (const type of args.bundle.types) pushMyBatisDocuments(args.bundle, type, methods, args.myBatisResources, push, args.bindsMyBatis);
+  const resourcesByNamespace = normalizeMyBatisResources(args.myBatisResources, args.bundle.types);
+  for (const type of args.bundle.types) pushMyBatisDocuments(args.bundle, type, methods, resourcesByNamespace, push, args.bindsMyBatis);
   return docs;
 }
 
 export function buildSearchDocuments(args: DocBuilderArgs): SearchDocument[] {
-  const { bundle, content, myBatisResources = [], bindsMyBatis } = args;
+  const { bundle, content, myBatisResources, bindsMyBatis } = args;
   const { file } = bundle;
   const { docs, push } = collector();
   const java = (startLine: number, endLine: number): SearchDocumentSource => ({
@@ -283,6 +316,7 @@ export function buildSearchDocuments(args: DocBuilderArgs): SearchDocument[] {
     endLine
   });
   const methods = methodsByOwnerAndName(bundle);
+  const resourcesByNamespace = normalizeMyBatisResources(myBatisResources, bundle.types);
 
   for (const type of bundle.types) {
     const signature = type.capturedSignature ?? signatureText(content, type.range.start.line, type.range.end.line);
@@ -303,7 +337,7 @@ export function buildSearchDocuments(args: DocBuilderArgs): SearchDocument[] {
         text: frameworkKeyText(annotation.name, annotation.argumentsText)
       });
     }
-    pushMyBatisDocuments(bundle, type, methods, myBatisResources, push, bindsMyBatis);
+    pushMyBatisDocuments(bundle, type, methods, resourcesByNamespace, push, bindsMyBatis);
   }
 
   for (const method of bundle.methods) {

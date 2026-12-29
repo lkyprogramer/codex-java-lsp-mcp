@@ -36,7 +36,7 @@ import { buildMyBatisSearchDocuments, buildSearchDocuments, type SearchDocument 
 import { SqlFactsStore } from "../java-index/sql/facts-store.js";
 import { SqlKnowledgeGraph } from "../java-index/sql/knowledge-graph.js";
 import { buildSqlRegistryView } from "../java-index/sql/registry-view.js";
-import { beginBundleMemo, deleteResourceScan, endBundleMemo, forgetBundle, readBundle, readMyBatisResource, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
+import { beginBundleMemo, deleteResourceScan, endBundleMemo, forgetBundle, readBundle, readMyBatisResource, readMyBatisResourcesByNamespaces, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
 import { symId } from "../java-index/sql/sym.js";
 import { attachWorkspaceStat, deleteStats, observedStats, readStats, recordStats, statUnchanged, type StatRow } from "../java-index/sql/workspace-stat.js";
 import { COVERAGE_GAP, coverageRoots, readIndexCounts, readMeta, refreshIndexCounts, publishIndexCoverage, writeBuildProgress, writeMeta, type CoverageRoots } from "./progress.js";
@@ -430,7 +430,12 @@ function rewriteGraphAndEntities(
     replaceEntitiesForPath(db, relativePath, []);
     deleteSearchDocumentsForPath(db, relativePath);
   }
-  const resources = listMyBatisResources(db);
+  const namespaces = new Set<string>();
+  for (const bundle of documented.values()) {
+    if (!bundle) continue;
+    for (const type of bundle.types) if (type.fqn) namespaces.add(type.fqn);
+  }
+  const resources = readMyBatisResourcesByNamespaces(db, namespaces);
   const bindsMyBatis = myBatisBindingFilter(db);
   for (const [relativePath, bundle] of documented) {
     if (!bundle) {
@@ -443,15 +448,6 @@ function rewriteGraphAndEntities(
   }
   });
   return { graphFiles, documentFiles: documented.size };
-}
-
-function listMyBatisResources(db: IndexDatabase): MyBatisMapperResourceFacts[] {
-  const out: MyBatisMapperResourceFacts[] = [];
-  for (const row of db.prepare("SELECT path FROM mybatis_resource").iterate() as Iterable<{ path: string }>) {
-    const resource = readMyBatisResource(db, row.path);
-    if (resource) out.push(resource);
-  }
-  return out;
 }
 
 function finishIndex(db: IndexDatabase, generation: number, roots: CoverageRoots): void {
