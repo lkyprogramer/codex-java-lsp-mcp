@@ -336,6 +336,183 @@ async function settledWithin<T>(call: { budget: DeadlineBudget; started: number;
   return outcome;
 }
 
+function s3RoundGate() {
+  return { entered: false, release: deferred<void>() };
+}
+
+async function s3Prepare(ctx: Ctx, timeoutMs = 5_000) {
+  return withTelemetryRequestScope(async () => {
+    const call = request(ctx, ctx.repo, timeoutMs, async view => {
+      assert.ok(view.snapshotId);
+      assert.ok(ctx.owner.store.leaseCount(view.snapshotId) > 0);
+      return view;
+    });
+    const view = await call.run;
+    const elapsedMs = performance.now() - call.started;
+    const row = buildImpactDetail({ args: {}, value: undefined, elapsedMs, error: false });
+    const { prepareOutcome, prepareCapMs, prepareMs } = row;
+    assert.ok(typeof prepareMs === "number");
+    return { view, prepareOutcome, prepareCapMs, prepareMs, elapsedMs };
+  });
+}
+
+function assertOrdinaryPrepare(result: Awaited<ReturnType<typeof s3Prepare>>) {
+  assert.equal(result.prepareOutcome, "capped");
+  assert.equal(result.prepareCapMs, 1_000);
+  assert.ok(result.prepareMs >= 900, `ordinary prepare waited ${result.prepareMs} ms`);
+}
+
+test("S3 repeats in one capped round skip all wait registrations and still acquire real views", { timeout: 180_000 }, async t => {
+  const firstRound = s3RoundGate();
+  const secondRound = s3RoundGate();
+  let held: ReturnType<typeof s3RoundGate> | undefined;
+  let builds = 0;
+  const ctx = await setup(t, {
+    startBuild: input => {
+      builds += 1;
+      return startBuildProcess(input);
+    },
+    faultAt: async stage => {
+      if (!held || !stage.startsWith("round-")) return;
+      const gate = held;
+      gate.entered = true;
+      await gate.release.promise;
+    }
+  });
+  const { workspace, binding } = await bound(ctx);
+  const initialBuilds = builds;
+  const waiters: unknown = Reflect.get(workspace, "settled");
+  assert.ok(waiters instanceof Set);
+  const registrations = t.mock.method(waiters, "add");
+  held = firstRound;
+  try {
+    await edit(ctx, ctx.repo, serviceRel, text => text.replace("class OrderService {", "class OrderService {\n  void s3FirstEdit() {}"));
+    await until(() => firstRound.entered, "S3 first edit round");
+    const first = await s3Prepare(ctx);
+    assertOrdinaryPrepare(first);
+    assert.equal(first.view.labels.state, "STALE");
+    assert.equal(first.view.snapshotId, binding.snapshotId);
+    assert.ok(registrations.mock.callCount() > 0);
+    const before = registrations.mock.callCount();
+
+    // Every sample acquires its own view, including after a native hint outside the indexed inputs.
+    const ignored = "target/s3-ignored.txt";
+    await mkdir(path.join(ctx.repo, "target"), { recursive: true });
+    await writeFile(path.join(ctx.repo, ignored), "ignored");
+    ctx.sources.emit(ctx.repo, ignored);
+    const preparedMs: number[] = [];
+    const staleRequestMs = [first.elapsedMs];
+    const views = new Set([first.view]);
+    for (let sample = 0; sample < 30; sample += 1) {
+      const repeat = await s3Prepare(ctx);
+      assert.equal(repeat.prepareOutcome, "repeat_capped");
+      assert.equal(repeat.prepareCapMs, 0);
+      assert.deepEqual(repeat.view.labels, first.view.labels);
+      assert.equal(views.has(repeat.view), false, "each request has a new view");
+      views.add(repeat.view);
+      preparedMs.push(repeat.prepareMs);
+      staleRequestMs.push(repeat.elapsedMs);
+    }
+    const prepareP95Ms = preparedMs.sort((a, b) => a - b)[Math.ceil(preparedMs.length * 0.95) - 1];
+    assert.ok(prepareP95Ms !== undefined && prepareP95Ms <= 50, `repeat prepare P95 was ${prepareP95Ms} ms`);
+    assert.equal(registrations.mock.callCount(), before);
+    assert.equal(builds, initialBuilds, "repeat reads do not schedule builds");
+
+    await edit(ctx, ctx.repo, orderRel, text => text.replace("class Order {", "class Order {\n  static final int S3_SECOND = 1;"));
+    const newWork = await s3Prepare(ctx);
+    assertOrdinaryPrepare(newWork);
+    staleRequestMs.push(newWork.elapsedMs);
+    assert.equal(newWork.view.snapshotId, binding.snapshotId, "new work invalidates reuse even with the same binding");
+    assert.deepEqual(first.view.labels, newWork.view.labels);
+    held = secondRound;
+    firstRound.release.resolve();
+    await until(() => secondRound.entered, "S3 second edit round");
+
+    const nextRound = await s3Prepare(ctx);
+    assertOrdinaryPrepare(nextRound);
+    assert.equal(nextRound.view.labels.state, "STALE");
+    staleRequestMs.push(nextRound.elapsedMs);
+    assert.notEqual(nextRound.view.snapshotId, first.view.snapshotId, "the next round serves the intermediate publish");
+    held = undefined;
+    secondRound.release.resolve();
+    await until(() => workspace.trackerStatus() === "FRESH" && !workspace.roundInFlight, "S3 edits published");
+    const fresh = await s3Prepare(ctx);
+    assert.equal(fresh.view.labels.state, "FRESH");
+    assert.notEqual(fresh.view.snapshotId, nextRound.view.snapshotId);
+    assert.equal(first.view.labels.state, "STALE");
+    assert.equal(first.view.snapshotId, binding.snapshotId);
+    assert.equal(builds, initialBuilds + 2, "each edit builds once");
+    const staleRequestP50Ms = staleRequestMs.sort((a, b) => a - b)[Math.ceil(staleRequestMs.length * 0.5) - 1];
+    evidence.push({
+      test: "S3 repeat prepare", samples: preparedMs.length, prepareP95Ms, staleRequestP50Ms,
+      sampleFreshResults: 1, sampleStaleResults: staleRequestMs.length, freshResultRatio: 1 / (1 + staleRequestMs.length),
+      repeatPrepareMs: preparedMs, firstPrepareMs: first.prepareMs, builds: builds - initialBuilds
+    });
+  } finally {
+    held = undefined;
+    firstRound.release.resolve();
+    secondRound.release.resolve();
+  }
+});
+
+test("S3 short and cancelled prepares do not grant reuse to a later full-budget request", { timeout: 180_000 }, async t => {
+  const round = s3RoundGate();
+  let hold = false;
+  const ctx = await setup(t, { faultAt: async stage => {
+    if (!hold || !stage.startsWith("round-")) return;
+    round.entered = true;
+    await round.release.promise;
+  } });
+  const { workspace, binding } = await bound(ctx);
+  hold = true;
+  try {
+    await edit(ctx, ctx.repo, serviceRel, text => text.replace("class OrderService {", "class OrderService {\n  void s3BudgetEdit() {}"));
+    await until(() => round.entered, "S3 budget edit round");
+
+    const short = await s3Prepare(ctx, 400);
+    assert.equal(short.prepareOutcome, "capped");
+    assert.ok(typeof short.prepareCapMs === "number" && short.prepareCapMs > 0 && short.prepareCapMs <= 200);
+    assert.equal(short.view.snapshotId, binding.snapshotId);
+    const waiting = deferred<void>();
+    const waiters: unknown = Reflect.get(workspace, "settled");
+    assert.ok(waiters instanceof Set);
+    const add = waiters.add.bind(waiters);
+    const registration = t.mock.method(waiters, "add", (waiter: () => void) => {
+      waiting.resolve();
+      return add(waiter);
+    });
+    const controller = new AbortController();
+    try {
+      const cancelled = request(ctx, ctx.repo, 5_000, async () => assert.fail("cancelled request acquired a view"), { signal: controller.signal });
+      const rejected = assert.rejects(cancelled.run, { code: "CANCELLED" });
+      await Promise.race([waiting.promise, rejected.then(() => assert.fail("request cancelled before registering"))]);
+      controller.abort();
+      await rejected;
+    } finally {
+      controller.abort();
+      registration.mock.restore();
+    }
+
+    const full = await s3Prepare(ctx);
+    assertOrdinaryPrepare(full);
+    assert.equal(full.view.snapshotId, binding.snapshotId);
+    const repeat = await s3Prepare(ctx);
+    assert.equal(repeat.prepareOutcome, "repeat_capped");
+    assert.equal(repeat.prepareCapMs, 0);
+    assert.equal(repeat.view.snapshotId, binding.snapshotId);
+
+    const epoch = workspace.trackerEpoch;
+    await workspace.tracker.restartStream();
+    assert.notEqual(workspace.trackerEpoch, epoch);
+    const restarted = await s3Prepare(ctx);
+    assertOrdinaryPrepare(restarted);
+    assert.equal(restarted.view.snapshotId, binding.snapshotId);
+  } finally {
+    hold = false;
+    round.release.resolve();
+  }
+});
+
 const code = (outcome: { ok: boolean; error?: unknown }) => outcome.ok ? "OK" : outcome.error instanceof JavaIntelligenceError ? outcome.error.code : "OTHER";
 
 function clientFor(view: RequestView, status: Awaited<ReturnType<RequestView["snapshotStatus"]>>) {

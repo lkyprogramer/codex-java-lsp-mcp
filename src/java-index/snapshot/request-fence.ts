@@ -1,4 +1,5 @@
 import type { PrepareDiagnostics, PrepareOutcome, PrepareReason, SeedState } from "../../telemetry/request-diagnostics.js";
+import type { WorkspaceBinding } from "./binding.js";
 import type { DeadlineBudget } from "../../runtime/deadline-budget.js";
 
 const REQUEST_FENCE_WAIT_MS = 200;
@@ -27,12 +28,20 @@ export async function waitForRequestFence(flush: () => Promise<void>, cap: Deadl
   }
 }
 
+type WaitIdentity = Pick<WorkspaceBinding, "bindingVersion" | "snapshotId"> & { epoch: string; workMark: number };
+
+function sameWait(left: WaitIdentity | undefined, right: WaitIdentity): boolean {
+  return left?.epoch === right.epoch && left.workMark === right.workMark
+    && left.bindingVersion === right.bindingVersion && left.snapshotId === right.snapshotId;
+}
+
 /** Shared by the waiters of one scheduled round. The owner replaces it at settlement. */
 export class RoundPreparation {
   dispatched = false;
   seedState?: SeedState = "pending";
   seedCandidateCount?: number;
   lastWaitWorkMark?: number;
+  capped?: WaitIdentity;
 
   noteCandidates(count: number): void {
     this.seedCandidateCount = count;
@@ -44,6 +53,8 @@ type WaitSource = {
   hadBinding: boolean;
   stopped: () => boolean;
   current: () => RoundPreparation;
+  running: () => boolean;
+  identity: () => WaitIdentity | undefined;
   schedule: () => boolean;
   settled: Set<() => void>;
   signal?: AbortSignal;
@@ -52,6 +63,7 @@ type WaitSource = {
 /** One caller across its ordinary and extended waits. Never stop the round on caller timeout. */
 export class PreparationWait {
   private round?: RoundPreparation;
+  private waitedRound?: RoundPreparation;
   private reason?: PrepareReason;
   private repeat?: boolean;
 
@@ -66,6 +78,26 @@ export class PreparationWait {
       seedState: pending ? "pending" : this.round?.seedState,
       seedCandidateCount: this.round?.seedCandidateCount
     };
+  }
+
+  async ordinary(owed: () => boolean, cap: DeadlineBudget, workMark: number, fullCap: boolean): Promise<PrepareOutcome> {
+    const { source } = this;
+    // The scheduler replaces this object when a round settles, including failed rounds.
+    // A kick may not have dispatched yet. Only an actual, still-running wait earns reuse.
+    const round = source.current();
+    const entry = source.hadBinding ? source.identity() : undefined;
+    if (entry && sameWait(round.capped, entry) && source.running() && !source.stopped()
+      && !source.signal?.aborted && !cap.expired() && owed()) {
+      this.observe(round, workMark);
+      this.reason = "same-round-repeat";
+      return "repeat_capped";
+    }
+    const outcome = await this.untilCovered(owed, cap, workMark);
+    if (outcome === "capped" && fullCap && entry && this.waitedRound === round && source.current() === round
+      && source.running() && !source.stopped() && !source.signal?.aborted && sameWait(source.identity(), entry)) {
+      round.capped = entry;
+    }
+    return outcome;
   }
 
   async untilCovered(owed: () => boolean, cap: DeadlineBudget, workMark: number, canReuse?: () => boolean): Promise<Exclude<PrepareOutcome, "none">> {
@@ -111,6 +143,7 @@ export class PreparationWait {
       };
       const timer = setTimeout(done, cap.remainingMs());
       settled.add(done);
+      this.waitedRound ??= this.round;
       signal?.addEventListener("abort", done, { once: true });
     });
   }

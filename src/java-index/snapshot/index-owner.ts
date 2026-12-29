@@ -724,6 +724,13 @@ export class WorkspaceIndex {
       hadBinding: this.owner.store.binding(this.workspaceId) !== undefined,
       stopped: () => this.schedule.stopped,
       current: () => this.roundPreparation,
+      running: () => this.schedule.running,
+      identity: () => {
+        const binding = this.owner.store.binding(this.workspaceId);
+        if (!binding || budget.expired()) return;
+        return { snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion,
+          workMark: this.tracker.workMark, epoch: this.tracker.trackerEpoch };
+      },
       schedule: () => {
         if (this.schedule.running) return true;
         // A request must not force a retry while a failed or diverging round backs off.
@@ -744,7 +751,8 @@ export class WorkspaceIndex {
       const workMark = this.tracker.workMark;
       const owedAtEntry = this.tracker.status() === "STALE";
       const owed = () => this.tracker.status() === "STALE" && !this.tracker.confirmedThrough(epoch, known);
-      let outcome: PrepareOutcome = owedAtEntry ? await wait.untilCovered(owed, cap, workMark) : "none";
+      let outcome: PrepareOutcome = owedAtEntry ? await wait.ordinary(owed, cap, workMark, capMs === PREPARE_CAP_MS) : "none";
+      if (outcome === "repeat_capped") capMs = 0;
       // Seed reuse extends the cap from prepare entry, still reserving half the request budget.
       if (outcome === "capped" && this.firstBindingCanReuse && seedCapMs > capMs && !seedCap.expired()) {
         capMs = seedCapMs;

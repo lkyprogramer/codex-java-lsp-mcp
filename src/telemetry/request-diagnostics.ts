@@ -4,7 +4,7 @@ import { CANONICAL_DETAIL_VALUES, type CanonicalDetail } from "../tools/shared.j
 export const REQUEST_SCOPES = ["repo", "daemon"] as const;
 export const REQUESTED_POLICIES = ["auto", "fast", "required"] as const;
 export const DEADLINE_SOURCES = ["default", "explicit", "route"] as const;
-export const PREPARE_OUTCOMES = ["none", "covered", "capped", "backoff", "aborted", "stopped"] as const;
+export const PREPARE_OUTCOMES = ["none", "covered", "capped", "repeat_capped", "backoff", "aborted", "stopped"] as const;
 const RETIRE_STEPS = ["router-dispose", "workspace-stop", "lease-release", "cache-flush"] as const;
 const PREPARE_REASONS = ["ordinary-cap", "first-seed-cap", "seed-invalidated", "not-dispatched", "same-round-repeat", "backoff"] as const;
 const SEED_STATES = ["pending", "no-candidates", "checking", "binding", "building"] as const;

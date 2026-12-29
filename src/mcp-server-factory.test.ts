@@ -497,13 +497,14 @@ test("register wrapper records a counter line without changing java_status bytes
   }
 });
 
-test("MAC11 public symbol freezes STALE labels, suppresses misses, then converges to FRESH", { timeout: 120000 }, async () => {
+test("S3 MAC11 public symbol freezes STALE labels, suppresses repeated misses, then converges to FRESH", { timeout: 120000 }, async () => {
   const base = await realpath(await mkdtemp(path.join(tmpdir(), "ilv2-public-stale-")));
   const root = path.join(base, "repo");
   const relative = "src/main/java/com/acme/Ready.java";
   await mkdir(path.dirname(path.join(root, relative)), { recursive: true });
   await writeFile(path.join(root, "pom.xml"), "<project></project>");
   await writeFile(path.join(root, relative), "package com.acme; public class Ready {}\n");
+  await writeFile(path.join(root, path.dirname(relative), "Retained.java"), "package com.acme; public class Retained {}\n");
   const configPath = path.join(base, "projects.json");
   await writeFile(configPath, JSON.stringify({ aliases: [] }));
   let emit!: (flags: number, file: string) => void;
@@ -511,7 +512,10 @@ test("MAC11 public symbol freezes STALE labels, suppresses misses, then converge
   let entered = false;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const owner = await IndexOwner.open({ cacheRoot: path.join(base, "cache"), roundDelayMs: 5,
+  const prepareOutcomes: string[] = [];
+  const owner = await IndexOwner.open({ onEvent: event => {
+    if (event.type === "prepare") prepareOutcomes.push(event.outcome);
+  }, cacheRoot: path.join(base, "cache"), roundDelayMs: 5,
     trackerSource: () => async onSignal => {
       emit = onSignal;
       return { epoch: "a".repeat(32), fence: async () => {}, stop: async () => {}, closed: new Promise<void>(() => undefined) };
@@ -555,6 +559,17 @@ test("MAC11 public symbol freezes STALE labels, suppresses misses, then converge
     assert.equal(held.snapshotId, before.snapshotId);
     assert.equal(held.bindingVersion, before.bindingVersion);
     assert.ok(elapsedMs < 5000, `prepare must cap rather than wait for the held builder: ${elapsedMs}`);
+    assert.equal(prepareOutcomes.at(-1), "capped");
+    const repeat = await query("com.acme.Ready#addedMac11()");
+    assert.equal(prepareOutcomes.at(-1), "repeat_capped");
+    assert.equal(repeat.scopeState, "PARTIAL");
+    assert.equal(repeat.exact, undefined);
+    assert.deepEqual(repeat.candidates, []);
+    assert.deepEqual(repeat.indexView, held);
+    const retained = await query("com.acme.Retained");
+    assert.equal(prepareOutcomes.at(-1), "repeat_capped");
+    assert.ok(Array.isArray(retained.candidates) && retained.candidates.length > 0, "the stale view retains positive candidates");
+    assert.deepEqual(retained.indexView, held);
     // Both static operations must keep the held view while the replacement round is paused.
     const [outline, evidence] = await Promise.all([
       { operation: "outline", file: relative },
@@ -598,7 +613,7 @@ test("MAC11 public symbol freezes STALE labels, suppresses misses, then converge
     if (process.env.ILV2_EVIDENCE_ROOT) {
       await writeFile(path.join(process.env.ILV2_EVIDENCE_ROOT, "stale-symbol.json"), JSON.stringify({
         fixture: "synthetic Java; deterministic held tracker round; real builder/query processes and MCP handler",
-        elapsedMs, before: ready.indexView, stale: stale.indexView, after: fresh.indexView,
+        elapsedMs, before: ready.indexView, stale: stale.indexView, repeat: repeat.indexView, after: fresh.indexView,
         staleScope: stale.scopeState, staleExact: stale.exact ?? null, freshExact: fresh.exact
       }, null, 2));
     }
