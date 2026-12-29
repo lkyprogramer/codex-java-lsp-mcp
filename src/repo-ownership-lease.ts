@@ -3,21 +3,18 @@
 // pos: Fail-closed safety boundary shared by stdio compatibility and HTTP daemon runtimes.
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { writeFileAtomicSync } from "./atomic-file.js";
 import { readRuntimeBuild } from "./build-info.js";
+import {
+  isExistingDestination,
+  publishAtomicDir,
+  quarantineAndRemoveDir,
+  withSqliteMutex
+} from "./lease-fs-primitives.js";
 import type { DeadlineBudget } from "./runtime/deadline-budget.js";
 import { canonicalPath } from "./path-utils.js";
 import { repoCacheBase, repoCacheRoot, resolveConfiguredBase } from "./repo-layout.js";
@@ -208,7 +205,12 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
     };
 
     for (let attempt = 0; attempt < 8; attempt += 1) {
-      if (publishCandidateLock(this.baseDir, lockPath, metadata)) {
+      if (publishAtomicDir({
+        targetDir: lockPath,
+        metadataFile: OWNER_FILE,
+        metadataContent: `${JSON.stringify(metadata, null, 2)}\n`,
+        fileMode: 0o600
+      })) {
         return new FileRepoOwnershipLease(lockPath, metadata, this.now);
       }
 
@@ -246,25 +248,37 @@ export class RepoOwnershipManager implements RepoOwnershipProvider {
     observed: RepoOwnershipMetadata,
     metadata: RepoOwnershipMetadata
   ): RepoOwnershipLease | undefined {
-    return withOwnershipMutex(this.baseDir, () => {
-      const confirmed = readOwner(lockPath);
-      if (!confirmed) {
-        if (!existsSync(lockPath)) {
+    return withSqliteMutex(
+      {
+        dbPath: path.join(this.baseDir, OWNERSHIP_MUTEX_FILE),
+        dirMode: 0o700,
+        busyTimeoutMs: OWNERSHIP_MUTEX_BUSY_TIMEOUT_MS
+      },
+      () => {
+        const confirmed = readOwner(lockPath);
+        if (!confirmed) {
+          if (!existsSync(lockPath)) {
+            return undefined;
+          }
+          throw new Error(`Repository ownership is unreadable; refusing to steal unknown owner: ${lockPath}`);
+        }
+        if (!isSameOwner(confirmed, observed)) {
           return undefined;
         }
-        throw new Error(`Repository ownership is unreadable; refusing to steal unknown owner: ${lockPath}`);
-      }
-      if (!isSameOwner(confirmed, observed)) {
+        if (!quarantineAndRemoveDir({ targetDir: lockPath, reason: "stale", hidden: false })) {
+          return undefined;
+        }
+        if (publishAtomicDir({
+          targetDir: lockPath,
+          metadataFile: OWNER_FILE,
+          metadataContent: `${JSON.stringify(metadata, null, 2)}\n`,
+          fileMode: 0o600
+        })) {
+          return new FileRepoOwnershipLease(lockPath, metadata, this.now);
+        }
         return undefined;
       }
-      if (!quarantineStaleLock(lockPath)) {
-        return undefined;
-      }
-      if (publishCandidateLock(this.baseDir, lockPath, metadata)) {
-        return new FileRepoOwnershipLease(lockPath, metadata, this.now);
-      }
-      return undefined;
-    });
+    );
   }
 
   async acquireAsync(repoRoot: string): Promise<RepoOwnershipLease> {
@@ -408,31 +422,28 @@ class FileRepoOwnershipLease implements RepoOwnershipLease {
     if (this.released) {
       return;
     }
-    withOwnershipMutex(path.dirname(this.lockPath), () => {
-      const current = readOwner(this.lockPath);
-      if (!current) {
-        if (!existsSync(this.lockPath)) {
-          this.released = true;
-          return;
+    withSqliteMutex(
+      {
+        dbPath: path.join(path.dirname(this.lockPath), OWNERSHIP_MUTEX_FILE),
+        dirMode: 0o700,
+        busyTimeoutMs: OWNERSHIP_MUTEX_BUSY_TIMEOUT_MS
+      },
+      () => {
+        const current = readOwner(this.lockPath);
+        if (!current) {
+          if (!existsSync(this.lockPath)) {
+            this.released = true;
+            return;
+          }
+          throw new Error(`Repository ownership is unreadable; refusing unsafe release: ${this.lockPath}`);
         }
-        throw new Error(`Repository ownership is unreadable; refusing unsafe release: ${this.lockPath}`);
-      }
-      if (!isSameOwner(current, this.metadata)) {
-        throw new Error(`Repository ownership changed; refusing to release another owner: ${this.lockPath}`);
-      }
-      const releasedPath = `${this.lockPath}.released-${randomUUID()}`;
-      try {
-        renameSync(this.lockPath, releasedPath);
-      } catch (error) {
-        if (isMissingPath(error)) {
-          this.released = true;
-          return;
+        if (!isSameOwner(current, this.metadata)) {
+          throw new Error(`Repository ownership changed; refusing to release another owner: ${this.lockPath}`);
         }
-        throw error;
+        quarantineAndRemoveDir({ targetDir: this.lockPath, reason: "released", hidden: false });
+        this.released = true;
       }
-      rmSync(releasedPath, { recursive: true, force: true });
-      this.released = true;
-    });
+    );
   }
 
   private updateJdtlsState(jdtls: RepoOwnershipJdtlsState | undefined): void {
@@ -513,71 +524,10 @@ function writeOwnerAtomically(lockPath: string, metadata: RepoOwnershipMetadata)
   writeFileAtomicSync(path.join(lockPath, OWNER_FILE), `${JSON.stringify(metadata, null, 2)}\n`, 0o600);
 }
 
-function withOwnershipMutex<T>(baseDir: string, fn: () => T): T {
-  mkdirSync(baseDir, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(path.join(baseDir, OWNERSHIP_MUTEX_FILE));
-  try {
-    db.exec(`PRAGMA busy_timeout=${OWNERSHIP_MUTEX_BUSY_TIMEOUT_MS}`);
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const result = fn();
-      db.exec("COMMIT");
-      return result;
-    } catch (error) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        // The connection may already have aborted the transaction.
-      }
-      throw error;
-    }
-  } finally {
-    db.close();
-  }
-}
-
-function publishCandidateLock(baseDir: string, lockPath: string, metadata: RepoOwnershipMetadata): boolean {
-  const candidate = mkdtempSync(path.join(baseDir, `.${path.basename(lockPath)}.candidate-`));
-  try {
-    writeFileSync(path.join(candidate, OWNER_FILE), `${JSON.stringify(metadata, null, 2)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-      flag: "wx"
-    });
-    try {
-      renameSync(candidate, lockPath);
-      return true;
-    } catch (error) {
-      if (isExistingDestination(error)) {
-        return false;
-      }
-      throw error;
-    }
-  } finally {
-    if (existsSync(candidate)) {
-      rmSync(candidate, { recursive: true, force: true });
-    }
-  }
-}
-
 function isSameOwner(a: RepoOwnershipMetadata, b: RepoOwnershipMetadata): boolean {
   return a.ownerToken === b.ownerToken
     && a.pid === b.pid
     && a.processStartIdentity === b.processStartIdentity;
-}
-
-function quarantineStaleLock(lockPath: string): boolean {
-  const stalePath = `${lockPath}.stale-${randomUUID()}`;
-  try {
-    renameSync(lockPath, stalePath);
-  } catch (error) {
-    if (isMissingPath(error)) {
-      return false;
-    }
-    throw error;
-  }
-  rmSync(stalePath, { recursive: true, force: true });
-  return true;
 }
 
 async function pathExistsAsync(targetPath: string): Promise<boolean> {
@@ -862,13 +812,4 @@ function delayAsync(ms: number): Promise<void> {
 
 function sleepSynchronously(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function isExistingDestination(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return code === "EEXIST" || code === "ENOTEMPTY";
-}
-
-function isMissingPath(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === "ENOENT";
 }

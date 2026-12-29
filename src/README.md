@@ -17,6 +17,7 @@
 - `http-server-lifecycle.ts` | HTTP READY/DRAINING/CLOSED 状态、in-flight 计数与有界 drain。
 - `java-index/` | Tree-sitter Java AST、FQN/import resolution、静态 edges、MyBatis resources、coverage、incremental refresh；`snapshot/` 为 owner（FSEvents tracker、全局 BuildScheduler、sealed snapshot store、request view、query worker 池）。
 - `jdtls-session.ts` | transactional JDT lifecycle、restart backoff、lease heartbeat、DocumentLru、LSP notifications 与 SemanticGateway backend。
+- `lease-fs-primitives.ts` | `cross-process-lease.ts` 与 `repo-ownership-lease.ts` 共享的 SQLite `BEGIN IMMEDIATE` mutex、原子目录 staging、quarantine 删除与 POSIX errno 判定原语。
 - `mcp-server-factory.ts` | 每个 transport/session 创建独立 MCP server，并共享 application。
 - `semantic-gateway.ts` | 所有 semantic operations 的 same-key singleflight、per-caller deadline、complete-only bounded cache。
 - `repo-ownership-lease.ts` | cross-process ownership | 通过原子目录交接、PID 启动身份和 owner token 保证同 root 单 owner。

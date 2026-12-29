@@ -5,10 +5,10 @@
 //      serialized via a node:sqlite BEGIN IMMEDIATE mutex inside the lease root,
 //      and new lease directories are staged with metadata.json before rename.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { writeFileAtomicSync } from "./atomic-file.js";
+import { publishAtomicDir, quarantineAndRemoveDir, withSqliteMutex } from "./lease-fs-primitives.js";
 import { DeadlineBudget } from "./runtime/deadline-budget.js";
 import type { WorktreeIdentity } from "./worktree-identity.js";
 import { leaseFamilyKey } from "./worktree-identity.js";
@@ -278,7 +278,7 @@ type ClaimAttempt =
 
 export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
   private opened = false;
-  private inLeaseMutex = false;
+  private readonly leaseMutexGuard = { active: false };
   private jdtSlots = 0;
   private sweepSlots = 0;
   private requestedJdtSlots = 0;
@@ -489,30 +489,14 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
    * synchronous SQLite BEGIN IMMEDIATE transaction inside the lease root.
    */
   private withLeaseMutex<T>(fn: () => T): T {
-    if (this.inLeaseMutex) return fn();
-    mkdirSync(this.root, { recursive: true });
-    const db = new DatabaseSync(path.join(this.root, LEASE_MUTEX_FILE));
-    try {
-      db.exec(`PRAGMA busy_timeout=${LEASE_MUTEX_BUSY_TIMEOUT_MS}`);
-      db.exec("BEGIN IMMEDIATE");
-      this.inLeaseMutex = true;
-      try {
-        const result = fn();
-        db.exec("COMMIT");
-        return result;
-      } catch (error) {
-        try {
-          db.exec("ROLLBACK");
-        } catch {
-          // The connection may already have aborted the transaction.
-        }
-        throw error;
-      } finally {
-        this.inLeaseMutex = false;
-      }
-    } finally {
-      db.close();
-    }
+    return withSqliteMutex(
+      {
+        dbPath: path.join(this.root, LEASE_MUTEX_FILE),
+        busyTimeoutMs: LEASE_MUTEX_BUSY_TIMEOUT_MS,
+        reentrancyGuard: this.leaseMutexGuard
+      },
+      fn
+    );
   }
 
   /**
@@ -607,39 +591,17 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
 
   /** Publishes a new lease directory atomically by staging metadata.json in a sibling temp dir before rename. */
   private publishLeaseDir(dir: string, owner: LeaseOwner): boolean {
-    const parentDir = path.dirname(dir);
-    mkdirSync(parentDir, { recursive: true });
-    const candidate = mkdtempSync(path.join(parentDir, `.${path.basename(dir)}.candidate-`));
-    try {
-      writeFileSync(path.join(candidate, "metadata.json"), JSON.stringify(owner), {
-        encoding: "utf8",
-        flag: "wx"
-      });
-      try {
-        renameSync(candidate, dir);
-        return true;
-      } catch (error) {
-        if (isExistingDestination(error)) return false;
-        throw error;
-      }
-    } finally {
-      if (existsSync(candidate)) {
-        rmSync(candidate, { recursive: true, force: true });
-      }
-    }
+    return publishAtomicDir({
+      targetDir: dir,
+      metadataFile: "metadata.json",
+      metadataContent: JSON.stringify(owner),
+      ensureParentDir: true
+    });
   }
 
   /** Atomically moves a lease directory out of the live path before deleting it. */
   private quarantineAndRemove(dir: string, reason: "stale" | "released"): boolean {
-    const quarantineDir = path.join(path.dirname(dir), `.${path.basename(dir)}.${reason}-${randomUUID()}`);
-    try {
-      renameSync(dir, quarantineDir);
-    } catch (error) {
-      if (isMissingPath(error)) return false;
-      throw error;
-    }
-    rmSync(quarantineDir, { recursive: true, force: true });
-    return true;
+    return quarantineAndRemoveDir({ targetDir: dir, reason, hidden: true });
   }
 
   /** Removes a lease directory only when holding the mutex and metadata.json confirms expectedOwnerToken. */
@@ -844,15 +806,6 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
       return [];
     }
   }
-}
-
-function isExistingDestination(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return code === "EEXIST" || code === "ENOTEMPTY";
-}
-
-function isMissingPath(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
 function delay(ms: number): Promise<void> {
