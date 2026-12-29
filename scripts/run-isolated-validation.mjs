@@ -20,6 +20,8 @@ import {
   scrubHostNodeRuntimeState,
   expandCandidateTestGlobs
 } from "./isolation-utils.mjs";
+import { releaseTimeline, serialRoles } from "./ilv2-mac-release-timeline.mjs";
+import { formalTestArgs } from "./ilv2-mac-test-events.mjs";
 import { capture, run } from "./harness-utils.mjs";
 
 const sourceRoot = path.resolve(import.meta.dirname, "..");
@@ -160,31 +162,50 @@ function writeCommandRecord(file, value) {
   renameSync(temporary, file);
 }
 
-export async function recordValidationCommand(directory, command, args, { cwd, env }, index = 0) {
+export async function recordValidationCommand(directory, command, args, { cwd, env, signal, preparation = false }, index = 0) {
+  signal?.throwIfAborted();
   const fixtureEvidence = path.join(directory, `${index}.evidence`);
   await mkdir(fixtureEvidence);
-  env = { ...env, ILV2_EVIDENCE_ROOT: fixtureEvidence };
+  if (!preparation) env = { ...env, ILV2_EVIDENCE_ROOT: fixtureEvidence };
   const startedAt = new Date().toISOString();
   const started = performance.now();
   const outputFile = path.join(directory, `${index}.stdout.txt`), errorFile = path.join(directory, `${index}.stderr.txt`);
-  const stdoutFd = openSync(outputFile, "wx"), stderrFd = openSync(errorFile, "wx");
   const running = { status: "IN_PROGRESS", argv: [command, ...args], cwd, fixtureEvidence, environment: evidenceEnvironment(env), startedAt,
     stdout: `${index}.stdout.txt`, stderr: `${index}.stderr.txt`, pid: null, exitCode: null };
   writeCommandRecord(path.join(directory, `${index}.command.json`), running);
-  let failure, pid;
-  const outcome = await new Promise(resolve => {
-    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-    pid = child.pid;
-    writeCommandRecord(path.join(directory, `${index}.command.json`), { ...running, pid: pid ?? null });
-    child.stdout.on("data", chunk => { writeSync(stdoutFd, chunk); process.stdout.write(chunk); });
-    child.stderr.on("data", chunk => { writeSync(stderrFd, chunk); process.stderr.write(chunk); });
-    child.once("error", error => { failure = error.message; });
-    child.once("close", (exitCode, signal) => resolve({ exitCode, signal }));
-  });
-  closeSync(stdoutFd); closeSync(stderrFd);
+  let failure, pid, stdoutFd, stderrFd, outcome, lastOutputMs = null, closeMs;
+  try {
+    stdoutFd = openSync(outputFile, "wx");
+    stderrFd = openSync(errorFile, "wx");
+    signal?.throwIfAborted();
+    outcome = await new Promise(resolve => {
+      const child = spawn(command, args, { cwd, env, signal, stdio: ["ignore", "pipe", "pipe"] });
+      pid = child.pid;
+      const failed = error => { failure ??= error.message; };
+      const forward = (stream, fd, to) => {
+        stream.once("error", failed);
+        stream.on("data", chunk => {
+          lastOutputMs = performance.now() - started;
+          try { writeSync(fd, chunk); to.write(chunk); } catch (error) { failed(error); }
+        });
+      };
+      forward(child.stdout, stdoutFd, process.stdout);
+      forward(child.stderr, stderrFd, process.stderr);
+      child.once("error", failed);
+      child.once("close", (exitCode, signal) => {
+        closeMs = performance.now() - started;
+        resolve({ exitCode, signal });
+      });
+      try { writeCommandRecord(path.join(directory, `${index}.command.json`), { ...running, pid: pid ?? null }); }
+      catch (error) { failed(error); child.kill(); }
+    });
+  } finally {
+    try { if (stdoutFd !== undefined) closeSync(stdoutFd); }
+    finally { if (stderrFd !== undefined) closeSync(stderrFd); }
+  }
   const output = await readFile(outputFile), errors = await readFile(errorFile);
   const record = { ...running, status: failure || outcome.exitCode !== 0 ? "FAIL" : "PASS", pid: pid ?? null,
-    endedAt: new Date().toISOString(), elapsedMs: performance.now() - started, ...outcome,
+    endedAt: new Date().toISOString(), elapsedMs: performance.now() - started, lastOutputMs, closeMs, ...outcome,
     error: failure ?? null, stdout: `${index}.stdout.txt`, stderr: `${index}.stderr.txt`,
     stdoutSha256: hash(output), stderrSha256: hash(errors) };
   writeCommandRecord(path.join(directory, `${index}.command.json`), record);
@@ -230,7 +251,7 @@ export async function registeredReuseRoot(runRoot, brokerRoot) {
   return validationRoot;
 }
 
-async function main() {
+async function main(signal) {
   const cli = parseCli(process.argv.slice(2));
   if (cli.help) return printUsage();
   if (cli.releaseSha) {
@@ -244,6 +265,8 @@ async function main() {
   if (cli.sealRelease && (!process.env.ILV2_RUN_ROOT || cli.profile === "compile")) {
     throw new Error("release sealing requires a registered run and acceptance commands");
   }
+  const formal = cli.sealRelease && cli.profile === "full";
+  const step = releaseTimeline(formal && process.env.ILV2_RUN_ROOT, "prepare/broker", signal);
   let runtime;
   let validationRoot;
   if (cli.reuse) {
@@ -259,11 +282,16 @@ async function main() {
   let identity, inventory, mainError, cleanupError, index = 0;
   const commands = [];
   const invoke = async (command, args, options) => {
-    try { const record = await recordValidationCommand(directory, command, args, options, index++); commands.push(record); return record; }
+    const number = index++;
+    try {
+      const record = await step(serialRoles[number], () => recordValidationCommand(directory, command, args, { ...options, signal }, number));
+      commands.push(record);
+      return record;
+    }
     catch (error) { if (error.commandRecord) commands.push(error.commandRecord); throw error; }
   };
   try {
-    runtime = await verifyRuntime();
+    runtime = await step("runtime", () => verifyRuntime());
     let env;
     if (cli.reuse) {
       const frozen = await readJson(path.join(validationRoot, "validation-candidate.json"));
@@ -278,11 +306,11 @@ async function main() {
       const patchFile = path.join(validationRoot, "candidate.patch");
       await writeFile(patchFile, snapshot.patch);
       const sourceCommit = (await capture("git", ["-C", sourceRoot, "rev-parse", "HEAD^{commit}"])).trim();
-      await createDetachedLocalClone(sourceRoot, candidateRoot, sourceCommit, run);
+      await step("checkout", () => createDetachedLocalClone(sourceRoot, candidateRoot, sourceCommit, run));
       if (snapshot.patch.length) await run("git", ["-C", candidateRoot, "apply", "--index", patchFile]);
-      const before = await dependencyTreeInventory(path.join(sourceRoot, "node_modules"));
-      const isolatedNodeModules = await copyIsolatedNodeModules(sourceRoot, validationRoot);
-      if (!sameDependencyInventory(before, await dependencyTreeInventory(isolatedNodeModules))) throw new Error("isolated dependency copy does not match source node_modules");
+      const before = await step("source-dependencies", () => dependencyTreeInventory(path.join(sourceRoot, "node_modules")));
+      const isolatedNodeModules = await step("dependency-copy", () => copyIsolatedNodeModules(sourceRoot, validationRoot));
+      if (!sameDependencyInventory(before, await step("copied-dependencies", () => dependencyTreeInventory(isolatedNodeModules)))) throw new Error("isolated dependency copy does not match source node_modules");
       await symlink(isolatedNodeModules, path.join(candidateRoot, "node_modules"), "dir");
       env = isolatedValidationEnvironment(validationRoot, cli.environment);
       await invoke(process.execPath, [path.join(candidateRoot, "scripts", "ilv2-mac-dependencies.mjs"), "check", "--repo-root", candidateRoot], { cwd: candidateRoot, env });
@@ -290,25 +318,31 @@ async function main() {
         [path.join(candidateRoot, "scripts", "build-macos-native.mjs")], [path.join(candidateRoot, "scripts", "write-build-stamp.mjs")]]) {
         await invoke(process.execPath, args, { cwd: candidateRoot, env });
       }
-      identity = await validationIdentity(candidateRoot, sourceRoot, runtime);
+      identity = await step("identity", () => validationIdentity(candidateRoot, sourceRoot, runtime));
       if (identity.source !== identity.candidateSource) throw new Error("candidate source does not match workspace");
       await writeJson(path.join(validationRoot, "validation-candidate.json"), { schema: "ilv2-validation-candidate/v1", workspaceRoot: sourceRoot, candidateRoot, identity, environment: cli.environment });
     }
     const dependencyInventoryFile = path.join(validationRoot, "dependency-inventory.json");
-    if (cli.sealRelease) inventory = await releaseInventory(candidateRoot);
+    if (cli.sealRelease) inventory = await step("initial-inventory", () => releaseInventory(candidateRoot));
     await writeJson(dependencyInventoryFile, identity.dependencies);
     env.JAVA_LSP_ISOLATED_DEPENDENCY_INVENTORY_FILE = dependencyInventoryFile;
     if (cli.profile === "full") {
-      for (const glob of ["dist/**/*.test.js", "scripts/*.test.mjs"]) await invoke(process.execPath, expandCandidateTestGlobs(["--test", "--test-concurrency=1", glob], candidateRoot), { cwd: candidateRoot, env });
+      for (const glob of ["dist/**/*.test.js", "scripts/*.test.mjs"]) {
+        const args = formal ? formalTestArgs(candidateRoot, glob, path.join(directory, index + ".tests.jsonl"))
+          : expandCandidateTestGlobs(["--test", "--test-concurrency=1", glob], candidateRoot);
+        const testEnv = formal ? { ...env, JAVA_LSP_TEST_PLAN_ID: path.basename(process.env.ILV2_RUN_ROOT),
+          JAVA_LSP_TEST_PARENT_ID: "prepare/broker/" + serialRoles[index], JAVA_LSP_TEST_ROLE: serialRoles[index] } : env;
+        await invoke(process.execPath, args, { cwd: candidateRoot, env: testEnv });
+      }
       await invoke(process.execPath, [path.join(candidateRoot, "dist", "smoke.js")], { cwd: candidateRoot, env });
     }
     if (cli.command.length) {
       const command = bindCandidateNodeCommand(cli.command, { candidateRoot, stateRoot: validationRoot });
       await invoke(command[0], command.slice(1), { cwd: candidateRoot, env });
     }
-    await verifyValidationIdentity(identity, candidateRoot, sourceRoot, await verifyRuntime());
-    await verifyNativeToolchain(identity.native);
-    if (inventory) assertReleaseInventory(inventory, await releaseInventory(candidateRoot));
+    await step("final-identity", async () => verifyValidationIdentity(identity, candidateRoot, sourceRoot, await verifyRuntime()));
+    await step("final-toolchain", () => verifyNativeToolchain(identity.native));
+    if (inventory) await step("final-inventory", async () => assertReleaseInventory(inventory, await releaseInventory(candidateRoot)));
   } catch (error) { mainError = error; }
   finally {
     // Only the gate closeout can prove descendants/launchd jobs have exited.
@@ -316,6 +350,8 @@ async function main() {
     // diagnostic evidence and could unlink files still owned by descendants.
     try {
       await writeJson(path.join(directory, "result.json"), { schema: "ilv2-validation-result/v1", validationRoot, candidateRoot, identity: identity ?? null,
+      ...(formal && !mainError ? { serialRelease: { inventory, commands: commands.map(record => hash(JSON.stringify(record))),
+        events: await Promise.all([4, 5].map(async i => hash(await readFile(path.join(directory, i + ".tests.jsonl"))))) } } : {}),
       status: mainError ? "FAIL" : "SELECTED_COMMANDS_PASSED", gateStatus: "NOT_CLAIMED", commandCount: index,
       mainError: mainError?.message ?? null, cleanupError: cleanupError?.message ?? null, cleanupStatus: "PENDING_GATE_CLOSEOUT" });
     } catch (error) {
@@ -339,7 +375,8 @@ async function main() {
   }
   if (mainError) throw mainError;
   if (cleanupError) throw cleanupError;
-  if (inventory) {
+  // A full broker has no authority to publish a seal if its controller dies.
+  if (inventory && !formal) {
     const sealedRelease = await writeReleaseSeal(directory, { candidate: candidateRoot, inventory, profile: cli.profile, identity });
     await writeFile(path.join(directory, "seal-proof.json"), JSON.stringify(sealedRelease) + "\n", { flag: "wx", mode: 0o600 });
     console.log(JSON.stringify({ sealedRelease }));
@@ -419,7 +456,8 @@ function printUsage() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
-  main().catch(error => {
+  if (process.argv[2] === "--seal-release") runCli(({ signal }) => main(signal));
+  else main().catch(error => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
   });

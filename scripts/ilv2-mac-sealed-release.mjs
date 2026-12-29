@@ -21,9 +21,9 @@ export function assertReleaseInventory(expected, actual) {
   requireValue(sameDependencyInventory(expected.dependencies, actual.dependencies), "sealed release dependency tree mismatch");
 }
 
-export async function writeReleaseSeal(directory, { candidate, inventory, profile, identity }) {
+export async function writeReleaseSeal(directory, { candidate, inventory, profile, identity, preparation }) {
   const seal = {
-    schema: "ilv2-mac-sealed-release/v1", profile, candidate, inventory,
+    schema: "ilv2-mac-sealed-release/v1", profile, candidate, inventory, preparation,
     gitSha: identity.build.gitSha,
     nativeSha256: identity.native.binarySha256,
     runtimeManifestSha256: identity.runtime.runtimeManifestSha256,
@@ -35,7 +35,7 @@ export async function writeReleaseSeal(directory, { candidate, inventory, profil
   return { path: file, sha256: sha256(bytes) };
 }
 
-async function loadAcceptedRelease(file, digest, formal) {
+async function loadAcceptedRelease(file, digest, formal, { recoverReceipt = false } = {}) {
   const root = process.env.ILV2_RUN_ROOT;
   requireValue((formal ? !process.env.JAVA_LSP_ISOLATED_VALIDATION : process.env.JAVA_LSP_ISOLATED_VALIDATION === "1")
     && root && path.isAbsolute(root)
@@ -52,6 +52,17 @@ async function loadAcceptedRelease(file, digest, formal) {
   const validation = await readFile(path.join(path.dirname(file), "result.json"));
   requireValue(sha256(validation) === seal.validationSha256, "sealed release validation record mismatch");
   const record = JSON.parse(validation);
+  if (formal) {
+    // The full controller commits the proof only after broker exit, TAP and resource checks.
+    // A controller killed between writing the seal and the proof cannot authorize installation.
+    const proof = await readJson(path.join(path.dirname(file), "seal-proof.json"));
+    requireValue(proof.path === file && proof.sha256 === digest && seal.profile === "full"
+      && record.serialRelease && seal.preparation?.gitSha?.slice(0, 12) === seal.gitSha, "release controller proof mismatch");
+    if (!recoverReceipt) {
+      const { verifyFormalReceipt } = await import("./ilv2-mac-release.mjs");
+      await verifyFormalReceipt(root, proof, seal.preparation.gitSha);
+    }
+  }
   requireValue(record.schema === "ilv2-validation-result/v1" && record.status === "SELECTED_COMMANDS_PASSED"
     && record.candidateRoot === seal.candidate && record.identity.build.gitSha === seal.gitSha
     && record.identity.native.binarySha256 === seal.nativeSha256
@@ -69,8 +80,8 @@ async function requireInstalledPath(root, candidate, seal, formal) {
   }
 }
 
-export async function verifySealedRelease(file, digest, installed, formal = false) {
-  const { root, seal, native } = await loadAcceptedRelease(file, digest, formal);
+export async function verifySealedRelease(file, digest, installed, formal = false, options) {
+  const { root, seal, native } = await loadAcceptedRelease(file, digest, formal, options);
   const candidate = installed ?? seal.candidate;
   if (installed) {
     await requireInstalledPath(root, candidate, seal, formal);
