@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { chmod, mkdtemp, mkdir, readFile, realpath, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import test from "node:test";
 import { renderLaunchAgent } from "./render-launch-agent-plist.mjs";
@@ -1042,4 +1042,228 @@ test("sealed upgrade presents the installed runtime manifest path unless given a
   assert.equal(await resolve(runtime, frozenCopy), installed, "a byte-identical frozen manifest maps to the installed path");
   assert.equal(await resolve(runtime, other), other, "a different manifest is kept, so the state check rejects it");
   assert.equal(await resolve(path.join(root, "absent"), frozenCopy), frozenCopy, "no installed copy: nothing to map to");
+});
+
+test("daemonctl.sh prints usage for --help, -h, and empty args from a source checkout without daemon.env", async t => {
+  const emptyHome = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-daemonctl-help-"));
+  t.after(() => rm(emptyHome, { recursive: true, force: true }));
+  const checkoutDaemonctl = path.join(projectRoot, "daemonctl.sh");
+  const env = { PATH: process.env.PATH, HOME: emptyHome };
+
+  for (const args of [["--help"], ["-h"], []]) {
+    const result = spawnSync("/bin/bash", [checkoutDaemonctl, ...args], {
+      env,
+      encoding: "utf8",
+      timeout: 2000
+    });
+    assert.equal(result.error, undefined, `daemonctl.sh ${args.join(" ")} should not time out`);
+    assert.equal(result.status, 0, `daemonctl.sh ${args.join(" ")} should exit 0`);
+    assert.match(result.stdout, /Usage: daemonctl\.sh/);
+    assert.equal(result.stderr, "");
+  }
+
+  const invalid = spawnSync("/bin/bash", [checkoutDaemonctl, "--unknown-command"], {
+    env,
+    encoding: "utf8",
+    timeout: 2000
+  });
+  assert.equal(invalid.error, undefined);
+  assert.equal(invalid.status, 2);
+  assert.match(invalid.stderr, /Usage: daemonctl\.sh/);
+});
+
+test("daemonctl.sh resolves ILV2 or legacy runtime from source checkouts while keeping installed copies isolated", async t => {
+  const fixture = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-daemonctl-resolve-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+
+  const fakeHome = path.join(fixture, "home");
+  const ilv2Dir = path.join(fakeHome, "Library", "Application Support", "codex-java-lsp-ilv2");
+  const legacyDir = path.join(fakeHome, "Library", "Application Support", "codex-java-lsp-mcp");
+  const customDir = path.join(fixture, "custom-runtime");
+  const installedDir = path.join(fixture, "canary-runtime");
+  const binDir = path.join(fixture, "bin");
+  await mkdir(binDir, { recursive: true });
+  await mkdir(installedDir, { recursive: true });
+
+  const launchctl = path.join(binDir, "launchctl");
+  const curl = path.join(binDir, "curl");
+  await writeFile(launchctl, "#!/usr/bin/env bash\nexit 0\n");
+  await writeFile(curl, [
+    "#!/usr/bin/env bash",
+    'case "$*" in',
+    '  *:38451/healthz*) printf \'{"status":"ok","instanceId":"managed-legacy"}\' ;;',
+    '  *:38452/healthz*) printf \'{"status":"ok","instanceId":"managed-ilv2"}\' ;;',
+    '  *:38453/healthz*) printf \'{"status":"ok","instanceId":"managed-custom"}\' ;;',
+    '  *:38454/healthz*) printf \'{"status":"ok","instanceId":"managed-canary"}\' ;;',
+    "  *) exit 1 ;;",
+    "esac",
+    ""
+  ].join("\n"));
+  await chmod(launchctl, 0o755);
+  await chmod(curl, 0o755);
+
+  const writeDaemonState = async (runtimeDir, label, port, instanceId) => {
+    await mkdir(path.join(runtimeDir, "state"), { recursive: true });
+    await writeFile(path.join(runtimeDir, "state", "daemon.env"), [
+      `RUNTIME_DIR_FROM_STATE=${shellValue(runtimeDir)}`,
+      `LAUNCH_AGENT_LABEL=${label}`,
+      `LAUNCH_AGENT_PLIST=${shellValue(path.join(runtimeDir, "agent.plist"))}`,
+      `JAVA_LSP_HTTP_PORT=${port}`,
+      `JAVA_LSP_HTTP_INSTANCE_ID=${instanceId}`,
+      `NODE_BIN=${shellValue(process.execPath)}`
+    ].join("\n") + "\n");
+  };
+
+  const checkoutDaemonctl = path.join(projectRoot, "daemonctl.sh");
+  const installedDaemonctl = path.join(installedDir, "daemonctl.sh");
+  await writeFile(installedDaemonctl, await readFile(checkoutDaemonctl, "utf8"));
+  await chmod(installedDaemonctl, 0o755);
+
+  const baseEnv = {
+    PATH: process.env.PATH,
+    HOME: fakeHome,
+    LAUNCHCTL_BIN: launchctl,
+    CURL_BIN: curl
+  };
+
+  // 1. Source checkout with no installed runtime defaults to ILV2 path and exits 2.
+  const noState = spawnSync("/bin/bash", [checkoutDaemonctl, "status"], {
+    env: baseEnv,
+    encoding: "utf8",
+    timeout: 2000
+  });
+  assert.equal(noState.error, undefined);
+  assert.equal(noState.status, 2);
+  assert.match(noState.stderr, new RegExp(`Missing daemon state: ${escapeRegex(path.join(ilv2Dir, "state", "daemon.env"))}`));
+
+  // 2. Source checkout falls back to legacy runtime when only legacy state exists.
+  await writeDaemonState(legacyDir, "com.example.legacy", "38451", "managed-legacy");
+  const legacyRes = spawnSync("/bin/bash", [checkoutDaemonctl, "status"], {
+    env: baseEnv,
+    encoding: "utf8",
+    timeout: 2000
+  });
+  assert.equal(legacyRes.error, undefined);
+  assert.equal(legacyRes.status, 0, legacyRes.stderr);
+  assert.match(legacyRes.stdout, /com\.example\.legacy/);
+  assert.match(legacyRes.stdout, /managed-legacy/);
+
+  // 3. Source checkout prefers ILV2 runtime once ILV2 state exists.
+  await writeDaemonState(ilv2Dir, "com.example.ilv2", "38452", "managed-ilv2");
+  const ilv2Res = spawnSync("/bin/bash", [checkoutDaemonctl, "status"], {
+    env: baseEnv,
+    encoding: "utf8",
+    timeout: 2000
+  });
+  assert.equal(ilv2Res.error, undefined);
+  assert.equal(ilv2Res.status, 0, ilv2Res.stderr);
+  assert.match(ilv2Res.stdout, /com\.example\.ilv2/);
+  assert.match(ilv2Res.stdout, /managed-ilv2/);
+
+  // 4. Explicit CODEX_JAVA_LSP_RUNTIME_DIR overrides auto-resolution.
+  await writeDaemonState(customDir, "com.example.custom", "38453", "managed-custom");
+  const customRes = spawnSync("/bin/bash", [checkoutDaemonctl, "status"], {
+    env: { ...baseEnv, CODEX_JAVA_LSP_RUNTIME_DIR: customDir },
+    encoding: "utf8",
+    timeout: 2000
+  });
+  assert.equal(customRes.error, undefined);
+  assert.equal(customRes.status, 0, customRes.stderr);
+  assert.match(customRes.stdout, /com\.example\.custom/);
+  assert.match(customRes.stdout, /managed-custom/);
+
+  // 5. Installed copy (no package.json / install-runtime.sh) never falls back to global ILV2.
+  const isolatedMissing = spawnSync("/bin/bash", [installedDaemonctl, "status"], {
+    env: baseEnv,
+    encoding: "utf8",
+    timeout: 2000
+  });
+  assert.equal(isolatedMissing.error, undefined);
+  assert.equal(isolatedMissing.status, 2);
+  assert.match(
+    isolatedMissing.stderr,
+    new RegExp(`Missing daemon state: ${escapeRegex(path.join(installedDir, "state", "daemon.env"))}`)
+  );
+
+  await writeDaemonState(installedDir, "com.example.canary", "38454", "managed-canary");
+  const isolatedPresent = spawnSync("/bin/bash", [installedDaemonctl, "status"], {
+    env: baseEnv,
+    encoding: "utf8",
+    timeout: 2000
+  });
+  assert.equal(isolatedPresent.error, undefined);
+  assert.equal(isolatedPresent.status, 0, isolatedPresent.stderr);
+  assert.match(isolatedPresent.stdout, /com\.example\.canary/);
+  assert.match(isolatedPresent.stdout, /managed-canary/);
+});
+
+test("operator scripts fail fast with exit 2 and usage on stderr when flag values are missing", async t => {
+  const fixture = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-flag-guards-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH, HOME: fixture };
+
+  const cases = [
+    {
+      script: "check-codex-mcp.sh",
+      args: ["--repo-root"],
+      flag: "--repo-root"
+    },
+    {
+      script: "check-codex-mcp.sh",
+      args: ["--repo-root", ""],
+      flag: "--repo-root"
+    },
+    {
+      script: "check-codex-mcp.sh",
+      args: ["--alias"],
+      flag: "--alias"
+    },
+    {
+      script: "check-codex-mcp.sh",
+      args: ["--alias", ""],
+      flag: "--alias"
+    },
+    {
+      script: "install-runtime.sh",
+      args: ["--port"],
+      flag: "--port"
+    },
+    {
+      script: "install-runtime.sh",
+      args: ["--port", ""],
+      flag: "--port"
+    },
+    {
+      script: "install-runtime.sh",
+      args: ["--canary-port"],
+      flag: "--canary-port"
+    },
+    {
+      script: "install-runtime.sh",
+      args: ["--canary-port", ""],
+      flag: "--canary-port"
+    },
+    {
+      script: "register-alias.sh",
+      args: ["--enable-lsp", "foo", fixture, "--layout-profile"],
+      flag: "--layout-profile"
+    },
+    {
+      script: "register-alias.sh",
+      args: ["--enable-lsp", "foo", fixture, "--layout-profile", ""],
+      flag: "--layout-profile"
+    }
+  ];
+
+  for (const { script, args, flag } of cases) {
+    const result = spawnSync("/bin/bash", [path.join(projectRoot, script), ...args], {
+      env,
+      encoding: "utf8",
+      timeout: 2000
+    });
+    assert.equal(result.error, undefined, `${script} ${args.join(" ")} should not time out`);
+    assert.equal(result.status, 2, `${script} ${args.join(" ")} should exit 2`);
+    assert.match(result.stderr, new RegExp(escapeRegex(flag)), `${script} stderr should mention ${flag}`);
+    assert.match(result.stderr, /Usage:/, `${script} stderr should include usage`);
+  }
 });

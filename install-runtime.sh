@@ -56,7 +56,12 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --port)
-      HTTP_PORT="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "--port requires a port number." >&2
+        usage >&2
+        exit 2
+      fi
+      HTTP_PORT="$2"
       shift 2
       ;;
     --sealed-release)
@@ -74,7 +79,12 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --canary-port)
-      HTTP_CANARY_PORT="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "--canary-port requires a port number." >&2
+        usage >&2
+        exit 2
+      fi
+      HTTP_CANARY_PORT="$2"
       shift 2
       ;;
     --help|-h)

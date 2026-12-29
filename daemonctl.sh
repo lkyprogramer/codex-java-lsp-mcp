@@ -4,11 +4,55 @@
 # pos: User-level daemon control plane; never starts a second ad-hoc production daemon.
 set -euo pipefail
 
+usage() {
+  cat <<'EOF'
+Usage: daemonctl.sh <status|start|stop|restart|wait-ready|smoke|stats|rollback-release>
+
+Commands:
+  status            Print LaunchAgent and health status without starting a daemon.
+  start             Bootstrap an absent service (RunAtLoad) or kickstart a loaded one, then wait for /readyz.
+  stop              bootout the managed daemon and wait for its recorded PID to exit.
+  restart           stop, then start the current immutable release.
+  wait-ready        Wait for the already managed daemon; never starts a process.
+  smoke             Connect to the already managed daemon and validate HTTP MCP tools.
+  stats [--since 7d] [--json]
+                    Summarize local tool telemetry; read-only, works whether or not the daemon runs.
+  rollback-release  Stop, atomically restore the previous release and its managed config, then start it.
+EOF
+}
+
+command_name="${1:-}"
+case "$command_name" in
+  --help|-h|"")
+    usage
+    exit 0
+    ;;
+  status|start|stop|restart|wait-ready|smoke|stats|rollback-release)
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The stable controller is installed at the runtime root. Prefer that directory
 # over a global default so an isolated canary cannot accidentally act on the
 # user's live daemon when invoked as "$CANARY_ROOT/runtime/daemonctl.sh".
-RUNTIME_DIR="${CODEX_JAVA_LSP_RUNTIME_DIR:-$SCRIPT_DIR}"
+ILV2_RUNTIME_DIR="$HOME/Library/Application Support/codex-java-lsp-ilv2"
+LEGACY_RUNTIME_DIR="$HOME/Library/Application Support/codex-java-lsp-mcp"
+if [[ -n "${CODEX_JAVA_LSP_RUNTIME_DIR:-}" ]]; then
+  RUNTIME_DIR="$CODEX_JAVA_LSP_RUNTIME_DIR"
+elif [[ ! -f "$SCRIPT_DIR/package.json" && ! -f "$SCRIPT_DIR/install-runtime.sh" ]]; then
+  RUNTIME_DIR="$SCRIPT_DIR"
+elif [[ -f "$ILV2_RUNTIME_DIR/state/daemon.env" ]]; then
+  RUNTIME_DIR="$ILV2_RUNTIME_DIR"
+elif [[ -f "$LEGACY_RUNTIME_DIR/state/daemon.env" ]]; then
+  RUNTIME_DIR="$LEGACY_RUNTIME_DIR"
+else
+  RUNTIME_DIR="$ILV2_RUNTIME_DIR"
+fi
+RUNTIME_DIR="${RUNTIME_DIR/#\~/$HOME}"
 STATE_FILE="$RUNTIME_DIR/state/daemon.env"
 LAUNCHCTL_BIN="${LAUNCHCTL_BIN:-$(command -v launchctl || true)}"
 CURL_BIN="${CURL_BIN:-$(command -v curl || true)}"
@@ -43,23 +87,6 @@ fi
 TARGET="gui/$UID/$LAUNCH_AGENT_LABEL"
 HEALTH_URL="http://127.0.0.1:$JAVA_LSP_HTTP_PORT/healthz"
 READY_URL="http://127.0.0.1:$JAVA_LSP_HTTP_PORT/readyz"
-
-usage() {
-  cat <<'EOF'
-Usage: daemonctl.sh <status|start|stop|restart|wait-ready|smoke|stats|rollback-release>
-
-Commands:
-  status            Print LaunchAgent and health status without starting a daemon.
-  start             Bootstrap an absent service (RunAtLoad) or kickstart a loaded one, then wait for /readyz.
-  stop              bootout the managed daemon and wait for its recorded PID to exit.
-  restart           stop, then start the current immutable release.
-  wait-ready        Wait for the already managed daemon; never starts a process.
-  smoke             Connect to the already managed daemon and validate HTTP MCP tools.
-  stats [--since 7d] [--json]
-                    Summarize local tool telemetry; read-only, works whether or not the daemon runs.
-  rollback-release  Stop, atomically restore the previous release and its managed config, then start it.
-EOF
-}
 
 service_pid() {
   "$LAUNCHCTL_BIN" print "$TARGET" 2>/dev/null \

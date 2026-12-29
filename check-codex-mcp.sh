@@ -50,8 +50,24 @@ while [[ $# -gt 0 ]]; do
       RUNTIME_DIR_ARG="$2"
       shift 2
       ;;
-    --repo-root) REPO_ROOT="${2:-}"; shift 2 ;;
-    --alias) PROJECT_ID="${2:-}"; shift 2 ;;
+    --repo-root)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "--repo-root requires an absolute repository path." >&2
+        usage >&2
+        exit 2
+      fi
+      REPO_ROOT="$2"
+      shift 2
+      ;;
+    --alias)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "--alias requires a project id." >&2
+        usage >&2
+        exit 2
+      fi
+      PROJECT_ID="$2"
+      shift 2
+      ;;
     --require-lsp) REQUIRE_LSP="true"; shift ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
