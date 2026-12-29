@@ -83,8 +83,13 @@ export async function startOwnerDaemon({ serverJs, cacheRoot, env = process.env,
     process.removeListener("exit", onExit);
     if (daemon.pid && daemon.exitCode === null && daemon.signalCode === null) {
       signalGroup(daemon.pid, "SIGTERM");
-      const graceful = await Promise.race([closed.then(() => true), new Promise(resolve => setTimeout(resolve, STOP_GRACE_MS, false))]);
-      if (!graceful) signalGroup(daemon.pid, "SIGKILL");
+      let timer;
+      try {
+        const deadline = new Promise(resolve => { timer = setTimeout(resolve, STOP_GRACE_MS, false); });
+        if (!await Promise.race([closed.then(() => true), deadline])) signalGroup(daemon.pid, "SIGKILL");
+      } finally {
+        clearTimeout(timer);
+      }
       await closed;
     }
     // Workers and builders share the daemon's group: none may outlive it.
