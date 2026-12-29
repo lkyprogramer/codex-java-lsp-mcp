@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { chmod, mkdtemp, mkdir, readFile, realpath, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import test from "node:test";
 import { renderLaunchAgent } from "./render-launch-agent-plist.mjs";
@@ -155,6 +155,32 @@ test("install-hook.sh self-locates in installed runtime, respects override, and 
     parseCommand(checkoutHook, { PATH: process.env.PATH, HOME: emptyHome }),
     `'${path.join(emptyHome, "Library", "Application Support", "codex-java-lsp-ilv2", "run-hook-gate.sh")}'`
   );
+});
+
+for (const option of ["--repo-root", "--alias", "--runtime-dir"]) {
+  test(`check-codex-mcp.sh rejects missing and empty ${option} before checking registration`, () => {
+    for (const tail of [[], [""], ["--smoke"], ["-h"]]) {
+      const result = spawnSync("/bin/bash", [path.join(projectRoot, "check-codex-mcp.sh"), option, ...tail], {
+        env: { PATH: "/usr/bin:/bin", HOME: tmpdir() }, encoding: "utf8", timeout: 2000
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 2);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /^Usage:/);
+    }
+  });
+}
+
+test("check-codex-mcp.sh prints help and exits before checking registration", () => {
+  for (const option of ["--help", "-h"]) {
+    const result = spawnSync("/bin/bash", [path.join(projectRoot, "check-codex-mcp.sh"), option], {
+      env: { PATH: "/usr/bin:/bin", HOME: tmpdir() }, encoding: "utf8", timeout: 2000
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /^Usage:/);
+    assert.equal(result.stderr, "");
+  }
 });
 
 test("check-codex-mcp.sh auto-resolves ILV2 over legacy, supports --runtime-dir, and quotes the pin command", async t => {

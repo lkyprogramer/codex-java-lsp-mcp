@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import { AliasRegistry } from "./alias-registry.js";
+import { canonicalPath } from "./path-utils.js";
+import { RepoResolver } from "./repo-resolver.js";
 import { advertiseOwnerEndpoint, OwnerRelay, ownerEndpointFile, resolveOwnerEndpoint, withLocalSelector } from "./stdio-owner-proxy.js";
 
 const cwd = "/work/repo";
@@ -30,6 +33,38 @@ test("withLocalSelector makes stdio's local context explicit and keeps server-wi
   assert.equal(withLocalSelector(list, cwd), list);
   const notification = { jsonrpc: "2.0", method: "tools/call", params: { name: "java_symbol", arguments: {} } } as JSONRPCMessage;
   assert.equal(withLocalSelector(notification, cwd), notification);
+});
+
+test("withLocalSelector keeps repo-relative paths for the daemon to resolve and check", async t => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), "stdio-selector-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const client = path.join(parent, "client");
+  const root = path.join(parent, "目标仓库");
+  await mkdir(client);
+  await mkdir(path.join(root, "sub"), { recursive: true });
+  await writeFile(path.join(root, "settings.gradle"), "");
+  await symlink(client, path.join(root, "escape"), "dir");
+  const config = path.join(parent, "projects.json");
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "target", root }] }));
+  const resolver = new RepoResolver(new AliasRegistry(config), { cwdFallback: "reject" });
+  const relative = "src/中文.java";
+  for (const selector of [{ repoRoot: root }, { repoRoot: "../目标仓库/sub" }, { projectId: "target" }]) {
+    const forward = (files: Record<string, unknown>) =>
+      argsOf(withLocalSelector(toolCall("java_impact", { ...selector, ...files }), client));
+    const expected = selector.repoRoot ? { repoRoot: path.resolve(client, selector.repoRoot) } : selector;
+    for (const files of [
+      { file: relative },
+      { files: [relative, path.join(root, "Other.java")] },
+      { anchors: [{ file: relative, line: 3, column: 2 }] }
+    ]) {
+      const args = forward(files);
+      assert.deepEqual(args, { ...expected, ...files });
+      assert.equal((await resolver.resolve(args)).repoRoot, canonicalPath(root));
+    }
+    for (const invalid of [{ files: [relative, "../Outside.java"] }, { anchors: [{ file: "escape/Missing.java" }] }]) {
+      await assert.rejects(resolver.resolve(forward(invalid)), { code: "OUTSIDE_REPO" });
+    }
+  }
 });
 
 type Posted = { url: string; headers: Record<string, string>; body: JSONRPCMessage; signal: AbortSignal };

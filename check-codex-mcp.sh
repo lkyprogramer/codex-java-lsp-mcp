@@ -40,16 +40,18 @@ while [[ $# -gt 0 ]]; do
     --fast) MODE="fast"; shift ;;
     --smoke) MODE="smoke"; shift ;;
     --stdio-smoke) MODE="stdio-smoke"; shift ;;
-    --runtime-dir)
-      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+    --runtime-dir|--repo-root|--alias)
+      if [[ -z "${2:-}" || "$2" == --* || "$2" == -h ]]; then
         usage >&2
         exit 2
       fi
-      RUNTIME_DIR_ARG="$2"
+      case "$1" in
+        --runtime-dir) RUNTIME_DIR_ARG="$2" ;;
+        --repo-root) REPO_ROOT="$2" ;;
+        --alias) PROJECT_ID="$2" ;;
+      esac
       shift 2
       ;;
-    --repo-root) REPO_ROOT="${2:-}"; shift 2 ;;
-    --alias) PROJECT_ID="${2:-}"; shift 2 ;;
     --require-lsp)
       echo "--require-lsp is retired. Use --smoke to validate the static MCP tools." >&2
       exit 2
