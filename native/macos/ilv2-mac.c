@@ -128,7 +128,8 @@ int main(int argc, char **argv) {
     if (argc == 5 && strcmp(argv[1], "clone-tracked") == 0) return clone_tracked(argv[2], argv[3], argv[4]);
     if (argc == 4 && strcmp(argv[1], "clone-tree") == 0) return clone_item(argv[2], argv[3], true);
     if (argc >= 4 && strcmp(argv[1], "owner") == 0) return launch_owner(argc, argv);
-    if (argc == 4 && strcmp(argv[1], "watch") == 0) return watch_fsevents(argv[2], argv[3]);
+    if (argc == 4 && strcmp(argv[1], "watch") == 0) return watch_fsevents(argv[2], argv[3], false);
+    if (argc == 4 && strcmp(argv[1], "watch-checkout") == 0) return watch_fsevents(argv[2], argv[3], true);
     if (argc == 3 && strcmp(argv[1], "verify-owner-lock") == 0) return verify_owner_lock(argv[2]);
     return failure("INVALID_ARGUMENTS", 0);
 }

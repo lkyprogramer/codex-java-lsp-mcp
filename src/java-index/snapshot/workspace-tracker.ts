@@ -34,9 +34,9 @@ export type TrackerSource = { readonly epoch: string; fence(timeoutMs: number): 
 export type TrackerSourceFactory = (onSignal: (flags: number, path: string) => void, onResume: () => void) => Promise<TrackerSource>;
 
 /** The production source: the native helper's raw flags, paths and wake signals, its epoch as trackerEpoch. */
-export function nativeTrackerSource(canonicalRoot: string): TrackerSourceFactory {
+export function nativeTrackerSource(canonicalRoot: string, checkout = false): TrackerSourceFactory {
   return async (onSignal, onResume) => {
-    const events = await MacFSEvents.start(canonicalRoot, event => onSignal(event.flags, event.path), () => onResume());
+    const events = await MacFSEvents.start(canonicalRoot, event => onSignal(event.flags, event.path), onResume, checkout);
     const ready = await events.ready;
     return { epoch: ready.epoch, fence: async timeoutMs => { await events.fence(timeoutMs); }, stop: timeoutMs => events.stop(timeoutMs), closed: events.closed };
   };

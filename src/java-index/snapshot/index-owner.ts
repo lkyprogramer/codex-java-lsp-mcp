@@ -650,7 +650,7 @@ export class WorkspaceIndex {
 
   static async start(owner: IndexOwner, canonicalRoot: string, expectedWorkspaceId?: string, inherit?: InheritCheckout): Promise<WorkspaceIndex> {
     let index: WorkspaceIndex | undefined;
-    const source = (owner.options.trackerSource ?? nativeTrackerSource)(canonicalRoot);
+    const source = owner.options.trackerSource?.(canonicalRoot) ?? nativeTrackerSource(canonicalRoot, Boolean(inherit));
     const tracker = await WorkspaceTracker.start({
       canonicalRoot,
       expectedWorkspaceId, inherit,

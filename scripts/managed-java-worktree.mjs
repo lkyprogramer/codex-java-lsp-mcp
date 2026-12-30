@@ -69,9 +69,11 @@ async function prepare() {
 async function publish(plan, scratch, registration) {
   const { source, target, common, gitRead, checkoutPolicy, policy, commit, tree } = plan;
   const clone = path.join(scratch, "checkout");
-  if (await gitRead(registration, "rev-parse", "HEAD") !== commit ||
-      await checkoutPolicy(registration, common) !== policy) throw new Error("checkout-changed");
-  const gitDir = await gitRead(registration, "rev-parse", "--absolute-git-dir");
+  const [head, actualPolicy, gitDir] = await Promise.all([
+    gitRead(registration, "rev-parse", "HEAD"), checkoutPolicy(registration, common),
+    gitRead(registration, "rev-parse", "--absolute-git-dir")
+  ]);
+  if (head !== commit || actualPolicy !== policy) throw new Error("checkout-changed");
   if (path.dirname(gitDir) !== path.join(common, "worktrees") || await realpath(gitDir) !== gitDir) {
     throw new Error("unexpected-registration");
   }
@@ -119,8 +121,10 @@ async function main() {
     if (["index", "checkout"].includes(path.basename(target).toLowerCase())) throw new Error("reserved-slot");
     await rename(path.join(directory, "checkout"), path.join(scratch, "checkout"));
     await rename(path.join(directory, "index"), path.join(scratch, "index"));
-    if (await gitRead(source, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}") !== plan.commit ||
-        await checkoutPolicy(source, common) !== policy || !await absent(target)) throw new Error("preflight-changed");
+    const [head, actualPolicy] = await Promise.all([
+      gitRead(source, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"), checkoutPolicy(source, common)
+    ]);
+    if (head !== plan.commit || actualPolicy !== policy || !await absent(target)) throw new Error("preflight-changed");
     const command = creator === "twig" ? ["twig", "new"] : ["worktree", "add"];
     attempted = true;
     git(source, [...command, "--no-checkout", ...flags, registration, ref]);

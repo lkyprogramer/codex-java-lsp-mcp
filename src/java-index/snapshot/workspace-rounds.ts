@@ -88,11 +88,11 @@ export class WorkspaceRounds {
   private awaitingCheckoutSave: boolean;
   private closed = false;
 
-  constructor(private readonly tracker: Pick<WorkspaceTracker, "hasWork" | "fullHashDueAt" | "requireDueFullHash">,
+  constructor(private readonly tracker: Pick<WorkspaceTracker, "hasWork" | "fullHashDueAt" | "requireDueFullHash"> & { readonly inheritedSnapshot?: string },
     speculative: boolean,
     private readonly run: () => Promise<void>, private readonly onSettled: () => void) {
     this.background = speculative;
-    this.awaitingCheckoutSave = speculative;
+    this.awaitingCheckoutSave = speculative && Boolean(tracker.inheritedSnapshot);
   }
 
   get speculative(): boolean { return this.background; }
@@ -119,9 +119,9 @@ export class WorkspaceRounds {
     if (this.tracker.hasWork()) this.kick(0);
   }
 
-  // Give the first save in a prewarmed checkout one native FSEvents batch
-  // (50 ms). Demand can still expedite it. Later cuts remain independently owed.
-  get delayMs(): number { return this.awaitingCheckoutSave ? 50 : 25; }
+  // The managed native stream batches for 10 ms. Keep its first save inside
+  // the normal 25 ms budget. Later cuts remain independently owed.
+  get delayMs(): number { return this.awaitingCheckoutSave ? 15 : 25; }
   published(): void { this.awaitingCheckoutSave = false; }
 
   signal(delayMs = this.delayMs): void {

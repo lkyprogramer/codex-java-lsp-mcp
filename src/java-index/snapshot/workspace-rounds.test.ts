@@ -58,14 +58,14 @@ test("S5b stop settles a pre-dispatch waiter and waits for an in-flight round", 
 test("Git noise cannot shorten the first save window and publication restores the normal delay", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let due = false, runs = 0;
-  const tracker = { hasWork: () => due, fullHashDueAt: () => Infinity, requireDueFullHash: () => false };
+  const tracker = { inheritedSnapshot: "seed", hasWork: () => due, fullHashDueAt: () => Infinity, requireDueFullHash: () => false };
   const schedule = new WorkspaceRounds(tracker, true, async () => { runs++; due = false; }, () => {});
   schedule.adopt();
   schedule.signal();
-  t.mock.timers.tick(20);
+  t.mock.timers.tick(5);
   due = true;
   schedule.signal();
-  t.mock.timers.tick(49);
+  t.mock.timers.tick(14);
   assert.equal(runs, 0);
   t.mock.timers.tick(1);
   await schedule.firstRoundSettled();
@@ -73,7 +73,24 @@ test("Git noise cannot shorten the first save window and publication restores th
   schedule.published();
   due = true;
   schedule.signal();
-  t.mock.timers.tick(25);
+  t.mock.timers.tick(24);
+  assert.equal(runs, 1);
+  t.mock.timers.tick(1);
   assert.equal(runs, 2);
+  await schedule.stop();
+});
+
+test("ordinary prewarm retains the default save delay", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let due = false, runs = 0;
+  const tracker = { hasWork: () => due, fullHashDueAt: () => Infinity, requireDueFullHash: () => false };
+  const schedule = new WorkspaceRounds(tracker, true, async () => { runs++; due = false; }, () => {});
+  schedule.adopt();
+  due = true;
+  schedule.signal();
+  t.mock.timers.tick(24);
+  assert.equal(runs, 0);
+  t.mock.timers.tick(1);
+  assert.equal(runs, 1);
   await schedule.stop();
 });
