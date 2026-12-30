@@ -34,7 +34,7 @@ import { SnapshotStore, type BuildJob, type LeasePurpose, type SnapshotLease, ty
 import type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
 export type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
 import { SnapshotVerifier } from "./snapshot-verifier.js";
-import { nativeTrackerSource, rebase, TrackerRootInvalid, WorkspaceTracker, type InheritCheckout, type TrackerSourceFactory, type TrackerStatus, type TrackerVerification } from "./workspace-tracker.js";
+import { matchesCapture, nativeTrackerSource, rebase, TrackerRootInvalid, WorkspaceTracker, type InheritCheckout, type TrackerSourceFactory, type TrackerStatus, type TrackerVerification } from "./workspace-tracker.js";
 
 /** The freshness label a request view freezes at its one acquire. */
 export type ViewState = "FRESH" | "STALE" | "NOT_READY";
@@ -846,7 +846,7 @@ export class WorkspaceIndex {
       await this.owner.options.faultAt?.(`round-${mode}`);
       const own = bound ? await this.baseOf(bound.snapshotId) : undefined;
       const againstOwn = resumed ?? await timed("verifyMs", () => own && bound
-        ? this.tracker.verify(round, { entries: own.entries, buildKey: bound.buildKey }) : this.initial.verify(round, started, this.schedule.speculative, this.roundPreparation));
+        ? this.tracker.verify(round, { entries: own.entries, buildKey: bound.buildKey, contentManifestId: bound.contentManifestId }) : this.initial.verify(round, started, this.schedule.speculative, this.roundPreparation));
       if (!againstOwn) return;
       const keyChanged = bound !== undefined && bound.buildKey !== round.buildKey;
       const ownDiff = againstOwn.changed.length + againstOwn.deleted.length;
@@ -950,7 +950,7 @@ export class WorkspaceIndex {
         const completion = await timed("buildMs", () => this.owner.scheduler.submit(chosen));
         const built = completion.result?.contentManifestId;
         if (!completion.ok || !built) throw new Error(completion.error ?? "builder reported no content identity");
-        if (built !== verification.contentManifestId) detail.censusDiverged = true;
+        if (!matchesCapture(verification, built, completion.result?.merkleRoot)) detail.censusDiverged = true;
         this.publishing = true;
         detail.actualBuildMode = completion.result?.stages?.mode ?? completion.buildKind ?? chosen.kind;
         detail.fullReason = completion.escalationReason === undefined ? fullReason : builderFullReason(completion.escalationReason);

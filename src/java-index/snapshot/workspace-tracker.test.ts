@@ -887,3 +887,18 @@ test("a verified full scan adopts the bound manifest again before the next edit"
   assert.deepEqual(new Set(changed.entries.comparisonPaths(base.entries)), new Set([mapperRel]));
   assert.deepEqual(changed.changed, [mapperRel]);
 });
+
+test("a small path edit never enumerates the shared manifest during verification", async t => {
+  const ctx = await setup();
+  t.after(() => teardown(ctx));
+  const first = await cycle(ctx);
+  const file = path.join(ctx.repo, mapperRel);
+  await writeFile(file, "<mapper><!-- 订单 --></mapper>");
+  ctx.source.emit(FILE_MODIFIED, mapperRel);
+  const values = t.mock.method(MemberManifest.prototype, "values");
+  const verified = await ctx.tracker.verify(await dispatch(ctx), {
+    entries: first.verification.entries, buildKey: first.binding.buildKey
+  });
+  assert.deepEqual(verified.changed, [mapperRel]);
+  assert.equal(values.mock.callCount(), 0, "a changed path must not force a flat digest");
+});

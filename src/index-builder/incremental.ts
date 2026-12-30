@@ -55,7 +55,7 @@ export type BuilderJobResult = { id: number; ok: boolean; indexedGeneration: num
   /** escalation "report": this delta needs a full; nothing was published. */
   escalation?: string;
   /** The committed job's content identity (the builder's own capture), reported by the build process. */
-  contentManifestId?: string };
+  contentManifestId?: string; merkleRoot?: string };
 
 export { DELTA_CLOSURE_LIMIT };
 const MAX_RESOLVE_ROUNDS = 16;
@@ -1018,8 +1018,8 @@ async function applyBuilderJobStages(options: {
   attachWorkspaceStat(options.db);
   const current = indexedGenerationOf(options.db);
   const generation = options.job.generation ?? current + 1;
-  if (generation < current) return statusResult(options.db, id, true);
   const beforeCapture = captureCensus(options.db);
+  if (generation < current) return { ...statusResult(options.db, id, true), census: beforeCapture, censusComplete: true };
   const stages=pipelineMetrics("delta","compatible published base and bounded dependency closure");
   stages.onStage=options.onStage;
   try {

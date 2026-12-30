@@ -90,12 +90,12 @@ async function runWorker(): Promise<void> {
       warmFile(request.dbPath),
       Promise.all([
         import("../java-index/sql/driver.js"), import("../java-index/sql/schema.js"),
-        import("./incremental.js"), import("../java-index/sql/snapshot-manifest.js"),
+        import("./incremental.js"), import("./capture-census.js"),
         import("../mac-platform/fault-barrier.js")
       ])
     ]);
     if (modules.status === "rejected") throw modules.reason;
-    const [{ openIndexDb, close }, { ensureSchema }, { applyBuilderJob }, { contentManifestId }, { faultBarrier }] = modules.value;
+    const [{ openIndexDb, close }, { ensureSchema }, { applyBuilderJob }, { captureIdentity }, { faultBarrier }] = modules.value;
     if (warm.status === "rejected") {
       const { rethrowIfTerminal } = await import("../runtime/intelligence-error.js");
       rethrowIfTerminal(warm.reason);
@@ -110,7 +110,10 @@ async function runWorker(): Promise<void> {
         onStage: async (stage: string) => { noteBuilderStage(stage); if (barrier) await barrier(`builder-${stage}`); } });
       // The publish plan carries the content this builder actually captured (contract §2.7), never one derived later.
       const measured = result.stages ? { ...result, stages: { ...result.stages, warm: { files: 1, elapsedMs: warmMs } } } : result;
-      reply = { type: "result", result: measured.ok && measured.escalation === undefined ? { ...measured, contentManifestId: contentManifestId(db).id } : measured };
+      if (measured.ok && measured.escalation === undefined) {
+        if (!measured.censusComplete || !measured.census) throw new Error("builder omitted the committed census");
+        reply = { type: "result", result: { ...measured, ...captureIdentity(measured.census) } };
+      } else reply = { type: "result", result: measured };
     } catch (error) {
       reply = { type: "failed", error: error instanceof Error ? error.message : String(error) };
     } finally { close(db); }

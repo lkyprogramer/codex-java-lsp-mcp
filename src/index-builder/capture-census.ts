@@ -1,3 +1,5 @@
+import { MemberTree } from "../java-index/snapshot/member-tree.js";
+import { contentManifestIdOf, type ContentEntry } from "../java-index/sql/snapshot-manifest.js";
 import type { IndexDatabase } from "../java-index/sql/driver.js";
 
 /** Per-job observations, not a persistent freshness or atomic-tree attestation. */
@@ -20,4 +22,15 @@ export function finishCaptureCensus(db: IndexDatabase, before: readonly CaptureC
  for (const relativePath of failures) if(!seen.has(relativePath)) {current.push({relativePath,kind:"java",state:"failed"});seen.add(relativePath);}
  for(const row of before) if(!seen.has(row.relativePath)) current.push({relativePath:row.relativePath,kind:row.kind,state:"deleted"});
  return current.sort((a,b)=>a.relativePath.localeCompare(b.relativePath));
+}
+
+/** The completed census was read inside the committed job. Deleted rows and failures
+ * without a database row are observations only. The sealer independently reads SQLite. */
+export function captureIdentity(census: readonly CaptureCensusEntry[]) {
+  const entries: ContentEntry[] = [];
+  for (const row of census) {
+    if (row.state === "deleted" || row.contentHash === undefined) continue;
+    entries.push({ path: row.relativePath, kind: row.kind === "java" ? "java" : "resource", hash: row.contentHash });
+  }
+  return { contentManifestId: contentManifestIdOf(entries).id, merkleRoot: MemberTree.from(entries).root };
 }

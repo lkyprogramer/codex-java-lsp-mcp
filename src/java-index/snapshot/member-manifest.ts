@@ -1,5 +1,6 @@
 import { DELTA_INPUT_LIMIT } from "../../index-builder/build-scheduler.js";
-import type { ContentEntry } from "../sql/snapshot-manifest.js";
+import { MemberTree } from "./member-tree.js";
+import { contentManifestIdOf, type ContentEntry } from "../sql/snapshot-manifest.js";
 
 type Members = ReadonlyMap<string, ContentEntry>;
 
@@ -8,6 +9,17 @@ export class MemberManifest implements Members {
   readonly #base?: MemberManifest;
   readonly #rows: Map<string, ContentEntry | null>;
   #size: number;
+  #tree?: MemberTree;
+  #legacyId?: string;
+
+  get merkleRoot(): string {
+    return (this.#tree ??= MemberTree.from(this.values())).root;
+  }
+
+  // mac3 still requires the original flat digest for persisted identities and seed lookup.
+  get contentManifestId(): string {
+    return this.#legacyId ??= contentManifestIdOf(this.values()).id;
+  }
 
   private constructor(previous?: MemberManifest) {
     this.#base = previous && (previous.#base ?? previous);
@@ -16,21 +28,28 @@ export class MemberManifest implements Members {
   }
 
   static from(rows: Iterable<ContentEntry>): MemberManifest {
+    return MemberManifest.#materialize(rows);
+  }
+
+  static #materialize(rows: Iterable<ContentEntry>, tree?: MemberTree): MemberManifest {
     const root = new MemberManifest();
     for (const row of rows) root.#rows.set(row.path, Object.freeze(row));
     root.#size = root.#rows.size;
+    root.#tree = tree ?? MemberTree.from(root.values());
     return root;
   }
 
   /** The writer is local to a verification round. Only finish() exposes the resulting view. */
   static draft(previous?: Members) {
-    const view = new MemberManifest(previous && !(previous instanceof MemberManifest)
-      ? MemberManifest.from(previous.values()) : previous);
+    const parent = previous && !(previous instanceof MemberManifest) ? MemberManifest.from(previous.values()) : previous;
+    const view = new MemberManifest(parent);
+    const touched = new Set<string>();
     let closed = false;
     const update = (path: string, row: ContentEntry | null) => {
       if (closed) throw new Error("manifest already sealed");
       const old = view.get(path);
       if (old?.kind === row?.kind && old?.hash === row?.hash) return;
+      if (parent) touched.add(path);
       view.#size += Number(Boolean(row)) - Number(Boolean(old));
       const original = view.#base?.get(path);
       if (original?.kind === row?.kind && original?.hash === row?.hash) view.#rows.delete(path);
@@ -43,9 +62,11 @@ export class MemberManifest implements Members {
       keys: () => view.keys(),
       finish(): MemberManifest {
         closed = true;
+        if (parent && !touched.size) return parent;
         if (view.#base && !view.#rows.size) return view.#base;
-        // Bound retained history even across arbitrarily many single-file edits.
-        if (view.#base && view.#rows.size > DELTA_INPUT_LIMIT) return MemberManifest.from(view.values());
+        view.#tree = parent && parent.#tree ? parent.#tree.update(touched, view) : MemberTree.from(view.values());
+        // Flatten the overlay without hashing unaffected leaves again.
+        if (view.#base && view.#rows.size > DELTA_INPUT_LIMIT) return MemberManifest.#materialize(view.values(), view.#tree);
         return view;
       }
     };

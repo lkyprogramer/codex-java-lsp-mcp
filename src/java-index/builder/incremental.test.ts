@@ -418,3 +418,18 @@ test("a stat row matching the disk but not the facts hash forces Java and XML re
     await rm(repo, { recursive: true, force: true });
   }
 });
+
+test("an older generation reports the current committed census for identity checks", async () => {
+  const repo = await copyFixtures();
+  const built = await cold(repo, 2);
+  try {
+    const result = await applyBuilderJob({ repoRoot: repo, db: built.db, job: { kind: "full", generation: 1 } });
+    assert.equal(result.ok, true);
+    assert.equal(result.indexedGeneration, 2);
+    assert.equal(result.censusComplete, true);
+    assert.ok(result.census?.some(row => row.relativePath === serviceRel && row.contentHash));
+  } finally {
+    close(built.db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});

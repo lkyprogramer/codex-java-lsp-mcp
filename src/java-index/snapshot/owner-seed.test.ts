@@ -997,3 +997,22 @@ test("a prewarmed checkout batches the first save but independently verifies a l
   assert.equal(ctx.jobsFor(root).length, 1);
   assert.deepEqual(observed(), [["published", 1], ["noop", 1]]);
 });
+
+test("a repeated path hint after delta publication reuses the committed mac3 identity", async t => {
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
+  const main = await repo(dir, "main");
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
+  const first = await bound(ctx, main);
+  await addMethod(main, "sameContents");
+  ctx.sources.emit(main, serviceRel);
+  const edit = await bound(ctx, main);
+  assert.notEqual(edit.binding.snapshotId, first.binding.snapshotId);
+  const { MemberManifest } = await import("./member-manifest.js");
+  const values = t.mock.method(MemberManifest.prototype, "values");
+  ctx.sources.emit(main, serviceRel);
+  const repeated = await bound(ctx, main);
+  assert.ok(repeated.binding.bindingVersion > edit.binding.bindingVersion);
+  assert.equal(repeated.binding.snapshotId, edit.binding.snapshotId);
+  assert.equal(repeated.binding.contentManifestId, edit.binding.contentManifestId);
+  assert.equal(values.mock.callCount(), 0);
+});

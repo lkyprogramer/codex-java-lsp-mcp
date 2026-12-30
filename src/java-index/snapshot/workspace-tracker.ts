@@ -14,7 +14,7 @@ import { runSealStep, sealWorkerUsage, SEAL_WORKER_LIMIT } from "./seal.js";
 import { hashSourceWithin, isMissing, statKey, type SourceHash } from "../source-capture.js";
 import { probeLayoutOffThread, type LayoutContext } from "../../layout-probe.js";
 import { MacFSEvents } from "../../mac-platform/fsevents.js";
-import { contentManifestIdOf, currentBuildKey, type ContentEntry } from "../sql/snapshot-manifest.js";
+import { currentBuildKey, type ContentEntry } from "../sql/snapshot-manifest.js";
 import { MemberManifest } from "./member-manifest.js";
 import type { RootIdentity, WorkspaceBinding } from "./binding.js";
 import type { BindPlan, TrackedWorkspace } from "./snapshot-store.js";
@@ -56,23 +56,30 @@ export function workspaceIdFor(root: RootIdentity): string {
   return `w-${createHash("sha256").update(`${root.canonicalRoot}\0${root.volume}\0${root.dev}\0${root.ino}`).digest("hex").slice(0, 40)}`;
 }
 
+function comparePaths(paths: Iterable<string>, entries: TrackerVerification["entries"], base: TrackerVerification["entries"],
+  changed: string[], deleted: string[]): void {
+  for (const path of paths) {
+    const current = entries.get(path);
+    const previous = base.get(path);
+    if (!current && previous) deleted.push(path);
+    else if (current && (!previous || current.hash !== previous.hash || current.kind !== previous.kind)) changed.push(path);
+  }
+}
+
+type ComparisonBase = { entries: ReadonlyMap<string, ContentEntry>; buildKey: string; contentManifestId?: string };
+
 /**
  * The verification's capture against `base`: changed/deleted members and whether it is a verified noop.
  * Without a base every captured member is changed. The capture itself (entries, manifest id) is kept,
  * so the same round can be judged against a sibling workspace's snapshot (seed) instead of its own.
  */
-export function rebase(verification: TrackerVerification, base?: { entries: ReadonlyMap<string, ContentEntry>; buildKey: string }): TrackerVerification {
+export function rebase(verification: TrackerVerification, base?: ComparisonBase): TrackerVerification {
   const { entries } = verification;
   const changed: string[] = [];
   const deleted: string[] = [];
-  const paths = base && entries instanceof MemberManifest ? entries.comparisonPaths(base.entries) : undefined;
+  const paths = entries instanceof MemberManifest && base ? entries.comparisonPaths(base.entries) : undefined;
   if (paths && base) {
-    for (const path of paths) {
-      const current = entries.get(path);
-      const previous = base.entries.get(path);
-      if (!current && previous) deleted.push(path);
-      else if (current && (!previous || current.hash !== previous.hash || current.kind !== previous.kind)) changed.push(path);
-    }
+    comparePaths(paths, entries, base.entries, changed, deleted);
   } else if (base) {
     for (const entry of entries.values()) if (base.entries.get(entry.path)?.hash !== entry.hash || base.entries.get(entry.path)?.kind !== entry.kind) changed.push(entry.path);
     for (const name of base.entries.keys()) if (!entries.has(name)) deleted.push(name);
@@ -81,7 +88,20 @@ export function rebase(verification: TrackerVerification, base?: { entries: Read
   deleted.sort();
   const noop = base !== undefined && base.buildKey === verification.round.buildKey && !changed.length && !deleted.length;
   const matched = noop && base.entries instanceof MemberManifest ? base.entries : entries;
-  return { ...verification, entries: matched, changed, deleted, noop };
+  // Only a verified, same-root noop may reuse the ID of its own committed binding.
+  const committed = noop && paths ? base.contentManifestId : undefined;
+  // Spreading verification here would evaluate the lazy mac3 digest on every path edit.
+  const { round, hashed, statted, sourceBytes, directories, inheritedSnapshot } = verification;
+  return { round, hashed, statted, sourceBytes, directories, inheritedSnapshot,
+    get contentManifestId() { return committed ?? verification.contentManifestId; }, entries: matched, changed, deleted, noop };
+}
+
+/** Only a same-protocol builder can substitute its independent root for a flat comparison. */
+export function matchesCapture(verification: TrackerVerification, built: string, merkleRoot?: string): boolean {
+  if (merkleRoot && verification.round.mode === "paths" && verification.entries instanceof MemberManifest) {
+    return verification.entries.merkleRoot === merkleRoot;
+  }
+  return verification.contentManifestId === built;
 }
 
 export class TrackerRootInvalid extends Error {
@@ -534,7 +554,7 @@ export class WorkspaceTracker {
    * Read the round's scope once, without waiting for quiet: suspects are always hashed, stable paths
    * may reuse the stat cache (ns mtime/ctime, size, ino, dev). Later events keep higher seqs for the next round.
    */
-  async verify(round: TrackerRound, base?: { entries: ReadonlyMap<string, ContentEntry>; buildKey: string },
+  async verify(round: TrackerRound, base?: ComparisonBase,
     counts = { hashed: 0, statted: 0, sourceBytes: 0, directories: 0 }): Promise<TrackerVerification> {
     if (this.inFlight !== round) throw new Error("round is not the one in flight");
     const inherited = this.inherited;
@@ -547,7 +567,7 @@ export class WorkspaceTracker {
     return this.verifyMembers(round, base, counts);
   }
 
-  private async verifyMembers(round: TrackerRound, base: { entries: ReadonlyMap<string, ContentEntry>; buildKey: string } | undefined,
+  private async verifyMembers(round: TrackerRound, base: ComparisonBase | undefined,
     counts: { hashed: number; statted: number; sourceBytes: number; directories: number }): Promise<TrackerVerification> {
     const root = this.root.canonicalRoot;
     if (round.mode === "paths" && !this.view) throw new Error("path verification requires a prior view");
@@ -663,12 +683,11 @@ export class WorkspaceTracker {
       this.work += 1;
     }
     const entries = draft.finish();
-    const content = contentManifestIdOf(entries.values());
     if (this.epoch === round.epoch && this.inFlight === round) {
       this.view = entries;
       this.verified = round;
     }
-    return rebase({ round, contentManifestId: content.id, entries, changed: [], deleted: [], noop: false, ...counts }, base);
+    return rebase({ round, get contentManifestId() { return entries.contentManifestId; }, entries, changed: [], deleted: [], noop: false, ...counts }, base);
   }
 
   /** The confirmation a SnapshotStore publish or noop asks for, frozen at this round's dispatch. */
