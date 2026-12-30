@@ -90,15 +90,16 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile co
 
 ## 工作区预热
 
-在已登记 alias 的 Java 主仓目录中，用本项目提供的创建脚本检出工作区。主仓无需固定。下例适用于包含此功能的受管版本。
+在已登记的 Java 主仓目录中，使用配套的 [Git Twig Fork](https://github.com/lkyprogramer/git-twig) 创建工作区。主仓无需固定。
 
 ```bash
-runtime="${CODEX_JAVA_LSP_RUNTIME_DIR:-$HOME/Library/Application Support/codex-java-lsp-ilv2}"
-"$runtime/current/scripts/new-java-worktree.sh" -b feature/demo "$HOME/.codex/worktrees/demo" HEAD
+git twig new -b feature/demo "$HOME/.codex/worktrees/demo" HEAD
 ```
 
-- 脚本优先使用 `git twig new`。在创建前检测到 Twig 不支持所需选项时，使用 `git worktree add`。创建命令失败时保留退出码，避免重复注册。
-- 已登记的主仓有已验证快照时，脚本优先尝试受管创建。支持 `-b <新分支>`、`-d` 和 `--detach`，起点须与主仓 HEAD 同树，目标目录须尚未创建。需要在同一 APFS 卷上使用主仓、缓存和目标目录。首次创建会生成一份私有模板，后续创建共享源码数据块和已有快照。工作区仍有独立的文件、Git index、分支、监听与水位。
+- Git Twig 负责检出提交树、校验 Git 对象、生成独立 Git index 和 APFS 克隆。首次建立私有模板。相同提交树复用模板。主仓文件和暂存区不会进入模板。
+- MCP 从用户目录 `~/.local/bin/git-twig` 启动文件提供程序。HTTP 请求不能指定可执行文件或清单。MCP 校验回执、构建指纹和索引成员。索引不匹配时保留检出结果并重新验证索引。
+- 支持 `-b <新分支>`、`-d` 和 `--detach`。主仓需要已验证快照。起点须与主仓 HEAD 同树。目标目录须尚未创建。主仓、缓存和目标目录须位于同一 APFS 卷。owner 在私有缓存中只保留最近一份 Twig 模板的凭证。切换提交树时只复用模式和对象一致的普通文件。重启后 Twig 校验清单和文件元数据，owner 重新核对当前索引，校验通过可复用模板。凭证丢失或权限掩码变化时重建。模板异常时本次走普通创建路径，下次重建。
+- 原有 `scripts/new-java-worktree.sh` 入口仍可使用。测试配套版本时，在隔离验证环境中设置 `TEST_TWIG` 为候选可执行文件的绝对路径。
 - 创建器用 `--no-checkout` 登记并安装独立 Git index。发布目标目录前先启动临时监听。监听接管后，创建器最多等 200 ms 让首次绑定完成。超时后校验继续在后台执行。收到 `watching` 仅表示目标监听已接管。使用 `JAVA_LSP_WORKTREE_TRACE=1` 查看接管或回退原因。关闭受管创建可设置 `JAVA_LSP_WORKTREE_INHERIT=0`。
 - 有检出 hook、属性转换、稀疏检出、未验证基线等情况时走普通入口。Git 登记后出现故障时不会再次创建。若脚本报告暂存路径，先用 `git worktree list --porcelain` 核实登记情况。交接失败不会撤销已完成的检出。
 - 普通入口成功检出后，后台通知进程先给立即查询留出 250 ms，再校验工作区并通知现有 owner。Git 不等待通知。仅注册、无已检出的 Java 文件、主仓未登记、owner 未启动或繁忙时，由首次查询按需准备。

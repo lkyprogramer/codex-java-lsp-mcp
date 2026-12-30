@@ -54,15 +54,3 @@ export async function checkoutPolicy(root: string, common: string): Promise<stri
       .map(name => path.join(common, "hooks", name))].filter(Boolean).map(requireAbsent));
   return createHash("sha256").update(JSON.stringify([common, settings, global, system])).digest("hex");
 }
-
-export type TrackedFile = { name: string; mode: number; oid: string };
-export function trackedFiles(list: string): TrackedFile[] {
-  const files = list.split("\0");
-  if (files.pop() !== "" || !files.length || files.length > 100_000) throw new Error("unsupported-tree-size");
-  return files.map(row => {
-    const match = /^(100644|100755|120000) blob ([0-9a-f]{40})\t([^\x00-\x1f\\]+)$/u.exec(row);
-    if (!match || Buffer.byteLength(match[3]) >= 4095 || match[3].split("/").some(part =>
-      !part || /^(?:\.|\.\.|\.git|\.gitattributes|\.gitmodules)$/i.test(part))) throw new Error("unsupported-tree-entry");
-    return { name: match[3], mode: parseInt(match[1], 8), oid: match[2] };
-  });
-}

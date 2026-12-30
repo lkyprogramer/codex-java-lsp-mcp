@@ -1,7 +1,7 @@
 // Process-local checkout authority. Requests identify a configured Git family or an issued ticket,
 // never a source, destination, database, or a caller-supplied content manifest.
 import { randomBytes } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { AliasRegistry } from "./alias-registry.js";
@@ -14,7 +14,7 @@ import { rethrowIfTerminal } from "./runtime/intelligence-error.js";
 import { checkoutPolicy, gitRead } from "./worktree-checkout.js";
 import { familyHashFromGitFiles, resolveWorktreeIdentity } from "./worktree-identity.js";
 import { registeredWorktree, worktreeNoticeSchema } from "./worktree-prewarm.js";
-import { certifyTemplate, cloneTemplate, type Template } from "./worktree-template.js";
+import { removePrivateCheckout, TwigSession } from "./worktree-receipt.js";
 
 const ticket = z.string().regex(/^[a-f0-9]{64}$/);
 const prepare = z.object({
@@ -31,18 +31,15 @@ type Guard = { target: string; slot: string; changed: boolean; source?: TrackerS
 type Pending = {
   guard?: Guard; inode: number; device: number;
   request: Prepare; expires: number; timer: NodeJS.Timeout; lease: SnapshotLease; directory: string;
-  owner: IndexOwner; template: Template; matches: (target: string) => Promise<boolean>;
+  owner: IndexOwner; proof: Awaited<ReturnType<TwigSession["prepare"]>>;
 };
 const ttl = 30_000;
 const declined = (reason: string) => ({ accepted: false, reason });
-const remove = async (root: string) => rm(root, { recursive: true, force: true }).catch(() => {
-  console.error("[codex-java-lsp] could not retire private checkout cache");
-});
 
 export class CheckoutAuthority {
   private readonly pending = new Map<string, Pending>();
   private readonly active = new Set<Promise<unknown>>();
-  private cached?: { key: string; policy: string; building: Promise<Template>; readers: number };
+  private readonly twig = new TwigSession();
   private closed = false;
   private cache?: Promise<string>;
 
@@ -56,8 +53,9 @@ export class CheckoutAuthority {
     const info = await lstat(root);
     if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077)) throw new Error("unsafe-cache");
     for (const entry of await readdir(root)) {
-      if (/^checkout-(?:base|stage)-[a-zA-Z0-9]{6}(?:\.paths(?:-[0-5])?)?$/.test(entry)) await remove(path.join(root, entry));
+      if (/^twig-session-[a-zA-Z0-9]{6}$/.test(entry) || /^checkout-(?:base|stage)-[a-zA-Z0-9]{6}(?:\.paths(?:-[0-5])?)?$/.test(entry)) await removePrivateCheckout(path.join(root, entry));
     }
+    await this.twig.restore(path.join(cache, "twig-provider-v1"));
     return root;
   }
 
@@ -80,46 +78,24 @@ export class CheckoutAuthority {
     }
   }
 
-  private async baseline(owner: IndexOwner, source: string, tree: string, policy: string) {
+  private async baseline(owner: IndexOwner, source: string, tree: string) {
     const binding = owner.store.boundWorkspaces().find(item => item.root.canonicalRoot === source);
     if (!binding || !owner.store.isVerified(binding.snapshotId)) throw new Error("no-verified-base");
     const cache = await (this.cache ??= this.openCache(owner.store.cacheRoot));
-    const key = JSON.stringify([source, tree, policy, binding.snapshotId]);
-    const previous = this.cached;
-    if (previous && previous.key !== key && previous.readers) throw new Error("template-busy");
     const lease = owner.store.acquire(binding.snapshotId, "candidate-scan");
-    const create = async () => {
-      const old = await previous?.building;
-      try {
-        const { entries } = await owner.content(binding.snapshotId);
-        const root = await mkdtemp(path.join(cache, "checkout-base-"));
-        return await certifyTemplate(source, root, tree, { entries, buildKey: binding.buildKey,
-          contentManifestId: binding.contentManifestId, snapshotId: binding.snapshotId }, previous?.policy === policy ? old : undefined)
-          .catch(async error => { await remove(root); throw error; });
-      } finally {
-        if (old) await remove(old.root);
-      }
-    };
-    const slot = previous?.key === key ? previous : { key, policy, building: create(), readers: 0 };
-    this.cached = slot;
-    slot.readers++;
     let directory: string | undefined;
     try {
-      const template = await slot.building;
+      const { entries } = await owner.content(binding.snapshotId);
       directory = await mkdtemp(path.join(cache, "checkout-stage-"));
-      const matches = await cloneTemplate(template, directory);
+      const proof = await this.twig.prepare(cache, directory, source, tree, {
+        entries, buildKey: binding.buildKey, contentManifestId: binding.contentManifestId, snapshotId: binding.snapshotId
+      });
       const { dev: device, ino: inode } = await rootIdentityOf(path.join(directory, "checkout"));
-      return { directory, lease, matches, template, device, inode };
+      return { directory, lease, proof, device, inode };
     } catch (error) {
       lease.release();
-      if (directory) await remove(directory);
-      if (this.cached === slot && slot.readers === 1) {
-        this.cached = undefined;
-        await slot.building.then(item => remove(item.root), () => undefined);
-      }
+      if (directory) await removePrivateCheckout(directory);
       throw error;
-    } finally {
-      slot.readers--;
     }
   }
 
@@ -139,11 +115,11 @@ export class CheckoutAuthority {
     ]);
     if (headTree !== tree || request.policy !== policy) return declined("policy-or-head-changed");
     const id = randomBytes(32).toString("hex");
-    const prepared = await this.baseline(owner, alias.root, tree, policy);
+    const prepared = await this.baseline(owner, alias.root, tree);
     const timer = setTimeout(() => { void this.consume(id); }, ttl);
     timer.unref();
     this.pending.set(id, { ...prepared, owner, request, expires: performance.now() + ttl, timer });
-    return { accepted: true, ticket: id, directory: prepared.directory, tree };
+    return { accepted: true, ticket: id, directory: prepared.directory, tree, checked: prepared.proof.checked };
   }
 
   // Cover publication before the final root exists. Only the two paths derived from a
@@ -195,14 +171,14 @@ export class CheckoutAuthority {
         await checkoutPolicy(root, gitCommonDir) !== item.request.policy) return declined("checkout-changed");
       const inherit: InheritCheckout = async actual => {
         await source.fence(2000);
-        if (actual.canonicalRoot !== root || !await item.matches(root) || guard.changed || this.closed || performance.now() >= item.expires ||
+        if (actual.canonicalRoot !== root || !await item.proof.matches(root) || guard.changed || this.closed || performance.now() >= item.expires ||
           !item.owner.store.isVerified(item.lease.snapshotId)) return;
-        return item.template.view;
+        return item.proof.view;
       };
       return await this.attach(root, notice.workspaceId, inherit, item.owner.store.acquire(item.lease.snapshotId, "candidate-scan"));
     } finally {
       item.lease.release();
-      await Promise.allSettled([remove(item.directory), item.guard?.source?.stop(2000)]);
+      await Promise.allSettled([removePrivateCheckout(item.directory), item.guard?.source?.stop(2000)]);
     }
   }
 
@@ -235,7 +211,6 @@ export class CheckoutAuthority {
     this.closed = true;
     await Promise.allSettled(this.active);
     await Promise.allSettled([...this.pending.keys()].map(key => this.consume(key)));
-    if (this.cached) await this.cached.building.then(item => remove(item.root), () => undefined);
-    this.cached = undefined;
+    await this.twig.close();
   }
 }

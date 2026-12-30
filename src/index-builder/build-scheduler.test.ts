@@ -759,6 +759,24 @@ test("a real builder's liveness lines reach onHeartbeat through the scheduler's 
   assert.ok(beats.every((beat, index) => index === 0 || beat.work >= beats[index - 1]!.work), "work never moves backwards");
 });
 
+test("a single Java refresh reads SQLite pages on demand", async t => {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), "ilv2-single-refresh-")));
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 3 }));
+  const [root] = await rootsFor(base, [["single", 1, 2]]);
+  assert.ok(root);
+  const scheduler = new BuildScheduler({ select: hint => ({ kind: hint.kind, start: grant =>
+    startBuildProcess({ repoRoot: root.repo, dbPath: root.db, job: builderJobFor(hint), grant }) }) });
+  t.after(() => scheduler.stop());
+  assert.equal((await scheduler.submit({ workspaceId: "single", kind: "full", generation: 1 })).ok, true);
+  const [file] = root.files;
+  assert.ok(file);
+  await writeFile(file, `${await readFile(file, "utf8")}// 中文编辑\n`);
+  const result = await scheduler.submit({ workspaceId: "single", kind: "delta", generation: 2, changed: [file] });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.buildKind, "delta");
+  assert.equal(result.result?.stages?.warm?.files, 0);
+});
+
 test("a delta accepts 400 input paths and rejects 401 before parsing", { timeout: 120_000 }, async t => {
   const base = await realpath(await mkdtemp(path.join(tmpdir(), "ilv2-early-escalation-")));
   let scheduler: BuildScheduler | undefined;

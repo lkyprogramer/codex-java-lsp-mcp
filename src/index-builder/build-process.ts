@@ -149,7 +149,10 @@ export class DeltaBuilder {
   }
 }
 
-async function warmClone(dbPath: string): Promise<number> {
+async function warmClone({ dbPath, job }: BuildProcessRequest): Promise<number> {
+  // Reading the entire clone costs more than demand paging for one Java edit.
+  if (job.kind === "refresh" && job.changed?.length === 1 && job.changed[0]?.endsWith(".java") &&
+      !job.deleted?.length && !job.buildInputsMoved) return 0;
   const { warmFile } = await import("../mac-platform/clonefile.js");
   return warmFile(dbPath);
 }
@@ -180,7 +183,7 @@ async function runJob(message: BuildProcessMessage): Promise<BuildProcessReply> 
     // The clone is private to this job. Overlap its ordered read with module
     // loading, but drain the read even if loading fails, before opening SQLite.
     const [warm, modules] = await Promise.allSettled([
-      warmClone(request.dbPath),
+      warmClone(request),
       Promise.all([
         import("../java-index/sql/driver.js"), import("../java-index/sql/schema.js"),
         import("./incremental.js"), import("./capture-census.js"),

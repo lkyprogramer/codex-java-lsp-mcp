@@ -60,6 +60,7 @@ async function prepare() {
   const result = await request(endpoint, { operation: "prepare", familyHash: identity.familyHash, commit, policy }, 30000);
   if (!result.accepted) { trace(result.reason); return; }
   const { ticket, directory, tree } = result;
+  if (Number.isInteger(result.checked)) trace("twig checked=" + result.checked);
   if (!/^[a-f0-9]{64}$/.test(ticket) || !/^[a-f0-9]{40}$/.test(tree) || !path.isAbsolute(directory) ||
       !/^checkout-stage-[A-Za-z0-9]{6}$/.test(path.basename(directory))) return;
   return { endpoint, ticket, directory, tree, commit, source, target, parent, ref, policy, common: identity.gitCommonDir,
