@@ -9,7 +9,7 @@ import { realpathSync, statSync } from "node:fs";
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { BUILD_MARKER_RELATIVE_PATHS, computeInputFingerprints } from "../build-fingerprint.js";
-import { IGNORED_DIRECTORY_NAMES, ignoredJavaDirectory, javaSourceRoot, resourceMemberRoot } from "../manifest.js";
+import { eachLimited, IGNORED_DIRECTORY_NAMES, ignoredJavaDirectory, javaSourceRoot, resourceMemberRoot } from "../manifest.js";
 import { runSealStep, sealWorkerUsage, SEAL_WORKER_LIMIT } from "./seal.js";
 import { hashSourceWithin, isMissing, statKey, type SourceHash } from "../source-capture.js";
 import { probeLayoutOffThread, type LayoutContext } from "../../layout-probe.js";
@@ -719,19 +719,6 @@ const FLUSH_FENCE_TIMEOUT_MS = 30_000;
 
 /** Reads one verify round keeps in flight: a new worktree hashes its whole census, latency-bound one file at a time. */
 const VERIFY_READS = 16;
-
-/** Runs `work` over `items` with at most `limit` in flight. After a failure no item starts; it rejects once every read in flight ended. */
-export async function eachLimited<T>(items: readonly T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
-  let next = 0, failure: { error: unknown } | undefined;
-  const lane = async () => {
-    while (!failure && next < items.length) {
-      const item = items[next++]!;
-      try { await work(item); } catch (error) { failure ??= { error }; }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
-  if (failure) throw failure.error;
-}
 
 /**
  * Whether every component of `relative` is a directory entry under exactly that spelling. Listings
