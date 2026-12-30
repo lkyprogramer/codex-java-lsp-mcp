@@ -5,6 +5,7 @@ import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { MemberManifest } from "./member-manifest.js";
 import { runSqlColdBuild } from "../../index-builder/cold-build.js";
 import { readMeta } from "../../index-builder/progress.js";
 import { close, openIndexDb } from "../sql/driver.js";
@@ -13,7 +14,7 @@ import { contentManifestId } from "../sql/snapshot-manifest.js";
 import type { WorkspaceBinding } from "./binding.js";
 import { readSnapshotContent } from "./seal.js";
 import { BindRejected, SnapshotStore } from "./snapshot-store.js";
-import { FSEVENT_FLAGS, TrackerRootInvalid, WorkspaceTracker, workspaceIdFor, type TrackerRound, type TrackerSourceFactory, type TrackerVerification, type WorkspaceTrackerOptions } from "./workspace-tracker.js";
+import { FSEVENT_FLAGS, rebase, TrackerRootInvalid, WorkspaceTracker, workspaceIdFor, type TrackerRound, type TrackerSourceFactory, type TrackerVerification, type WorkspaceTrackerOptions } from "./workspace-tracker.js";
 
 const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
@@ -802,4 +803,87 @@ test("managed checkout shares the initial map, verifies immediate edits and neve
     assert.notEqual(result.entries.get(file)?.hash, proof.entries.get(file)?.hash);
     await writeFile(path.join(ctx.repo, file), original);
   }
+});
+
+test("path rounds keep immutable captures and return to the shared manifest after a revert", async t => {
+  const ctx = await setup();
+  t.after(() => teardown(ctx));
+  const first = await cycle(ctx);
+  const origin = first.verification.entries;
+  const file = path.join(ctx.repo, serviceRel);
+  const before = await readFile(file);
+  await writeFile(file, Buffer.concat([before, Buffer.from("\n// 修改")]));
+  ctx.source.emit(FILE_MODIFIED, serviceRel);
+  const edited = (await cycle(ctx, { noop: false })).verification;
+  assert.deepEqual(edited.changed, [serviceRel]);
+  assert.equal(edited.entries.get(mapperRel), origin.get(mapperRel));
+  assert.notEqual(edited.entries.get(serviceRel)?.hash, origin.get(serviceRel)?.hash);
+  await writeFile(file, before);
+  ctx.source.emit(FILE_MODIFIED, serviceRel);
+  const restored = (await cycle(ctx, { noop: false })).verification;
+  assert.deepEqual(restored.changed, [serviceRel]);
+  assert.equal(restored.contentManifestId, first.verification.contentManifestId);
+  assert.ok(restored.entries === origin, "a revert releases the entire overlay");
+  assert.equal("set" in origin, false);
+  assert.equal("delete" in edited.entries, false);
+  assert.ok(Object.isFrozen(edited.entries.get(serviceRel)));
+  assert.notEqual(edited.entries.get(serviceRel)?.hash, restored.entries.get(serviceRel)?.hash);
+});
+
+test("sibling overlays compare both sets of edits and match an independent complete census", async t => {
+  const ctx = await setup();
+  t.after(() => teardown(ctx));
+  const capture = await verify(ctx, await dispatch(ctx));
+  const root = capture.entries;
+  const left = MemberManifest.draft(root);
+  const right = MemberManifest.draft(root);
+  const renamed = "src/main/java/订单.java";
+  left.delete(orderRel);
+  left.set({ kind: "java", path: renamed, hash: "left" });
+  right.delete(mapperRel);
+  right.set({ kind: "java", path: serviceRel, hash: "right" });
+  const a = left.finish();
+  const b = right.finish();
+  assert.throws(() => left.delete(serviceRel), /sealed/);
+  assert.equal(a.size, root.size);
+  assert.equal(b.size, root.size - 1);
+  assert.equal(root.has(renamed), false);
+  assert.equal(b.has(orderRel), true);
+  assert.equal(a.has(mapperRel), true);
+  assert.deepEqual(new Set(a.comparisonPaths(b)), new Set([orderRel, renamed, mapperRel, serviceRel]));
+  const buildKey = capture.round.buildKey;
+  const judged = rebase({ ...capture, entries: a }, { entries: b, buildKey });
+  assert.deepEqual(judged.changed, [mapperRel, serviceRel, renamed].sort());
+  assert.deepEqual(judged.deleted, [orderRel]);
+  assert.deepEqual(judged, rebase({ ...capture, entries: a }, { entries: new Map(b), buildKey }));
+  assert.equal(rebase({ ...capture, entries: a }, { entries: a, buildKey: "other" }).noop, false);
+  const next = MemberManifest.draft(a);
+  next.delete(renamed);
+  next.set({ kind: "resource", path: mapperRel, hash: "xml" });
+  const c = next.finish();
+  assert.equal(a.has(renamed), true);
+  assert.equal(c.has(orderRel), false);
+  assert.deepEqual(new Set(c.comparisonPaths(root)), new Set([orderRel, mapperRel]));
+});
+
+test("a verified full scan adopts the bound manifest again before the next edit", async t => {
+  const ctx = await setup();
+  t.after(() => teardown(ctx));
+  const first = await cycle(ctx);
+  ctx.tracker.resume();
+  const round = await dispatch(ctx);
+  const scanned = await ctx.tracker.verify(round);
+  assert.equal(scanned.hashed, MEMBERS);
+  const base = { entries: first.verification.entries, buildKey: first.binding.buildKey };
+  const matched = rebase(scanned, base);
+  assert.ok(matched.noop);
+  assert.ok(matched.entries === base.entries, "exact match reuses the verified root");
+  const binding = await ctx.store.confirmNoop(ctx.tracker.planFor(matched));
+  ctx.tracker.completeNoop(matched, binding);
+  await writeFile(path.join(ctx.repo, mapperRel), "<mapper/>");
+  ctx.source.emit(FILE_MODIFIED, mapperRel);
+  const changed = await ctx.tracker.verify(await dispatch(ctx), base);
+  assert.ok(changed.entries instanceof MemberManifest);
+  assert.deepEqual(new Set(changed.entries.comparisonPaths(base.entries)), new Set([mapperRel]));
+  assert.deepEqual(changed.changed, [mapperRel]);
 });

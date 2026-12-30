@@ -15,6 +15,7 @@ import { hashSourceWithin, isMissing, statKey, type SourceHash } from "../source
 import { probeLayoutOffThread, type LayoutContext } from "../../layout-probe.js";
 import { MacFSEvents } from "../../mac-platform/fsevents.js";
 import { contentManifestIdOf, currentBuildKey, type ContentEntry } from "../sql/snapshot-manifest.js";
+import { MemberManifest } from "./member-manifest.js";
 import type { RootIdentity, WorkspaceBinding } from "./binding.js";
 import type { BindPlan, TrackedWorkspace } from "./snapshot-store.js";
 
@@ -64,13 +65,23 @@ export function rebase(verification: TrackerVerification, base?: { entries: Read
   const { entries } = verification;
   const changed: string[] = [];
   const deleted: string[] = [];
-  if (base) {
+  const paths = base && entries instanceof MemberManifest ? entries.comparisonPaths(base.entries) : undefined;
+  if (paths && base) {
+    for (const path of paths) {
+      const current = entries.get(path);
+      const previous = base.entries.get(path);
+      if (!current && previous) deleted.push(path);
+      else if (current && (!previous || current.hash !== previous.hash || current.kind !== previous.kind)) changed.push(path);
+    }
+  } else if (base) {
     for (const entry of entries.values()) if (base.entries.get(entry.path)?.hash !== entry.hash || base.entries.get(entry.path)?.kind !== entry.kind) changed.push(entry.path);
     for (const name of base.entries.keys()) if (!entries.has(name)) deleted.push(name);
   } else changed.push(...entries.keys());
   changed.sort();
   deleted.sort();
-  return { ...verification, changed, deleted, noop: Boolean(base) && !changed.length && !deleted.length && base!.buildKey === verification.round.buildKey };
+  const noop = base !== undefined && base.buildKey === verification.round.buildKey && !changed.length && !deleted.length;
+  const matched = noop && base.entries instanceof MemberManifest ? base.entries : entries;
+  return { ...verification, entries: matched, changed, deleted, noop };
 }
 
 export class TrackerRootInvalid extends Error {
@@ -539,7 +550,8 @@ export class WorkspaceTracker {
   private async verifyMembers(round: TrackerRound, base: { entries: ReadonlyMap<string, ContentEntry>; buildKey: string } | undefined,
     counts: { hashed: number; statted: number; sourceBytes: number; directories: number }): Promise<TrackerVerification> {
     const root = this.root.canonicalRoot;
-    const entries = round.mode === "paths" ? new Map(this.view!) : new Map<string, ContentEntry>();
+    if (round.mode === "paths" && !this.view) throw new Error("path verification requires a prior view");
+    const draft = MemberManifest.draft(round.mode === "paths" ? this.view : undefined);
     // Outermost subtree prefixes only (a prefix under another one adds nothing), computed once per verify.
     const prefixes = outermostPrefixes(round.subtrees.keys());
     // By ancestor lookup, O(path depth): a full-stat round can carry thousands of subtree hints.
@@ -574,7 +586,7 @@ export class WorkspaceTracker {
       if (actual === undefined) respelled = true;
       return actual;
     };
-    const gone = (relative: string) => { entries.delete(relative); this.cache.delete(relative); };
+    const gone = (relative: string) => { draft.delete(relative); this.cache.delete(relative); };
     // `respelt`: a hint reached this path under another spelling, so it is as suspect as the hint was.
     const read = async (relative: string, kind: ContentEntry["kind"], respelt = false) => {
       const absolute = path.join(root, relative);
@@ -597,7 +609,7 @@ export class WorkspaceTracker {
         // Cached only when the read was stable; a racing write has its own, later event.
         if (after && statKey(after) === key) this.cache.set(relative, { key, hash }); else this.cache.delete(relative);
       }
-      entries.set(relative, { kind, path: relative, hash });
+      draft.set({ kind, path: relative, hash });
       await this.options.afterRead?.(relative);
     };
     // Each path is read on its own (distinct entries and cache keys), so the reads overlap; the phases stay in order.
@@ -611,12 +623,12 @@ export class WorkspaceTracker {
         const actualKind = actual === relative ? kind : memberKind(actual, round.layout);
         if (actualKind) await read(actual, actualKind, actual !== relative);
       });
-      if (prefixes.length > 0) for (const existing of [...entries.keys()]) if (underPrefix(existing)) gone(existing);
+      if (prefixes.length > 0) for (const existing of [...draft.keys()]) if (underPrefix(existing)) gone(existing);
       for (const prefix of prefixes) {
         // A directory renamed by case only: the old spelling still opens, its members are not there.
         const walked = await spelled(prefix);
         if (walked === undefined) continue;
-        if (walked !== prefix) for (const existing of [...entries.keys()]) if (existing === walked || existing.startsWith(`${walked}/`)) gone(existing);
+        if (walked !== prefix) for (const existing of [...draft.keys()]) if (existing === walked || existing.startsWith(`${walked}/`)) gone(existing);
         await eachLimited(await walkMembers(root, walked, round.layout, counts), VERIFY_READS, found => read(found.path, found.kind, walked !== prefix));
       }
     } else {
@@ -633,7 +645,7 @@ export class WorkspaceTracker {
             counts.sourceBytes += bytes;
             const member = batch[index];
             if (!member) throw new Error("invalid source census index");
-            entries.set(member.path, { ...member, hash });
+            draft.set({ ...member, hash });
             if (key) this.cache.set(member.path, { hash, key }); else this.cache.delete(member.path);
           }
           counts.hashed += hashes.length;
@@ -643,13 +655,14 @@ export class WorkspaceTracker {
         await eachLimited(files, VERIFY_READS, found => read(found.path, found.kind));
       }
       // A full walk saw every member: stat keys of paths that are gone are dropped, so the cache never outgrows the census.
-      for (const cached of [...this.cache.keys()]) if (!entries.has(cached)) this.cache.delete(cached);
+      for (const cached of [...this.cache.keys()]) if (!draft.has(cached)) this.cache.delete(cached);
     }
     // Owed after this round's cut, so its completion cannot clear it: the next round walks every root.
     if (respelled && this.epoch === round.epoch) {
       this.fullStatThrough = this.bump();
       this.work += 1;
     }
+    const entries = draft.finish();
     const content = contentManifestIdOf(entries.values());
     if (this.epoch === round.epoch && this.inFlight === round) {
       this.view = entries;
@@ -673,6 +686,14 @@ export class WorkspaceTracker {
     if (speculative && (this.streamLost || this.epoch !== round.epoch || this.work !== round.workMark)) {
       throw new Error("worktree changed during initial verification");
     }
+  }
+
+  /** A full rescan or an exact sibling can recover the shared root, but only after binding succeeds. */
+  completeNoop(verified: TrackerVerification, binding: WorkspaceBinding): TrackerStatus {
+    if (!verified.noop || verified.contentManifestId !== binding.contentManifestId) throw new Error("unmatched noop binding");
+    const status = this.complete(verified.round, binding);
+    if (verified.entries instanceof MemberManifest) this.view = verified.entries;
+    return status;
   }
 
   /**

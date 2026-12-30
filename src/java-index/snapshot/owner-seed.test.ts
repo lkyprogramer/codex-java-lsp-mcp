@@ -404,6 +404,15 @@ test("a worktree with an old build key uses a compatible sibling while the full 
     const deltaRound = rounds(ctx, oldEdited.workspace.workspaceId).at(-1);
     t.diagnostic(JSON.stringify({ dispatched, result, exact: rounds(ctx, oldExact.workspace.workspaceId).at(-1)?.timings,
       delta: deltaRound?.timings }));
+    // The next edit must reuse the newly bound sibling's census, even after a build-key switch.
+    const current = await ctx.owner.content(seed.binding.snapshotId);
+    const contentCalls = t.mock.method(ctx.owner, "content");
+    await addMethod(exact, "afterRebind");
+    ctx.sources.emit(exact, serviceRel);
+    const changedExact = await bound(ctx, exact);
+    assert.notEqual(changedExact.binding.snapshotId, seed.binding.snapshotId);
+    assert.ok(contentCalls.mock.calls.some(({ arguments: [id, entries] }) =>
+      id === seed.binding.snapshotId && entries === current.entries));
   } finally { oldLease.release(); }
 });
 

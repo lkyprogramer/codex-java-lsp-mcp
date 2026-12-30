@@ -18,6 +18,7 @@ import { beginPrepareObservation } from "../../telemetry/impact-telemetry.js";
 import { isLinkedWorktreeRoot } from "../../worktree-identity.js";
 import { computeExtractorVersion } from "../build-fingerprint.js";
 import type { ContentEntry } from "../sql/snapshot-manifest.js";
+import { MemberManifest } from "./member-manifest.js";
 import type { WorkspaceBinding } from "./binding.js";
 import { builderFullReason, type FullBuildReason } from "./publication-history.js";
 import type { QueryOpName, QueryOps, QueryRequest, SnapshotIndexStatus } from "./query-ops.js";
@@ -445,8 +446,7 @@ export class IndexOwner {
     return this.contents.read(snapshotId, async () => {
       const budget = DeadlineBudget.fromTimeout(INTERNAL_QUERY_MS);
       const [entries, status] = await Promise.all([
-        published ?? this.query(snapshotId, { op: "contentEntries", args: {} }, budget)
-          .then(rows => new Map(rows.map(row => [row.path, row]))),
+        published ?? this.query(snapshotId, { op: "contentEntries", args: {} }, budget).then(MemberManifest.from),
         this.query(snapshotId, { op: "status", args: {} }, budget)
       ]);
       return { entries, status };
@@ -872,7 +872,8 @@ export class WorkspaceIndex {
           indexedGeneration: selected.status.indexedGeneration, plannedMode: "seed-bind",
           actualBuildMode: "none", comparisonBaseSnapshotId: selected.snapshotId
         }, await probe.result(selected.snapshotId))) : await store.confirmNoop(plan);
-        this.tracker.complete(round, binding);
+        this.tracker.completeNoop(verification, binding);
+        this.publishedEntries = { snapshotId: binding.snapshotId, entries: verification.entries };
         Object.assign(detail, { kind: seed ? "seed-bind" : "noop", snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion, boundAt: Date.now() });
         this.finish("noop", mode, started, undefined, detail);
         if (seed) {
