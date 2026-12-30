@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { rethrowIfTerminal } from "../runtime/intelligence-error.js";
 import { ownerChildStdio } from "./owner-lock.js";
 
 /** Settle only after close. The template provider can have Git children writing a private stage. */
@@ -16,10 +15,10 @@ export function executeMacNativeProcess(file: string, args: string[], { timeout 
       failure ??= error;
       if (!group || !child.pid) return child.kill("SIGKILL");
       try { process.kill(-child.pid, "SIGKILL"); } catch (cause) {
-        rethrowIfTerminal(cause);
-        // The group can exit between the timer and the signal. Preserve other failures.
+        // The standalone launcher has no application runtime. Reject with the original
+        // signal error unless the group already exited between the timer and the kill.
         if (!(cause instanceof Error && "code" in cause && cause.code === "ESRCH")) {
-          failure = new Error("provider group cleanup failed", { cause });
+          failure = cause instanceof Error ? cause : new Error("provider group cleanup failed", { cause });
           child.kill("SIGKILL");
         }
       }
