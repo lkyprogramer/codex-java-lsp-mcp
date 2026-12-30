@@ -20,11 +20,12 @@ export class InitialCapture {
       captureId: this.tracker.currentCaptureId, outcome: "adopted", adoptedAt: Date.now() });
   }
 
-  probe(round: TrackerRound, probe: SeedProbe, preparation: RoundPreparation): boolean {
+  probe(round: TrackerRound, probe: SeedProbe, preparation: RoundPreparation, resumed = false): boolean {
     const candidates = this.store.seedCandidates(this.tracker.workspaceId, round.buildKey, round.root);
     preparation.noteCandidates(candidates.length);
-    const only = this.tracker.inheritedSnapshot ?? (candidates.length === 1 ? candidates[0] : undefined);
-    if (only) probe.start(only);
+    // On adoption the census is already known. Let seedFor prefetch only an
+    // exact match instead of reading the same differing candidate a second time.
+    if (!resumed && candidates.length === 1) probe.start(candidates[0]);
     return candidates.length > 0;
   }
 
@@ -77,10 +78,17 @@ export class InitialCapture {
   }
 }
 
+// A bulk save can span multiple native batches. Sample distinct pending
+// paths, so noise and repeated signals for one file cannot extend the cut.
+const BULK_PATHS = 32;
+const BULK_SAMPLE_MS = 40;
+const BULK_LIMIT_MS = 1000;
+
 export class WorkspaceRounds {
   private flight?: Promise<void>;
   private timer?: NodeJS.Timeout;
   private dueAt = 0;
+  private batch?: { count: number; until: number };
   private hashTimer?: NodeJS.Timeout;
   private firstDone = false;
   private readonly firstWaiters = new Set<() => void>();
@@ -88,7 +96,7 @@ export class WorkspaceRounds {
   private awaitingCheckoutSave: boolean;
   private closed = false;
 
-  constructor(private readonly tracker: Pick<WorkspaceTracker, "hasWork" | "fullHashDueAt" | "requireDueFullHash"> & { readonly inheritedSnapshot?: string },
+  constructor(private readonly tracker: Pick<WorkspaceTracker, "hasWork" | "fullHashDueAt" | "requireDueFullHash"> & { readonly inheritedSnapshot?: string; readonly pendingPathCount?: number },
     speculative: boolean,
     private readonly run: () => Promise<void>, private readonly onSettled: () => void) {
     this.background = speculative;
@@ -124,24 +132,43 @@ export class WorkspaceRounds {
   get delayMs(): number { return this.awaitingCheckoutSave ? 15 : 25; }
   published(): void { this.awaitingCheckoutSave = false; }
 
-  signal(delayMs = this.delayMs): void {
-    // Untracked Git activity must not start the first save timer early.
-    if (this.tracker.hasWork()) this.kick(delayMs);
+  signal(delayMs?: number): void {
+    if (!this.tracker.hasWork()) return;
+    if (delayMs !== undefined) return this.kick(delayMs);
+    if (!this.timer) this.schedule(this.delayMs, { count: 0, until: performance.now() + BULK_LIMIT_MS });
   }
 
-  /** The earliest due time wins. Work owed after a speculative attempt waits for demand. */
+  /** Explicit work (including the request fence and retries) never waits for a batch. */
   kick(delayMs: number): void {
+    // An overdue timer may still be queued. Demand cancels its right to extend
+    // the batch even if the earlier timer itself wins below.
+    if (delayMs === 0) this.batch = undefined;
+    this.schedule(delayMs);
+  }
+
+  private schedule(delayMs: number, batch?: { count: number; until: number }): void {
     if (this.closed || this.flight || this.waitingForDemand) return;
     const dueAt = performance.now() + delayMs;
     if (this.timer) {
       if (dueAt >= this.dueAt) return;
       clearTimeout(this.timer);
     }
+    this.batch = batch;
     this.dueAt = dueAt;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       // A deletion between tracker startup and dispatch must release the speculative slot too.
       if (this.closed || !this.tracker.hasWork()) return this.settleFirst();
+      const active = this.batch;
+      this.batch = undefined;
+      const count = this.tracker.pendingPathCount ?? 0;
+      if (active && count > 1 && count > active.count) {
+        // The first native group of a large save can contain only a few
+        // paths. Give it one native flush before using the longer bulk delay.
+        const sample = count >= BULK_PATHS ? BULK_SAMPLE_MS : 15;
+        const remaining = active.until - performance.now();
+        if (remaining > 0) return this.schedule(Math.min(remaining, sample), { count, until: active.until });
+      }
       this.flight = this.run().finally(() => {
         this.flight = undefined;
         this.settleFirst();

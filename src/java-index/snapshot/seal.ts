@@ -243,24 +243,32 @@ export async function sealJobDatabase(layout: Mac1Layout, jobDir: string, option
   const staging = path.join(jobDir, "sealed");
   await mkdir(staging);
   await rename(source, path.join(staging, DB_FILE));
-  await writeFile(path.join(staging, MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx" });
-  for (const name of [DB_FILE, MANIFEST_FILE]) {
-    await chmod(path.join(staging, name), 0o444);
-    await syncFile(path.join(staging, name));
-  }
+  // The sealed database was already made read-only before verification.
+  // Drain both independent files before syncing their containing directory.
+  const manifestPath = path.join(staging, MANIFEST_FILE);
+  await syncPair(syncFile(path.join(staging, DB_FILE)), (async () => {
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx" });
+    await chmod(manifestPath, 0o444);
+    await syncFile(manifestPath);
+  })());
   await syncDir(staging);
   await syncDir(jobDir);
   await options.faultAt?.("manifest-written");
   await rename(staging, target);
   // Read-only by ownership as well as by code (driver.isSealedSnapshotPath).
   await chmod(target, 0o555);
-  await syncDir(layout.snapshots);
-  await syncDir(jobDir);
+  await syncPair(syncDir(layout.snapshots), syncDir(jobDir));
   timings.persistMs = performance.now() - persistStarted;
   await options.faultAt?.("snapshot-renamed");
   // A crash before this leaves a sealed but unverified snapshot: the background verifier's.
   if (verified) await timed("recordMs", () => writeVerification(layout, { snapshotId, result: "VERIFIED", bytes: verified!.bytes, sha256: verified!.sha256 }));
   return manifest;
+}
+
+async function syncPair(first: Promise<void>, second: Promise<void>): Promise<void> {
+  for (const result of await Promise.allSettled([first, second])) {
+    if (result.status === "rejected") throw result.reason;
+  }
 }
 
 export type SeedDigest = { file: string; key: string; sha256: string };

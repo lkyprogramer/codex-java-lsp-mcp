@@ -300,6 +300,7 @@ export class WorkspaceTracker {
 
   get inheritedSnapshot(): string | undefined { return this.inherited?.snapshotId; }
   get trackerEpoch(): string { return this.epoch; }
+  get pendingPathCount(): number { return this.pending.size; }
   get currentSeq(): number { return this.seq; }
   /**
    * Grows whenever new work becomes owed, across stream restarts (unlike seqs). A signal that owes

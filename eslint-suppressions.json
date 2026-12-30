@@ -594,14 +594,6 @@
       "count": 1
     }
   },
-  "src/index-builder/build-process.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
-    },
-    "no-restricted-syntax": {
-      "count": 1
-    }
-  },
   "src/index-builder/build-scheduler.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 1

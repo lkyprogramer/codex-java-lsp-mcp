@@ -94,3 +94,75 @@ test("ordinary prewarm retains the default save delay", async t => {
   assert.equal(runs, 1);
   await schedule.stop();
 });
+
+test("a growing path batch settles once, while a foreground request bypasses the wait", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+  const tracker = { pendingPathCount: 32, hasWork: () => true, fullHashDueAt: () => Infinity, requireDueFullHash: () => false };
+  const cuts: number[] = [];
+  const rounds = new WorkspaceRounds(tracker, false, async () => { cuts.push(tracker.pendingPathCount); }, () => {});
+  t.after(() => rounds.stop());
+  rounds.signal();
+  t.mock.timers.tick(25);
+  assert.deepEqual(cuts, []);
+  tracker.pendingPathCount = 208;
+  rounds.signal();
+  t.mock.timers.tick(40);
+  assert.deepEqual(cuts, []);
+  t.mock.timers.tick(40);
+  await rounds.firstRoundSettled();
+  assert.deepEqual(cuts, [208]);
+  rounds.signal();
+  t.mock.timers.tick(25);
+  rounds.kick(0);
+  t.mock.timers.tick(1);
+  assert.deepEqual(cuts, [208, 208]);
+});
+
+test("continuous batches cannot postpone the cut past one second", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 1000;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(Date, "now", () => now === 1000 ? now : now - 5000);
+  const tracker = { pendingPathCount: 32, hasWork: () => true, fullHashDueAt: () => Infinity, requireDueFullHash: () => false };
+  const cuts: number[] = [];
+  const rounds = new WorkspaceRounds(tracker, false, async () => { cuts.push(performance.now()); }, () => {});
+  t.after(() => rounds.stop());
+  rounds.signal();
+  for (let i = 0; i < 100; i++) {
+    now += 10;
+    tracker.pendingPathCount++;
+    rounds.signal();
+    t.mock.timers.tick(10);
+  }
+  assert.deepEqual(cuts, [2000]);
+});
+
+test("foreground demand preempts even a due bulk timer before its callback runs", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const tracker = { pendingPathCount: 96, hasWork: () => true, fullHashDueAt: () => Infinity, requireDueFullHash: () => false };
+  let runs = 0;
+  const rounds = new WorkspaceRounds(tracker, false, async () => { runs++; }, () => {});
+  t.after(() => rounds.stop());
+  rounds.signal();
+  now = 26;
+  rounds.kick(0);
+  t.mock.timers.tick(25);
+  assert.equal(runs, 1);
+});
+
+test("a small first event group can grow into a bulk save without splitting the build", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tracker = { pendingPathCount: 3, hasWork: () => true, fullHashDueAt: () => Infinity, requireDueFullHash: () => false };
+  const cuts: number[] = [];
+  const rounds = new WorkspaceRounds(tracker, false, async () => { cuts.push(tracker.pendingPathCount); }, () => {});
+  t.after(() => rounds.stop());
+  rounds.signal();
+  t.mock.timers.tick(25);
+  tracker.pendingPathCount = 3096;
+  rounds.signal();
+  t.mock.timers.tick(15);
+  t.mock.timers.tick(40);
+  assert.deepEqual(cuts, [3096]);
+});

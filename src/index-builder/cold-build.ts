@@ -1,7 +1,7 @@
 import { computeExtractorVersion, computeInputFingerprints, DELTA_DEPTH_META, EXTRACTOR_VERSION_META, LAYOUT_FINGERPRINT_META } from "../java-index/build-fingerprint.js";
 import { sqlStage, pipelineMetrics, type PipelineMetrics } from "./execution-plan.js";
 import { captureSource, type SourceCapture } from "../java-index/source-capture.js";
-import { captureCensus, finishCaptureCensus, type CaptureCensusEntry } from "./capture-census.js";
+import { previousMembers, finishCaptureCensus, type CaptureCensusEntry } from "./capture-census.js";
 import { realpath } from "node:fs/promises";
 import { cpus } from "node:os";
 import { setImmediate } from "node:timers/promises";
@@ -13,7 +13,6 @@ import type { JavaFileBundle } from "../java-index/index-types.js";
 import { parseJavaSourceFile } from "../java-index/java-index-file-parse.js";
 import { createJavaParserBackend, type JavaParserBackend } from "../java-index/java-parser-backend.js";
 import { discoverJavaFiles, discoverMyBatisResourceFiles, type DiscoveredResourceFile } from "../java-index/manifest.js";
-import { extractMyBatisMapperFacts } from "../java-index/mybatis-xml-extractor.js";
 import type { MyBatisMapperResourceFacts } from "../java-index/mybatis-types.js";
 import { JavaNameResolver } from "../java-index/name-resolver.js";
 import { KnowledgeGraphBuilder } from "../java-knowledge/graph-builder.js";
@@ -151,6 +150,7 @@ async function captureAndParseMyBatisXml(args: {
   resourceHashes: Array<{ path: string; contentHash: string }>;
   xmlParseMs: number;
 }> {
+  const { extractMyBatisMapperFacts } = await import("../java-index/mybatis-xml-extractor.js");
   const xmlStart = performance.now();
   const xmlResults = await mapPool(args.xmlFiles, args.parallelism, async file => {
     const capture = await captureSource(args.resolvedRepoRoot, file.absolutePath);
@@ -379,7 +379,7 @@ async function runSqlColdBuildBody(options: SqlColdBuildOptions): Promise<SqlCol
   const { buildFingerprint, layoutFingerprint } = await computeInputFingerprints(resolvedRepoRoot, layout);
   attachWorkspaceStat(db);
 
-  const beforeCapture = captureCensus(db);
+  const beforeCapture = previousMembers(db);
   writeMeta(db,"pipelineComplete","0");
   if (readMeta(db, "buildState") !== "BUILDING") {
     sqlStage(db, stages, () => {

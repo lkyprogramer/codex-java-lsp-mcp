@@ -761,3 +761,25 @@ test("overload changes refresh matching receivers and method references without 
     }
   } finally { close(db); await rm(repo, { recursive: true, force: true }); }
 });
+
+test("573 local Java changes publish one delta identical to cold build", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "w7-wide-"));
+  const db = openIndexDb(":memory:"), full = openIndexDb(":memory:");
+  try {
+    ensureSchema(db); ensureSchema(full);
+    await mkdir(path.join(repo, "src/main/java"), { recursive: true });
+    const changed = Array.from({ length: 573 }, (_, i) => "src/main/java/C" + i + ".java");
+    const write = async (prefix: string) => {
+      for (const [i, name] of changed.entries()) await writeFile(path.join(repo, name), prefix + "class C" + i + " {}");
+    };
+    await write("");
+    await runSqlColdBuild({ repoRoot: repo, db });
+    await write("// 变更\n");
+    const delta = await applyBuilderJob({ repoRoot: repo, db, escalation: "report", job: { kind: "refresh", changed } });
+    assert.equal(delta.ok, true, delta.escalation ?? delta.error);
+    assert.equal(delta.stages?.mode, "delta");
+    assert.equal(delta.stages?.parse.files, 573);
+    await runSqlColdBuild({ repoRoot: repo, db: full });
+    assert.equal(logicalDigest(db).digest, logicalDigest(full).digest);
+  } finally { close(db); close(full); await rm(repo, {recursive:true, force:true}); }
+});

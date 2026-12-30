@@ -825,7 +825,7 @@ test("S5b an unqueried cold root cannot occupy the full slot or retry on a new s
 
 test("P0 two first callers adopt one unbound census and reselect a newly published exact seed", async t => {
   const { dir, owners } = await ownerFixture(t, "p0-handoff-");
-  const ctx = await openOwner(owners, path.join(dir, "cache"));
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { verifyDelayMs: 1 });
   const primary = await repo(dir, "main");
   await bound(ctx, primary);
   const root = await repo(dir, "工作区");
@@ -842,8 +842,13 @@ test("P0 two first callers adopt one unbound census and reselect a newly publish
   const twin = await repo(dir, "later");
   await addMethod(twin, "newMethod");
   const fresh = await bound(ctx, twin);
+  await until(() => ctx.owner.store.isVerified(fresh.binding.snapshotId), "verified hot candidate");
+  await ctx.owner.content(fresh.binding.snapshotId);
+  assert.equal(ctx.owner.store.seedCandidates(id, fresh.binding.buildKey).length, 2);
+  const prefetch = t.mock.method(ctx.owner.store, "prefetchSeed");
   const before = verify.mock.callCount();
   const [left, right] = await Promise.all([bound(ctx, root), bound(ctx, root)]);
+  assert.equal(prefetch.mock.callCount(), 0, "a hot exact sibling among multiple candidates has no scan to overlap");
   assert.equal(left.workspace, warm);
   assert.equal(right.binding.snapshotId, fresh.binding.snapshotId);
   assert.deepEqual(ctx.jobsFor(root), []);
@@ -894,6 +899,7 @@ for (const change of ["stable", "edit", "dropped", "resume", "build-key", "new-e
     await waitForFirst(warm);
     assert.equal(verify.mock.callCount(), 1);
     assert.deepEqual(ctx.jobsFor(root), []);
+    const prefetch = t.mock.method(ctx.owner.store, "prefetchSeed");
     if (change === "edit") {
       await addMethod(root, "afterPrewarm");
       ctx.sources.emit(root, serviceRel);
@@ -904,6 +910,7 @@ for (const change of ["stable", "edit", "dropped", "resume", "build-key", "new-e
     if (change === "new-epoch") await warm.tracker.restartStream();
     const first = await bound(ctx, root);
     assert.equal(verify.mock.callCount(), change === "stable" ? 1 : 2);
+    if (change === "stable") assert.equal(prefetch.mock.callCount(), 0, "a known different snapshot needs no second digest");
     assert.equal(first.workspace, warm);
     assert.equal(ctx.jobsFor(root).length, 1);
     assert.equal(ctx.jobsFor(root)[0].kind, change === "build-key" ? "full" : "refresh");
@@ -1015,4 +1022,29 @@ test("a repeated path hint after delta publication reuses the committed mac3 ide
   assert.equal(repeated.binding.snapshotId, edit.binding.snapshotId);
   assert.equal(repeated.binding.contentManifestId, edit.binding.contentManifestId);
   assert.equal(values.mock.callCount(), 0);
+});
+
+test("owner reuses a closed delta job's process across roots and reaps it on shutdown", async t => {
+  const { dir, owners } = await ownerFixture(t, "w7-builder-");
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { startBuild: undefined });
+  const pids: number[] = [];
+  for (const name of ["甲", "乙"]) {
+    const root = await repo(dir, name);
+    const { workspace, binding } = await bound(ctx, root);
+    await addMethod(root, "edit" + name);
+    ctx.sources.emit(root, serviceRel);
+    const next = await until(() => {
+      const current = ctx.owner.store.binding(workspace.workspaceId);
+      return current && current.snapshotId !== binding.snapshotId && workspace.trackerStatus() === "FRESH" && current;
+    }, "delta publication");
+    const content = await readSnapshotContent(ctx.owner.store.layout, next.snapshotId);
+    assert.equal(content.entries.get(serviceRel)?.hash, createHash("sha256").update(await readFile(path.join(root, serviceRel))).digest("hex"));
+    const last = ctx.events.flatMap(e => e.type === "scheduler" ? [e.event as BuildSchedulerEvent] : [])
+      .filter(e => e.type === "dispatched" && e.workspaceId === workspace.workspaceId).at(-1);
+    assert.ok(last?.type === "dispatched" && last.kind === "delta" && last.pid);
+    pids.push(last.pid);
+  }
+  assert.equal(pids[0], pids[1]);
+  await ctx.owner.stop();
+  for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });

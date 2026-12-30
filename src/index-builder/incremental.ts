@@ -3,9 +3,9 @@ import { currentBuildKey } from "../java-index/sql/snapshot-manifest.js";
 import { sqlStage, compatibleDeltaBase, pipelineMetrics, type PipelineMetrics } from "./execution-plan.js";
 import { runSqlColdBuild } from "./cold-build.js";
 import { changedExportIds, dependentPaths, dispatchDependents, resolveHierarchyDependencies, typeChanges, type TypeChange } from "./incremental-dependencies.js";
-import { DELTA_CLOSURE_LIMIT, DELTA_INPUT_LIMIT } from "./build-scheduler.js";
+import { DELTA_CLOSURE_LIMIT, DELTA_INPUT_LIMIT, eligibleJavaBatch, WIDE_SOURCE_BYTES } from "./build-scheduler.js";
 import { captureSource, type SourceCapture } from "../java-index/source-capture.js";
-import { captureCensus, finishCaptureCensus, type CaptureCensusEntry } from "./capture-census.js";
+import { captureCensus, finishCaptureCensus, previousMembers, type CaptureCensusEntry } from "./capture-census.js";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { probeLayout, type LayoutContext } from "../layout-probe.js";
@@ -18,7 +18,6 @@ import { parseJavaSourceFile } from "../java-index/java-index-file-parse.js";
 import { createJavaParserBackend } from "../java-index/java-parser-backend.js";
 import { parseOffThread } from "./parse-pool.js";
 import { discoverJavaFiles, discoverMyBatisResourceFiles, javaSourceRoot, resourceMemberRoot } from "../java-index/manifest.js";
-import { extractMyBatisMapperFacts } from "../java-index/mybatis-xml-extractor.js";
 import type { MyBatisMapperResourceFacts } from "../java-index/mybatis-types.js";
 import { JavaNameResolver } from "../java-index/name-resolver.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../java-index/builder/parse-cache.js";
@@ -475,11 +474,20 @@ async function parseChanged(
   const captureStart=performance.now();
   const fixed=captures ?? new Map<string,SourceCapture>();
   const capturedMissing=new Set<string>();
-  let capturedFiles=0;
+  let capturedFiles=0, capturedBytes=0;
   for(const input of absolutePaths) if(!fixed.has(input)) {
-    try {fixed.set(input,await captureSource(repoRoot,input));capturedFiles++;}
+    try {
+      const source = await captureSource(repoRoot, input);
+      capturedBytes += source.bytes.length;
+      if (absolutePaths.length > DELTA_INPUT_LIMIT && capturedBytes > WIDE_SOURCE_BYTES) {
+        throw new DeltaEscalation("Java capture exceeds large delta byte budget");
+      }
+      fixed.set(input,source);
+      capturedFiles++;
+    }
     catch(error) {if(errCode(error)==="ENOENT") capturedMissing.add(input);else throw error;}
   }
+  if (capturedMissing.size) escalateOversizedInputs(absolutePaths.length);
   if(stages) {stages.capture.files+=capturedFiles;stages.capture.elapsedMs+=performance.now()-captureStart;}
   const parseStart=performance.now();
   if (parallelism > 1 && absolutePaths.length >= PARSE_OFF_THREAD_MIN) {
@@ -711,7 +719,8 @@ async function applyRefresh(
   for (const input of changedInputs) {
     if (resourceMemberRoot((await resolveInput(repoRoot, input)).rel, layout)) resources.changed.push(input); else javaInputs.push(input);
   }
-  escalateOversizedInputs(changedInputs.length + deletedInputs.length);
+  const wide = eligibleJavaBatch(changedInputs, deletedInputs, 0);
+  if (!wide || resources.changed.length) escalateOversizedInputs(changedInputs.length + deletedInputs.length);
   if (resources.changed.length > 0 || resources.deleted.length > 0) {
     await applyResources(db, repoRoot, generation, resources.changed, resources.deleted, { publish: false, stages });
   }
@@ -725,7 +734,7 @@ async function applyRefresh(
     else deleted.push(resolved.rel);
   }
   const uniqueDeleted = [...new Set(deleted)];
-  escalateOversizedInputs(existing.length + uniqueDeleted.length);
+  if (!wide || uniqueDeleted.length) escalateOversizedInputs(existing.length + uniqueDeleted.length);
   if (existing.length === 0 && uniqueDeleted.length === 0) {
     sqlStage(db,stages,()=>finishIndex(db,generation,roots));
     return;
@@ -795,6 +804,7 @@ async function applyResources(
   const namespaces = new Set<string>();
   const deletePaths: string[] = [];
   for (const input of deletedInputs) deletePaths.push((await resolveInput(repoRoot, input)).rel);
+  const { extractMyBatisMapperFacts } = await import("../java-index/mybatis-xml-extractor.js");
   const writes: Array<{ relativePath: string; facts: ReturnType<typeof extractMyBatisMapperFacts> }> = [];
   const scans: StatRow[] = [];
   for (const relativePath of deletePaths) {
@@ -1018,8 +1028,8 @@ async function applyBuilderJobStages(options: {
   attachWorkspaceStat(options.db);
   const current = indexedGenerationOf(options.db);
   const generation = options.job.generation ?? current + 1;
-  const beforeCapture = captureCensus(options.db);
-  if (generation < current) return { ...statusResult(options.db, id, true), census: beforeCapture, censusComplete: true };
+  if (generation < current) return { ...statusResult(options.db, id, true), census: captureCensus(options.db), censusComplete: true };
+  const beforeCapture = previousMembers(options.db);
   const stages=pipelineMetrics("delta","compatible published base and bounded dependency closure");
   stages.onStage=options.onStage;
   try {

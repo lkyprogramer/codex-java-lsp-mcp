@@ -9,9 +9,8 @@ import type { PrepareOutcome } from "../../telemetry/request-diagnostics.js";
 import type { ChildProcess } from "node:child_process";
 import { stat, statfs } from "node:fs/promises";
 import path from "node:path";
-import { builderJobFor, startBuildProcess, type BuilderHeartbeat } from "../../index-builder/build-process.js";
-import { BuildScheduler, DELTA_INPUT_LIMIT, type BuildAttempt, type BuildGrant, type BuildHint, type BuildSelection } from "../../index-builder/build-scheduler.js";
-import type { BuilderJob } from "../../index-builder/incremental.js";
+import { builderJobFor, DeltaBuilder, type BuildStart } from "../../index-builder/build-process.js";
+import { BuildScheduler, DELTA_INPUT_LIMIT, eligibleJavaBatch, type BuildAttempt, type BuildHint, type BuildSelection } from "../../index-builder/build-scheduler.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
 import { beginPrepareObservation } from "../../telemetry/impact-telemetry.js";
@@ -102,8 +101,6 @@ export type IndexOwnerOptions = {
     now?: () => number;
   };
 };
-
-type BuildStart = { repoRoot: string; dbPath: string; job: BuilderJob; grant: BuildGrant; onHeartbeat?: (beat: BuilderHeartbeat) => void };
 
 /** A builder phase without real progress this long is reported for diagnosis (contract §2.6). */
 export const STALL_DIAGNOSIS_MS = 30_000;
@@ -204,8 +201,9 @@ export class IndexOwner {
 
   private constructor(store: SnapshotStore, readonly options: IndexOwnerOptions) {
     this.store = store;
+    this.startBuild = options.startBuild ?? this.deltaBuilder.start.bind(this.deltaBuilder);
     this.scheduler = new BuildScheduler({
-      admitted: options.admitted,
+      admitted: () => !this.deltaBuilder.draining && (options.admitted?.() ?? true),
       select: hint => this.selectBuild(hint),
       onEvent: event => options.onEvent?.({ type: "scheduler", event })
     });
@@ -461,7 +459,7 @@ export class IndexOwner {
   async seedFor(workspaceId: string, verification: TrackerVerification, maxDiffExclusive = Infinity, observeCandidates?: (count: number) => void, probe?: SeedProbe): Promise<SeedBase | undefined> {
     const buildKey = verification.round.buildKey;
     const candidates = this.store.seedCandidates(workspaceId, buildKey, verification.round.root, verification.contentManifestId,
-      first => { if (!this.contents.has(first)) probe?.start(first); }, verification.inheritedSnapshot);
+      (first, count) => { if (count === 1 || !this.contents.has(first)) probe?.start(first); }, verification.inheritedSnapshot);
     probe?.select(candidates[0]);
     observeCandidates?.(candidates.length);
     let best: (SeedBase & { size: number }) | undefined;
@@ -576,9 +574,8 @@ export class IndexOwner {
     return workspace.selection(hint);
   }
 
-  startBuild(input: BuildStart): BuildAttempt {
-    return (this.options.startBuild ?? startBuildProcess)(input);
-  }
+  private readonly deltaBuilder = new DeltaBuilder(() => this.scheduler.wake());
+  readonly startBuild: (input: BuildStart) => BuildAttempt;
 
   status() {
     return { workspaces: this.list().map(workspace => workspace.status()), scheduler: this.scheduler.status(), pool: this.pool.status(), poolCounters: this.pool.counters(),
@@ -596,7 +593,7 @@ export class IndexOwner {
     const grace = new Promise<void>(resolve => { graceTimer = setTimeout(resolve, this.options.startStopGraceMs ?? START_STOP_GRACE_MS); });
     // Together: a round waiting on a builder or a query ends when the scheduler and pool stop.
     await Promise.all([...this.list().filter(workspace => !this.retiring.has(workspace.canonicalRoot)).map(workspace => workspace.stop()),
-      this.scheduler.stop(), this.pool.stop(), this.verifier.stop(),
+      this.scheduler.stop(), this.deltaBuilder.stop(), this.pool.stop(), this.verifier.stop(),
       Promise.race([Promise.all(starts), grace]).finally(() => clearTimeout(graceTimer)), this.sweeping, ...this.retiring.values()]);
   }
 }
@@ -841,7 +838,7 @@ export class WorkspaceIndex {
     const bound = store.binding(this.workspaceId);
     try {
       this.roundPreparation.dispatched = true;
-      if (!bound) this.firstBindingCanReuse = this.initial.probe(round, probe, this.roundPreparation);
+      if (!bound) this.firstBindingCanReuse = this.initial.probe(round, probe, this.roundPreparation, Boolean(resumed));
       // Fault seam: a dispatched round of a known mode, not yet confirmed (the workspace is not FRESH).
       await this.owner.options.faultAt?.(`round-${mode}`);
       const own = bound ? await this.baseOf(bound.snapshotId) : undefined;
@@ -852,12 +849,14 @@ export class WorkspaceIndex {
       const ownDiff = againstOwn.changed.length + againstOwn.deleted.length;
       // A difference the own base cannot take as a delta (a branch switch) may be small against a
       // sibling's or a retained snapshot: judged by hash like any seed, used only if it is smaller.
+      const wide = !keyChanged && round.mode === "paths" && againstOwn.hashed >= ownDiff
+        && eligibleJavaBatch(againstOwn.changed, againstOwn.deleted, againstOwn.sourceBytes);
       const tooFar = Boolean(bound) && !keyChanged && !this.fullNext && ownDiff > DELTA_INPUT_LIMIT;
       // A switch of that size (a checkout, whose branches often differ in build files too): the snapshot
       // left behind is retained as a seed under its own buildKey, so switching back binds or deltas from
       // it. An ordinary edit's superseded snapshot is deleted as before.
       const switched = Boolean(bound) && ownDiff > DELTA_INPUT_LIMIT;
-      if (!bound || keyChanged || tooFar) seed = await timed("seedMs", () => this.owner.seedFor(this.workspaceId, againstOwn, tooFar ? ownDiff : Infinity,
+      if (!bound || keyChanged || tooFar) seed = await timed("seedMs", () => this.owner.seedFor(this.workspaceId, againstOwn, tooFar ? (wide ? DELTA_INPUT_LIMIT + 1 : ownDiff) : Infinity,
         count => this.roundPreparation.noteCandidates(count), probe));
       const verification = seed?.verification ?? againstOwn;
       Object.assign(detail, { changed: verification.changed.length, deleted: verification.deleted.length, hashed: resumed ? 0 : verification.hashed,
@@ -922,7 +921,7 @@ export class WorkspaceIndex {
       const lineageCapped = !seed && Boolean(own) && maxDeltaLineage() > 0 && own!.inputs.deltaDepth >= maxDeltaLineage()
         && await this.owner.hasDiskHeadroom(2 * baseBytes);
       const fullReason: FullBuildReason | undefined = this.fullNext ?? (!baseId ? "no-base"
-        : files > DELTA_INPUT_LIMIT ? "input-limit" : inputsRebuilt ? "build-key-changed" : lineageCapped ? "lineage-limit" : undefined);
+        : files > DELTA_INPUT_LIMIT && (seed || !wide) ? "input-limit" : inputsRebuilt ? "build-key-changed" : lineageCapped ? "lineage-limit" : undefined);
       const chosen: BuildHint = fullReason ? { workspaceId: this.workspaceId, kind: "full", generation }
         : (seed || round.mode === "paths") && pathsOnly
           ? { workspaceId: this.workspaceId, kind: "delta", generation, changed: verification.changed, deleted: verification.deleted }

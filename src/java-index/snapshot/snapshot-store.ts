@@ -244,7 +244,7 @@ export class SnapshotStore {
    * Distinct snapshots that other workspaces bind under `buildKey`: the sealed bases a workspace without
    * a binding of its own may seed from. Content is judged by hash against its own capture, never assumed.
    */
-  seedCandidates(workspaceId: string, buildKey: string, root?: Pick<RootIdentity, "canonicalRoot" | "ino">, contentManifestId?: string, onExact?: (snapshotId: string) => void, preferred?: string): string[] {
+  seedCandidates(workspaceId: string, buildKey: string, root?: Pick<RootIdentity, "canonicalRoot" | "ino">, contentManifestId?: string, onExact?: (snapshotId: string, count: number) => void, preferred?: string): string[] {
     const own = this.bindings.get(workspaceId)?.snapshotId;
     // Retained seeds first, newest first (the snapshot a workspace left on a branch switch), then siblings.
     const retained = [...this.retained].reverse()
@@ -268,7 +268,7 @@ export class SnapshotStore {
     const priority = preferred && exact.has(preferred) && this.isVerified(preferred) ? [preferred] : [];
     const ranked = [...new Set([...priority, ...exact, ...retained, ...own2, ...[...ids].sort().reverse()])];
     const first = ranked[0];
-    if (first && ranked.length > 1 && exact.has(first)) onExact?.(first);
+    if (first && exact.has(first)) onExact?.(first, ranked.length);
     return ranked;
   }
 
