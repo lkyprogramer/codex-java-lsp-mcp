@@ -1,4 +1,4 @@
-// Called only by new-java-worktree.sh. "fallback" on stdout is a pre-registration decision.
+// Called by the wrapper or directly by Git Twig. "fallback" on stdout is a pre-registration decision.
 // After registration, preserve the Git exit status and the worktree even if handover fails.
 import { spawnSync } from "node:child_process";
 import { link, lstat, mkdtemp, readFile, realpath, rename, rm, rmdir, unlink } from "node:fs/promises";
@@ -32,7 +32,7 @@ function git(cwd, argv) {
 
 async function prepare() {
   const flags = args[0] === "-b" ? 2 : ["--detach", "-d"].includes(args[0]) ? 1 : 0;
-  if (!flags || !["twig", "worktree"].includes(creator)) return;
+  if (!flags || !["twig", "worktree", "twig-v1"].includes(creator)) return;
   const position = flags + Number(args[flags] === "--");
   const destination = args[position], ref = args[position + 1] ?? "HEAD";
   if (!destination || destination.startsWith("-") || args.length > position + 2 ||
@@ -126,6 +126,17 @@ async function main() {
     ]);
     if (head !== plan.commit || actualPolicy !== policy || !await absent(target)) throw new Error("preflight-changed");
     const command = creator === "twig" ? ["twig", "new"] : ["worktree", "add"];
+    // Twig defers terminal signals during publication. Check for cancellation
+    // immediately before handing registration to Git. EOF means no consent.
+    if (creator === "twig-v1") {
+      process.stdout.write("register\n");
+      let answer = "";
+      for await (const chunk of process.stdin) answer += chunk;
+      if (answer !== "proceed\n") {
+        process.exitCode = 1;
+        return;
+      }
+    }
     attempted = true;
     git(source, [...command, "--no-checkout", ...flags, registration, ref]);
     registered = true;

@@ -110,7 +110,8 @@ main() {
     code=$?
     [[ "$outcome" == fallback ]] || return "$code"
   fi
-  git "${creation[@]}" "${args[@]}" || return $?
+  # This wrapper owns the handoff, including when Twig can also prewarm.
+  JAVA_LSP_WORKTREE_PREWARM=0 git "${creation[@]}" "${args[@]}" || return $?
   if [[ "$no_checkout" -eq 0 ]]; then
     notify_checkout "$1"
   fi

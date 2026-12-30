@@ -70,3 +70,24 @@ test("private clone matches the donor census and refuses same-size writes, addit
   await assert.rejects(checkoutPolicy(primary, path.join(primary, ".git")));
   await tracker.stop();
 });
+
+test("network-only Git environment preserves checkout identity and mixed overrides decline", async t => {
+  const { primary } = await createGitWorktreeFamily();
+  t.after(() => rm(path.dirname(primary), { recursive: true, force: true }));
+  const common = path.join(primary, ".git");
+  const previous = process.env;
+  try {
+    process.env = { ...previous };
+    delete process.env.GIT_CONFIG_COUNT;
+    const policy = await checkoutPolicy(primary, common);
+    Object.assign(process.env, {
+      GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "http.https://example.org/.followRedirects", GIT_CONFIG_VALUE_0: "false",
+      GIT_CONFIG_KEY_1: "credential.https://example.org/.useHttpPath", GIT_CONFIG_VALUE_1: "true"
+    });
+    assert.equal(await checkoutPolicy(primary, common), policy);
+    for (const key of ["core.autocrlf", "include.path", "filter.foo.smudge", "core.hooksPath"]) {
+      process.env.GIT_CONFIG_KEY_1 = key;
+      await assert.rejects(checkoutPolicy(primary, common), /overridden-git-context/);
+    }
+  } finally { process.env = previous; }
+});

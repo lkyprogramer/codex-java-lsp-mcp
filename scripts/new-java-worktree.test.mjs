@@ -27,6 +27,7 @@ if [[ "$*" == 'twig new --help' ]]; then
   exit 0
 fi
 printf '%s\\0' "$@" >> "$GIT_ARGUMENTS"
+if [[ "$REQUIRE_OUTER_NOTIFY" == 1 && "$JAVA_LSP_WORKTREE_PREWARM" != 0 ]]; then exit 42; fi
 if [[ "$GIT_CREATE_STATUS" != 0 ]]; then
   printf '%s\n' 'creation failed' >&2
   exit "$GIT_CREATE_STATUS"
@@ -93,7 +94,7 @@ process.exitCode = Number(process.env.NOTIFICATION_STATUS ?? 0);
 test("passes a branch and Chinese path to Twig and launches one absolute-root notification", async t => {
   const f = await fixture(t);
   const destination = "../分支 工作区";
-  const result = await f.run(["-b", "feature/check", destination, "HEAD~1"]);
+  const result = await f.run(["-b", "feature/check", destination, "HEAD~1"], { REQUIRE_OUTER_NOTIFY: "1" });
   assert.equal(result.stdout, "created\n");
   assert.equal(result.stderr, "");
   assert.deepEqual(await f.gitArgs(), ["twig", "new", "-b", "feature/check", destination, "HEAD~1"]);

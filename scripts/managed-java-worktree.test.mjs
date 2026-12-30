@@ -68,6 +68,20 @@ async function exercise(dir) {
       assert.equal((await app.checkouts.handle(abandon)).reason, "unknown-ticket");
     }
     assert.equal(pending.filter(r => r.accepted).length, 4);
+    const adapter = path.join(import.meta.dirname, "managed-java-worktree.mjs");
+    const register = answer => {
+      const child = run(process.execPath, [adapter, "twig-v1", "-b", "direct", path.join(dir, "direct"), "develop"],
+        { cwd: primary, timeout: 30_000 });
+      child.child.stdin.end(answer);
+      return child;
+    };
+    await assert.rejects(register(""), error => error.code === 1 && error.stdout === "register\n");
+    assert.equal(await git(primary, "branch", "--list", "direct"), "");
+    await assert.rejects(lstat(path.join(dir, "direct")), { code: "ENOENT" });
+    const direct = await register("proceed\n");
+    assert.equal(direct.stdout, "register\n");
+    const inherited = await eventually(() => owner.store.boundWorkspaces().find(b => b.root.canonicalRoot === path.join(dir, "direct")));
+    assert.equal(inherited.snapshotId, donor.snapshotId);
     const ids = new Set(), epochs = new Set();
     await Promise.all(["a", "b", "c", "d"].map(async name => {
       const created = await create(name);

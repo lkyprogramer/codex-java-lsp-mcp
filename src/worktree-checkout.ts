@@ -24,8 +24,21 @@ async function requireAbsent(file: string): Promise<void> {
 }
 
 const policies = "^(core\\.(bare|autocrlf|filemode|symlinks|hookspath|attributesfile|sparsecheckout|sparsecheckoutcone|fsmonitor|ignorestat|worktree|eol|checkstat|trustctime|splitindex)|extensions\\.|hook\\..*\\.event$|submodule\\.recurse|worktree\\.|includeif\\.|index\\.sparse)";
+// Some clients supply URL-scoped HTTP and credential settings for every Git
+// subprocess. Preserve them for Git and inspect only the keys, never values.
+function checkoutConfigOverride(): boolean {
+  const count = process.env.GIT_CONFIG_COUNT;
+  if (count === undefined) return false;
+  if (!/^(0|[1-9][0-9]?)$/.test(count)) return true;
+  for (let index = 0; index < Number(count); index++) {
+    const key = process.env[`GIT_CONFIG_KEY_${index}`] ?? "";
+    if (!/^(?:credential\.https:\/\/[^\s]+\.(?:helper|useHttpPath)|http\.https:\/\/[^\s]+\.(?:proactiveAuth|followRedirects))$/i.test(key)) return true;
+  }
+  return false;
+}
+
 export async function checkoutPolicy(root: string, common: string): Promise<string> {
-  if (Object.keys(process.env).some(name => /^GIT_(DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|CONFIG$|CONFIG_COUNT|CONFIG_PARAMETERS|OBJECT_DIRECTORY|ATTR_SOURCE|REPLACE_REF_BASE|NAMESPACE)/.test(name))) {
+  if (checkoutConfigOverride() || Object.keys(process.env).some(name => /^GIT_(DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|CONFIG$|CONFIG_PARAMETERS|OBJECT_DIRECTORY|ATTR_SOURCE|REPLACE_REF_BASE|NAMESPACE)/.test(name))) {
     throw new Error("overridden-git-context");
   }
   const [config, global, system, replacement] = await Promise.all([
