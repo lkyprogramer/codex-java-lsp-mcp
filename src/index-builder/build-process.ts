@@ -75,37 +75,46 @@ async function runWorker(): Promise<void> {
   process.once("disconnect", () => process.exit(70));
   const message = await new Promise<BuildProcessMessage>(resolve => process.once("message", resolve));
   const { request } = message;
-  const { openIndexDb, close } = await import("../java-index/sql/driver.js");
-  const { ensureSchema } = await import("../java-index/sql/schema.js");
-  const { applyBuilderJob } = await import("./incremental.js");
-  const { contentManifestId } = await import("../java-index/sql/snapshot-manifest.js");
-  const { faultBarrier } = await import("../mac-platform/fault-barrier.js");
   const { noteBuilderStage, startBuilderLiveness } = await import("./builder-liveness.js");
   const { fstatSync } = await import("node:fs");
   let stopLiveness: (() => Promise<void>) | undefined;
   // Node's "pipe" above fd 2 is a socketpair, not a FIFO.
   try { const info = fstatSync(LIVENESS_FD); if (info.isSocket() || info.isFIFO()) stopLiveness = startBuilderLiveness(LIVENESS_FD); }
   catch { /* no liveness pipe: an owner that does not listen */ }
-  const { warmFile } = await import("../mac-platform/clonefile.js");
-  const barrier = faultBarrier();
   let reply: BuildProcessReply;
-  // A cloned base starts with a cold page cache; one ordered pass is far cheaper than the job's random reads.
-  // Only a speed-up: a failed read leaves the job to open (and report) the database itself.
-  const warmMs = await warmFile(request.dbPath).catch(() => 0);
-  const db = openIndexDb(request.dbPath);
   try {
-    ensureSchema(db);
-    const result = await applyBuilderJob({ repoRoot: request.repoRoot, db, job: request.job, escalation: "report", parallelism: request.parallelism,
-      onStage: async (stage: string) => { noteBuilderStage(stage); if (barrier) await barrier(`builder-${stage}`); } });
-    // The publish plan carries the content this builder actually captured (contract §2.7), never one derived later.
-    const measured = result.stages ? { ...result, stages: { ...result.stages, warm: { files: 1, elapsedMs: warmMs } } } : result;
-    reply = { type: "result", result: measured.ok && measured.escalation === undefined ? { ...measured, contentManifestId: contentManifestId(db).id } : measured };
-  } catch (error) {
-    reply = { type: "failed", error: error instanceof Error ? error.message : String(error) };
-  } finally {
-    close(db);
-    await stopLiveness?.();
-  }
+    const { warmFile } = await import("../mac-platform/clonefile.js");
+    // The clone is private to this job. Overlap its ordered read with module
+    // loading, but drain the read even if loading fails, before opening SQLite.
+    const [warm, modules] = await Promise.allSettled([
+      warmFile(request.dbPath),
+      Promise.all([
+        import("../java-index/sql/driver.js"), import("../java-index/sql/schema.js"),
+        import("./incremental.js"), import("../java-index/sql/snapshot-manifest.js"),
+        import("../mac-platform/fault-barrier.js")
+      ])
+    ]);
+    if (modules.status === "rejected") throw modules.reason;
+    const [{ openIndexDb, close }, { ensureSchema }, { applyBuilderJob }, { contentManifestId }, { faultBarrier }] = modules.value;
+    if (warm.status === "rejected") {
+      const { rethrowIfTerminal } = await import("../runtime/intelligence-error.js");
+      rethrowIfTerminal(warm.reason);
+    }
+    // Warmup is optional. SQLite still opens and checks the actual file.
+    const warmMs = warm.status === "fulfilled" ? warm.value : 0;
+    const barrier = faultBarrier();
+    const db = openIndexDb(request.dbPath);
+    try {
+      ensureSchema(db);
+      const result = await applyBuilderJob({ repoRoot: request.repoRoot, db, job: request.job, escalation: "report", parallelism: request.parallelism,
+        onStage: async (stage: string) => { noteBuilderStage(stage); if (barrier) await barrier(`builder-${stage}`); } });
+      // The publish plan carries the content this builder actually captured (contract §2.7), never one derived later.
+      const measured = result.stages ? { ...result, stages: { ...result.stages, warm: { files: 1, elapsedMs: warmMs } } } : result;
+      reply = { type: "result", result: measured.ok && measured.escalation === undefined ? { ...measured, contentManifestId: contentManifestId(db).id } : measured };
+    } catch (error) {
+      reply = { type: "failed", error: error instanceof Error ? error.message : String(error) };
+    } finally { close(db); }
+  } finally { await stopLiveness?.(); }
   // The result follows the commit; exit only once it is handed to the channel.
   process.send!(reply, () => process.exit(0));
 }
