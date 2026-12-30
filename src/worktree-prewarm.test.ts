@@ -7,8 +7,10 @@ import { JavaLspHttpServer } from "./http-server.js";
 import { IndexOwner } from "./java-index/snapshot/index-owner.js";
 import { DeadlineBudget } from "./runtime/deadline-budget.js";
 import { ownerEndpointFile } from "./stdio-owner-proxy.js";
+import { deferred } from "./test-support/deferred.test.js";
 import { createGitWorktreeFamily } from "./test-support/git-worktree.test.js";
 import { javaStatusFromMemory } from "./tools/status.js";
+import type { WorktreePrewarmEvent } from "./worktree-prewarm-telemetry.js";
 
 test("S5b advertises a private per-owner capability and rejects unsigned and browser worktree requests", async t => {
   const { primary, linked } = await createGitWorktreeFamily();
@@ -17,7 +19,9 @@ test("S5b advertises a private per-owner capability and rejects unsigned and bro
   process.env.JAVA_LSP_CACHE_BASE = path.join(root, "cache");
   const config = path.join(root, "projects.json");
   await writeFile(config, JSON.stringify({ aliases: [{ id: "main", root: primary }] }));
-  const application = new JavaLspApplication({ projectsConfigPath: config, transportMode: "streamable_http", index: false });
+  const events: WorktreePrewarmEvent[] = [];
+  const application = new JavaLspApplication({ projectsConfigPath: config, transportMode: "streamable_http", index: false,
+    onWorktreePrewarmEvent: event => { events.push(event); } });
   const origin = "http://127.0.0.1:4123";
   const server = new JavaLspHttpServer({ application, port: 0, allowedOrigins: [origin] });
   t.after(async () => {
@@ -39,6 +43,14 @@ test("S5b advertises a private per-owner capability and rejects unsigned and bro
   const post = async (headers: Record<string, string>, body: object = notice, suffix = "") =>
     (await fetch(route.href + suffix, { method: "POST", headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify(body) })).status;
+  const control = new URL("/internal/worktree-checkout", url);
+  const create = (headers: Record<string, string>, body: object) => fetch(control, { method: "POST",
+    headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const abandon = { operation: "abandon", ticket: "a".repeat(64) };
+  assert.equal((await create({}, abandon)).status, 403);
+  assert.equal((await create({ ...auth, origin }, abandon)).status, 403);
+  assert.equal((await create(auth, { ...abandon, path: linked })).status, 400);
+  assert.deepEqual(await (await create(auth, abandon)).json(), { accepted: false, reason: "unknown-ticket" });
   assert.equal(await post({}), 403);
   assert.equal(await post({ authorization: "Bearer wrong" }), 403);
   assert.equal(await post({ ...auth, origin }), 403);
@@ -46,6 +58,14 @@ test("S5b advertises a private per-owner capability and rejects unsigned and bro
   assert.equal(await post(auth, { ...notice, slot: "../bad" }), 400);
   assert.equal(await post(auth, { ...notice, repoRoot: linked }), 400);
   assert.equal(await post(auth, { ...notice, familyHash: "f".repeat(12) }), 204);
+  assert.deepEqual(events.map(event => {
+    const { type, source, workspaceId, outcome } = event;
+    return { type, source, workspaceId, outcome, reason: "reason" in event ? event.reason : undefined };
+  }), [
+    { type: "worktree-notice", source: "creator", workspaceId: notice.workspaceId, outcome: "rejected", reason: "ineligible-checkout" }
+  ]);
+  assert.equal(JSON.stringify(events).includes(linked), false);
+  assert.equal(JSON.stringify(events).includes(record.worktreeToken), false);
   assert.equal(application.runtimes.retainedRepoRoots().size, 0);
   await server.drain();
   assert.equal(await post(auth), 503);
@@ -107,7 +127,7 @@ test("S5b a verified checkout refreshes a path cached before registration", asyn
   assert.equal(current.isLinkedWorktree, true);
 });
 
-test("S5b status directs a query after cold speculative preparation settles without a binding", async t => {
+for (const failFence of [false, true]) test(failFence ? "P0 failed dispatch records failed instead of unbound" : "S5b status directs a query after cold speculative preparation settles without a binding", async t => {
   const { primary, linked } = await createGitWorktreeFamily();
   const root = path.dirname(primary);
   const cache = path.join(root, "cache");
@@ -115,6 +135,8 @@ test("S5b status directs a query after cold speculative preparation settles with
   const before = process.env.JAVA_LSP_CACHE_BASE;
   process.env.JAVA_LSP_CACHE_BASE = cache;
   const { worktreeNotice } = await import("./worktree-prewarm.js");
+  const settled = deferred<void>();
+  const events: WorktreePrewarmEvent[] = [];
   let application: JavaLspApplication | undefined;
   let owner: IndexOwner | undefined;
   t.after(async () => {
@@ -129,17 +151,33 @@ test("S5b status directs a query after cold speculative preparation settles with
   const notice = await worktreeNotice(linked);
   assert.ok(notice);
   const opened = await IndexOwner.open({ cacheRoot: cache, trackerSource: () => async () => ({
-    epoch: "a".repeat(32), fence: async () => {}, stop: async () => {}, closed: new Promise<void>(() => undefined)
+    epoch: "a".repeat(32), fence: async () => { if (failFence) throw new Error("dispatch failure"); }, stop: async () => {}, closed: new Promise<void>(() => undefined)
   }) });
   owner = opened;
-  application = new JavaLspApplication({ projectsConfigPath: config, transportMode: "streamable_http", index: async () => opened });
+  application = new JavaLspApplication({ projectsConfigPath: config, transportMode: "streamable_http", index: async () => opened,
+    onWorktreePrewarmEvent: event => {
+      events.push(event);
+      if (event.type === "worktree-prewarm-settled") settled.resolve();
+    } });
   await application.initialize();
   const selector = { repoRoot: linked };
-  await DeadlineBudget.fromTimeout(30_000).race("speculative preparation", application.runtimes.prewarmRepo(selector, notice.workspaceId));
+  assert.equal(await application.prewarmWorktree(notice), true);
+  await DeadlineBudget.fromTimeout(30_000).race("speculative preparation", settled.promise);
   const workspace = opened.peek(linked);
   assert.ok(workspace);
+  assert.deepEqual(events.map(event => [event.type, event.outcome, event.attemptId, event.workspaceId]), [
+    ["worktree-notice", "accepted", 1, notice.workspaceId],
+    ["worktree-admission", "admitted", 1, notice.workspaceId],
+    ["worktree-prewarm-settled", failFence ? "failed" : "unbound", 1, notice.workspaceId]
+  ]);
+  const completion = events[2];
+  assert.equal(completion.type === "worktree-prewarm-settled" && completion.trackerEpoch, workspace.trackerEpoch);
   assert.equal(workspace.roundInFlight, false);
   assert.equal(opened.store.binding(notice.workspaceId), undefined);
+  if (failFence) {
+    assert.equal(workspace.status().lastRound?.outcome, "failed");
+    return;
+  }
   for (const start of [false, true]) {
     const result: ReturnType<typeof javaStatusFromMemory> = await application.runtimes.statusOnly(
       selector, async state => javaStatusFromMemory(state, { start }));
@@ -150,5 +188,63 @@ test("S5b status directs a query after cold speculative preparation settles with
     assert.match(String(preparation.instructions), /Run the intended static query now.*java_symbol.*java_impact/);
     assert.equal("nextAction" in preparation, false);
     assert.equal("retryAfterMs" in preparation, false);
+  }
+  await application.runtimes.shutdown(linked);
+  assert.equal(opened.peek(linked), undefined);
+  assert.equal(await application.prewarmWorktree(notice), false);
+  const duplicate = events.at(-1);
+  assert.ok(duplicate?.type === "worktree-notice" && duplicate.outcome === "rejected");
+  assert.equal(duplicate.reason, "duplicate");
+  assert.equal(opened.peek(linked), undefined);
+});
+
+test("S5b a foreground request arriving while the owner opens takes priority without waiting for prewarm", async t => {
+  const { primary, linked } = await createGitWorktreeFamily();
+  const root = path.dirname(primary);
+  const config = path.join(root, "projects.json");
+  const before = process.env.JAVA_LSP_CACHE_BASE;
+  process.env.JAVA_LSP_CACHE_BASE = path.join(root, "cache");
+  const opened = await IndexOwner.open({ cacheRoot: process.env.JAVA_LSP_CACHE_BASE, gc: false });
+  const opening = deferred<void>();
+  const releaseOwner = deferred<void>();
+  const releaseForeground = deferred<void>();
+  const admission = deferred<WorktreePrewarmEvent>();
+  const application = new JavaLspApplication({ projectsConfigPath: config, transportMode: "streamable_http",
+    index: async () => {
+      opening.resolve();
+      await releaseOwner.promise;
+      return opened;
+    },
+    onWorktreePrewarmEvent: event => {
+      if (event.type === "worktree-admission") admission.resolve(event);
+    } });
+  t.after(async () => {
+    releaseOwner.resolve();
+    releaseForeground.resolve();
+    try { await application.close(); } finally {
+      if (before === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+      else process.env.JAVA_LSP_CACHE_BASE = before;
+      await opened.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "primary", root: primary }] }));
+  const { worktreeNotice } = await import("./worktree-prewarm.js");
+  const notice = await worktreeNotice(linked);
+  assert.ok(notice);
+  await application.initialize();
+  assert.equal(await application.prewarmWorktree(notice), true);
+  const budget = DeadlineBudget.fromTimeout(30_000);
+  await budget.race("owner opening", opening.promise);
+  const foreground = application.runRequest(() => releaseForeground.promise);
+  try {
+    releaseOwner.resolve();
+    const decision = await budget.race("runtime admission", admission.promise);
+    assert.ok(decision.type === "worktree-admission" && decision.outcome === "skipped");
+    assert.equal(decision.reason, "foreground-busy");
+    assert.equal(opened.peek(linked), undefined);
+  } finally {
+    releaseForeground.resolve();
+    await foreground;
   }
 });

@@ -17,7 +17,6 @@ import {
 import type { JavaIndexStatus } from "./java-index/index-types.js";
 import { RouterJavaIndex } from "./agent-router/java-index-router.js";
 import { IndexOwner, type IndexOwnerOptions, type PublishEvent } from "./java-index/snapshot/index-owner.js";
-import { ownerTelemetrySink } from "./java-index/snapshot/owner-telemetry.js";
 import {
   NotReadyJavaIndexClient,
   snapshotIndexStatus,
@@ -39,7 +38,7 @@ import {
   type ResourceDefaults
 } from "./resource-defaults.js";
 import { resolveRoutingPolicy } from "./routing-policy.js";
-import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
+import { JavaIntelligenceError, rethrowIfTerminal, terminalErrorCode } from "./runtime/intelligence-error.js";
 import { DeadlineBudget, waitForSharedOperation } from "./runtime/deadline-budget.js";
 import {
   createRequestBudget,
@@ -50,9 +49,11 @@ import {
 } from "./runtime/request-context.js";
 import { RgRunner } from "./search/rg-runner.js";
 import { beginRetireWait, noteTelemetryRepoHash, noteTelemetryRequest } from "./telemetry/impact-telemetry.js";
+import { worktreeOwnerTelemetrySink } from "./telemetry/worktree-telemetry.js";
 import type { RetireStep } from "./telemetry/request-diagnostics.js";
 import type { ToolContext } from "./tools/context.js";
 import { touchRepoCache } from "./worktree-cache-cleanup.js";
+import type { WorktreeAdmissionRejection, WorktreePrewarmAttempt } from "./worktree-prewarm-telemetry.js";
 import {
   RuntimeOwnership,
   type RepoOwnershipLease,
@@ -158,7 +159,7 @@ export function defaultIndexOwner(overrides: Partial<IndexOwnerOptions> = {}): (
   const gcCycleMs = process.env.JAVA_LSP_ISOLATED_VALIDATION === "1" && process.env.JAVA_LSP_GC_CYCLE_MS
     ? positiveInteger(process.env.JAVA_LSP_GC_CYCLE_MS, 0) || undefined : undefined;
   const owned = ownerCacheRoot() !== undefined;
-  const onEvent = ownerTelemetrySink();
+  const onEvent = worktreeOwnerTelemetrySink();
   return () => IndexOwner.open({ cacheRoot: ownerCacheRoot() ?? repoCacheBase(), assertOwner: () => assertOwnerLock(), gc: owned,
     ...(faultAt ? { faultAt } : {}), ...(gcCycleMs ? { gcCycleMs } : {}), ...(onEvent ? { onEvent } : {}), ...overrides });
 }
@@ -247,7 +248,7 @@ export class RepoRuntimeManager {
   }
 
   /** The owner if it is already open; never opens it (status-only). */
-  private openedOwner(): Promise<IndexOwner | undefined> {
+  openedOwner(): Promise<IndexOwner | undefined> {
     return this.ownerPromise ?? Promise.resolve(undefined);
   }
 
@@ -278,27 +279,17 @@ export class RepoRuntimeManager {
    * budget expires). The next pin waits for this prewarm, so cold
    * full builds queue in the scheduler instead of all capturing at once.
    */
-  async prewarmRepo(selector: RepoSelector, expectedWorkspaceId?: string): Promise<void> {
-    const resolved = await this.resolver.resolve(selector, { refreshWorktree: Boolean(expectedWorkspaceId) });
-    if (expectedWorkspaceId) {
-      if (resolved.repoRoot !== selector.repoRoot || !resolved.worktree.isLinkedWorktree || resolved.pinned) return;
-      if (!await this.canPrewarmWorktree(resolved.repoRoot, expectedWorkspaceId)) return;
-    } else if (!resolved.pinned) return;
+  async prewarmRepo(selector: RepoSelector, expectedWorkspaceId?: string, attempt?: WorktreePrewarmAttempt): Promise<void> {
+    if (expectedWorkspaceId) return this.prewarmLinkedWorktree(selector, expectedWorkspaceId, attempt);
+    const resolved = await this.resolver.resolve(selector);
+    if (!resolved.pinned) return;
     let entry = await this.getOrCreate(resolved);
-    if (expectedWorkspaceId && (entry.retiring || entry.stoppedAt !== undefined)) return;
     while (entry.retiring || entry.stoppedAt !== undefined) entry = await this.getOrCreate(resolved);
-    if (!expectedWorkspaceId) this.refreshResource(entry);
+    this.refreshResource(entry);
     entry.refCount += 1;
     try {
       const owner = await this.indexOwner();
       if (!owner) return;
-      if (expectedWorkspaceId) {
-        const scheduler = owner.scheduler.status();
-        if (scheduler.queued || scheduler.builders || this.shuttingDown) return;
-        const workspace = await owner.workspace(resolved.repoRoot, expectedWorkspaceId);
-        await workspace.firstRoundSettled();
-        return;
-      }
       const budget = DeadlineBudget.fromTimeout(PREWARM_INDEX_MS);
       const workspace = await budget.race("prewarm.create", owner.workspace(entry.context.repoRoot));
       while (!this.shuttingDown && !owner.store.binding(workspace.workspaceId) && !budget.expired()) {
@@ -308,20 +299,86 @@ export class RepoRuntimeManager {
       console.error("[codex-java-lsp] repo prewarm index wait failed", error);
     } finally {
       entry.refCount = Math.max(0, entry.refCount - 1);
-      this.scheduleIdleShutdown(entry, Boolean(expectedWorkspaceId && !entry.cacheTouch));
+      this.scheduleIdleShutdown(entry);
     }
   }
 
-  private async canPrewarmWorktree(root: string, workspaceId: string): Promise<boolean> {
+  private async prewarmLinkedWorktree(selector: RepoSelector, workspaceId: string, attempt?: WorktreePrewarmAttempt): Promise<void> {
+    const skip = (reason: WorktreeAdmissionRejection) => {
+      attempt?.record({ type: "worktree-admission", outcome: "skipped", reason });
+    };
+    let heldEntry: RuntimeEntry | undefined;
+    let admitted = false;
+    let trackerEpoch: string | undefined;
+    try {
+      const resolved = await this.resolver.resolve(selector, { refreshWorktree: true });
+      const root = resolved.repoRoot;
+      if (root !== selector.repoRoot || !resolved.worktree.isLinkedWorktree || resolved.pinned) return skip("ineligible-repo");
+      const runtimeGate = await this.worktreeRuntimeGate(root, workspaceId, Boolean(attempt?.inherit));
+      const blocked = attempt?.blocked() ?? runtimeGate;
+      if (blocked) return skip(blocked);
+      const entry = await this.getOrCreate(resolved);
+      if (entry.retiring || entry.stoppedAt !== undefined) return skip("runtime-busy");
+      entry.refCount += 1;
+      heldEntry = entry;
+      const owner = await this.indexOwner();
+      if (!owner) return skip("owner-unavailable");
+      const interrupted = this.worktreeOwnerGate(owner, entry, attempt);
+      if (interrupted) return skip(interrupted);
+      admitted = true;
+      attempt?.record({ type: "worktree-admission", outcome: "admitted" });
+      const workspace = await owner.workspace(root, workspaceId, attempt?.inherit);
+      attempt?.started?.(Boolean(workspace.tracker.inheritedSnapshot));
+      trackerEpoch = workspace.trackerEpoch;
+      await workspace.firstRoundSettled();
+      const outcome = this.worktreeOutcome(owner, workspace, attempt);
+      attempt?.record({ type: "worktree-prewarm-settled", outcome, trackerEpoch });
+    } catch (error) {
+      const terminal = terminalErrorCode(error);
+      const reason = terminal === "CANCELLED" ? "cancelled" : terminal === "DEADLINE_EXCEEDED" ? "deadline" : "failed";
+      if (admitted) attempt?.record({ type: "worktree-prewarm-settled", outcome: reason, trackerEpoch });
+      else skip(reason);
+      rethrowIfTerminal(error);
+      // A rejected speculative attempt leaves preparation to the first query.
+      console.error("[codex-java-lsp] worktree prewarm failed");
+    } finally {
+      if (heldEntry) {
+        heldEntry.refCount = Math.max(0, heldEntry.refCount - 1);
+        this.scheduleIdleShutdown(heldEntry, !heldEntry.cacheTouch);
+      }
+    }
+  }
+
+  private worktreeOutcome(owner: IndexOwner, workspace: Awaited<ReturnType<IndexOwner["workspace"]>>, attempt?: WorktreePrewarmAttempt) {
+    if (this.shuttingDown || attempt?.blocked() === "not-ready") return "cancelled";
+    if (workspace.status().lastRound?.outcome === "failed") return "failed";
+    return owner.store.binding(workspace.workspaceId) ? "binding-present" : "unbound";
+  }
+
+  private async worktreeRuntimeGate(root: string, workspaceId: string, managed: boolean): Promise<WorktreeAdmissionRejection | undefined> {
     const previous = (await this.openedOwner())?.peek(root);
     if (previous && !previous.reusable() && previous.workspaceId !== workspaceId) {
       const entry = this.runtimes.get(root);
       if (entry && !entry.retiring && entry.refCount === 0) await this.retireIdleEntry(entry);
     }
     const existing = this.runtimes.get(root);
-    return !this.shuttingDown && !this.creating.size && (!existing || existing.stoppedAt !== undefined)
-      && this.retainedRepoRoots().size < this.options.maxRuntimeEntries
-      && ![...this.runtimes.values()].some(entry => entry.refCount > 0);
+    if (this.shuttingDown) return "not-ready";
+    if ((existing && existing.stoppedAt === undefined) || this.creating.has(root)) return "runtime-busy";
+    if (!managed && (this.creating.size || [...this.runtimes.values()].some(entry => entry.refCount > 0))) return "runtime-busy";
+    if (this.retainedRepoRoots().size >= this.options.maxRuntimeEntries) return "runtime-capacity";
+  }
+
+  private worktreeOwnerGate(owner: IndexOwner, entry: RuntimeEntry, attempt?: WorktreePrewarmAttempt): WorktreeAdmissionRejection | undefined {
+    // Acquiring ownership or opening the owner can yield to a foreground request.
+    const blocked = attempt?.blocked();
+    if (blocked) return blocked;
+    if (this.shuttingDown) return "not-ready";
+    if (owner.peek(entry.context.repoRoot)) return "runtime-busy";
+    if (attempt?.inherit) return;
+    if (this.creating.size ||
+        [...this.runtimes.values()].some(runtime => runtime.refCount > (runtime === entry ? 1 : 0))) return "runtime-busy";
+    const scheduler = owner.scheduler.status();
+    if (scheduler.queued || scheduler.builders) return "builder-busy";
   }
 
   async withContext<T>(

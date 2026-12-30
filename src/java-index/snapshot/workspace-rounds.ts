@@ -1,6 +1,81 @@
 // A newly checked-out root can take one speculative turn. A real request adopts the same tracker,
 // including its pending changes, and enables the regular retry and periodic verification timers.
-import type { WorkspaceTracker } from "./workspace-tracker.js";
+import type { RoundDetail, WorktreeIndexEvent } from "./owner-telemetry.js";
+import type { RoundPreparation } from "./request-fence.js";
+import type { SeedProbe } from "./seed-digest.js";
+import type { SnapshotStore } from "./snapshot-store.js";
+import type { TrackerRound, TrackerVerification, WorkspaceTracker } from "./workspace-tracker.js";
+
+/** First binding only. The scheduler can settle while the tracker still owes its original cut. */
+export class InitialCapture {
+  constructor(private readonly tracker: WorkspaceTracker, private readonly store: SnapshotStore,
+    private readonly record?: (event: WorktreeIndexEvent) => void) {}
+
+  private identity(round: TrackerRound) {
+    return { workspaceId: this.tracker.workspaceId, trackerEpoch: round.epoch, captureId: round.captureId };
+  }
+
+  adopted(): void {
+    this.record?.({ type: "worktree-handoff", workspaceId: this.tracker.workspaceId, trackerEpoch: this.tracker.trackerEpoch,
+      captureId: this.tracker.currentCaptureId, outcome: "adopted", adoptedAt: Date.now() });
+  }
+
+  probe(round: TrackerRound, probe: SeedProbe, preparation: RoundPreparation): boolean {
+    const candidates = this.store.seedCandidates(this.tracker.workspaceId, round.buildKey, round.root);
+    preparation.noteCandidates(candidates.length);
+    const only = this.tracker.inheritedSnapshot ?? (candidates.length === 1 ? candidates[0] : undefined);
+    if (only) probe.start(only);
+    return candidates.length > 0;
+  }
+
+  async verify(round: TrackerRound, started: number, speculative: boolean, preparation: RoundPreparation) {
+    const at = performance.now();
+    const source = speculative ? "prewarm" : "demand";
+    const dispatchMs = at - started;
+    if (speculative && preparation.seedCandidateCount === 0) {
+      this.tracker.abandon(round);
+      this.record?.({ type: "worktree-capture", ...this.identity(round), source, outcome: "no-candidate", dispatchMs,
+        verifyMs: 0, countsComplete: true, hashed: 0, directories: 0, sourceBytes: 0 });
+      return;
+    }
+    const counts = { hashed: 0, statted: 0, sourceBytes: 0, directories: 0 };
+    let captured: TrackerVerification | undefined;
+    try {
+      captured = await this.tracker.verify(round, undefined, counts);
+      return captured;
+    } finally {
+      // A failed worker batch cannot return its partial byte count. Report only completed reads.
+      this.record?.({ type: "worktree-capture", ...this.identity(round), source, outcome: captured ? "verified" : "failed",
+        dispatchMs, verifyMs: performance.now() - at, members: captured?.entries.size, countsComplete: Boolean(captured),
+        hashed: counts.hashed, directories: counts.directories, sourceBytes: counts.sourceBytes });
+    }
+  }
+
+  pause(verification: TrackerVerification, eligible: boolean): void {
+    const held = eligible && this.tracker.deferUntilDemand(verification);
+    if (!held) this.tracker.abandon(verification.round);
+    this.record?.({ type: "worktree-handoff", ...this.identity(verification.round), outcome: held ? "deferred" : "discarded" });
+  }
+
+  async takeDeferred(): Promise<TrackerVerification | undefined> {
+    const round = this.tracker.deferredRound;
+    if (!round) return;
+    let result: TrackerVerification | undefined;
+    try {
+      result = await this.tracker.takeDeferred(() => this.store.bindingVersionOf(this.tracker.workspaceId));
+      return result;
+    } finally {
+      this.record?.({ type: "worktree-handoff", ...this.identity(round),
+        outcome: result ? "reused" : "discarded", reusedBytes: result?.sourceBytes });
+    }
+  }
+
+  settled(round: TrackerRound, started: number, detail: RoundDetail, failed: boolean): void {
+    this.record?.({ type: "worktree-round", ...this.identity(round), elapsedMs: performance.now() - started,
+      kind: detail.kind, actualBuildMode: detail.actualBuildMode, boundAt: detail.boundAt,
+      outcome: failed ? "failed" : !detail.snapshotId ? "unbound" : detail.actualBuildMode === "none" ? "noop" : "published" });
+  }
+}
 
 export class WorkspaceRounds {
   private flight?: Promise<void>;
@@ -10,12 +85,14 @@ export class WorkspaceRounds {
   private firstDone = false;
   private readonly firstWaiters = new Set<() => void>();
   private background: boolean;
+  private awaitingCheckoutSave: boolean;
   private closed = false;
 
   constructor(private readonly tracker: Pick<WorkspaceTracker, "hasWork" | "fullHashDueAt" | "requireDueFullHash">,
     speculative: boolean,
     private readonly run: () => Promise<void>, private readonly onSettled: () => void) {
     this.background = speculative;
+    this.awaitingCheckoutSave = speculative;
   }
 
   get speculative(): boolean { return this.background; }
@@ -40,6 +117,16 @@ export class WorkspaceRounds {
     this.background = false;
     this.armFullHash();
     if (this.tracker.hasWork()) this.kick(0);
+  }
+
+  // Give the first save in a prewarmed checkout one native FSEvents batch
+  // (50 ms). Demand can still expedite it. Later cuts remain independently owed.
+  get delayMs(): number { return this.awaitingCheckoutSave ? 50 : 25; }
+  published(): void { this.awaitingCheckoutSave = false; }
+
+  signal(delayMs = this.delayMs): void {
+    // Untracked Git activity must not start the first save timer early.
+    if (this.tracker.hasWork()) this.kick(delayMs);
   }
 
   /** The earliest due time wins. Work owed after a speculative attempt waits for demand. */

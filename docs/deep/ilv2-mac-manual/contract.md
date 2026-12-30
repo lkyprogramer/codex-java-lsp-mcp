@@ -36,10 +36,12 @@
 
 1. 每文件捕获一次实际字节；contentHash、AST、原始语法事实、search 文本、声明片段都从这一份字节产生。parse/resolve/graph 阶段禁止重读 live 文件。
 2. capture 包含完整相对路径 census、Java/XML 内容身份，以及真正影响结果的布局、build 配置和 resolver 环境。目录新增、删除、rename、dirty/untracked、Git conflict 状态均有显式处理；不能只读 Git blob 代替过滤后的工作树字节。不得跟随符号链接越出授权 root，外部依赖按明确输入合同处理。
-3. capture只读源文件字节，可在受管tmp保存staging；不用clonefile捕获业务文件，因此不要求业务仓库与cache同卷。逐文件读取不是整棵树的原子快照。捕获结果可代表不同文件的不同捕获时刻，但必须自洽、可追溯；扫描期间还有变化则发布后仍 STALE，并继续追赶。禁止为了等全树静止无界重启。
+3. 常规 capture 只读源文件字节，可在受管 tmp 保存 staging。常规索引不用 clonefile 捕获业务文件，因此不要求业务仓库与cache同卷。逐文件读取不是整棵树的原子快照。捕获结果可代表不同文件的不同捕获时刻，但必须自洽、可追溯；扫描期间还有变化则发布后仍 STALE，并继续追赶。禁止为了等全树静止无界重启。
 4. `snapshotId` 标识封存产物；`contentManifestId` 标识排序后的路径/内容/环境清单；`buildKey` 包含 schema、parser/grammar、extractor/resolver 版本及实际相关环境输入。daemon 的整体 Git SHA 只用于构建可追溯性，不自动作为解析失效键。
 5. 事实库只保存相对路径、内容 hash、语法/关系和 coverage。canonical root、文件stat和访问时间在workspace sidecar；原生watch游标只在内存。禁止 seed 时全表重写目标 worktree 的 mtime/root。
 6. 查询源码 preview 若需读 live 文件，必须校验 hash 与持有 snapshot 一致；不一致时返回明确缺口或读取保存的捕获片段，不能以旧 hash 标记新文本。
+
+7. 受管创建只允许使用当前 owner 核验的私有模板。Git tree 决定纳入的路径、模式和对象。首次准备逐文件核对检出字节、Git blob 和 SHA-256。验证成员清单、布局和 buildKey 与已封存基线一致。相同策略下，后续 tree 只复用原模板中路径、模式和 blob 全部一致的普通文件。重新核对模板代次和成员清单。禁止直接从可编辑工作区继承 stat。主仓、私有模板及目标须支持同卷 APFS 克隆。普通索引不受同卷限制。
 
 ### 2.4 FSEvents、水位和 verified-noop
 
@@ -47,7 +49,8 @@
 
 - 先建 watcher，再开始初始扫描。dispatch 先 flush/fence 已到达事件，冻结 `coveredThroughSeq = s`、root/environment 身份及 pending 集合。helper 必须定义 fence 响应的顺序，不能声称它证明今后没有迟到事件。
 - pending 为 `path → maxSeq`，另有带水位的全局 `rescanRequiredThroughSeq`。drop/root/resume/无路径信号也递增本地 seq；dispatch 冻结本轮 rescan cut。本轮只清除 `maxSeq ≤ s` 且实际验证过的项；扫描期间或迟到事件生成更高 seq，留给下一轮。部分路径验证不能清全局 suspect；完整扫描也只能清除其覆盖的 rescan cut，扫描期间新增 drop/重扫水位必须保留。
-- suspect 路径强制 hash。启动、重启、drop/事件流重建、root 身份变化、resume 后强制全量内容验证；稳定路径可用包含纳秒 mtime/ctime、size、file identity 的 stat 缓存缩小普通扫描范围。每个 active workspace 至少每 10 分钟安排一次完整 hash；idle workspace 下次使用先校验。
+- suspect 路径强制 hash。普通启动、重启、drop/事件流重建、root 身份变化、resume 后强制全量内容验证；稳定路径可用包含纳秒 mtime/ctime、size、file identity 的 stat 缓存缩小普通扫描范围。每个 active workspace 至少每 10 分钟安排一次完整 hash；idle workspace 下次使用先校验。
+- 受管创建可在新 tracker 的第一轮继承一次经过认证的内容清单。发布前监听暂存目录和目标目录的共同父目录。目标监听启动后刷新临时监听，核对同一根对象、全部已登记对象身份、纳秒 ctime/mtime、模式、大小及根目录成员。Git 移动时对根 `.git` 的写入由双向登记校验覆盖。源码事件、监听中断、身份变化、策略不匹配或租约失效禁止继承。只抵消本次启动的初始核验，不继承旧水位。独立检查当前布局和 buildKey。十分钟周期从成功接管时起算。
 - `MustScanSubDirs` 对作用子树递归验证；`UserDropped/KernelDropped` 或无法界定范围时全量；`RootChanged` 先重建 root 身份，根失效返回 INVALID_ROOT。重扫标记只有完整确认且当前 rescan 水位不高于本轮 cut 时解除。
 - verified-noop 是成功结果：已验证的完整 manifest/environment 与绑定 base 一致，可不生成 DB，原子更新确认水位。touch、edit-revert、启动同内容校验因此可以恢复 FRESH。
 - noop/publish 先核对workspaceGeneration和trackerEpoch，再使用dispatch时的绑定版本作CAS前提；epoch不同即拒绝旧结果，即使seq相同。如果base/根/环境已变，不得把旧确认套到新绑定上，重新校验或丢弃结果。pending清理仍受本轮实际覆盖范围约束。
@@ -107,11 +110,13 @@ SnapshotStore 在唯一 owner 内串行处理 acquire/publish/GC 删除决策；
 
 **S5a · 零差量绑定的摘要校验。** 每次绑定已验证快照都需要当轮的完整数据库 SHA-256。只有同一 owner 内、同一快照和同一有效 VERIFIED 记录、文件身份一致且读取仍在进行的订阅者可以共读一次。读取前后核对设备、inode、长度及纳秒级 mtime 和 ctime。各轮预读结果只能用于本轮的一次绑定。读取结束后新请求必须重新读取。文件属性只能使结果失效，不能单独证明内容正确。禁止按已完成摘要跳读或跨 owner 保存校验信任。
 
-单候选沿用原预读时机。多候选只允许在目标内容清单确定后，预读一个清单精确匹配、已验证且尚未缓存候选内容的首选快照。仍按原规则逐文件比较。换候选或转构建时退订。取消只影响本轮，最后一位订阅者退出后中止读取。实际读者退出前保留快照租约。
+单候选沿用原预读时机。多候选只允许在目标内容清单确定后，预读一个清单精确匹配、已验证且尚未缓存候选内容的首选快照。认证的零改目标可优先选择对应候选。同一不可变清单对象可免逐项比较。其他候选仍按原规则逐文件比较。换候选或转构建时退订。取消只影响本轮，最后一位订阅者退出后中止读取。实际读者退出前保留快照租约。
 
 每次绑定单独核验清单、封存权限、旁路文件、内容身份和验证记录。提交前再次核对源库身份和目标工作区的根、代次、事件流及绑定版本。撤销 VERIFIED 后，在重新验证成功前禁止据此新增绑定。首次等待后台验证的增量库沿用 MAC-12 规则。失败、隔离、替换、回收、记录变更和 owner 重启均不得沿用旧结果。
 
 GC 仅处理无绑定、无任何 lease、无有效在途发布/进程的快照和 tmp。删除 workspace 绑定前必须确认无活动请求、排队/运行作业及待确认 root 状态；所有删除分支用同一个判定，不靠固定 grace 猜安全。进程退出后至多两个 GC 周期收敛；初始 GC 周期 30 s。历史生产缓存不在新 GC 删除范围。
+
+**W1～W4 · 受管创建。** 私有 `POST /internal/worktree-checkout` 使用与检出通知相同的鉴权和请求上限。prepare 只接收已登记家族、固定提交和检出规则摘要。owner 最多保留一个热模板，最多同时接收四个创建请求。每次签发的凭据有效期 30 秒。arm 从 Git 注册槽反查私有暂存根，校验根对象后启动发布监听。claim 一次性核对最终注册、目标根与事件。abandon 或过期释放关联状态。仅创建器处理 Git 写入。owner 只管理自己的缓存。凭据不能跨 owner 使用。重启后首次准备在 owner 锁下回收旧代私有缓存。模板克隆按 Git 路径分为最多 6 批。全部批次结束后才认证或清理。首次绑定仍执行完整数据库摘要、封存检查、CAS、GC 与租约规则。目标监听接管后，claim 额外等待首次绑定最多 200 ms。超时不取消绑定。增量封存允许同一工作线程先关闭写连接，再检查旁路文件、设置只读权限并开启独立只读连接。发布前再次核对文件身份。无访问退休规则同 S5b。
 
 **S5b · 工作区检出通知。** 仅创建调用方触发一次。Git 成功后记录目录设备号和 inode，后台复核注册、检出及 Java 成员。通知只发送 Git 家族标识、注册槽名和 workspaceId。owner 只从当前有效别名配置对应的 Git 公共目录反查注册槽。双向注册信息、根身份、实际构建根和 Java 检出必须匹配。家族标识只用于定位，不能证明内容相同。
 
@@ -137,7 +142,7 @@ GC 仅处理无绑定、无任何 lease、无有效在途发布/进程的快照�
 | --- | --- | --- |
 | workspaceId | canonical root与卷/根身份导出的工作区身份；同路径根替换产生新值 | binding和请求路由；不同worktree不同ID |
 | workspaceGeneration | 同一workspace的输入边界变更代数，root/env重建递增 | binding/plan；拒绝旧作业结果，不是每次内容发布号 |
-| trackerEpoch / seq / coveredThroughSeq | 当前watcher的随机epoch、提示序号与本轮已验证上界 | 当前epoch内是接受结果、清pending、确认FRESH的正确性字段；binding与snapshot身份原子提交。重启后的旧持久值仅供追溯，不能恢复FRESH；新epoch必须全量hash |
+| trackerEpoch / seq / coveredThroughSeq | 当前watcher的随机epoch、提示序号与本轮已验证上界 | 当前epoch内是接受结果、清pending、确认FRESH的正确性字段；binding与snapshot身份原子提交。重启后的旧持久值仅供追溯，不能恢复FRESH；新 epoch 必须全量 hash，仅 §2.4 受管首次接管例外 |
 | rescanRequiredThroughSeq | 最近要求全量/子树重扫的提示水位 | 内存；只有覆盖该cut的验证能清除 |
 | captureId | 一次内容捕获尝试的唯一ID，不代表全树同一时刻 | job/结果/诊断；关联捕获字节与派生事实 |
 | contentManifestId | 排序路径、内容hash和相关环境清单的digest | sealed manifest/binding；判断同内容复用 |

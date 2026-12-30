@@ -3,6 +3,7 @@
 // pos: Production HTTP daemon entrypoint; never changes Codex MCP registration itself.
 import type { AddressInfo } from "node:net";
 import { randomBytes } from "node:crypto";
+import { checkoutRequest } from "./worktree-inheritance.js";
 import { worktreeNoticeSchema } from "./worktree-prewarm.js";
 import type { Server } from "node:http";
 import express, { type ErrorRequestHandler, type RequestHandler, type Response } from "express";
@@ -180,18 +181,24 @@ export class JavaLspHttpServer {
 
   private installWorktreeRoute(app: express.Express): void {
     const route = "/internal/worktree-ready";
-    app.post(route, (request, response, next) => {
-      if (request.originalUrl !== route) return response.sendStatus(404);
+    const managed = "/internal/worktree-checkout";
+    app.post([route, managed], (request, response, next) => {
+      if (request.originalUrl !== route && request.originalUrl !== managed) return response.sendStatus(404);
       if (request.get("origin") !== undefined || request.get("authorization") !== "Bearer " + this.worktreeToken) {
         return response.sendStatus(403);
       }
       next();
     }, express.json({ limit: 2048, inflate: false }), async (request, response) => {
-      const notice = worktreeNoticeSchema.safeParse(request.body);
-      if (!notice.success) return response.sendStatus(400);
       const leave = this.lifecycle.enterRequest();
       if (!leave) return response.sendStatus(503);
       try {
+        if (request.originalUrl === managed) {
+          const input = checkoutRequest.safeParse(request.body);
+          if (!input.success) return response.sendStatus(400);
+          return response.json(await this.application.checkouts.handle(input.data));
+        }
+        const notice = worktreeNoticeSchema.safeParse(request.body);
+        if (!notice.success) return response.sendStatus(400);
         const accepted = await this.application.prewarmWorktree(notice.data);
         response.status(accepted ? 202 : 204).end();
       } finally {

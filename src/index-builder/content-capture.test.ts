@@ -80,7 +80,9 @@ test("tracker-hash-matches-capture-and-stays-within-the-canonical-root", async (
  try {
   const root = await realpath(f.repo);
   await writeFile(f.file,bytes);
-  assert.equal(await hashSourceWithin(root,path.join(root,"src/main/java/A.java")),(await captureSource(f.repo,f.file)).contentHash);
+  assert.deepEqual(await hashSourceWithin(root,path.join(root,"src/main/java/A.java")), {
+   hash: (await captureSource(f.repo,f.file)).contentHash, bytes: bytes.length
+  });
   await writeFile(path.join(outside,"B.java"),"class B {}");
   await symlink(path.join(outside,"B.java"),path.join(root,"src/main/java/B.java"));
   await assert.rejects(hashSourceWithin(root,path.join(root,"src/main/java/B.java")),/outside repo root/);

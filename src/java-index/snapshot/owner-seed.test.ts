@@ -19,7 +19,7 @@ import { IndexOwner, MAX_SEED_CANDIDATES, type IndexOwnerOptions, type OwnerEven
 import { PUBLICATION_HISTORY_FILE, type SnapshotPublication } from "./publication-history.js";
 import { readSnapshotContent } from "./seal.js";
 import { SeedProbe } from "./seed-digest.js";
-import { FSEVENT_FLAGS, rootIdentityOf, workspaceIdFor, type TrackerSourceFactory } from "./workspace-tracker.js";
+import { FSEVENT_FLAGS, rootIdentityOf, workspaceIdFor, WorkspaceTracker, type TrackerSourceFactory } from "./workspace-tracker.js";
 
 const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
@@ -762,6 +762,7 @@ test("S5b rejects a stale worktree notice before dispatch and coalesces the curr
   assert.equal(early.trackerStatus(), "FRESH");
   assert.equal(rounds(ctx, id).length, 1);
   assert.equal(ctx.jobsFor(root).length, 1);
+  assert.equal(ctx.events.filter(e => e.type === "worktree-handoff" && e.outcome === "adopted").length, 1);
 });
 
 function waitForFirst(workspace: Awaited<ReturnType<IndexOwner["workspace"]>>): Promise<void> {
@@ -790,6 +791,7 @@ test("S5b invalidation before the first dispatch releases admission and a replac
 });
 
 test("S5b an unqueried cold root cannot occupy the full slot or retry on a new signal", async t => {
+  const verify = t.mock.method(WorkspaceTracker.prototype, "verify");
   const { dir, owners } = await ownerFixture(t, "s5b-unused-");
   const root = await repo(dir, "unused");
   const other = await repo(dir, "queried");
@@ -798,6 +800,10 @@ test("S5b an unqueried cold root cannot occupy the full slot or retry on a new s
   const index = await ctx.owner.workspace(root, id);
   await waitForFirst(index);
   assert.equal(index.trackerStatus(), "STALE");
+  assert.equal(verify.mock.callCount(), 0, "no compatible candidate: no speculative census");
+  const skipped = ctx.events.find(e => e.type === "worktree-capture" && e.workspaceId === id);
+  assert.ok(skipped?.type === "worktree-capture" && skipped.outcome === "no-candidate");
+  assert.deepEqual([skipped.hashed, skipped.sourceBytes], [0, 0]);
   ctx.sources.emit(root, serviceRel);
   const foreground = await bound(ctx, other);
   assert.equal(ctx.jobsFor(other).length, 1);
@@ -807,6 +813,96 @@ test("S5b an unqueried cold root cannot occupy the full slot or retry on a new s
   assert.equal(adopted.workspace, index);
   assert.equal(adopted.binding.snapshotId, foreground.binding.snapshotId);
 });
+
+test("P0 two first callers adopt one unbound census and reselect a newly published exact seed", async t => {
+  const { dir, owners } = await ownerFixture(t, "p0-handoff-");
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
+  const primary = await repo(dir, "main");
+  await bound(ctx, primary);
+  const root = await repo(dir, "工作区");
+  await addMethod(root, "newMethod");
+  const id = workspaceIdFor(await rootIdentityOf(root));
+  const verify = t.mock.method(WorkspaceTracker.prototype, "verify");
+  const warm = await ctx.owner.workspace(root, id);
+  await waitForFirst(warm);
+  assert.equal(warm.waitingForDemand, true);
+  assert.equal(warm.roundInFlight, false);
+  assert.equal(warm.trackerStatus(), "STALE");
+  assert.equal(ctx.owner.store.binding(id), undefined);
+  assert.equal(verify.mock.callCount(), 1);
+  const twin = await repo(dir, "later");
+  await addMethod(twin, "newMethod");
+  const fresh = await bound(ctx, twin);
+  const before = verify.mock.callCount();
+  const [left, right] = await Promise.all([bound(ctx, root), bound(ctx, root)]);
+  assert.equal(left.workspace, warm);
+  assert.equal(right.binding.snapshotId, fresh.binding.snapshotId);
+  assert.deepEqual(ctx.jobsFor(root), []);
+  assert.equal(verify.mock.callCount(), before, "adoption must not hash the same checkout twice");
+  const captures = ctx.events.filter(e => e.type === "worktree-capture" && e.workspaceId === id);
+  assert.equal(captures.length, 1);
+  const captured = captures[0];
+  assert.ok(captured.type === "worktree-capture" && captured.hashed === 29 && captured.sourceBytes);
+  const handoffs = ctx.events.filter((e): e is Extract<OwnerEvent, { type: "worktree-handoff" }> =>
+    e.type === "worktree-handoff" && e.workspaceId === id);
+  assert.deepEqual(handoffs.map(e => e.outcome), ["deferred", "adopted", "reused"]);
+  assert.ok(handoffs.every(e => e.captureId === captured.captureId));
+  assert.equal(handoffs.at(-1)?.reusedBytes, captured.sourceBytes);
+});
+
+test("P0 handoff prefetches a sole newly verified exact candidate", async t => {
+  const { dir, owners } = await ownerFixture(t, "p0-verified-");
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { verifyDelayMs: 1 });
+  const primary = await repo(dir, "primary");
+  const first = await bound(ctx, primary);
+  const root = await repo(dir, "linked");
+  await addMethod(root, "newMethod");
+  const id = workspaceIdFor(await rootIdentityOf(root));
+  await waitForFirst(await ctx.owner.workspace(root, id));
+  await addMethod(primary, "newMethod");
+  ctx.sources.emit(primary, serviceRel);
+  const store = ctx.owner.store;
+  const exact = await until(() => {
+    const latest = store.binding(first.workspace.workspaceId);
+    return latest && latest.snapshotId !== first.binding.snapshotId && store.isVerified(latest.snapshotId) && latest;
+  }, "updated seed verification");
+  assert.deepEqual(store.seedCandidates(id, exact.buildKey), [exact.snapshotId]);
+  const prefetch = t.mock.method(store, "prefetchSeed");
+  assert.equal((await bound(ctx, root)).binding.snapshotId, exact.snapshotId);
+  assert.deepEqual(prefetch.mock.calls.map(call => call.arguments[0]), [exact.snapshotId]);
+});
+
+for (const change of ["stable", "edit", "dropped", "resume", "build-key", "new-epoch"] as const) {
+  test("P0 deferred verification rechecks the original cut before delta: " + change, async t => {
+    const { dir, owners } = await ownerFixture(t, "p0-recheck-");
+    const ctx = await openOwner(owners, path.join(dir, "cache"));
+    await bound(ctx, await repo(dir, "main"));
+    const root = await repo(dir, "worktree");
+    await addMethod(root, "prewarmEdit");
+    const id = workspaceIdFor(await rootIdentityOf(root));
+    const verify = t.mock.method(WorkspaceTracker.prototype, "verify");
+    const warm = await ctx.owner.workspace(root, id);
+    await waitForFirst(warm);
+    assert.equal(verify.mock.callCount(), 1);
+    assert.deepEqual(ctx.jobsFor(root), []);
+    if (change === "edit") {
+      await addMethod(root, "afterPrewarm");
+      ctx.sources.emit(root, serviceRel);
+    }
+    if (change === "dropped") warm.tracker.onNativeSignal(FSEVENT_FLAGS.UserDropped, root);
+    if (change === "resume") warm.tracker.resume();
+    if (change === "build-key") await writeFile(path.join(root, "pom.xml"), "<project><name>changed</name></project>");
+    if (change === "new-epoch") await warm.tracker.restartStream();
+    const first = await bound(ctx, root);
+    assert.equal(verify.mock.callCount(), change === "stable" ? 1 : 2);
+    assert.equal(first.workspace, warm);
+    assert.equal(ctx.jobsFor(root).length, 1);
+    assert.equal(ctx.jobsFor(root)[0].kind, change === "build-key" ? "full" : "refresh");
+    assert.equal(rounds(ctx, id)[0].actualBuildMode, change === "build-key" ? "full" : "delta");
+    const content = await readSnapshotContent(ctx.owner.store.layout, first.binding.snapshotId);
+    assert.equal(content.entries.get(serviceRel)?.hash, createHash("sha256").update(await readFile(path.join(root, serviceRel))).digest("hex"));
+  });
+}
 
 for (const mutation of ["edit", "branch", "replace"] as const) {
   test("S5b blocks a checkout change before initial binding rename: " + mutation, async t => {
@@ -867,4 +963,28 @@ test("S5b a foreground build after cold prewarm publishes its cut and keeps a la
   assert.equal(rounds(ctx, id)[0].outcome, "published");
   assert.equal(atPublication, "STALE");
   assert.equal(first.workspace.trackerStatus(), "FRESH");
+});
+
+test("a prewarmed checkout batches the first save but independently verifies a later signal", async t => {
+  const { dir, owners } = await ownerFixture(t, "checkout-save-");
+  const ctx = await openOwner(owners, path.join(dir, "cache"), { roundDelayMs: undefined });
+  await bound(ctx, await repo(dir, "main"));
+  const root = await repo(dir, "worktree");
+  const id = workspaceIdFor(await rootIdentityOf(root));
+  const workspace = await ctx.owner.workspace(root, id);
+  await waitForFirst(workspace);
+  await bound(ctx, root);
+  const before = rounds(ctx, id).length;
+  ctx.sources.emit(root, ".git/index");
+  await addMethod(root, "firstSave");
+  ctx.sources.emit(root, serviceRel);
+  ctx.sources.emit(root, serviceRel);
+  await bound(ctx, root);
+  assert.equal(ctx.jobsFor(root).length, 1);
+  const observed = () => rounds(ctx, id).slice(before).map(e => [e.outcome, e.hashed]);
+  assert.deepEqual(observed(), [["published", 1]]);
+  ctx.sources.emit(root, serviceRel);
+  await bound(ctx, root);
+  assert.equal(ctx.jobsFor(root).length, 1);
+  assert.deepEqual(observed(), [["published", 1], ["noop", 1]]);
 });

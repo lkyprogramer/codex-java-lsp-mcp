@@ -26,7 +26,7 @@ if [[ "$*" == 'twig new --help' ]]; then
   printf '%s\n' 'Usage: git twig new [options] <path> [<commit>]' "$TWIG_OPTIONS"
   exit 0
 fi
-printf '%s\n' "$@" >> "$GIT_ARGUMENTS"
+printf '%s\\0' "$@" >> "$GIT_ARGUMENTS"
 if [[ "$GIT_CREATE_STATUS" != 0 ]]; then
   printf '%s\n' 'creation failed' >&2
   exit "$GIT_CREATE_STATUS"
@@ -34,7 +34,8 @@ fi
 shift 2
 while [[ "$1" == -* ]]; do
   case "$1" in
-    -b) shift 2 ;;
+    --) shift; break ;;
+    -b|-B|--reason) shift 2 ;;
     *) shift ;;
   esac
 done
@@ -65,7 +66,7 @@ process.exitCode = Number(process.env.NOTIFICATION_STATUS ?? 0);
     GIT_ARGUMENTS: gitLog,
     GIT_CREATE_STATUS: "0",
     TWIG_AVAILABLE: "1",
-    TWIG_OPTIONS: "  -b <branch>\n  -d, --detach\n  --no-checkout",
+    TWIG_OPTIONS: "  -b <branch>\n  -B <branch>\n  -d, --detach\n  --[no-]track\n  -f, --force\n  --no-checkout\n  --lock\n  --reason <text>",
     NOTIFICATION_LOG: notification,
   };
   const options = { cwd, timeout: 10000 };
@@ -79,7 +80,12 @@ process.exitCode = Number(process.env.NOTIFICATION_STATUS ?? 0);
     runDirect(args, overrides = {}) {
       return exec(script, args, { ...options, env: { ...env, ...overrides } });
     },
-    gitArgs: async () => (await readFile(gitLog, "utf8")).trimEnd().split("\n"),
+    runCaller(args, { notify, ...overrides }) {
+      // The caller retains its exact command and decides whether this operation checks out files.
+      return exec("/bin/bash", ["-c", 'script=$1; should_notify=$2; destination=$3; shift 3; git "$@" || exit $?; if [[ "$should_notify" == 1 ]]; then . "$script" --notify "$destination"; wait; fi',
+        "test", script, notify, args[0], ...args.slice(1)], { ...options, env: { ...env, ...overrides } });
+    },
+    gitArgs: async () => (await readFile(gitLog, "utf8")).split("\0").slice(0, -1),
     notifications: async () => (await readFile(notification, "utf8")).trimEnd().split("\n").map(line => JSON.parse(line)),
   };
 }
@@ -92,6 +98,32 @@ test("passes a branch and Chinese path to Twig and launches one absolute-root no
   assert.equal(result.stderr, "");
   assert.deepEqual(await f.gitArgs(), ["twig", "new", "-b", "feature/check", destination, "HEAD~1"]);
   assert.deepEqual(await f.notifications(), [[path.join(f.root, "分支 工作区")]]);
+});
+
+for (const options of [
+  ["--track", "-b", "feature/track", "-f"],
+  ["--no-track", "-b", "feature/no-track", "--force"],
+  ["-B", "feature/reset", "--lock", "--reason", "-中文\n锁原因"],
+  ["-d", "--lock", "--reason=保留 空格"],
+]) {
+  test(`preserves Twig options and the explicit target after -- (${options[0]})`, async t => {
+    const f = await fixture(t);
+    const args = [...options, "--", "-工作区\n", "HEAD~1"];
+    const result = await f.run(args);
+    assert.equal(result.stdout, "created\n");
+    assert.equal(result.stderr, "");
+    assert.deepEqual(await f.gitArgs(), ["twig", "new", ...args]);
+    assert.deepEqual(await f.notifications(), [[path.join(f.root, "原仓", "-工作区\n")]]);
+  });
+}
+
+test("falls back before creating when Twig has lock but lacks reason support", async t => {
+  const f = await fixture(t);
+  const destination = path.join(f.root, "locked");
+  const args = ["--lock", "--reason", "review - only", "--", destination, "HEAD"];
+  await f.run(args, { TWIG_OPTIONS: "  --lock" });
+  assert.deepEqual(await f.gitArgs(), ["worktree", "add", ...args]);
+  assert.deepEqual(await f.notifications(), [[destination]]);
 });
 
 for (const [scenario, overrides] of [
@@ -126,10 +158,30 @@ for (const [method, overrides] of [
 
 test("rejects missing or conflicting arguments before calling Git", async t => {
   const f = await fixture(t);
-  for (const args of [[], [""], ["-b"], ["-b", "topic"], ["--detach", "-b", "topic", "target"], ["a", "b", "c"]]) {
+  for (const args of [[], [""], ["-b"], ["-b", "topic"], ["-B", "topic"], ["--reason"],
+    ["--detach", "-b", "topic", "target"], ["a", "b", "c"], ["--notify"], ["--notify", "a", "b"]]) {
     await assert.rejects(f.run(args), { code: 2 });
   }
   await assert.rejects(f.gitArgs(), { code: "ENOENT" });
+  await assert.rejects(f.notifications(), { code: "ENOENT" });
+});
+
+test("joins a caller's already assembled command through an explicit success notification", async t => {
+  const f = await fixture(t);
+  const args = ["twig", "new", "--option-from-caller", "--", "../外部 工作区", "HEAD"];
+  const result = await f.runCaller(["../外部 工作区", ...args], { notify: "1" });
+  assert.equal(result.stdout, "created\n");
+  assert.equal(result.stderr, "");
+  assert.deepEqual(await f.gitArgs(), args);
+  assert.deepEqual(await f.notifications(), [[path.join(f.root, "外部 工作区")]]);
+});
+
+test("caller notification respects command failure, no checkout, and opt-out", async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.runCaller(["failed", "twig", "new", "failed"], { notify: "1", GIT_CREATE_STATUS: "42" }), { code: 42 });
+  await f.runCaller(["registered", "twig", "new", "--no-checkout", "registered"], { notify: "0" });
+  await f.runCaller(["disabled", "twig", "new", "disabled"], { notify: "1", JAVA_LSP_WORKTREE_PREWARM: "0" });
+  assert.deepEqual(await f.gitArgs(), ["twig", "new", "failed", "twig", "new", "--no-checkout", "registered", "twig", "new", "disabled"]);
   await assert.rejects(f.notifications(), { code: "ENOENT" });
 });
 

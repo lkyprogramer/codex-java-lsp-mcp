@@ -29,14 +29,22 @@ export async function worktreeNotice(root, identity) {
   return api.worktreeNotice(root, identity);
 }
 
-export async function notifyWorktree(root, identity) {
+export async function worktreeEndpoint() {
   const base = await cacheBase();
-  if (!base || !path.isAbsolute(base) || !root || !path.isAbsolute(root)) return false;
+  if (!base || !path.isAbsolute(base)) return false;
   const raw = await privateFile(path.join(base, "owner-endpoint.json"));
   if (!raw) return false;
   const { url, worktreeToken } = JSON.parse(raw);
   if (typeof worktreeToken !== "string" || !/^[a-f0-9]{64}$/.test(worktreeToken)
     || typeof url !== "string" || !/^http:\/\/127\.0\.0\.1:[0-9]+\/mcp$/.test(url)) return false;
+  return { url, worktreeToken };
+}
+
+export async function notifyWorktree(root, identity) {
+  if (!root || !path.isAbsolute(root)) return false;
+  const endpoint = await worktreeEndpoint();
+  if (!endpoint) return false;
+  const { url, worktreeToken } = endpoint;
   const notice = await worktreeNotice(root, identity);
   if (!notice) return false;
   const response = await fetch(new URL("/internal/worktree-ready", url), {

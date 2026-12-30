@@ -25,7 +25,7 @@ import { QueryPool, type QueryCompletion } from "./query-pool.js";
 import { queryOpTask, spawnQueryWorker } from "./query-process.js";
 import { PreparationWait, RoundPreparation, waitForRequestFence } from "./request-fence.js";
 import type { FaultHook } from "./seal.js";
-import { WorkspaceRounds } from "./workspace-rounds.js";
+import { InitialCapture, WorkspaceRounds } from "./workspace-rounds.js";
 import { SnapshotContents, type SnapshotContent } from "./seed-content.js";
 export { MAX_SEED_CANDIDATES } from "./seed-content.js";
 import { SeedProbe } from "./seed-digest.js";
@@ -33,7 +33,7 @@ import { SnapshotStore, type BuildJob, type LeasePurpose, type SnapshotLease, ty
 import type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
 export type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
 import { SnapshotVerifier } from "./snapshot-verifier.js";
-import { nativeTrackerSource, rebase, TrackerRootInvalid, WorkspaceTracker, type TrackerRound, type TrackerSourceFactory, type TrackerStatus, type TrackerVerification } from "./workspace-tracker.js";
+import { nativeTrackerSource, rebase, TrackerRootInvalid, WorkspaceTracker, type InheritCheckout, type TrackerSourceFactory, type TrackerStatus, type TrackerVerification } from "./workspace-tracker.js";
 
 /** The freshness label a request view freezes at its one acquire. */
 export type ViewState = "FRESH" | "STALE" | "NOT_READY";
@@ -109,7 +109,6 @@ export const STALL_DIAGNOSIS_MS = 30_000;
 /** Ordinary freshness prepare cap (contract §2.6). */
 export const PREPARE_CAP_MS = 1_000;
 const FIRST_SEED_PREPARE_CAP_MS = 4_000;
-const ROUND_DELAY_MS = 25;
 /** The first retry after a failed round; each further failure without new owed work doubles it. */
 export const ROUND_RETRY_MS = 1_000;
 /** The retry backoff never grows past this: a persistent failure costs one round per five minutes. */
@@ -310,7 +309,7 @@ export class IndexOwner {
   }
 
   /** The workspace index for this root, starting its tracker (and so its first round) once. */
-  workspace(canonicalRoot: string, expectedWorkspaceId?: string): Promise<WorkspaceIndex> {
+  workspace(canonicalRoot: string, expectedWorkspaceId?: string, inherit?: InheritCheckout): Promise<WorkspaceIndex> {
     if (this.stopped) return Promise.reject(new JavaIntelligenceError("INDEX_PARTIAL", "index owner stopped"));
     const retiring = this.retiring.get(canonicalRoot);
     if (retiring) return retiring.then(() => this.workspace(canonicalRoot, expectedWorkspaceId));
@@ -323,7 +322,7 @@ export class IndexOwner {
     if (running && running.reusable()) return running.join(expectedWorkspaceId);
     // Serialize a same-path replacement with all other calls, including a duplicate notification.
     const released = running ? this.stopWorkspace(canonicalRoot) : Promise.resolve();
-    const started = released.then(() => WorkspaceIndex.start(this, canonicalRoot, expectedWorkspaceId)).then(async workspace => {
+    const started = released.then(() => WorkspaceIndex.start(this, canonicalRoot, expectedWorkspaceId, inherit)).then(async workspace => {
       // A start that outlived stop() is not adopted: its tracker is stopped here instead.
       if (this.stopped) {
         await workspace.stop();
@@ -462,7 +461,7 @@ export class IndexOwner {
   async seedFor(workspaceId: string, verification: TrackerVerification, maxDiffExclusive = Infinity, observeCandidates?: (count: number) => void, probe?: SeedProbe): Promise<SeedBase | undefined> {
     const buildKey = verification.round.buildKey;
     const candidates = this.store.seedCandidates(workspaceId, buildKey, verification.round.root, verification.contentManifestId,
-      first => { if (!this.contents.has(first)) probe?.start(first); });
+      first => { if (!this.contents.has(first)) probe?.start(first); }, verification.inheritedSnapshot);
     probe?.select(candidates[0]);
     observeCandidates?.(candidates.length);
     let best: (SeedBase & { size: number }) | undefined;
@@ -472,7 +471,8 @@ export class IndexOwner {
       try { lease = this.store.acquire(snapshotId, "candidate-scan"); } catch { continue; } // being reclaimed: not a base
       try {
         const content = await this.content(snapshotId);
-        const judged = rebase(verification, { entries: content.entries, buildKey });
+        const judged = verification.inheritedSnapshot === snapshotId && content.entries === verification.entries
+          ? { ...verification, noop: true } : rebase(verification, { entries: content.entries, buildKey });
         const size = judged.changed.length + judged.deleted.length;
         if (size < maxDiffExclusive && (!best || size < best.size)) {
           best?.lease.release();
@@ -612,6 +612,7 @@ export class WorkspaceIndex {
   private readonly schedule: WorkspaceRounds;
   /** The first round can still bind a compatible seed without a builder. */
   private firstBindingCanReuse = false;
+  private readonly initial: InitialCapture;
   /** Shared progress follows the scheduled round from first wait through settlement. */
   private roundPreparation = new RoundPreparation();
   private publishing = false;
@@ -633,6 +634,7 @@ export class WorkspaceIndex {
 
   private constructor(private readonly owner: IndexOwner, readonly canonicalRoot: string, readonly tracker: WorkspaceTracker, speculative: boolean) {
     this.workspaceId = tracker.workspaceId;
+    this.initial = new InitialCapture(tracker, owner.store, owner.options.onEvent);
     this.schedule = new WorkspaceRounds(tracker, speculative, () => this.runRound(), () => {
       this.firstBindingCanReuse = false;
       this.publishing = false;
@@ -646,12 +648,12 @@ export class WorkspaceIndex {
   get roundInFlight(): boolean { return this.schedule.running; }
   get waitingForDemand(): boolean { return this.schedule.waitingForDemand; }
 
-  static async start(owner: IndexOwner, canonicalRoot: string, expectedWorkspaceId?: string): Promise<WorkspaceIndex> {
+  static async start(owner: IndexOwner, canonicalRoot: string, expectedWorkspaceId?: string, inherit?: InheritCheckout): Promise<WorkspaceIndex> {
     let index: WorkspaceIndex | undefined;
     const source = (owner.options.trackerSource ?? nativeTrackerSource)(canonicalRoot);
     const tracker = await WorkspaceTracker.start({
       canonicalRoot,
-      expectedWorkspaceId,
+      expectedWorkspaceId, inherit,
       // A signal is only a hint: it schedules the next round.
       source: (onSignal, onResume) => source((flags, file) => { onSignal(flags, file); index?.signalled(); }, () => { onResume(); index?.signalled(); }),
       onInvalidRoot: () => { if (index) owner.store.track(index.workspaceId, tracker.trackedState()); },
@@ -673,7 +675,10 @@ export class WorkspaceIndex {
 
   async join(expectedWorkspaceId?: string): Promise<WorkspaceIndex> {
     if (expectedWorkspaceId && this.workspaceId !== expectedWorkspaceId) throw new Error("worktree workspace identity changed");
-    if (!expectedWorkspaceId) this.schedule.adopt();
+    if (!expectedWorkspaceId && this.schedule.speculative) {
+      this.schedule.adopt();
+      this.initial.adopted();
+    }
     return this;
   }
 
@@ -788,12 +793,12 @@ export class WorkspaceIndex {
    * does not track (target/, IDE files) cannot drive a failing workspace into a retry loop.
    */
   signalled(): void {
-    if (this.retryDelay() === undefined) { this.kick(); return; }
+    if (this.retryDelay() === undefined) return this.schedule.signal(this.owner.options.roundDelayMs);
     if (this.tracker.workMark <= this.setbackWorkMark) return;
-    this.kick(Math.max(ROUND_RETRY_MS, this.owner.options.roundDelayMs ?? ROUND_DELAY_MS));
+    this.kick(Math.max(ROUND_RETRY_MS, this.owner.options.roundDelayMs ?? this.schedule.delayMs));
   }
 
-  kick(delayMs = this.owner.options.roundDelayMs ?? ROUND_DELAY_MS): void {
+  kick(delayMs = this.owner.options.roundDelayMs ?? this.schedule.delayMs): void {
     this.schedule.kick(delayMs);
   }
 
@@ -807,22 +812,15 @@ export class WorkspaceIndex {
     this.wakePrepareWaiters();
   }
 
-  private startSeedProbe(round: TrackerRound, bound: WorkspaceBinding | undefined, probe: SeedProbe): void {
-    this.roundPreparation.dispatched = true;
-    const candidates = bound ? [] : this.owner.store.seedCandidates(this.workspaceId, round.buildKey, round.root);
-    if (!bound) this.roundPreparation.noteCandidates(candidates.length);
-    this.firstBindingCanReuse = candidates.length > 0;
-    const only = candidates.length === 1 ? candidates[0] : undefined;
-    if (only) probe.start(only);
-  }
-
   private async runRound(): Promise<void> {
     const started = performance.now();
     const store = this.owner.store;
     let mode = "dispatch";
     let round;
+    let resumed: TrackerVerification | undefined;
     try {
-      round = await this.tracker.dispatch({ bindingVersion: store.bindingVersionOf(this.workspaceId) });
+      if (this.tracker.deferredRound) resumed = await this.initial.takeDeferred();
+      round = resumed?.round ?? await this.tracker.dispatch({ bindingVersion: store.bindingVersionOf(this.workspaceId) });
     } catch (error) {
       store.track(this.workspaceId, this.tracker.trackedState());
       if (error instanceof Error && /event stream lost/.test(error.message)) await this.tracker.restartStream().catch(e => console.error("[codex-java-lsp] tracker stream restart failed", e));
@@ -840,14 +838,17 @@ export class WorkspaceIndex {
       const at = performance.now();
       try { return await work(); } finally { timings[name] = performance.now() - at; detail.timings = timings; }
     };
+    const bound = store.binding(this.workspaceId);
     try {
-      const bound = store.binding(this.workspaceId);
-      this.startSeedProbe(round, bound, probe);
+      this.roundPreparation.dispatched = true;
+      if (!bound) this.firstBindingCanReuse = this.initial.probe(round, probe, this.roundPreparation);
       // Fault seam: a dispatched round of a known mode, not yet confirmed (the workspace is not FRESH).
       await this.owner.options.faultAt?.(`round-${mode}`);
       const own = bound ? await this.baseOf(bound.snapshotId) : undefined;
-      const againstOwn = await timed("verifyMs", () => this.tracker.verify(round, own && { entries: own.entries, buildKey: bound!.buildKey }));
-      const keyChanged = Boolean(bound) && bound!.buildKey !== round.buildKey;
+      const againstOwn = resumed ?? await timed("verifyMs", () => own && bound
+        ? this.tracker.verify(round, { entries: own.entries, buildKey: bound.buildKey }) : this.initial.verify(round, started, this.schedule.speculative, this.roundPreparation));
+      if (!againstOwn) return;
+      const keyChanged = bound !== undefined && bound.buildKey !== round.buildKey;
       const ownDiff = againstOwn.changed.length + againstOwn.deleted.length;
       // A difference the own base cannot take as a delta (a branch switch) may be small against a
       // sibling's or a retained snapshot: judged by hash like any seed, used only if it is smaller.
@@ -859,8 +860,8 @@ export class WorkspaceIndex {
       if (!bound || keyChanged || tooFar) seed = await timed("seedMs", () => this.owner.seedFor(this.workspaceId, againstOwn, tooFar ? ownDiff : Infinity,
         count => this.roundPreparation.noteCandidates(count), probe));
       const verification = seed?.verification ?? againstOwn;
-      Object.assign(detail, { changed: verification.changed.length, deleted: verification.deleted.length, hashed: verification.hashed,
-        statted: verification.statted, ...(seed ? { seedFrom: seed.snapshotId } : {}) });
+      Object.assign(detail, { changed: verification.changed.length, deleted: verification.deleted.length, hashed: resumed ? 0 : verification.hashed,
+        statted: resumed ? 0 : verification.statted, ...(seed ? { seedFrom: seed.snapshotId } : {}) });
       if (verification.noop) {
         this.roundPreparation.seedState = seed ? "binding" : undefined;
         // Zero diff: the own binding only moves its watermark; a seed binds the sibling's snapshot after a full manifest/file check.
@@ -886,7 +887,7 @@ export class WorkspaceIndex {
       // A full job monopolizes the full slot, and a delta can escalate to full. An unused
       // checkout never competes for either. All hints remain owed for the first real query.
       if (this.schedule.speculative) {
-        this.tracker.abandon(round);
+        this.initial.pause(againstOwn, !bound && Boolean(seed));
         return;
       }
       this.roundPreparation.seedState = "building";
@@ -974,6 +975,7 @@ export class WorkspaceIndex {
         this.base = undefined;
         // The census the builder published is the one this round verified (same content identity):
         // the next round's base takes it from here instead of reading every row back through the pool.
+        this.schedule.published();
         this.publishedEntries = detail.censusDiverged ? undefined : { snapshotId: binding.snapshotId, entries: verification.entries };
         Object.assign(detail, { snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion, boundAt: Date.now() });
         this.finish("published", mode, started, undefined, detail, seenThrough);
@@ -998,6 +1000,7 @@ export class WorkspaceIndex {
     } finally {
       seed?.lease.release();
       await probe.close();
+      if (!bound) this.initial.settled(round, started, detail, this.lastError !== undefined);
     }
   }
 

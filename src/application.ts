@@ -1,8 +1,11 @@
 // input: Process-level Java LSP dependencies and MCP tool requests.
 // output: One shared application lifecycle across protocol server instances.
 // pos: Transport-neutral owner of aliases, repo resolution, runtimes, drain, and shutdown.
+import { CheckoutAuthority } from "./worktree-inheritance.js";
 import { AliasRegistry } from "./alias-registry.js";
+import { worktreeOwnerTelemetrySink } from "./telemetry/worktree-telemetry.js";
 import { registeredWorktree, type WorktreeNotice } from "./worktree-prewarm.js";
+import type { WorktreeNoticeRejection, WorktreePrewarmEvent, WorktreePrewarmRecord } from "./worktree-prewarm-telemetry.js";
 import { RepoResolver, type RepoResolverOptions } from "./repo-resolver.js";
 import { RepoRuntimeManager, type IndexOwnerSource } from "./repo-runtime-manager.js";
 import { RepoOwnershipManager, type RepoOwnershipProvider, type RepoOwnerTransport } from "./repo-ownership-lease.js";
@@ -33,16 +36,23 @@ export type JavaLspApplicationOptions = {
   cacheJanitorIntervalMs?: number;
   /** The index owner source for the default runtime manager (false disables the index for isolated tests). */
   index?: IndexOwnerSource;
+  onWorktreePrewarmEvent?: (event: WorktreePrewarmEvent) => void;
 };
+
+const RECENT_WORKTREE_NOTICES = 4096;
 
 export class JavaLspApplication {
   readonly transportMode: RepoOwnerTransport;
   readonly registry: AliasRegistry;
   readonly resolver: RepoResolver;
   readonly runtimes: RepoRuntimeManager;
+  readonly checkouts: CheckoutAuthority;
 
   private readonly cleanup: (options: WorktreeCacheCleanupOptions) => WorktreeCacheCleanupResult | Promise<WorktreeCacheCleanupResult>;
   private readonly cacheJanitorIntervalMs: number;
+  private readonly onWorktreePrewarmEvent?: (event: WorktreePrewarmEvent) => void;
+  private readonly recentWorktreeNotices = new Set<string>();
+  private worktreeNoticeSequence = 0;
   private readonly createdAt = Date.now();
   private readonly idleWaiters = new Set<() => void>();
   private initializePromise?: Promise<WorktreeCacheCleanupResult>;
@@ -59,6 +69,8 @@ export class JavaLspApplication {
 
   constructor(options: JavaLspApplicationOptions = {}) {
     this.transportMode = options.transportMode ?? "stdio";
+    this.onWorktreePrewarmEvent = options.onWorktreePrewarmEvent ??
+      (this.transportMode === "streamable_http" ? worktreeOwnerTelemetrySink() : undefined);
     this.registry = options.registry ?? new AliasRegistry(options.projectsConfigPath);
     this.resolver = options.resolver ?? new RepoResolver(this.registry, options.resolverOptions ?? {
       cwdFallback: this.transportMode === "streamable_http" ? "reject" : "allow"
@@ -76,6 +88,7 @@ export class JavaLspApplication {
       undefined,
       options.ownership ?? new RepoOwnershipManager({ transport: this.transportMode })
     );
+    this.checkouts = new CheckoutAuthority(this.registry, this.runtimes);
     this.cleanup = options.cleanup ?? (cleanupOptions => cleanupStaleWorktreeCachesAsync(cleanupOptions));
     this.cacheJanitorIntervalMs = normalizeCacheJanitorIntervalMs(
       options.cacheJanitorIntervalMs ?? cacheJanitorIntervalMs()
@@ -121,20 +134,56 @@ export class JavaLspApplication {
 
   /** A single speculative first round, never a waiting list or a pin. */
   async prewarmWorktree(notice: WorktreeNotice): Promise<boolean> {
-    if (this.transportMode !== "streamable_http" || this.currentState !== "ready" || this.preparingWorktree || this.activeRequests) return false;
+    const receivedAt = Date.now();
+    const attemptId = ++this.worktreeNoticeSequence;
+    const record = (event: WorktreePrewarmRecord) => {
+      try {
+        this.onWorktreePrewarmEvent?.({ source: "creator", workspaceId: notice.workspaceId, attemptId, ...event });
+      } catch {
+        // Telemetry must not change HTTP or admission outcomes.
+      }
+    };
+    const reject = (reason: WorktreeNoticeRejection, validationMs?: number): false => {
+      record({ type: "worktree-notice", outcome: "rejected", reason, receivedAt, validationMs });
+      return false;
+    };
+    const blocked = () => this.worktreePrewarmBlocked();
+    const gate = blocked();
+    if (gate) return reject(gate);
+    if (this.preparingWorktree) return reject("prewarm-busy");
+    const identity = JSON.stringify([notice.familyHash, notice.slot, notice.workspaceId]);
+    if (this.recentWorktreeNotices.has(identity)) return reject("duplicate");
     this.preparingWorktree = true;
     let started = false;
     try {
+      const validating = performance.now();
       const repoRoot = await registeredWorktree(this.registry, notice);
-      if (!repoRoot || this.currentState !== "ready" || this.activeRequests) return false;
-      const pending = this.runtimes.prewarmRepo({ repoRoot }, notice.workspaceId);
+      const validationMs = performance.now() - validating;
+      if (!repoRoot) return reject("ineligible-checkout", validationMs);
+      const interrupted = blocked();
+      if (interrupted) return reject(interrupted, validationMs);
+      this.rememberWorktreeNotice(identity);
+      record({ type: "worktree-notice", outcome: "accepted", receivedAt, validationMs });
+      const pending = this.runtimes.prewarmRepo({ repoRoot }, notice.workspaceId, { blocked, record });
       started = true;
-      void pending.catch(error => console.error("[codex-java-lsp] worktree prewarm failed", error))
+      void pending.catch(() => console.error("[codex-java-lsp] worktree prewarm failed"))
         .finally(() => { this.preparingWorktree = false; });
       return true;
     } finally {
       if (!started) this.preparingWorktree = false;
     }
+  }
+
+  private worktreePrewarmBlocked(): "not-ready" | "foreground-busy" | undefined {
+    if (this.transportMode !== "streamable_http" || this.currentState !== "ready") return "not-ready";
+    return this.activeRequests ? "foreground-busy" : undefined;
+  }
+
+  private rememberWorktreeNotice(identity: string): void {
+    this.recentWorktreeNotices.add(identity);
+    if (this.recentWorktreeNotices.size <= RECENT_WORKTREE_NOTICES) return;
+    const oldest = this.recentWorktreeNotices.values().next();
+    if (!oldest.done) this.recentWorktreeNotices.delete(oldest.value);
   }
 
   async runRequest<T>(operation: () => Promise<T>): Promise<T> {
@@ -225,6 +274,7 @@ export class JavaLspApplication {
       this.closePromise = (async () => {
         try {
           await this.cacheJanitorInFlight?.catch(() => undefined);
+          await this.checkouts.close();
           await this.runtimes.shutdownAll({ releaseOwnership });
           if (requestedOwnershipRelease && !releaseOwnership) {
             throw new Error(`Refusing to release repository ownership while ${activeAtClose} MCP request(s) are active.`);

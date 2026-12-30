@@ -800,7 +800,7 @@
   },
   "src/java-index/snapshot/index-owner.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 8
+      "count": 6
     },
     "complexity": {
       "count": 1
@@ -1196,11 +1196,6 @@
   "src/telemetry/impact-telemetry.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 2
-    }
-  },
-  "src/telemetry/impact-telemetry.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
     }
   },
   "src/tools/impact.test.ts": {

@@ -15,17 +15,17 @@ export const worktreeNoticeSchema = z.object({
 
 export type WorktreeNotice = z.infer<typeof worktreeNoticeSchema>;
 
-export async function worktreeNotice(root: string, expectedIdentity?: string): Promise<WorktreeNotice | undefined> {
+export async function worktreeNotice(root: string, expectedIdentity?: string, certified = false): Promise<WorktreeNotice | undefined> {
   const initial = await rootIdentityOf(root);
   if (expectedIdentity !== undefined && expectedIdentity !== initial.dev + ":" + initial.ino) return;
   const identity = await resolveWorktreeIdentity(root);
   if (!identity.gitDir || identity.gitTopLevel !== root || !isVerifiedLinkedWorktree(identity, identity.gitCommonDir)) return;
-  if (!(await lstat(path.join(identity.gitDir, "index"))).isFile() || !await hasCheckedOutJava(root)) return;
+  if (!(await lstat(path.join(identity.gitDir, "index"))).isFile() || (!certified && !await hasCheckedOutJava(root))) return;
   return worktreeNoticeSchema.parse({ familyHash: identity.familyHash, slot: path.basename(identity.gitDir),
     workspaceId: workspaceIdFor(initial) });
 }
 
-export async function registeredWorktree(registry: AliasRegistry, notice: WorktreeNotice): Promise<string | undefined> {
+export async function registeredWorktree(registry: AliasRegistry, notice: WorktreeNotice, certified = false): Promise<string | undefined> {
   try {
     await registry.reloadIfChanged();
     if (registry.status().lastReloadError) return;
@@ -43,7 +43,7 @@ export async function registeredWorktree(registry: AliasRegistry, notice: Worktr
     const candidate = await resolveWorktreeIdentity(root);
     if (candidate.gitDir !== slot || candidate.gitTopLevel !== root || !isVerifiedLinkedWorktree(candidate, gitCommonDir)) return;
     if (workspaceIdFor(await rootIdentityOf(root)) !== notice.workspaceId) return;
-    if ((await lstat(path.join(slot, "index"))).isFile() && await hasCheckedOutJava(root)) return root;
+    if ((await lstat(path.join(slot, "index"))).isFile() && (certified || await hasCheckedOutJava(root))) return root;
   } catch (error) {
     rethrowIfTerminal(error);
     // Missing registration or a checkout removed during validation leaves indexing to the first request.

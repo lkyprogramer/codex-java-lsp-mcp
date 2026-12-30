@@ -54,3 +54,26 @@ test("S5b stop settles a pre-dispatch waiter and waits for an in-flight round", 
   await stop;
   assert.equal(drained, true);
 });
+
+test("Git noise cannot shorten the first save window and publication restores the normal delay", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let due = false, runs = 0;
+  const tracker = { hasWork: () => due, fullHashDueAt: () => Infinity, requireDueFullHash: () => false };
+  const schedule = new WorkspaceRounds(tracker, true, async () => { runs++; due = false; }, () => {});
+  schedule.adopt();
+  schedule.signal();
+  t.mock.timers.tick(20);
+  due = true;
+  schedule.signal();
+  t.mock.timers.tick(49);
+  assert.equal(runs, 0);
+  t.mock.timers.tick(1);
+  await schedule.firstRoundSettled();
+  assert.equal(runs, 1);
+  schedule.published();
+  due = true;
+  schedule.signal();
+  t.mock.timers.tick(25);
+  assert.equal(runs, 2);
+  await schedule.stop();
+});

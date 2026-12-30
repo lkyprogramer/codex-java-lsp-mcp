@@ -141,6 +141,7 @@ export type TelemetrySink = { record(row: Record<string, unknown>): void; flush(
 export type ImpactTelemetryOptions = {
   dir?: string; now?: () => Date; appendFile?: (file: string, data: string) => void;
   enabled?: boolean; maxBuffer?: number; flushEveryMs?: number; env?: NodeJS.ProcessEnv;
+  series?: "impact" | "worktree";
 };
 
 export function telemetryEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -244,6 +245,7 @@ export function createImpactTelemetry(options: ImpactTelemetryOptions = {}): Tel
   const env = options.env ?? process.env;
   const enabled = options.enabled ?? telemetryEnabled(env);
   const dir = options.dir ?? telemetryDir(env);
+  const series = options.series ?? "impact";
   const now = options.now ?? (() => new Date());
   const append = options.appendFile ?? ((file, data) => {
     mkdirSync(path.dirname(file), { recursive: true });
@@ -251,21 +253,25 @@ export function createImpactTelemetry(options: ImpactTelemetryOptions = {}): Tel
   });
   const maxBuffer = options.maxBuffer ?? 50;
   const buffer: string[] = [];
-  if (enabled) gcOldFiles(dir, now());
+  let pendingFlush: NodeJS.Timeout | undefined;
+  if (enabled) gcOldFiles(dir, now(), series);
   const flush = (): void => {
+    if (pendingFlush) clearTimeout(pendingFlush);
+    pendingFlush = undefined;
     if (!enabled || buffer.length === 0) return;
     const stamp = now();
-    const file = path.join(dir, `impact-${stamp.getUTCFullYear()}${pad(stamp.getUTCMonth() + 1)}${pad(stamp.getUTCDate())}.jsonl`);
+    const file = path.join(dir, `${series}-${stamp.getUTCFullYear()}${pad(stamp.getUTCMonth() + 1)}${pad(stamp.getUTCDate())}.jsonl`);
     try { append(file, `${buffer.splice(0).join("\n")}\n`); } catch { /* drop */ }
   };
   const flushMs = options.flushEveryMs ?? 5000;
-  if (enabled && flushMs > 0) setInterval(flush, flushMs).unref();
+  if (enabled && flushMs > 0 && series === "impact") setInterval(flush, flushMs).unref();
   return {
     record(row: Record<string, unknown>): void {
       if (!enabled) return;
       try {
         buffer.push(JSON.stringify(row));
         if (buffer.length >= maxBuffer) flush();
+        else if (series === "worktree" && flushMs > 0 && !pendingFlush) pendingFlush = setTimeout(flush, flushMs).unref();
       } catch { /* drop */ }
     },
     flush
@@ -344,14 +350,14 @@ function defaultSinkFor(env: NodeJS.ProcessEnv): TelemetrySink {
   return defaultSink;
 }
 
-function gcOldFiles(dir: string, now: Date): void {
+function gcOldFiles(dir: string, now: Date, series: NonNullable<ImpactTelemetryOptions["series"]>): void {
   try {
     mkdirSync(dir, { recursive: true });
     const cutoff = now.getTime() - 30 * DAY_MS;
     for (const name of readdirSync(dir)) {
-      const match = name.match(/^impact-(\d{8})\.jsonl$/);
-      if (!match) continue;
-      const stamp = match[1]!;
+      const match = name.match(/^(impact|worktree)-(\d{8})\.jsonl$/);
+      if (match?.[1] !== series) continue;
+      const stamp = match[2];
       const fileTime = Date.UTC(Number(stamp.slice(0, 4)), Number(stamp.slice(4, 6)) - 1, Number(stamp.slice(6, 8)));
       if (fileTime < cutoff) unlinkSync(path.join(dir, name));
     }

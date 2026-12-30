@@ -34,9 +34,12 @@ export async function captureSource(repoRoot: string, absolutePath: string): Pro
  * Unlike captureSource it keeps no bytes and takes no fd stat pair: the caller lstats the path around
  * the read and caches the hash only when that stat key did not move.
  */
-export async function hashSourceWithin(canonicalRoot: string, absolutePath: string): Promise<string> {
+export async function hashSourceWithin(canonicalRoot: string, absolutePath: string): Promise<{ hash: string; bytes: number }> {
  const fd = await open(await resolvedWithin(canonicalRoot, absolutePath), "r");
- try {return createHash("sha256").update(await fd.readFile()).digest("hex");} finally {await fd.close();}
+ try {
+  const bytes = await fd.readFile();
+  return { hash: createHash("sha256").update(bytes).digest("hex"), bytes: bytes.length };
+ } finally {await fd.close();}
 }
 
 export function fileStatOf(info: BigIntStats): FileStat {
@@ -52,7 +55,7 @@ export function isMissing(error: unknown): boolean {
   return code === "ENOENT" || code === "ENOTDIR";
 }
 
-export type SourceHash = { index: number; hash: string; key?: string };
+export type SourceHash = { index: number; hash: string; bytes: number; key?: string };
 
 /** Worker only. Like hashSourceWithin, verify the path under the canonical root before reading it.
  * A change during capture still contributes its bytes but never populates the stat cache. */
@@ -64,10 +67,11 @@ export function hashSourcesSync(root: string, paths: readonly string[]): SourceH
       const before = lstatSync(absolute, { bigint: true });
       if (!before.isFile()) continue;
       const file = checkedPath(root, absolute, realpathSync.native(absolute));
-      const hash = createHash("sha256").update(readFileSync(file)).digest("hex");
+      const bytes = readFileSync(file);
+      const hash = createHash("sha256").update(bytes).digest("hex");
       const key = statKey(before);
       const after = lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
-      result.push({ index, hash, ...(after && statKey(after) === key ? { key } : {}) });
+      result.push({ index, hash, bytes: bytes.length, ...(after && statKey(after) === key ? { key } : {}) });
     } catch (error) {
       if (!isMissing(error)) throw error;
       // A deleted member is absent from this census. Its wake-up also survives the round cut.

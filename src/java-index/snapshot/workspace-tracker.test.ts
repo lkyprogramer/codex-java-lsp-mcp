@@ -683,6 +683,55 @@ test("a full-stat signal during a path round survives it, and an abandoned perio
   } finally { await teardown(ctx); }
 });
 
+test("P0 a failed verification retains counts for completed reads", async t => {
+  const completed: string[] = [];
+  const ctx = await setup({ afterRead: file => { completed.push(file); throw new Error("interrupted after read"); } });
+  t.after(async () => { await ctx.tracker.stop(); await teardown(ctx); });
+  const round = await dispatch(ctx);
+  const counts = { hashed: 0, statted: 0, directories: 0, sourceBytes: 0 };
+  await assert.rejects(ctx.tracker.verify(round, undefined, counts), /interrupted after read/);
+  assert.ok(completed.length > 0 && completed.length < MEMBERS);
+  assert.equal(counts.hashed, completed.length);
+  assert.equal(counts.sourceBytes, completed.reduce((n, file) => n + readFileSync(path.join(ctx.repo, file)).length, 0));
+  assert.ok(counts.sourceBytes > 0 && counts.directories > 0);
+});
+
+for (const trigger of ["fence-edit", "binding", "empty-layout", "interval", "fence-error", "ignored", "stop"] as const) {
+  test("P0 handoff checks the deferred census once: " + trigger, async t => {
+    let now = 0;
+    const ctx = await setup({ now: () => now });
+    const { tracker, source } = ctx;
+    t.after(async () => { await tracker.stop(); await teardown(ctx); });
+    const round = await dispatch(ctx);
+    const first = await verify(ctx, round);
+    assert.equal(first.sourceBytes, [...first.entries.keys()].reduce((sum, file) =>
+      sum + readFileSync(path.join(ctx.repo, file)).length, 0));
+    assert.ok(first.directories > 0);
+    assert.equal(tracker.deferUntilDemand(first), true);
+    assert.equal(tracker.status(), "STALE");
+    if (trigger === "stop") {
+      await tracker.stop();
+      assert.equal(tracker.deferredRound, undefined);
+      return;
+    }
+    if (trigger === "interval") now += 10 * 60 * 1000;
+    if (trigger === "empty-layout") await mkdir(path.join(ctx.repo, "docs/sql"), { recursive: true });
+    source.hooks.onFence = () => {
+      if (trigger === "fence-edit") source.emit(FILE_MODIFIED, serviceRel);
+      if (trigger === "ignored") source.emit(FILE_MODIFIED, "target/cache");
+      if (trigger === "fence-error") throw new Error("fence failed");
+    };
+    const take = () => tracker.takeDeferred(() => round.bindingVersion + Number(trigger === "binding"));
+    if (trigger === "fence-error") await assert.rejects(take(), /fence failed/);
+    else assert.equal(await take(), trigger === "ignored" ? first : undefined);
+    assert.equal(await take(), undefined);
+    assert.equal(tracker.status(), "STALE");
+    if (trigger === "ignored") tracker.abandon(round);
+    source.hooks.onFence = undefined;
+    assert.equal((await dispatch(ctx)).mode, "full-hash", "handoff alone never confirms startup");
+  });
+}
+
 test("a large full hash agrees with individual reads, including Unicode, empty files and escaped subtrees", async t => {
   const ctx = await setup({}, async repo => {
     const dir = path.join(repo, "src/main/java");
@@ -692,10 +741,14 @@ test("a large full hash agrees with individual reads, including Unicode, empty f
   const initial = await dispatch(ctx);
   const snapshot = await verify(ctx, initial);
   assert.equal(snapshot.hashed, MEMBERS + 1000);
+  let bytes = 0;
   for (const [relative, entry] of snapshot.entries) {
-    const hash = createHash("sha256").update(readFileSync(path.join(ctx.repo, relative))).digest("hex");
+    const input = readFileSync(path.join(ctx.repo, relative));
+    bytes += input.length;
+    const hash = createHash("sha256").update(input).digest("hex");
     assert.equal(entry.hash, hash);
   }
+  assert.equal(snapshot.sourceBytes, bytes);
   const { runSealStep } = await import("./seal.js");
   const paths = [serviceRel, "gone.java", "src/main/java", "link.java"];
   await symlink(path.join(ctx.repo, serviceRel), path.join(ctx.repo, "link.java"));
@@ -705,4 +758,48 @@ test("a large full hash agrees with individual reads, including Unicode, empty f
   await writeFile(path.join(ctx.base, "external.java"), "class Outside {}");
   await symlink(ctx.base, path.join(ctx.repo, "escape"));
   await assert.rejects(runSealStep({ step: "hash-sources", root: ctx.repo, paths: ["escape/external.java"] }), /outside repo root/);
+});
+
+test("managed checkout shares the initial map, verifies immediate edits and never carries proof across a gap", async t => {
+  const ctx = await setup();
+  t.after(() => teardown(ctx));
+  const origin = await verify(ctx, await dispatch(ctx));
+  const proof = { entries: origin.entries, contentManifestId: origin.contentManifestId, snapshotId: "sealed-origin",
+    buildKey: origin.round.buildKey, layout: origin.round.layout };
+  const start = async (buildKey = proof.buildKey) => {
+    const active = await WorkspaceTracker.start({ canonicalRoot: ctx.repo, source: ctx.source.factory,
+      inherit: async () => ({ ...proof, buildKey }) });
+    t.after(() => active.stop());
+    return active;
+  };
+  const capture = async (tracker: WorkspaceTracker) => tracker.verify(await tracker.dispatch({ bindingVersion: 0 }));
+  const target = await start();
+  assert.notEqual(target.trackerEpoch, ctx.tracker.trackerEpoch);
+  const clean = await capture(target);
+  assert.equal(clean.entries, origin.entries);
+  assert.equal(clean.inheritedSnapshot, proof.snapshotId);
+  assert.deepEqual([clean.hashed, clean.directories, clean.sourceBytes], [0, 0, 0]);
+  await target.restartStream();
+  assert.equal((await capture(target)).hashed, MEMBERS);
+  assert.equal((await capture(await start("other-build"))).hashed, MEMBERS);
+  const dropped = await start();
+  ctx.source.emit(F.KernelDropped, "");
+  assert.equal((await capture(dropped)).hashed, MEMBERS);
+  const concurrent = await WorkspaceTracker.start({ canonicalRoot: ctx.repo, source: ctx.source.factory,
+    inherit: async () => { ctx.source.emit(F.UserDropped, ""); return proof; } });
+  t.after(() => concurrent.stop());
+  assert.equal((await capture(concurrent)).hashed, MEMBERS);
+  for (const file of [serviceRel, mapperRel]) {
+    const editable = await start();
+    const original = await readFile(path.join(ctx.repo, file));
+    const changed = Buffer.concat([original, Buffer.from("\n")]);
+    await writeFile(path.join(ctx.repo, file), changed);
+    ctx.source.emit(FILE_MODIFIED, file);
+    const result = await capture(editable);
+    assert.equal(result.hashed, 1);
+    assert.equal(result.sourceBytes, changed.length);
+    assert.equal(result.entries.get(file)?.hash, createHash("sha256").update(changed).digest("hex"));
+    assert.notEqual(result.entries.get(file)?.hash, proof.entries.get(file)?.hash);
+    await writeFile(path.join(ctx.repo, file), original);
+  }
 });

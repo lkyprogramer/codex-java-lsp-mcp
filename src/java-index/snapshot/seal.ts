@@ -202,32 +202,44 @@ export async function sealJobDatabase(layout: Mac1Layout, jobDir: string, option
     const at = performance.now();
     try { return await work(); } finally { timings[name] = performance.now() - at; }
   };
-  await timed("checkpointMs", () => runSealStep({ step: "checkpoint", source }));
-  await options.faultAt?.("sealed-checkpointed");
   const noSidecars = () => {
     for (const suffix of SIDECARS) if (existsSync(`${source}${suffix}`)) throw new Error(`seal: ${DB_FILE}${suffix} remains`);
   };
-  noSidecars();
-  await chmod(source, 0o444);
-  const before = await stat(source, { bigint: true });
-  const bytes = Number(before.size);
   let manifest: SnapshotManifest, verified: { bytes: number; sha256: string } | undefined;
-  if (mode === "full") {
-    const file = await verifyDatabaseFile(source, { faultAt: options.faultAt, timings });
-    verified = file;
-    manifest = await timed("manifestMs", () => runSealStep<SnapshotManifest>({ step: "manifest", source, sealed: { snapshotId, bytes, pageSize: file.pageSize } }));
+  let beforeKey: string;
+  if (mode === "delta" && !options.faultAt) {
+    const start = performance.now();
+    const delta = await runSealStep<{ manifest: SnapshotManifest; key: string; verifyMs: number }>(
+      { step: "checkpoint-delta", source, snapshotId });
+    timings.verifyMs = delta.verifyMs;
+    timings.checkpointMs = performance.now() - start - delta.verifyMs;
+    beforeKey = delta.key;
+    manifest = delta.manifest;
   } else {
-    manifest = await timed("verifyMs", () => runSealStep<SnapshotManifest>({ step: "seal-delta", source, sealed: { snapshotId, bytes } }));
+    await timed("checkpointMs", () => runSealStep({ step: "checkpoint", source }));
+    await options.faultAt?.("sealed-checkpointed");
+    noSidecars();
+    await chmod(source, 0o444);
+    const before = await stat(source, { bigint: true });
+    beforeKey = statKey(before);
+    const bytes = Number(before.size);
+    if (mode === "full") {
+      const file = await verifyDatabaseFile(source, { faultAt: options.faultAt, timings });
+      verified = file;
+      manifest = await timed("manifestMs", () => runSealStep<SnapshotManifest>({ step: "manifest", source, sealed: { snapshotId, bytes, pageSize: file.pageSize } }));
+    } else {
+      manifest = await timed("verifyMs", () => runSealStep<SnapshotManifest>({ step: "seal-delta", source, sealed: { snapshotId, bytes } }));
+    }
   }
   const persistStarted = performance.now();
   await options.faultAt?.("sealed-verified");
   // Cover the entire read interval, including hash and manifest, before rename.
   noSidecars();
   const after = await stat(source, { bigint: true });
-  if (["dev", "ino", "size", "mtimeNs", "ctimeNs"].some(key => before[key as keyof typeof before] !== after[key as keyof typeof after])) {
+  if (beforeKey !== statKey(after)) {
     throw new Error("seal: database changed during verification");
   }
-  if (verified && verified.bytes !== bytes) throw new Error("seal: database changed during verification");
+  if (verified && verified.bytes !== Number(after.size)) throw new Error("seal: database changed during verification");
   const staging = path.join(jobDir, "sealed");
   await mkdir(staging);
   await rename(source, path.join(staging, DB_FILE));
