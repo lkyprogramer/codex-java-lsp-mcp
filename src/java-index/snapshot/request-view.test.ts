@@ -23,6 +23,7 @@ import { javaParameterId, scopedNamedTypeId } from "../stable-id.js";
 import { idleWorktreeBatch, IndexOwner, type IndexOwnerOptions, type OwnerEvent } from "./index-owner.js";
 import type { QueryRequest } from "./query-ops.js";
 import { snapshotIndexStatus, SnapshotJavaIndexClient, withRequestView, type RequestView } from "./request-view.js";
+import { MANIFEST_FILE, readSealedManifest } from "./seal.js";
 import { FSEVENT_FLAGS, type TrackerSourceFactory } from "./workspace-tracker.js";
 
 const dirname = import.meta.dirname;
@@ -97,6 +98,53 @@ async function bound(ctx: Ctx, root = ctx.repo) {
   await until(() => ctx.owner.store.binding(workspace.workspaceId) && workspace.trackerStatus() === "FRESH" && !workspace.status().roundInFlight, `first publish ${root}`, 120_000);
   return { workspace, binding: ctx.owner.store.binding(workspace.workspaceId)! };
 }
+
+test("an incompatible schema stays NOT_READY until a new snapshot replaces the recovered binding", async t => {
+  const ctx = await setup(t);
+  const { binding } = await bound(ctx);
+  await ctx.owner.stop();
+  const layout = ctx.owner.store.layout;
+  const manifest = await readSealedManifest(layout, binding.snapshotId);
+  const file = path.join(layout.snapshots, binding.snapshotId, MANIFEST_FILE);
+  await chmod(file, 0o644);
+  await writeFile(file, JSON.stringify({ ...manifest, schemaVersion: 15 }));
+  await chmod(file, 0o444);
+
+  const sealing = deferred<void>();
+  const resume = deferred<void>();
+  const owner = await IndexOwner.open({
+    cacheRoot: path.join(ctx.base, "cache"), trackerSource: root => ctx.sources.factory(root),
+    gc: false, roundDelayMs: 5,
+    faultAt: async point => {
+      if (point !== "sealed-verified") return;
+      sealing.resolve();
+      await resume.promise;
+    }
+  });
+  try {
+    assert.equal(owner.store.acquireBound(binding.workspaceId, "request"), undefined);
+    assert.deepEqual(owner.store.seedCandidates("other-workspace", binding.buildKey), []);
+    assert.equal(owner.store.bindingVersionOf(binding.workspaceId), binding.bindingVersion);
+    assert.deepEqual(await owner.store.tryReclaim({ snapshotId: binding.snapshotId }), { reclaimed: false, reason: "bound" });
+    await owner.workspace(ctx.repo);
+    await DeadlineBudget.fromTimeout(60_000).race("test.rebuild", sealing.promise);
+    await request({ ...ctx, owner }, ctx.repo, 2_000, async view => {
+      assert.equal(view.labels.state, "NOT_READY");
+      assert.equal(view.labels.snapshotId, undefined);
+      await assert.rejects(view.query({ op: "implementers", args: { typeId: "type:Demo", limit: 1 } }),
+        { code: "INDEX_PARTIAL", message: /NOT_READY/ });
+    }).run;
+    resume.resolve();
+    const next = await bound({ ...ctx, owner });
+    assert.notEqual(next.binding.snapshotId, binding.snapshotId);
+    assert.equal(next.binding.bindingVersion, binding.bindingVersion + 1);
+    assert.equal((await readSealedManifest(layout, next.binding.snapshotId)).schemaVersion, manifest.schemaVersion);
+    assert.equal(await request({ ...ctx, owner }, ctx.repo, 10_000, async view => view.labels.state).run, "FRESH");
+  } finally {
+    resume.resolve();
+    await owner.stop();
+  }
+});
 
 test("worktree GC wraps its bounded batch when a linked binding becomes due after reopening", () => {
   const fixedOnly = idleWorktreeBatch(["main"], 0);

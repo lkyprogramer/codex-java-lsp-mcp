@@ -94,7 +94,7 @@ mac1/
 
 旧版私有 Gradle home 位于快照树之外。升级保留该目录供回滚，snapshot/workspace GC 不遍历它。
 
-已存在的 linked worktree 可以按 48 小时静态索引闲置期回收。默认关闭，`JAVA_LSP_STATIC_WORKTREE_GC=observe` 仅记录候选，`enforce` 才允许到期解绑。主仓库和配置中按 `pinned ?? lspEnabled ?? false` 选中的规范根受保护。实际前台静态事实读取续期，包括内存命中。状态读取、预热和后台构建不续期。`observations.json` 是批量写入的观测记录。owner 重启后无法证明上一次写入覆盖最后一次访问，因此首次重新确认时给足 48 小时。活跃请求、在途构建和共享快照租约可以延后解绑。解除绑定后，现有快照 GC 才判断能否删除 SQLite。回收单位是 workspace binding 和可回收快照。Git worktree、未提交文件和旧版私有目录保留。
+已存在的 linked worktree 可以按 48 小时静态索引闲置期回收。默认关闭，`JAVA_LSP_STATIC_WORKTREE_GC=observe` 仅记录候选，`enforce` 才允许到期解绑。主仓库和配置中按 `pinned ?? lspEnabled ?? false` 选中的规范根受保护。实际前台静态事实读取续期，包括内存命中。状态读取、预热和后台构建不续期。`observations.json` 是批量写入的观测记录。正常关停时，owner 刷新待写的访问记录并写入 `mac1/idle-checkpoint.json`。重启时消费该检查点，以首次观察、最后静态访问与可信时间下限中的最晚时间恢复闲置时长，运行中用单调时钟计时。首次升级、异常退出、停用过跟踪或时间记录无效时重新给足 48 小时。旧 SQL schema 绑定不能用于请求或作为种子，重建期间返回 `NOT_READY`。仅因 schema 不兼容而隔离的绑定也按同一闲置规则回收。活跃请求、在途构建和共享快照租约可以延后解绑。解除绑定后，现有快照 GC 才判断能否删除 SQLite。回收单位是 workspace binding 和可回收快照。Git worktree、未提交文件和旧版私有目录保留。
 
 发布次序：私有写入完成 → checkpoint/关闭所有写句柄 → integrity/外键/census/派生校验 → 保证无 WAL/SHM → 写封存 manifest → 同卷 rename 到 snapshots 并同步文件/目录 → 写临时 binding、同步并原子 rename → 同步 workspace 目录。失败结果不得进入绑定。SIGKILL 恢复与断电耐久分开报告；fsync API 调用过不等于做过断电试验。
 

@@ -792,7 +792,7 @@
   },
   "src/java-index/snapshot/index-owner.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 6
+      "count": 5
     },
     "complexity": {
       "count": 1
@@ -904,7 +904,7 @@
   },
   "src/java-index/snapshot/worktree-idle.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 3
+      "count": 2
     }
   },
   "src/java-index/sql/entity-search-bounded.test.ts": {
