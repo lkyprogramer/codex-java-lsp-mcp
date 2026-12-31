@@ -14,9 +14,10 @@ import {
 } from "./worktree-cache-cleanup.js";
 import { validateJdtlsTransportEnvironment } from "./jdtls-session.js";
 import { warmupInstalledJdks } from "./project-jdk.js";
+import { RequestDrainLifecycle, type RequestDrainState } from "./request-drain-lifecycle.js";
 
 
-export type JavaLspApplicationState = "created" | "ready" | "draining" | "closed";
+export type JavaLspApplicationState = RequestDrainState;
 
 export type JavaLspApplicationCloseOptions = {
   releaseOwnership?: boolean;
@@ -44,8 +45,7 @@ export class JavaLspApplication {
 
   private readonly cleanup: (options: WorktreeCacheCleanupOptions) => WorktreeCacheCleanupResult | Promise<WorktreeCacheCleanupResult>;
   private readonly cacheJanitorIntervalMs: number;
-  private readonly createdAt = Date.now();
-  private readonly idleWaiters = new Set<() => void>();
+  private readonly lifecycle = new RequestDrainLifecycle();
   private initializePromise?: Promise<WorktreeCacheCleanupResult>;
   private closePromise?: Promise<void>;
   private forceClosePromise?: Promise<void>;
@@ -53,8 +53,6 @@ export class JavaLspApplication {
   private cacheJanitorInFlight?: Promise<WorktreeCacheCleanupResult>;
   private cacheJanitorTickInFlight = false;
   private prewarmStopped = false;
-  private activeRequests = 0;
-  private currentState: JavaLspApplicationState = "created";
   private cacheJanitorTimer?: NodeJS.Timeout;
 
   constructor(options: JavaLspApplicationOptions = {}) {
@@ -84,15 +82,11 @@ export class JavaLspApplication {
   }
 
   state(): { state: JavaLspApplicationState; activeRequests: number; uptimeMs: number } {
-    return {
-      state: this.currentState,
-      activeRequests: this.activeRequests,
-      uptimeMs: Math.max(0, Date.now() - this.createdAt)
-    };
+    return this.lifecycle.snapshot();
   }
 
   initialize(): Promise<WorktreeCacheCleanupResult> {
-    if (this.closePromise || this.forceClosePromise || this.currentState === "closed") {
+    if (this.closePromise || this.forceClosePromise || this.lifecycle.state === "closed") {
       return Promise.reject(new Error("codex-java-lsp application is closed"));
     }
     if (!this.initializePromise) {
@@ -106,8 +100,7 @@ export class JavaLspApplication {
           console.error("[codex-java-lsp] abandoned JDT reap failed", error);
         }
         const result = await this.runCacheJanitor();
-        if (this.currentState === "created" && !this.closePromise && !this.forceClosePromise) {
-          this.currentState = "ready";
+        if (!this.closePromise && !this.forceClosePromise && this.lifecycle.markReady()) {
           this.startCacheJanitor();
         }
         return result;
@@ -119,7 +112,7 @@ export class JavaLspApplication {
   /** HTTP daemon only. JDK cache first, then one pinned repo at a time, no JDT. */
   startPinnedRepoPrewarm(): Promise<void> {
     if (this.transportMode !== "streamable_http") return Promise.resolve();
-    if (this.prewarmStopped || this.currentState !== "ready") return Promise.resolve();
+    if (this.prewarmStopped || this.lifecycle.state !== "ready") return Promise.resolve();
     if (!this.prewarmPromise) {
       this.prewarmPromise = this.prewarmPinnedRepos();
     }
@@ -127,51 +120,37 @@ export class JavaLspApplication {
   }
 
   async runRequest<T>(operation: () => Promise<T>): Promise<T> {
-    if (this.currentState !== "ready") {
-      throw new Error(this.currentState === "draining"
+    const release = this.lifecycle.enterRequest();
+    if (!release) {
+      const current = this.lifecycle.state;
+      throw new Error(current === "draining"
         ? "codex-java-lsp is draining"
-        : `codex-java-lsp is not ready (${this.currentState})`);
+        : `codex-java-lsp is not ready (${current})`);
     }
-    this.activeRequests += 1;
     try {
       return await operation();
     } finally {
-      this.activeRequests = Math.max(0, this.activeRequests - 1);
-      if (this.activeRequests === 0) {
-        for (const resolve of this.idleWaiters) {
-          resolve();
-        }
-        this.idleWaiters.clear();
-      }
+      release();
     }
   }
 
   async drain(deadlineMs: number): Promise<void> {
-    if (this.currentState === "closed") {
+    if (this.lifecycle.state === "closed") {
       return;
     }
-    this.currentState = "draining";
+    this.lifecycle.markDraining();
     this.prewarmStopped = true;
     this.stopCacheJanitor();
-    if (this.activeRequests === 0) {
+    if (this.lifecycle.activeCount === 0) {
       return;
     }
     if (!Number.isFinite(deadlineMs) || deadlineMs < 0) {
       throw new Error(`Invalid drain deadline: ${deadlineMs}`);
     }
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const finish = (error?: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.idleWaiters.delete(onIdle);
-        error ? reject(error) : resolve();
-      };
-      const onIdle = () => finish();
-      const timer = setTimeout(() => finish(new Error(`Timed out draining ${this.activeRequests} MCP request(s).`)), deadlineMs);
-      this.idleWaiters.add(onIdle);
-    });
+    await this.lifecycle.waitForIdle(
+      deadlineMs,
+      active => `Timed out draining ${active} MCP request(s).`
+    );
   }
 
   async shutdown(deadlineMs: number): Promise<void> {
@@ -205,11 +184,11 @@ export class JavaLspApplication {
       return this.forceClosePromise;
     }
     if (!this.closePromise) {
-      this.currentState = "draining";
+      this.lifecycle.markDraining();
       this.prewarmStopped = true;
       this.stopCacheJanitor();
       const requestedOwnershipRelease = options.releaseOwnership ?? true;
-      const activeAtClose = this.activeRequests;
+      const activeAtClose = this.lifecycle.activeCount;
       const releaseOwnership = requestedOwnershipRelease && activeAtClose === 0;
       this.closePromise = (async () => {
         try {
@@ -220,11 +199,7 @@ export class JavaLspApplication {
             throw new Error(`Refusing to release repository ownership while ${activeAtClose} MCP request(s) are active.`);
           }
         } finally {
-          this.currentState = "closed";
-          for (const resolve of this.idleWaiters) {
-            resolve();
-          }
-          this.idleWaiters.clear();
+          this.lifecycle.close();
         }
       })();
     }
@@ -236,7 +211,7 @@ export class JavaLspApplication {
       return Promise.reject(new Error(`Invalid forced application shutdown deadline: ${deadlineMs}`));
     }
     if (!this.forceClosePromise) {
-      this.currentState = "draining";
+      this.lifecycle.markDraining();
       this.prewarmStopped = true;
       this.stopCacheJanitor();
       this.forceClosePromise = (async () => {
@@ -245,11 +220,7 @@ export class JavaLspApplication {
           // Keep ownership leases until process exit, but prove our JDT children are gone.
           await this.runtimes.forceTerminateOwnedJdtls(Math.floor(deadlineMs));
         } finally {
-          this.currentState = "closed";
-          for (const resolve of this.idleWaiters) {
-            resolve();
-          }
-          this.idleWaiters.clear();
+          this.lifecycle.close();
         }
       })();
     }
@@ -259,13 +230,13 @@ export class JavaLspApplication {
   private async prewarmPinnedRepos(): Promise<void> {
     try {
       await warmupInstalledJdks();
-      if (this.prewarmStopped || this.currentState !== "ready") return;
+      if (this.prewarmStopped || this.lifecycle.state !== "ready") return;
       await this.registry.reloadIfChanged();
       const aliases = this.registry.aliases();
       const seen = new Set<string>();
       const pins: Array<{ id: string }> = [];
       for (const alias of aliases) {
-        if (this.prewarmStopped || this.currentState !== "ready") return;
+        if (this.prewarmStopped || this.lifecycle.state !== "ready") return;
         if (!alias.lspEnabled) continue;
         const root = canonicalPath(alias.root);
         if (seen.has(root)) continue;
@@ -273,7 +244,7 @@ export class JavaLspApplication {
         pins.push({ id: alias.id });
       }
       for (const pin of pins) {
-        if (this.prewarmStopped || this.currentState !== "ready") return;
+        if (this.prewarmStopped || this.lifecycle.state !== "ready") return;
         try {
           console.error(`[codex-java-lsp] pinned repo prewarm begin ${pin.id}`);
           await this.runtimes.prewarmRepo({ projectId: pin.id });
@@ -282,7 +253,7 @@ export class JavaLspApplication {
           console.error(`[codex-java-lsp] pinned repo prewarm failed (${pin.id})`, error);
         }
       }
-      if (!this.prewarmStopped && this.currentState === "ready") {
+      if (!this.prewarmStopped && this.lifecycle.state === "ready") {
         console.error(`[codex-java-lsp] pinned repo prewarm finished pins=${pins.length}`);
       }
     } catch (error) {
@@ -340,12 +311,12 @@ export class JavaLspApplication {
       return;
     }
     this.cacheJanitorTimer = setInterval(() => {
-      if (this.currentState !== "ready" || this.cacheJanitorInFlight || this.cacheJanitorTickInFlight) {
+      if (this.lifecycle.state !== "ready" || this.cacheJanitorInFlight || this.cacheJanitorTickInFlight) {
         return;
       }
       this.cacheJanitorTickInFlight = true;
       void this.registry.reloadIfChanged()
-        .then(() => (this.currentState === "ready" ? this.runCacheJanitor() : undefined))
+        .then(() => (this.lifecycle.state === "ready" ? this.runCacheJanitor() : undefined))
         .catch(() => undefined)
         .finally(() => {
           this.cacheJanitorTickInFlight = false;

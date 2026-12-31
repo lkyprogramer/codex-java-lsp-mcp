@@ -14,7 +14,8 @@
 - `generated-code.ts` | 检测 Lombok、MapStruct 等生成代码依赖与 Lombok javaagent。
 - `hooks/hook-gate.ts` | Codex advisory hook，复用 registry/resolver/path 判断。
 - `http-server.ts` | loopback stateless Streamable HTTP host。
-- `http-server-lifecycle.ts` | HTTP READY/DRAINING/CLOSED 状态、in-flight 计数与有界 drain。
+- `http-server-lifecycle.ts` | HTTP READY/DRAINING/CLOSED 状态、in-flight 计数与有界 drain（组合 `request-drain-lifecycle.ts`）。
+- `request-drain-lifecycle.ts` | 传输无关的四态请求计数与有界 drain 原语，供 `HttpServerLifecycle` 与 `JavaLspApplication` 复用。
 - `java-index/` | Tree-sitter Java AST、FQN/import resolution、静态 edges、MyBatis resources、coverage、incremental refresh；`snapshot/` 为 owner（FSEvents tracker、全局 BuildScheduler、sealed snapshot store、request view、query worker 池）。
 - `jdtls-session.ts` | transactional JDT lifecycle、restart backoff、lease heartbeat、DocumentLru、LSP notifications 与 SemanticGateway backend。
 - `mcp-server-factory.ts` | 每个 transport/session 创建独立 MCP server，并共享 application。
