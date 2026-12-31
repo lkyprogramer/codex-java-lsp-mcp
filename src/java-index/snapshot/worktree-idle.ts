@@ -1,7 +1,6 @@
-import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { lstat, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
-import { writeFileAtomic } from "../../atomic-file.js";
+import { syncDir, writeFileAtomic } from "../../atomic-file.js";
 import { rethrowIfTerminal } from "../../runtime/intelligence-error.js";
 import { workspaceDir } from "./binding.js";
 import type { SnapshotStore } from "./snapshot-store.js";
@@ -39,11 +38,18 @@ export class WorktreeIdle {
 
   static async open(store: SnapshotStore, clock: Clock | undefined, assertOwner?: () => void): Promise<WorktreeIdle | undefined> {
     const checkpoint = path.join(store.layout.root, "idle-checkpoint.json");
-    if (!clock && !existsSync(checkpoint)) return;
+    const present = await lstat(checkpoint).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (!present) return clock ? new WorktreeIdle(store, clock, checkpoint, clock.wallNow?.() ?? Date.now()) : undefined;
+    if (!present.isFile()) throw new Error("Expected a regular idle checkpoint file");
     const old = await timestamps(checkpoint);
-    // Consume the previous checkpoint even if tracking is disabled for this run.
+    // A missing checkpoint already denotes an interrupted run. Consume an existing
+    // one before serving requests, including while idle tracking is disabled.
     assertOwner?.();
-    await writeFileAtomic(checkpoint, "{}\n", 0o600);
+    await unlink(checkpoint);
+    await syncDir(store.layout.root);
     if (!clock) return;
     const now = clock.wallNow?.() ?? Date.now();
     // An interrupted process may have served reads since its last batch. Carry

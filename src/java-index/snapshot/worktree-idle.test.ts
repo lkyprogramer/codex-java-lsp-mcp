@@ -18,8 +18,9 @@ import { ownerFixture } from "../../test-support/owner-fixture.js";
 import { readBinding, workspaceDir } from "./binding.js";
 import { IndexOwner, type IndexOwnerOptions } from "./index-owner.js";
 import { PUBLICATION_HISTORY_FILE, type SnapshotPublication } from "./publication-history.js";
+import { SnapshotStore } from "./snapshot-store.js";
 import { MANIFEST_FILE, readSealedManifest } from "./seal.js";
-import { WORKTREE_IDLE_MS } from "./worktree-idle.js";
+import { WorktreeIdle, WORKTREE_IDLE_MS } from "./worktree-idle.js";
 
 const fixturesRoot = path.resolve(import.meta.dirname, "../../../fixtures/java-index-v2");
 
@@ -183,6 +184,25 @@ test("48-hour GC reclaims a v15 binding quarantined on restart using the first o
   assert.deepEqual(report?.snapshots, [snapshotId]);
   assert.equal(await readBinding(layout, workspaceId), undefined);
   await assertGitWorktreeRemains();
+});
+
+test("a missing idle checkpoint needs no startup write and a clean checkpoint is consumed before serving", async t => {
+  const { dir } = await ownerFixture(t, "ilv2-idle-first-open-");
+  const { store } = await SnapshotStore.open(dir);
+  const checkpoint = path.join(store.layout.root, "idle-checkpoint.json");
+  await chmod(store.layout.root, 0o555);
+  let idle;
+  try {
+    idle = await WorktreeIdle.open(store, {});
+    assert.ok(idle);
+    await assert.rejects(readFile(checkpoint), { code: "ENOENT" });
+  } finally {
+    await chmod(store.layout.root, 0o755);
+  }
+  await idle.close();
+  assert.ok(JSON.parse(await readFile(checkpoint, "utf8")).closedAt);
+  await WorktreeIdle.open(store, {});
+  await assert.rejects(readFile(checkpoint), { code: "ENOENT" });
 });
 
 test("a restart after disabled tracking cannot expire a worktree using an earlier checkpoint", async t => {
