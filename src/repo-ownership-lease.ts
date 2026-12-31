@@ -68,29 +68,41 @@ export class RuntimeOwnership {
 
   constructor(
     private readonly provider: RepoOwnershipProvider | undefined,
-    private readonly assertAcceptingRuntimes: () => void,
     private readonly isHeld: (lockPath: string) => boolean
   ) {}
 
-  async acquire(root: string, budget: DeadlineBudget): Promise<RepoOwnershipLease | undefined> {
+  async acquire(root: string, budget: DeadlineBudget, signal: AbortSignal): Promise<RepoOwnershipLease | undefined> {
     if (!this.provider) return undefined;
     // Same-process handles share a lock. A timed-out acquisition must finish releasing
     // it before a retry can take it, including while the retry is still probing layout.
     const previous = this.cleanup.get(root);
     if (previous) {
-      await budget.race("runtime.ownership.cleanup", previous);
-      this.assertAcceptingRuntimes();
+      await waitForRuntimeCreation(previous, budget, "runtime.ownership.cleanup", signal);
     }
+    signal.throwIfAborted();
     budget.throwIfExpired("runtime.ownership");
     if (!this.provider.acquireAsync) return this.provider.acquire(root);
     const acquiring = this.provider.acquireAsync(root);
-    return budget.race("runtime.ownership", acquiring, undefined, () => {
+    try {
+      return await waitForRuntimeCreation(acquiring, budget, "runtime.ownership", signal);
+    } catch (error) {
       const cleanup = acquiring.then(
         lease => this.releaseUnregistered(lease),
         () => undefined // Failed acquisition has no lease to release.
       ).finally(() => { this.cleanup.delete(root); });
       this.cleanup.set(root, cleanup);
-    });
+      throw error;
+    }
+  }
+
+  async drain(): Promise<void> {
+    await Promise.allSettled(this.cleanup.values());
+  }
+
+  releaseEntry(entry: { ownership?: RepoOwnershipLease }): void {
+    const lease = entry.ownership;
+    entry.ownership = undefined;
+    this.releaseUnregistered(lease);
   }
 
   /**
@@ -105,6 +117,23 @@ export class RuntimeOwnership {
     } catch {
       // Best-effort, as in shutdownAll; the creation error is the one to report.
     }
+  }
+}
+
+/** End a creation wait without assuming the underlying operation can be cancelled. */
+export async function waitForRuntimeCreation<T>(
+  operation: Promise<T>, budget: DeadlineBudget, stage: string, signal: AbortSignal
+): Promise<T> {
+  let abort: (() => void) | undefined;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    return await budget.race(stage, Promise.race([operation, cancelled]));
+  } finally {
+    if (abort) signal.removeEventListener("abort", abort);
   }
 }
 

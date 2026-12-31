@@ -35,9 +35,7 @@ import {
   MAX_FRAMEWORK_MYBATIS_NAMESPACES,
   bundleToFrameworkFileFacts,
   bundlesToRequestedDeclarations,
-  ownerTypeIdOf,
-  relativePathOfLocalTypeId,
-  relativePathOfNamedTypeId,
+  relativePathOfDeclarationId,
   type FrameworkCallees,
   type FrameworkDeclarations,
   type FrameworkFileFacts,
@@ -75,16 +73,6 @@ import {
 /** Bounds a single marker file read (e.g. pom.xml) - repositoryMarkers is meant for small dependency-declaration files, not arbitrary large sources. */
 const REPOSITORY_MARKER_MAX_BYTES = 65_536;
 
-// declarationsById is a bounded, batched lookup, not an arbitrary bulk
-// export: an uncapped id list (e.g. every callee of a hot method) could
-// resolve to hundreds of distinct files and pull their full bundles across
-// the worker IPC boundary in one call. The id cap itself is
-// MAX_DECLARATION_IDS_PER_CALL, exported from framework-index-view.ts so a
-// batching caller can chunk against the same number instead of duplicating
-// it; MAX_DECLARATION_PATHS is a second, independent bound purely internal
-// to this method (how many distinct files the bounded ids may still resolve
-// into), so it stays local.
-const MAX_DECLARATION_PATHS = 64;
 // Allow up to 100 ms of child cleanup beyond the 1 s fallback scan.
 const FOREGROUND_IMPLEMENTATION_SCAN_MS = 1_000;
 const MAX_FOREGROUND_IMPLEMENTATION_MATCHES = 64;
@@ -1194,17 +1182,19 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     await this.ensureOpened(this.generation);
     const uniqueIds = unique([...ids]);
     const boundedIds = uniqueIds.slice(0, MAX_DECLARATION_IDS_PER_CALL);
-    const relativePaths = new Set<string>();
+    const pathById = new Map<string, string>();
     for (const id of boundedIds) {
-      const ownerTypeId = ownerTypeIdOf(id);
-      const relativePath = ownerTypeId && (relativePathOfLocalTypeId(ownerTypeId) ?? relativePathOfNamedTypeId(ownerTypeId));
-      if (relativePath) relativePaths.add(relativePath);
+      const relative = relativePathOfDeclarationId(id);
+      if (relative) pathById.set(id, path.resolve(this.repoRoot, relative));
     }
-    const boundedPaths = [...relativePaths].slice(0, MAX_DECLARATION_PATHS);
-    const absolutePaths = boundedPaths.map(relative => path.resolve(this.repoRoot, relative));
+    const absolutePaths = [...new Set(pathById.values())];
     const held = this.heldProjections(absolutePaths, this.frameworkFactsByPath);
     const missing = absolutePaths.filter(file => !held.has(file));
-    const bundles = missing.length ? await this.queryFiles(missing) : [];
+    let bundles: (FrameworkDeclarations | JavaFileBundle)[] = [];
+    if (missing.length && this.client.snapshotId !== undefined && this.client.queryDeclarationsById) {
+      const uncachedIds = [...pathById].filter(([, file]) => !held.has(file)).map(([id]) => id);
+      bundles = [await this.client.queryDeclarationsById(uncachedIds, this.currentRequestOptions())];
+    } else if (missing.length) bundles = await this.queryFiles(missing);
     const result = bundlesToRequestedDeclarations([...held.values(), ...bundles], boundedIds);
     return {
       ...result,

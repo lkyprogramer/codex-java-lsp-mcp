@@ -615,7 +615,7 @@
   },
   "src/index-builder/cold-build.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
+      "count": 1
     },
     "@typescript-eslint/no-unused-vars": {
       "count": 2
@@ -991,7 +991,7 @@
   },
   "src/java-index/sql/rows.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
+      "count": 1
     }
   },
   "src/java-index/sql/search-docs.test.ts": {

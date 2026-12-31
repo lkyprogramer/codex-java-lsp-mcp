@@ -47,7 +47,12 @@ esac
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --layout-profile)
-      layout_profile="${2:-}"
+      if [[ -z "${2:-}" || "$2" == --* || "$2" == -h ]]; then
+        echo "--layout-profile requires a profile name." >&2
+        usage >&2
+        exit 2
+      fi
+      layout_profile="$2"
       shift 2
       ;;
     *)

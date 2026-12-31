@@ -73,7 +73,9 @@ export function withLocalSelector(message: JSONRPCMessage, cwd: string): JSONRPC
   const params = (message.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
   const args = { ...(params.arguments ?? {}) };
   if (args.repoRoot !== undefined || args.projectId !== undefined) {
-    if (typeof args.repoRoot === "string" && !path.isAbsolute(args.repoRoot)) args.repoRoot = path.resolve(cwd, args.repoRoot);
+    if (typeof args.repoRoot === "string" && args.repoRoot.trim() && !path.isAbsolute(args.repoRoot)) {
+      args.repoRoot = path.resolve(cwd, args.repoRoot);
+    }
     return { ...message, params: { ...params, arguments: args } } as JSONRPCMessage;
   }
   const absolute = (file: unknown) => typeof file === "string" && !path.isAbsolute(file) ? path.resolve(cwd, file) : file;

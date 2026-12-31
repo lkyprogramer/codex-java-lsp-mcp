@@ -1,18 +1,18 @@
 import { computeExtractorVersion, computeInputFingerprints, DELTA_DEPTH_META, EXTRACTOR_VERSION_META, LAYOUT_FINGERPRINT_META } from "../java-index/build-fingerprint.js";
 import { sqlStage, pipelineMetrics, type PipelineMetrics } from "./execution-plan.js";
-import { captureSource, type SourceCapture } from "../java-index/source-capture.js";
+import { captureSourceWithin, type SourceCapture } from "../java-index/source-capture.js";
 import { previousMembers, finishCaptureCensus, type CaptureCensusEntry } from "./capture-census.js";
 import { realpath } from "node:fs/promises";
 import { cpus } from "node:os";
 import { setImmediate } from "node:timers/promises";
 import path from "node:path";
 import { probeLayout, type LayoutContext } from "../layout-probe.js";
-import { buildStaticEdges, resolveFileRefs } from "../java-index/edge-builder.js";
+import { buildStaticEdges, resolveFileRefs, sameResolution } from "../java-index/edge-builder.js";
 import { recordsFromBundle } from "../java-index/entity-search.js";
 import type { JavaFileBundle } from "../java-index/index-types.js";
 import { parseJavaSourceFile } from "../java-index/java-index-file-parse.js";
 import { createJavaParserBackend, type JavaParserBackend } from "../java-index/java-parser-backend.js";
-import { discoverJavaFiles, discoverMyBatisResourceFiles, type DiscoveredResourceFile } from "../java-index/manifest.js";
+import { discoverJavaFiles, discoverMyBatisResourceFiles, eachLimited, type DiscoveredResourceFile } from "../java-index/manifest.js";
 import type { MyBatisMapperResourceFacts } from "../java-index/mybatis-types.js";
 import { JavaNameResolver } from "../java-index/name-resolver.js";
 import { KnowledgeGraphBuilder } from "../java-knowledge/graph-builder.js";
@@ -29,7 +29,7 @@ import { buildSearchDocuments } from "../discovery/search-document.js";
 import { SqlFactsStore } from "../java-index/sql/facts-store.js";
 import { SqlKnowledgeGraph } from "../java-index/sql/knowledge-graph.js";
 import { buildSqlRegistryView } from "../java-index/sql/registry-view.js";
-import { beginBundleMemo, endBundleMemo, readBundle, readMyBatisResource, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
+import { beginBundleMemo, endBundleMemo, readBundle, readMyBatisResourcesByNamespace, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
 import { attachWorkspaceStat, clearStats, observedStats, recordStats, type StatRow } from "../java-index/sql/workspace-stat.js";
 import {
   clearIndexData,
@@ -82,23 +82,15 @@ export function builderParallelism(override?: number): number {
   return Math.max(1, Math.min(4, cpus().length - 1));
 }
 
-async function mapPool<T, R>(
+export async function mapPool<T, R>(
   items: readonly T[],
   concurrency: number,
   fn: (item: T, workerId: number) => Promise<R>
 ): Promise<R[]> {
-  if (items.length === 0) return [];
   const results = new Array<R>(items.length);
-  let next = 0;
-  const workers = Math.min(Math.max(1, concurrency), items.length);
-  await Promise.all(Array.from({ length: workers }, async (_, workerId) => {
-    for (;;) {
-      const index = next;
-      next += 1;
-      if (index >= items.length) return;
-      results[index] = await fn(items[index]!, workerId);
-    }
-  }));
+  await eachLimited(items, Math.max(1, concurrency), async (item, index, workerId) => {
+    results[index] = await fn(item, workerId);
+  });
   return results;
 }
 
@@ -153,7 +145,7 @@ async function captureAndParseMyBatisXml(args: {
   const { extractMyBatisMapperFacts } = await import("../java-index/mybatis-xml-extractor.js");
   const xmlStart = performance.now();
   const xmlResults = await mapPool(args.xmlFiles, args.parallelism, async file => {
-    const capture = await captureSource(args.resolvedRepoRoot, file.absolutePath);
+    const capture = await captureSourceWithin(args.resolvedRepoRoot, file.absolutePath);
     const content = capture.bytes.toString("utf8");
     const contentHash = capture.contentHash;
     const xmlParseStart = performance.now();
@@ -395,7 +387,7 @@ async function runSqlColdBuildBody(options: SqlColdBuildOptions): Promise<SqlCol
   const captures = new Map<string, SourceCapture>();
   const captureErrors = new Map<string, unknown>();
   await mapPool(discovered, parallelism, async file => {
-    try {captures.set(file.relativePath, await captureSource(resolvedRepoRoot,file.absolutePath));}
+    try {captures.set(file.relativePath, await captureSourceWithin(resolvedRepoRoot,file.absolutePath));}
     catch(error) {if(isFatalIndexIoError(error)) throw error;captureErrors.set(file.relativePath,error);}
   });
   const xmlFiles = await discoverMyBatisResourceFiles(resolvedRepoRoot, layout);
@@ -486,6 +478,7 @@ async function runSqlColdBuildBody(options: SqlColdBuildOptions): Promise<SqlCol
         const raw = readBundle(db, file.relativePath);
         if (!raw) continue;
         const resolved = resolveFileRefs(raw, resolver, view);
+        if (sameResolution(raw, resolved)) continue;
         updateBundleFacts(db, { ...resolved, edges: [] });
         store.forgetFile(raw);
       }
@@ -555,7 +548,7 @@ export function writeKnowledgeAndEntities(db: IndexDatabase, generation: number,
     db.exec("DELETE FROM search_doc_token; DELETE FROM search_doc; DELETE FROM search_doc_df;");
     db.prepare("DELETE FROM meta WHERE key=?").run("searchDocStats");
   });
-  const resources = listMyBatisResources(db);
+  const resources = readMyBatisResourcesByNamespace(db);
   const bindsMyBatis = myBatisBindingFilter(db);
   // Paths are read up front: a cursor left open across the per-file write
   // transactions would turn each BEGIN IMMEDIATE into an upgrade of a stale
@@ -579,13 +572,4 @@ export function writeKnowledgeAndEntities(db: IndexDatabase, generation: number,
   rebuildSearchDocDf(db);
   commitSearchDocStats(db);
   graph.flushMeta();
-}
-
-function listMyBatisResources(db: IndexDatabase): MyBatisMapperResourceFacts[] {
-  const out: MyBatisMapperResourceFacts[] = [];
-  for (const row of db.prepare("SELECT path FROM mybatis_resource").iterate() as Iterable<{ path: string }>) {
-    const resource = readMyBatisResource(db, row.path);
-    if (resource) out.push(resource);
-  }
-  return out;
 }

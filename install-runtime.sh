@@ -73,7 +73,12 @@ while [[ $# -gt 0 ]]; do
       exit 2
       ;;
     --port)
-      HTTP_PORT="${2:-}"
+      if [[ -z "${2:-}" || "$2" == --* || "$2" == -h ]]; then
+        echo "--port requires a port number." >&2
+        usage >&2
+        exit 2
+      fi
+      HTTP_PORT="$2"
       shift 2
       ;;
     --sealed-release)
@@ -91,7 +96,12 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --canary-port)
-      HTTP_CANARY_PORT="${2:-}"
+      if [[ -z "${2:-}" || "$2" == --* || "$2" == -h ]]; then
+        echo "--canary-port requires a port number." >&2
+        usage >&2
+        exit 2
+      fi
+      HTTP_CANARY_PORT="$2"
       shift 2
       ;;
     --help|-h)
@@ -767,9 +777,9 @@ restore_previous_managed_configuration() {
 inherit_managed_environment() {
   local key previous
   if [[ ! -f "$STATE_DIR/daemon.env" ]]; then return; fi
-  for key in JAVA_LSP_IDLE_TTL_MS JAVA_LSP_PROJECTS_JSON JAVA_LSP_TELEMETRY_DIR; do
+  for key in "${STATIC_DAEMON_ENV[@]}"; do
     if [[ -z "${!key:-}" ]]; then
-      previous="$(bash -c 'source "$1"; printf "%s" "${!2:-}"' _ "$STATE_DIR/daemon.env" "$key")"
+      previous="$(bash -c 'unset "$2"; source "$1"; printf "%s" "${!2:-}"' _ "$STATE_DIR/daemon.env" "$key")"
       if [[ -n "$previous" ]]; then printf -v "$key" '%s' "$previous"; export "$key"; fi
     fi
   done
@@ -823,12 +833,17 @@ stage_sealed_upgrade_configuration() {
   (
     umask 077
     # The previous files stay intact for rollback. Copy only settings the static runtime uses.
-    unset JAVA_LSP_IDLE_TTL_MS JAVA_LSP_PROJECTS_JSON JAVA_LSP_TELEMETRY_DIR
-    inherit_managed_environment
+    # Older daemon.env files recorded only a subset. Use launchd's effective
+    # settings for both outputs and ignore the upgrading shell's overrides.
+    unset "${STATIC_DAEMON_ENV[@]}"
+    for key in "${STATIC_DAEMON_ENV[@]}"; do
+      if value="$(/usr/bin/plutil -extract "EnvironmentVariables.$key" raw -expect string -o - "$LAUNCH_AGENT_PLIST" 2>/dev/null)"; then
+        printf -v "$key" '%s' "$value"
+      fi
+    done
+    JAVA_LSP_TELEMETRY_DIR="${JAVA_LSP_TELEMETRY_DIR:-}"
     if [[ "${JAVA_LSP_ISOLATED_VALIDATION:-}" == "1" ]]; then
       JAVA_LSP_TELEMETRY_DIR="$STATE_DIR/telemetry"
-    else
-      JAVA_LSP_TELEMETRY_DIR="$(/usr/bin/plutil -extract EnvironmentVariables.JAVA_LSP_TELEMETRY_DIR raw -expect string -o - "$LAUNCH_AGENT_PLIST" 2>/dev/null || true)"
     fi
     if [[ -n "$JAVA_LSP_TELEMETRY_DIR" && "$JAVA_LSP_TELEMETRY_DIR" != /* ]]; then
       JAVA_LSP_TELEMETRY_DIR="$RUNTIME_DIR/$JAVA_LSP_TELEMETRY_DIR"
@@ -878,7 +893,7 @@ write_state() {
       printf 'JAVA_LSP_CACHE_ROOT=%q\n' "$JAVA_LSP_CACHE_BASE"
       printf 'JAVA_LSP_SERVICE_STATE_ROOT=%q\n' "$STATE_DIR"
       local key
-      for key in JAVA_LSP_PROJECTS_JSON JAVA_LSP_IDLE_TTL_MS JAVA_LSP_TELEMETRY_DIR; do
+      for key in "${STATIC_DAEMON_ENV[@]}"; do
         if [[ -n "${!key:-}" ]]; then printf '%s=%q\n' "$key" "${!key}"; fi
       done
     } >"$staged"

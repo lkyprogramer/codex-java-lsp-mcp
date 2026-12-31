@@ -106,12 +106,12 @@ async function* walkIndexDirectory(repoRoot: string, sourceRoot: string, extensi
 }
 
 /** Runs `work` over `items` with at most `limit` in flight. After a failure no item starts; it rejects once every read in flight ended. */
-export async function eachLimited<T>(items: readonly T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+export async function eachLimited<T>(items: readonly T[], limit: number, work: (item: T, index: number, workerId: number) => Promise<void>): Promise<void> {
   let next = 0, failure: { error: unknown } | undefined;
-  const lane = async () => {
+  const lane = async (_: unknown, workerId: number) => {
     while (!failure && next < items.length) {
-      const item = items[next++];
-      try { await work(item); } catch (error) { failure ??= { error }; }
+      const index = next++;
+      try { await work(items[index], index, workerId); } catch (error) { failure ??= { error }; }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));

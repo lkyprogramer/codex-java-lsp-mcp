@@ -1196,30 +1196,123 @@ test("a runtime creation that fails after taking ownership releases it", async (
   assert.deepEqual(ownership.released, ["/repo-a.lock"]);
 });
 
-test("shutdown releases a runtime lease acquired while creation is in flight", async () => {
+test("a failed restart cannot strand ownership from the retained stopped runtime", async t => {
+  const base = mkdtempSync(path.join(tmpdir(), "restart-ownership-"));
+  const previous = process.env.JAVA_LSP_CACHE_BASE;
+  process.env.JAVA_LSP_CACHE_BASE = base;
   const ownership = recordingOwnership();
-  const started = deferred<void>();
-  const lease = deferred<LeaseHandle>();
-  let leaseReleases = 0;
-  class BlockingLeaseStore extends NoopCrossProcessLeaseStore {
-    override async acquireRuntime(): Promise<LeaseHandle> {
-      started.resolve();
-      return lease.promise;
-    }
-  }
+  let attempts = 0;
   const manager = new RepoRuntimeManager(fakeResolver(),
-    { index: false, pressureIntervalMs: 0 },
-    fakeContext, ownership.provider, new BlockingLeaseStore());
-
-  const creating = manager.contextFor({ repoRoot: "/repo-a" });
-  await started.promise;
-  await manager.stopIndexOwner();
-  lease.resolve({ ...fakeLeaseHandle(), release: async () => { leaseReleases += 1; } });
-  await assert.rejects(creating, /shutting down/);
-  assert.equal(leaseReleases, 1);
-  assert.deepEqual(ownership.released, ["/repo-a.lock"]);
+    { index: false, pressureIntervalMs: 0, maxRetainedStoppedRepos: 1 }, fakeContext, {
+      ...ownership.provider,
+      async acquireAsync(root) {
+        if (++attempts > 1) throw new Error("restart acquisition failed");
+        return ownership.provider.acquire(root);
+      }
+    }, new NoopCrossProcessLeaseStore());
+  t.after(async () => {
+    try { await manager.shutdownAll(); } finally {
+      if (previous === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+      else process.env.JAVA_LSP_CACHE_BASE = previous;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+  await manager.contextFor({ repoRoot: "/restart" });
+  await manager.shutdown("/restart");
+  assert.deepEqual(ownership.released, []);
+  await assert.rejects(manager.contextFor({ repoRoot: "/restart" }), /restart acquisition failed/);
   await manager.shutdownAll();
+  assert.deepEqual(ownership.released, ["/restart.lock"]);
 });
+
+for (const shared of [false, true]) {
+  test(`evicting a stopped runtime releases only an unshared ownership lock (shared=${shared})`, async t => {
+    const base = mkdtempSync(path.join(tmpdir(), "evicted-ownership-"));
+    const previous = process.env.JAVA_LSP_CACHE_BASE;
+    process.env.JAVA_LSP_CACHE_BASE = base;
+    const ownership = recordingOwnership(() => "/evicted.lock");
+    const manager = new RepoRuntimeManager(fakeResolver(),
+      { index: false, pressureIntervalMs: 0, maxRetainedStoppedRepos: 0 },
+      fakeContext, ownership.provider, new NoopCrossProcessLeaseStore());
+    t.after(async () => {
+      try { await manager.shutdownAll(); } finally {
+        if (previous === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+        else process.env.JAVA_LSP_CACHE_BASE = previous;
+        rmSync(base, { recursive: true, force: true });
+      }
+    });
+
+    await manager.contextFor({ repoRoot: "/evicted" });
+    if (shared) await manager.contextFor({ repoRoot: "/retained" });
+    await manager.shutdown("/evicted");
+    assert.equal(manager.hasRuntime("/evicted"), false);
+    assert.deepEqual(ownership.released, shared ? [] : ["/evicted.lock"]);
+
+    await manager.shutdownAll();
+    assert.deepEqual(ownership.released, ["/evicted.lock"]);
+  });
+}
+
+for (const mode of ["pending", "earlier timeout", "silent provider"] as const) {
+  test(`normal shutdown drains abandoned runtime lease acquisitions: ${mode}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ownership = recordingOwnership();
+    const started = deferred<void>();
+    const lease = deferred<LeaseHandle>();
+    const releaseStarted = deferred<void>();
+    const finishRelease = deferred<void>();
+    let routerDisposed = false;
+    class BlockingLeaseStore extends NoopCrossProcessLeaseStore {
+      override async acquireRuntime(): Promise<LeaseHandle> {
+        started.resolve();
+        return lease.promise;
+      }
+    }
+    const manager = new RepoRuntimeManager(fakeResolver(),
+      { index: false, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+      resolved => {
+        const context = fakeContext(resolved);
+        t.mock.method(context.router, "dispose", () => { routerDisposed = true; });
+        return context;
+      },
+      ownership.provider, new BlockingLeaseStore());
+
+    const timedOut = mode === "earlier timeout";
+    const creating = assert.rejects(manager.contextFor({ repoRoot: "/repo-a" }),
+      { code: timedOut ? "DEADLINE_EXCEEDED" : "CANCELLED" });
+    await started.promise;
+    if (timedOut) {
+      t.mock.timers.tick(5000);
+      await creating;
+    }
+
+    let closed = false;
+    const shutdown = manager.shutdownAll().then(() => { closed = true; });
+    await retirementTurn();
+    assert.equal(closed, false);
+    await creating;
+    assert.deepEqual(ownership.released, ["/repo-a.lock"]);
+    assert.equal(routerDisposed, true);
+    assert.equal(manager.hasRuntime("/repo-a"), false);
+
+    if (mode === "silent provider") {
+      t.mock.timers.tick(1000);
+      await shutdown;
+    }
+    lease.resolve({
+      ...fakeLeaseHandle(),
+      async release() {
+        releaseStarted.resolve();
+        await finishRelease.promise;
+      }
+    });
+    await releaseStarted.promise;
+    await retirementTurn();
+    assert.equal(closed, mode === "silent provider");
+    finishRelease.resolve();
+    await shutdown;
+  });
+}
 
 test("a failed runtime creation keeps an ownership lock that a live runtime shares", async () => {
   // Two selectors that canonicalise to one repository share one lock file.
@@ -1329,8 +1422,9 @@ test("a retry waits for timed-out ownership cleanup before taking the same lock"
   assert.deepEqual(ownership.released, ["/retry.lock", "/retry.lock"]);
 });
 
-for (const mode of ["normal", "forced"]) {
-  test(`${mode} shutdown prevents an outstanding acquisition from registering a new runtime`, async () => {
+for (const mode of ["normal", "normal with silent acquisition", "forced"] as const) {
+  test(`${mode} shutdown handles pending ownership acquisition without registering a runtime`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const started = deferred<void>();
     const late = deferred<RepoOwnershipLease>();
     const ownership = recordingOwnership();
@@ -1344,16 +1438,55 @@ for (const mode of ["normal", "forced"]) {
     const manager = new RepoRuntimeManager(fakeResolver(),
       { index: false, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
       fakeContext, provider, new NoopCrossProcessLeaseStore());
-    const creating = manager.contextFor({ repoRoot: "/closing" });
+    const creating = assert.rejects(manager.contextFor({ repoRoot: "/closing" }), { code: "CANCELLED" });
     await started.promise;
-    if (mode === "forced") await manager.stopIndexOwner();
-    else await manager.shutdownAll();
+
+    let closed = false;
+    const shutdown = (mode === "forced" ? manager.stopIndexOwner() : manager.shutdownAll()).then(() => { closed = true; });
+    await retirementTurn();
+    assert.equal(closed, mode === "forced");
+    await creating;
+
+    if (mode === "normal with silent acquisition") {
+      t.mock.timers.tick(1000);
+      await shutdown;
+      assert.deepEqual(ownership.released, []);
+    }
     late.resolve(ownership.provider.acquire("/closing"));
-    await assert.rejects(creating, /shutting down/);
+    await shutdown;
+    if (mode !== "normal") await retirementTurn();
     assert.equal(manager.hasRuntime("/closing"), false);
     assert.deepEqual(ownership.released, ["/closing.lock"]);
   });
 }
+
+test("normal shutdown drains earlier timed-out ownership cleanup", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const started = deferred<void>();
+  const late = deferred<RepoOwnershipLease>();
+  const ownership = recordingOwnership();
+  const manager = new RepoRuntimeManager(fakeResolver(),
+    { index: false, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    fakeContext, {
+      ...ownership.provider,
+      acquireAsync() {
+        started.resolve();
+        return late.promise;
+      }
+    }, new NoopCrossProcessLeaseStore());
+  const creating = assert.rejects(manager.contextFor({ repoRoot: "/closing" }), { code: "DEADLINE_EXCEEDED" });
+  await started.promise;
+  t.mock.timers.tick(5000);
+  await creating;
+
+  let closed = false;
+  const shutdown = manager.shutdownAll().then(() => { closed = true; });
+  await retirementTurn();
+  assert.equal(closed, false);
+  late.resolve(ownership.provider.acquire("/closing"));
+  await shutdown;
+  assert.deepEqual(ownership.released, ["/closing.lock"]);
+});
 
 async function waitFor(condition: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 200 && !condition(); attempt += 1) {

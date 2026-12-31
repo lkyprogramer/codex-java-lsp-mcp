@@ -680,6 +680,106 @@ test("prune_unreferenced_releases keeps current and previous-current only", asyn
   await assert.rejects(readFile(path.join(releases, "garbage-two", "marker")), { code: "ENOENT" });
 });
 
+test("daemon controller handles help and invalid commands before loading runtime state", async t => {
+  const fixture = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-daemonctl-cli-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const controller = path.join(projectRoot, "daemonctl.sh");
+  for (const args of [[], ["--help"], ["-h"], ["unknown-command"]]) {
+    const result = spawnSync("/bin/bash", [controller, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, CODEX_JAVA_LSP_RUNTIME_DIR: fixture },
+      timeout: 2000
+    });
+    assert.ifError(result.error);
+    const invalid = args[0] === "unknown-command";
+    assert.equal(result.status, invalid ? 2 : 0);
+    assert.match(invalid ? result.stderr : result.stdout, /Usage: daemonctl\.sh/);
+    assert.doesNotMatch(result.stderr, /Missing daemon state/);
+  }
+});
+
+test("daemon controller harvests through the installed Node and immutable release", async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "codex-java-lsp-harvest-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const release = path.join(root, "releases", "one");
+  const script = path.join(release, "scripts", "harvest-java-lsp-cache.mjs");
+  const controller = path.join(root, "daemonctl.sh");
+  await mkdir(path.dirname(script), { recursive: true });
+  await mkdir(path.join(root, "state"));
+  await symlink("releases/one", path.join(root, "current"));
+  await writeFile(controller, await readFile(path.join(projectRoot, "daemonctl.sh")));
+  await writeFile(script, `
+    console.log(JSON.stringify({
+      path: import.meta.filename,
+      options: process.argv.slice(2),
+      node: process.execPath,
+      cache: process.env.JAVA_LSP_CACHE_BASE,
+      ownership: process.env.JAVA_LSP_OWNERSHIP_BASE,
+      projects: process.env.JAVA_LSP_PROJECTS_JSON,
+      ttl: process.env.JAVA_LSP_WORKTREE_CACHE_TTL_DAYS,
+      maxBytes: process.env.JAVA_LSP_CACHE_UNPINNED_MAX_BYTES
+    }));
+  `);
+  const cache = path.join(root, "cache 中文");
+  const ownership = path.join(root, "shared ownership");
+  const projects = path.join(root, "config", "projects.json");
+  await writeFile(path.join(root, "state", "daemon.env"), [
+    `RUNTIME_DIR_FROM_STATE=${shellValue(root)}`,
+    `NODE_BIN=${shellValue(process.execPath)}`,
+    `JAVA_LSP_CACHE_BASE=${shellValue(cache)}`,
+    `JAVA_LSP_OWNERSHIP_BASE=${shellValue(ownership)}`,
+    "JAVA_LSP_WORKTREE_CACHE_TTL_DAYS=0",
+    `JAVA_LSP_PROJECTS_JSON=${shellValue(projects)}`
+  ].join("\n"));
+  const options = ["--dry-run", "--cache-base", path.join(root, "override")];
+  const result = spawnSync("/bin/bash", [controller, "harvest-cache", ...options], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      CODEX_JAVA_LSP_RUNTIME_DIR: "",
+      JAVA_LSP_CACHE_BASE: path.join(root, "ambient-cache"),
+      JAVA_LSP_WORKTREE_CACHE_TTL_DAYS: "1",
+      JAVA_LSP_CACHE_UNPINNED_MAX_BYTES: "1",
+      JAVA_LSP_PROJECTS_JSON: path.join(root, "ambient-projects"),
+      LAUNCHCTL_BIN: path.join(root, "absent-launchctl"),
+      CURL_BIN: path.join(root, "absent-curl")
+    },
+    timeout: 5000
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    path: script, options, node: process.execPath, cache, ownership, projects, ttl: "0"
+  });
+  for (const flag of ["--cache-base", "--projects-json"]) {
+    const unsafe = spawnSync("/bin/bash", [controller, "harvest-cache", flag, root, "--apply"], {
+      encoding: "utf8", env: { ...process.env, CODEX_JAVA_LSP_RUNTIME_DIR: root }
+    });
+    assert.equal(unsafe.status, 2, unsafe.stderr);
+    assert.match(unsafe.stderr, /--apply/);
+  }
+});
+
+test("installer and alias registration reject missing option values before runtime discovery", () => {
+  const cases = [
+    ["install-runtime.sh", [], "--port"],
+    ["install-runtime.sh", [], "--canary-port"],
+    ["register-alias.sh", ["--pin", "example", "/example"], "--layout-profile"]
+  ];
+  for (const [script, prefix, option] of cases) {
+    for (const tail of [[], [""], ["--help"]]) {
+      const result = spawnSync("/bin/bash", [path.join(projectRoot, script), ...prefix, option, ...tail], {
+        encoding: "utf8",
+        timeout: 2000
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 2, `${script} ${option} ${JSON.stringify(tail)}`);
+      assert.ok(result.stderr.includes(`${option} requires`));
+      assert.match(result.stderr, /Usage:/);
+    }
+  }
+});
+
 test("daemon controller defaults to its own runtime root, starts only its configured LaunchAgent, and waits for the fixed URL", async t => {
   const fixture = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-daemonctl-"));
   t.after(() => rm(fixture, { recursive: true, force: true }));
@@ -1316,6 +1416,7 @@ test("sealed upgrade keeps static options and leaves legacy files intact before 
     JAVA_LSP_PROJECTS_JSON="$4"
     JAVA_LSP_IDLE_TTL_MS=19000
     JAVA_LSP_RG_CONCURRENCY=2
+    JAVA_LSP_WORKTREE_CACHE_TTL_DAYS=0
     JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS=1
     JAVA_LSP_TELEMETRY_DIR="$1/telemetry"
     MANAGED_INSTANCE_ID="previous-instance"
@@ -1343,6 +1444,9 @@ EOF
     CANDIDATE_STATE="$STATE_DIR/candidate.env"
     CANDIDATE_PLIST="$1/candidate.plist"
     JAVA_LSP_PROJECTS_JSON="$1/unrelated.json"
+    JAVA_LSP_WORKTREE_CACHE_TTL_DAYS=1
+    JAVA_LSP_RG_CONCURRENCY=99
+    JAVA_LSP_CACHE_UNPINNED_MAX_BYTES=1
     stage_sealed_upgrade_configuration
   `);
   execFileSync("/bin/bash", [fixture, root, process.execPath, projectRoot, projects],
@@ -1365,6 +1469,9 @@ EOF
     assert.equal(variables.JAVA_LSP_PROJECTS_JSON, projects);
     assert.equal(variables.JAVA_LSP_IDLE_TTL_MS, "19000");
     assert.equal(variables.JAVA_LSP_RG_CONCURRENCY, "2");
+    assert.match(state, /^JAVA_LSP_RG_CONCURRENCY=2$/m);
+    assert.match(state, /^JAVA_LSP_WORKTREE_CACHE_TTL_DAYS=0$/m);
+    assert.doesNotMatch(state, /^JAVA_LSP_CACHE_UNPINNED_MAX_BYTES=/m);
     assert.equal(variables.JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS, "1");
     assert.equal(variables.JAVA_LSP_TELEMETRY_DIR, path.join(root, "telemetry"));
   }

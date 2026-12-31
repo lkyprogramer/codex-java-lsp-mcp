@@ -4,6 +4,7 @@
 //      sealed snapshots and query workers. Each request holds one snapshot.
 import os from "node:os";
 import path from "node:path";
+import { setMaxListeners } from "node:events";
 import { isDeepStrictEqual } from "node:util";
 import { confirmedWorkspaceLayout, describeIndexPreparation, readMemoryIndexStatus, type MemoryIndexState } from "./runtime/index-readiness.js";
 import { AgentRouter } from "./agent-router/index.js";
@@ -56,6 +57,7 @@ import { touchRepoCache } from "./worktree-cache-cleanup.js";
 import type { WorktreeAdmissionRejection, WorktreePrewarmAttempt } from "./worktree-prewarm-telemetry.js";
 import {
   RuntimeOwnership,
+  waitForRuntimeCreation,
   type RepoOwnershipLease,
   type RepoOwnershipProvider
 } from "./repo-ownership-lease.js";
@@ -70,6 +72,7 @@ const CACHE_TOUCH_INTERVAL_MS = 60_000;
 const RETAINED_SNAPSHOT_RUNTIMES = 2;
 /** RuntimeManagerOptions.maxRuntimeEntries default (README: JAVA_LSP_MAX_RUNTIME_ENTRIES). */
 const DEFAULT_MAX_RUNTIME_ENTRIES = 16;
+const SHUTDOWN_CREATION_DRAIN_MS = 500;
 
 export type ManagedToolContext = ToolContext & {
   repoHash: string;
@@ -167,6 +170,8 @@ export function defaultIndexOwner(overrides: Partial<IndexOwnerOptions> = {}): (
 export class RepoRuntimeManager {
   private readonly runtimes = new Map<string, RuntimeEntry>();
   private readonly creating = new Map<string, Promise<RuntimeEntry>>();
+  private readonly runtimeLeaseCleanups = new Set<Promise<void>>();
+  private readonly creationStop = new AbortController();
   private readonly ownership: RuntimeOwnership;
   private readonly options: RuntimeManagerOptions;
   private readonly defaults: ResourceDefaults;
@@ -187,7 +192,9 @@ export class RepoRuntimeManager {
     ownership?: RepoOwnershipProvider,
     private readonly leases: CrossProcessLeaseStore = createDefaultLeaseStore()
   ) {
-    this.ownership = new RuntimeOwnership(ownership, () => this.assertAcceptingRuntimes(),
+    // Each concurrent creation can wait on this signal until its current stage settles.
+    setMaxListeners(0, this.creationStop.signal);
+    this.ownership = new RuntimeOwnership(ownership,
       lockPath => [...this.runtimes.values()].some(entry => entry.ownership?.lockPath === lockPath));
     this.defaults = resourceDefaults();
     this.options = {
@@ -662,23 +669,27 @@ export class RepoRuntimeManager {
       touchRepoCache(entry.context.repoRoot, { ownerPid: undefined, ownerToken: undefined });
     } else if (!this.shuttingDown) {
       // An unused checkout has no request stamp. Do not create one or keep the janitor out.
-      // Drop this handle first so another registered user of the lock still protects it.
-      const ownership = entry.ownership;
-      entry.ownership = undefined;
-      this.ownership.releaseUnregistered(ownership);
+      this.ownership.releaseEntry(entry);
     }
     entry.stoppedAt = Date.now();
     this.evictStoppedBeyondLimit();
   }
 
   private evictStoppedBeyondLimit(): void {
+    if (this.shuttingDown) return; // shutdownAll owns the decision to release these handles.
     const stopped = [...this.runtimes.entries()]
       .filter((pair): pair is [string, RuntimeEntry & { stoppedAt: number }] => pair[1].stoppedAt !== undefined)
       .sort((left, right) => left[1].stoppedAt - right[1].stoppedAt);
     const excess = stopped.length - this.options.maxRetainedStoppedRepos;
     for (let index = 0; index < excess; index += 1) {
-      this.runtimes.delete(stopped[index][0]);
+      const [repoRoot, entry] = stopped[index];
+      this.removeStopped(repoRoot, entry);
     }
+  }
+
+  private removeStopped(repoRoot: string, entry: RuntimeEntry): void {
+    this.runtimes.delete(repoRoot);
+    this.ownership.releaseEntry(entry);
   }
 
   private stoppingOwner?: Promise<void>;
@@ -686,6 +697,7 @@ export class RepoRuntimeManager {
   /** Stop owner work even if a forced HTTP close cannot wait for tool handlers to return. */
   stopIndexOwner(): Promise<void> {
     this.shuttingDown = true;
+    this.creationStop.abort(new JavaIntelligenceError("CANCELLED", "Runtime manager is shutting down"));
     this.stopPressureWatch();
     for (const entry of this.runtimes.values()) this.clearIdleTimers(entry);
     this.unsubscribePublish?.();
@@ -695,6 +707,7 @@ export class RepoRuntimeManager {
 
   async shutdownAll(options: { releaseOwnership?: boolean } = {}): Promise<void> {
     await this.stopIndexOwner();
+    await this.drainCreations();
     const results = await Promise.allSettled([...this.runtimes.values()].map(async entry => {
       await entry.retiring?.completion;
       entry.context.router.dispose();
@@ -705,18 +718,30 @@ export class RepoRuntimeManager {
         entry.runtimeLease = undefined;
         if (entry.cacheTouch) touchRepoCache(entry.context.repoRoot, { ownerPid: undefined, ownerToken: undefined });
       } finally {
-        if (options.releaseOwnership !== false) {
-          try {
-            entry.ownership?.release();
-          } catch {
-            // Ownership release is best-effort during shutdown.
-          }
-          entry.ownership = undefined;
-        }
+        if (options.releaseOwnership !== false) this.ownership.releaseEntry(entry);
       }
     }));
     const errors = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
     if (errors.length > 0) throw new AggregateError(errors, "Failed to close repository runtimes.");
+  }
+
+  private async drainCreations(): Promise<void> {
+    // A cancelled creation can enqueue cleanup for an acquisition still running underneath.
+    const drained = Promise.allSettled(this.creating.values()).then(() =>
+      Promise.allSettled([...this.runtimeLeaseCleanups, this.ownership.drain()]));
+    try {
+      await DeadlineBudget.fromTimeout(SHUTDOWN_CREATION_DRAIN_MS).race("runtime.shutdown.creation", drained);
+    } catch (error) {
+      // A silent provider must not hold shutdown open. Its late result still has cleanup attached.
+      if (terminalErrorCode(error) !== "DEADLINE_EXCEEDED") throw error;
+    }
+  }
+
+  private releaseLateRuntimeLease(acquiring: Promise<LeaseHandle | undefined>): void {
+    const cleanup = acquiring.then(handle => handle?.release()).catch(() => {
+      // Best-effort release after the creation wait has already failed.
+    }).finally(() => { this.runtimeLeaseCleanups.delete(cleanup); });
+    this.runtimeLeaseCleanups.add(cleanup);
   }
 
   /** Singleflight so two concurrent requests share one runtime entry. */
@@ -750,7 +775,7 @@ export class RepoRuntimeManager {
         return existing;
       }
       // A retired placeholder's index runtimes are gone; a new entry starts a new tracker.
-      this.runtimes.delete(resolved.repoRoot);
+      this.removeStopped(resolved.repoRoot, existing);
     }
     const pending = this.creating.get(resolved.repoRoot);
     if (pending) return budget ? budget.race("runtime.create", pending) : pending;
@@ -769,65 +794,49 @@ export class RepoRuntimeManager {
   }
 
   private async createEntry(resolved: ResolvedRepo, budget: DeadlineBudget, standalone: boolean): Promise<RuntimeEntry> {
-    const ownership = await this.ownership.acquire(resolved.repoRoot, budget);
+    const signal = this.creationStop.signal;
+    const ownership = await this.ownership.acquire(resolved.repoRoot, budget, signal);
+    let context: ManagedToolContext | undefined;
+    let acquiringRuntimeLease: Promise<LeaseHandle | undefined> | undefined;
     let runtimeLease: LeaseHandle | undefined;
     let entry: RuntimeEntry;
     try {
       this.assertAcceptingRuntimes();
-      entry = await this.createOwnedEntry(resolved, ownership, budget, standalone, lease => { runtimeLease = lease; });
+      const shared: SharedRouterState = {
+        // The default owner workspace will fence and probe before serving a fresh snapshot.
+        layout: standalone || this.options.index === false
+          ? await waitForRuntimeCreation(probeLayoutOffThread(resolved.repoRoot, resolved.layoutProfile), budget, "runtime.layout", signal)
+          : undefined,
+        rgRunner: new RgRunner()
+      };
+      this.assertAcceptingRuntimes();
+      context = this.runtimeFactory(resolved, shared);
+      acquiringRuntimeLease = this.leases.acquireRuntime(resolved.worktree).catch(error => {
+        rethrowIfTerminal(error);
+        // A degraded lease store can leave this runtime without janitor protection.
+        return undefined;
+      });
+      runtimeLease = await waitForRuntimeCreation(acquiringRuntimeLease, budget, "runtime.lease", signal);
+      this.assertAcceptingRuntimes();
+      entry = {
+        context, generation: new GenerationClock(), shared, snapshots: new Map(), refCount: 0,
+        lastUsedAt: Date.now(), runtimeLease, ownership
+      };
+      this.runtimes.set(resolved.repoRoot, entry);
     } catch (error) {
       // Not registered yet, so shutdownAll cannot reach what was taken here.
-      await runtimeLease?.release().catch(() => undefined);
-      this.ownership.releaseUnregistered(ownership);
+      try {
+        if (!runtimeLease && acquiringRuntimeLease) {
+          this.releaseLateRuntimeLease(acquiringRuntimeLease);
+        }
+        context?.router.dispose();
+      } finally {
+        this.ownership.releaseUnregistered(ownership);
+        await runtimeLease?.release().catch(() => undefined);
+      }
       throw error;
     }
     this.retireOverflow(entry);
-    return entry;
-  }
-
-  private async createOwnedEntry(
-    resolved: ResolvedRepo,
-    ownership: RepoOwnershipLease | undefined,
-    budget: DeadlineBudget | undefined,
-    standalone: boolean,
-    onRuntimeLease: (lease: LeaseHandle | undefined) => void
-  ): Promise<RuntimeEntry> {
-    const standaloneLayout = standalone || this.options.index === false;
-    const shared: SharedRouterState = {
-      // The default owner workspace will fence and probe before serving a fresh snapshot.
-      layout: standaloneLayout ? await probeLayoutOffThread(resolved.repoRoot, resolved.layoutProfile) : undefined,
-      rgRunner: new RgRunner()
-    };
-    this.assertAcceptingRuntimes();
-    const context = this.runtimeFactory(resolved, shared);
-    const generation = new GenerationClock();
-    const leaseOperation = this.leases.acquireRuntime(resolved.worktree).catch(() => undefined);
-    let leaseTimedOut = false;
-    // A caller deadline only stops that caller, but the shared creation itself
-    // also needs a hard cap so `creating` cannot retain a permanently silent
-    // lease operation. If an acquisition completes after the cap, release the
-    // now-unowned handle rather than leaking janitor protection.
-    void leaseOperation.then(handle => {
-      if (leaseTimedOut && handle) void handle.release().catch(() => undefined);
-    });
-    const runtimeLease = budget
-      ? await budget.race("runtime.lease", leaseOperation, undefined, () => { leaseTimedOut = true; })
-      : await leaseOperation;
-    onRuntimeLease(runtimeLease);
-    this.assertAcceptingRuntimes();
-    const entry: RuntimeEntry = {
-      context,
-      generation,
-      shared,
-      snapshots: new Map(),
-      refCount: 0,
-      lastUsedAt: Date.now(),
-      // Best-effort: a degraded or unopened lease store must never block a
-      // runtime from being created, so acquisition failure is swallowed here.
-      runtimeLease,
-      ownership
-    };
-    this.runtimes.set(resolved.repoRoot, entry);
     return entry;
   }
 

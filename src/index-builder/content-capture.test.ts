@@ -2,11 +2,14 @@ import { captureSource, hashSourceWithin } from "../java-index/source-capture.js
 import { applyBuilderJob } from "./incremental.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile, open, chmod, symlink, utimes } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { deferred } from "../test-support/deferred.test.js";
 import { createJavaParserBackend } from "../java-index/java-parser-backend.js";
 import { parseJavaSourceFile } from "../java-index/java-index-file-parse.js";
 import { ParseTreeCache } from "../java-index/builder/parse-cache.js";
@@ -174,6 +177,50 @@ test("capture-does-not-stamp-file-modified-before-after-stat", async t => {
   const capture=await captureSource(f.repo,f.file);
   assert.equal(stats,2);assert.equal(capture.bytes.toString(),"class A {}");assert.equal(capture.observed,undefined);
  }finally{t.mock.restoreAll();await probe?.close();await rm(f.repo,{recursive:true,force:true});}
+});
+
+test("reconcile overlaps changed-file stat checks and preserves both source hashes", async t => {
+ const f = await fixture(); const db = openIndexDb(":memory:"); ensureSchema(db);
+ const other = path.join(f.repo, "src/main/java/例.java");
+ const firstRead = deferred<void>();
+ const release = deferred<void>();
+ let statCount = 0;
+ let job: ReturnType<typeof applyBuilderJob> | undefined;
+ try {
+  await writeFile(f.file, "class A {}");
+  await writeFile(other, "class 例 {}");
+  await runSqlColdBuild({repoRoot:f.repo,db});
+  const contents = ["class A { int next; }", "class 例 { int next; }"];
+  await writeFile(f.file, contents[0]);
+  await writeFile(other, contents[1]);
+  const targets = new Set(await Promise.all([realpath(f.file), realpath(other)]));
+  t.mock.method(fs, "stat", new Proxy(fs.stat, {
+   async apply(original, receiver, args) {
+    if (typeof args[0] === "string" && targets.has(args[0])) {
+     statCount++;
+     firstRead.resolve();
+     await release.promise;
+    }
+    return Reflect.apply(original, receiver, args);
+   }
+  }));
+  syncBuiltinESMExports();
+  job = applyBuilderJob({repoRoot:f.repo,db,job:{kind:"reconcile"}});
+  await Promise.race([firstRead.promise, job]);
+  assert.equal(statCount, 2, "both checks started before either may complete");
+  release.resolve();
+  const result = await job;
+  assert.equal(result.ok, true, result.error);
+  assert.equal(readBundle(db, "src/main/java/A.java")?.file.contentHash, sha(contents[0]));
+  assert.equal(readBundle(db, "src/main/java/例.java")?.file.contentHash, sha(contents[1]));
+ } finally {
+  release.resolve();
+  await job?.catch(() => undefined);
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  close(db);
+  await rm(f.repo, {recursive:true,force:true});
+ }
 });
 
 for (const kind of ["java", "resource"] as const) {

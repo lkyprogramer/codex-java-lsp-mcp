@@ -67,6 +67,13 @@ test("withLocalSelector keeps repo-relative paths for the daemon to resolve and 
   }
 });
 
+test("withLocalSelector preserves blank explicit repoRoot values for input validation", () => {
+  for (const repoRoot of ["", "   "]) {
+    const args = { repoRoot, query: "订单", file: "src/订单.java" };
+    assert.deepEqual(argsOf(withLocalSelector(toolCall("java_symbol", args), cwd)), args);
+  }
+});
+
 type Posted = { url: string; headers: Record<string, string>; body: JSONRPCMessage; signal: AbortSignal };
 function relayWith(reply: (posted: Posted) => Promise<Response> | Response, options: { endpoint?: () => string | undefined; maxRequestMs?: number } = {}) {
   const sent: JSONRPCMessage[] = [];
