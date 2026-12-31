@@ -757,3 +757,108 @@ test("duplicate members and nested declarations keep the same markers and order 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("type_ref_name fallback flags and QUALIFIED_REF markers stay synced across writeBundle and updateBundleFacts", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "java-index-predicates-"));
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const inputPath = path.join(root, "src/main/java/com/acme/app/DemoRepository.java");
+    await mkdir(path.dirname(inputPath), { recursive: true });
+    await writeFile(inputPath, `package com.acme.app;
+import com.acme.core.Config;
+@UnqualAnn
+@com.acme.ann.QualAnn
+public class DemoRepository<T> extends BaseRepo<EntityArg> {
+  Config explicitField;
+  com.acme.qual.QualType qualField;
+  com.例.pkg.UnicodeType unicodeField;
+  T typeVarField;
+  void run() {
+    new CtorOnly();
+    com.acme.recv.Helper.call();
+  }
+}
+`);
+    const parsed = await parseJavaSourceFile({
+      repoRoot: root,
+      resolvedRepoRoot: await realpath(root),
+      inputPath,
+      generation: 1,
+      backend: await createJavaParserBackend(),
+      cache: new ParseTreeCache()
+    });
+    writeBundle(db, parsed);
+    const flagOf = (name: string) => {
+      const row = db.prepare(
+        "SELECT r.repo_wide AS repoWide, r.ctor AS ctor FROM type_ref_name r JOIN sym s ON s.id=r.name_sym WHERE s.text=?"
+      ).get(name) as { repoWide: number; ctor: number } | undefined;
+      return row ? { repoWide: Number(row.repoWide), ctor: Number(row.ctor) } : undefined;
+    };
+    const markersOf = (kind: number) => (db.prepare(
+      "SELECT qualified_name AS name FROM fact_marker WHERE kind=? ORDER BY qualified_name"
+    ).all(kind) as Array<{ name: string }>).map(row => row.name);
+
+    // Before resolution, all JavaTypeRefs are UNRESOLVED so repo_wide=1.
+    assert.deepEqual(flagOf("Config"), { repoWide: 1, ctor: 0 });
+    assert.deepEqual(flagOf("UnqualAnn"), { repoWide: 1, ctor: 0 });
+    assert.deepEqual(flagOf("EntityArg"), { repoWide: 1, ctor: 0 });
+    assert.deepEqual(flagOf("CtorOnly"), { repoWide: 0, ctor: 1 });
+    assert.deepEqual(markersOf(0), ["com.acme.core.Config"]);
+    assert.deepEqual(markersOf(1), ["com.acme.ann.QualAnn"]);
+    assert.deepEqual(markersOf(3), ["com.acme.qual.QualType", "com.acme.recv.Helper", "com.例.pkg.UnicodeType"]);
+
+    // After phase-1 resolution, EXPLICIT_IMPORT clears repo_wide while AMBIGUOUS/TYPE_VARIABLE/REPO_UNIQUE_SIMPLE_NAME keep it.
+    const resolved: JavaFileBundle = {
+      ...parsed,
+      types: parsed.types.map(type => ({
+        ...type,
+        extends: type.extends.map(ref => ({
+          ...ref,
+          resolution: { state: "RESOLVED_REPO" as const, typeId: "type:BaseRepo", strategy: "EXPLICIT_IMPORT" as const },
+          typeArguments: ref.typeArguments.map(arg => ({
+            ...arg,
+            qualifiedName: "com.acme.domain.EntityArg",
+            resolution: { state: "RESOLVED_REPO" as const, typeId: "type:EntityArg", strategy: "EXPLICIT_IMPORT" as const }
+          }))
+        }))
+      })),
+      fields: parsed.fields.map(field => {
+        if (field.name === "explicitField") {
+          return {
+            ...field,
+            type: { ...field.type, qualifiedName: "com.acme.core.Config", resolution: { state: "RESOLVED_REPO" as const, typeId: "type:Config", strategy: "EXPLICIT_IMPORT" as const } }
+          };
+        }
+        if (field.name === "qualField") {
+          return {
+            ...field,
+            type: { ...field.type, qualifiedName: "com.acme.qual.QualType", resolution: { state: "RESOLVED_REPO" as const, typeId: "type:QualType", strategy: "QUALIFIED" as const } }
+          };
+        }
+        if (field.name === "unicodeField") {
+          return {
+            ...field,
+            type: { ...field.type, resolution: { state: "RESOLVED_REPO" as const, typeId: "type:UnicodeType", strategy: "REPO_UNIQUE_SIMPLE_NAME" as const } }
+          };
+        }
+        return {
+          ...field,
+          type: { ...field.type, resolution: { state: "TYPE_VARIABLE" as const, name: "T" } }
+        };
+      })
+    };
+    assert.equal(updateBundleFacts(db, resolved), true);
+    assert.deepEqual(flagOf("Config"), { repoWide: 0, ctor: 0 }, "EXPLICIT_IMPORT clears repo_wide");
+    assert.deepEqual(flagOf("QualType"), { repoWide: 0, ctor: 0 }, "QUALIFIED clears repo_wide");
+    assert.deepEqual(flagOf("UnicodeType"), { repoWide: 1, ctor: 0 }, "REPO_UNIQUE_SIMPLE_NAME keeps repo_wide");
+    assert.deepEqual(flagOf("T"), { repoWide: 1, ctor: 0 }, "TYPE_VARIABLE keeps repo_wide");
+    assert.deepEqual(flagOf("UnqualAnn"), { repoWide: 1, ctor: 0 }, "unqualified annotation keeps repo_wide");
+    assert.deepEqual(flagOf("EntityArg"), { repoWide: 1, ctor: 0 }, "repositoryEntityNames keeps repo_wide even when resolved");
+    assert.deepEqual(flagOf("CtorOnly"), { repoWide: 0, ctor: 1 }, "constructor invocation keeps ctor");
+    assert.deepEqual(markersOf(3), ["com.acme.qual.QualType", "com.acme.recv.Helper", "com.例.pkg.UnicodeType"]);
+  } finally {
+    close(db);
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -2,12 +2,15 @@ import { deflateRawSync, inflateRawSync } from "node:zlib";
 import type { SQLOutputValue } from "node:sqlite";
 import type {
   JavaAnnotationFact,
+  JavaCallSiteFact,
   JavaFieldFacts,
   JavaFileBundle,
   JavaFileFacts,
   JavaMethodFacts,
   JavaSourceSet,
   JavaTypeFacts,
+  JavaTypeParameterFact,
+  JavaTypeRef,
   SourceRange,
   StaticEdge,
   StaticEdgeKind,
@@ -16,6 +19,7 @@ import type {
 } from "../index-types.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { javaEdgeId } from "../stable-id.js";
+import { repositoryEntityNames } from "../../java-knowledge/persistence-edge-builder.js";
 import { BoundedCache } from "./bounded-cache.js";
 import { onRollback, prepareCached, runInWriteTx, toSafeInt, type IndexDatabase } from "./driver.js";
 import { FACT_MARKER_KIND, type FactMarkerKind } from "./schema.js";
@@ -336,15 +340,7 @@ export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: 
     const synced = existing && options.edges === "keep"
       ? undefined
       : syncStaticEdges(db, id, bundle.edges, existing !== undefined);
-    const names = new Set(typeReferenceNames(bundle).map(name => internSym(db, name)));
-    if (existing) {
-      const deleteRefName = prepareCached(db, "DELETE FROM type_ref_name WHERE name_sym=? AND file_id=?");
-      for (const stored of prepareCached(db, "SELECT name_sym AS sym FROM type_ref_name WHERE file_id=?").all(id) as Array<{ sym: number }>) {
-        if (!names.delete(Number(stored.sym))) deleteRefName.run(stored.sym, id);
-      }
-    }
-    const insertRefName = prepareCached(db, "INSERT OR IGNORE INTO type_ref_name(name_sym, file_id) VALUES (?, ?)");
-    for (const name of names) insertRefName.run(name, id);
+    syncTypeRefNames(db, id, bundle, existing !== undefined, existing !== undefined && options.edges === "keep");
     syncBundleFactMarkers(db, id, bundle, existing !== undefined);
     if (memo) {
       const edges = synced ? memoEdges(db, id, row.path, bundle.edges, synced, previous) : previous?.edges;
@@ -471,7 +467,95 @@ export function deleteResourceScan(db: IndexDatabase, relativePath: string): voi
   prepareCached(db, "DELETE FROM resource_scan WHERE path=?").run(relativePath);
 }
 
-const REF_IDENTIFIER = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+const REF_IDENTIFIER = /[$\p{ID_Start}_][$\p{ID_Continue}_]*/gu;
+const DOTTED_IDENTIFIER = /[$\p{ID_Start}_][$\p{ID_Continue}_]*(?:\.[$\p{ID_Start}_][$\p{ID_Continue}_]*)+/gu;
+
+type TypeRefNameFlags = { repoWide: boolean; ctor: boolean };
+
+function isRepoWideTypeRefResolution(resolution: JavaTypeRef["resolution"]): boolean {
+  return resolution.state === "AMBIGUOUS"
+    || resolution.state === "UNRESOLVED"
+    || resolution.state === "TYPE_VARIABLE"
+    || (resolution.state === "RESOLVED_REPO" && resolution.strategy === "REPO_UNIQUE_SIMPLE_NAME");
+}
+
+function collectTypeRefNameEntries(bundle: JavaFileBundle): Map<string, TypeRefNameFlags> {
+  const entries = new Map<string, TypeRefNameFlags>();
+  const touch = (name: string, repoWide: boolean, ctor: boolean): void => {
+    const existing = entries.get(name);
+    if (existing) {
+      if (repoWide) existing.repoWide = true;
+      if (ctor) existing.ctor = true;
+      return;
+    }
+    entries.set(name, { repoWide, ctor });
+  };
+  const addText = (text: string | undefined): void => {
+    if (!text) return;
+    // Case-sensitive, as Java names are: a `scope` receiver is not type `Scope`.
+    for (const match of text.matchAll(REF_IDENTIFIER)) touch(match[0], false, false);
+  };
+  const visitTypeRef = (ref: JavaTypeRef): void => {
+    addText(ref.text);
+    addText(ref.simpleName);
+    if (ref.simpleName.length > 0 && isRepoWideTypeRefResolution(ref.resolution)) {
+      touch(ref.simpleName, true, false);
+    }
+    for (const arg of ref.typeArguments) visitTypeRef(arg);
+  };
+  const visitTypeParams = (params: readonly JavaTypeParameterFact[]): void => {
+    for (const param of params) {
+      for (const bound of param.bounds) visitTypeRef(bound);
+    }
+  };
+  const visitAnnotations = (annotations: readonly JavaAnnotationFact[]): void => {
+    for (const annotation of annotations) {
+      addText(annotation.name);
+      if (annotation.qualifiedName === undefined && annotation.name.length > 0) {
+        touch(annotation.name, true, false);
+      }
+    }
+  };
+  const visitCallSite = (site: JavaCallSiteFact): void => {
+    addText(site.receiverText);
+    // `new N()` binds N from its text when edges are built.
+    if (site.kind === "CONSTRUCTOR_INVOCATION" && site.name.length > 0) {
+      addText(site.name);
+      touch(site.name, false, true);
+    }
+    if (site.receiverDeclaredType) visitTypeRef(site.receiverDeclaredType);
+    for (const hint of site.argumentTypeHints) visitTypeRef(hint);
+  };
+
+  for (const entry of bundle.file.imports) addText(entry.qualifiedName);
+  for (const type of bundle.types) {
+    visitAnnotations(type.annotations);
+    visitTypeParams(type.typeParameters);
+    for (const ref of type.extends) visitTypeRef(ref);
+    for (const ref of type.implements) visitTypeRef(ref);
+    for (const ref of type.permits) visitTypeRef(ref);
+  }
+  for (const field of bundle.fields) {
+    visitAnnotations(field.annotations);
+    visitTypeRef(field.type);
+  }
+  for (const method of bundle.methods) {
+    visitAnnotations(method.annotations);
+    visitTypeParams(method.typeParameters);
+    if (method.returnType) visitTypeRef(method.returnType);
+    for (const parameter of method.parameters) {
+      visitAnnotations(parameter.annotations);
+      visitTypeRef(parameter.type);
+    }
+    for (const ref of method.throws) visitTypeRef(ref);
+    for (const ref of method.localTypes) visitTypeRef(ref);
+    for (const site of method.callSites) visitCallSite(site);
+  }
+  for (const name of repositoryEntityNames(bundle)) {
+    if (name.length > 0) touch(name, true, false);
+  }
+  return entries;
+}
 
 /**
  * Identifiers a file uses where a type name can appear: every
@@ -480,37 +564,54 @@ const REF_IDENTIFIER = /[A-Za-z_$][A-Za-z0-9_$]*/g;
  * set only decides which files an incremental refresh re-resolves.
  */
 export function typeReferenceNames(bundle: JavaFileBundle): string[] {
-  const names = new Set<string>();
-  const addText = (text: unknown) => {
-    if (typeof text !== "string") return;
-    // Case-sensitive, as Java names are: a `scope` receiver is not type `Scope`.
-    for (const match of text.matchAll(REF_IDENTIFIER)) names.add(match[0]);
-  };
-  const visit = (value: unknown, parentKey: string | undefined): void => {
-    if (Array.isArray(value)) {
-      for (const item of value) visit(item, parentKey);
-      return;
+  return [...collectTypeRefNameEntries(bundle).keys()].sort();
+}
+
+function syncTypeRefNames(
+  db: IndexDatabase,
+  fileId: number,
+  bundle: JavaFileBundle,
+  existed: boolean,
+  preserveExistingFlags = false
+): boolean {
+  let changed = false;
+  const wanted = new Map<number, { repoWide: number; ctor: number }>();
+  for (const [name, flags] of collectTypeRefNameEntries(bundle)) {
+    wanted.set(internSym(db, name), { repoWide: flags.repoWide ? 1 : 0, ctor: flags.ctor ? 1 : 0 });
+  }
+  if (existed) {
+    const deleteRefName = prepareCached(db, "DELETE FROM type_ref_name WHERE name_sym=? AND file_id=?");
+    const updateRefName = prepareCached(db, "UPDATE type_ref_name SET repo_wide=?, ctor=? WHERE name_sym=? AND file_id=?");
+    const stored = prepareCached(
+      db,
+      "SELECT name_sym AS sym, repo_wide AS repoWide, ctor AS ctor FROM type_ref_name WHERE file_id=?"
+    ).all(fileId) as Array<{ sym: SQLOutputValue; repoWide: SQLOutputValue; ctor: SQLOutputValue }>;
+    for (const row of stored) {
+      const sym = toSafeInt(row.sym);
+      const next = wanted.get(sym);
+      if (!next) {
+        deleteRefName.run(sym, fileId);
+        changed = true;
+        continue;
+      }
+      wanted.delete(sym);
+      if (!preserveExistingFlags && (toSafeInt(row.repoWide) !== next.repoWide || toSafeInt(row.ctor) !== next.ctor)) {
+        updateRefName.run(next.repoWide, next.ctor, sym, fileId);
+        changed = true;
+      }
     }
-    if (!value || typeof value !== "object") return;
-    const record = value as Record<string, unknown>;
-    if ("resolution" in record && typeof record.simpleName === "string") {
-      addText(record.text);
-      addText(record.simpleName);
-      addText(record.qualifiedName);
-    }
-    if (parentKey === "annotations") addText(record.name);
-    // `new N()` binds N from its text when edges are built.
-    if (record.kind === "CONSTRUCTOR_INVOCATION") addText(record.name);
-    addText(record.receiverText);
-    for (const [key, child] of Object.entries(record)) {
-      if (child && typeof child === "object") visit(child, key);
-    }
-  };
-  for (const entry of bundle.file.imports) addText(entry.qualifiedName);
-  visit(bundle.types, "types");
-  visit(bundle.fields, "fields");
-  visit(bundle.methods, "methods");
-  return [...names].sort();
+  }
+  if (wanted.size === 0) return changed;
+  const insertRefName = prepareCached(
+    db,
+    `INSERT INTO type_ref_name(name_sym, file_id, repo_wide, ctor) VALUES (?, ?, ?, ?)
+     ON CONFLICT(name_sym, file_id) DO UPDATE SET repo_wide=excluded.repo_wide, ctor=excluded.ctor
+     WHERE type_ref_name.repo_wide<>excluded.repo_wide OR type_ref_name.ctor<>excluded.ctor`
+  );
+  for (const [sym, flags] of wanted) {
+    if (Number(insertRefName.run(sym, fileId, flags.repoWide, flags.ctor).changes) > 0) changed = true;
+  }
+  return changed;
 }
 
 function fileIdByPath(db: IndexDatabase, path: string): number {
@@ -558,6 +659,7 @@ export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): bo
       const blob = encodeFacts(method.facts);
       count(updateMethod.run(blob, method.arity, internSym(db, method.methodId), blob, method.arity));
     }
+    const refNamesChanged = syncTypeRefNames(db, id, bundle, true);
     const markersChanged = syncBundleFactMarkers(db, id, bundle, true);
     if (memo) {
       if (previous) {
@@ -567,30 +669,86 @@ export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): bo
         if (!hasEdges) setMemoBundle(memo, row.path, cachedBundleFrom(bundle, []));
       }
     }
-    return changes > 0 || markersChanged;
+    return changes > 0 || refNamesChanged || markersChanged;
   });
 }
 
-function addAnnotationMarkers(target: Set<string>, annotations: readonly JavaAnnotationFact[] | undefined): void {
+function addAnnotationMarkers(
+  annotationsTarget: Set<string>,
+  qualifiedRefsTarget: Set<string>,
+  annotations: readonly JavaAnnotationFact[] | undefined
+): void {
   if (!annotations) return;
   for (const item of annotations) {
-    if (typeof item.qualifiedName === "string") target.add(item.qualifiedName);
+    if (typeof item.qualifiedName === "string") {
+      annotationsTarget.add(item.qualifiedName);
+    } else if (item.name.includes(".")) {
+      qualifiedRefsTarget.add(item.name);
+    }
   }
 }
 
-function collectBundleFactMarkers(bundle: JavaFileBundle): { imports: Set<string>; annotations: Set<string> } {
+function addDottedText(target: Set<string>, text: string | undefined): void {
+  if (!text || !text.includes(".")) return;
+  for (const match of text.matchAll(DOTTED_IDENTIFIER)) target.add(match[0]);
+}
+
+function addQualifiedTypeRefMarkers(target: Set<string>, ref: JavaTypeRef): void {
+  addDottedText(target, ref.text);
+  if (ref.qualifiedName && ref.qualifiedName.includes(".")) {
+    const qualifiedResolution = ref.resolution.state === "RESOLVED_REPO" || ref.resolution.state === "EXTERNAL"
+      ? ref.resolution.strategy === "QUALIFIED"
+      : true;
+    if (qualifiedResolution) target.add(ref.qualifiedName);
+  }
+  for (const arg of ref.typeArguments) addQualifiedTypeRefMarkers(target, arg);
+}
+
+function addQualifiedTypeParamMarkers(target: Set<string>, params: readonly JavaTypeParameterFact[]): void {
+  for (const param of params) {
+    for (const bound of param.bounds) addQualifiedTypeRefMarkers(target, bound);
+  }
+}
+
+function collectBundleFactMarkers(bundle: JavaFileBundle): {
+  imports: Set<string>;
+  annotations: Set<string>;
+  qualifiedRefs: Set<string>;
+} {
   const imports = new Set<string>();
   for (const item of bundle.file.imports) {
     if (typeof item.qualifiedName === "string") imports.add(item.qualifiedName);
   }
   const annotations = new Set<string>();
-  for (const type of bundle.types) addAnnotationMarkers(annotations, type.annotations);
-  for (const field of bundle.fields) addAnnotationMarkers(annotations, field.annotations);
-  for (const method of bundle.methods) {
-    addAnnotationMarkers(annotations, method.annotations);
-    for (const parameter of method.parameters) addAnnotationMarkers(annotations, parameter.annotations);
+  const qualifiedRefs = new Set<string>();
+  for (const type of bundle.types) {
+    addAnnotationMarkers(annotations, qualifiedRefs, type.annotations);
+    addQualifiedTypeParamMarkers(qualifiedRefs, type.typeParameters);
+    for (const ref of type.extends) addQualifiedTypeRefMarkers(qualifiedRefs, ref);
+    for (const ref of type.implements) addQualifiedTypeRefMarkers(qualifiedRefs, ref);
+    for (const ref of type.permits) addQualifiedTypeRefMarkers(qualifiedRefs, ref);
   }
-  return { imports, annotations };
+  for (const field of bundle.fields) {
+    addAnnotationMarkers(annotations, qualifiedRefs, field.annotations);
+    addQualifiedTypeRefMarkers(qualifiedRefs, field.type);
+  }
+  for (const method of bundle.methods) {
+    addAnnotationMarkers(annotations, qualifiedRefs, method.annotations);
+    addQualifiedTypeParamMarkers(qualifiedRefs, method.typeParameters);
+    if (method.returnType) addQualifiedTypeRefMarkers(qualifiedRefs, method.returnType);
+    for (const parameter of method.parameters) {
+      addAnnotationMarkers(annotations, qualifiedRefs, parameter.annotations);
+      addQualifiedTypeRefMarkers(qualifiedRefs, parameter.type);
+    }
+    for (const ref of method.throws) addQualifiedTypeRefMarkers(qualifiedRefs, ref);
+    for (const ref of method.localTypes) addQualifiedTypeRefMarkers(qualifiedRefs, ref);
+    for (const site of method.callSites) {
+      addDottedText(qualifiedRefs, site.receiverText);
+      if (site.receiverDeclaredType) addQualifiedTypeRefMarkers(qualifiedRefs, site.receiverDeclaredType);
+      for (const hint of site.argumentTypeHints) addQualifiedTypeRefMarkers(qualifiedRefs, hint);
+    }
+  }
+  return { imports, annotations, qualifiedRefs };
 }
 
 function collectEdgeAnnotationMarkers(edges: readonly StaticEdge[]): Set<string> {
@@ -633,7 +791,8 @@ function syncBundleFactMarkers(db: IndexDatabase, fileId: number, bundle: JavaFi
   const markers = collectBundleFactMarkers(bundle);
   const importsChanged = syncFileFactMarkers(db, fileId, FACT_MARKER_KIND.IMPORT, markers.imports, existed);
   const annotationsChanged = syncFileFactMarkers(db, fileId, FACT_MARKER_KIND.ANNOTATION, markers.annotations, existed);
-  return importsChanged || annotationsChanged;
+  const qualifiedRefsChanged = syncFileFactMarkers(db, fileId, FACT_MARKER_KIND.QUALIFIED_REF, markers.qualifiedRefs, existed);
+  return importsChanged || annotationsChanged || qualifiedRefsChanged;
 }
 
 /** Replaces one file's static edges by difference; true when any row changed. */

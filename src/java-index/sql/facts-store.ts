@@ -55,7 +55,7 @@ function relativePathOfFileId(fileId: string): string {
 }
 
 /** Strict upper bound for SQLite BINARY prefix range queries (`name >= prefix AND name < upper`). */
-function prefixUpperBound(prefix: string): string | undefined {
+export function prefixUpperBound(prefix: string): string | undefined {
   const codePoints = Array.from(prefix, char => char.codePointAt(0) ?? 0);
   for (let index = codePoints.length - 1; index >= 0; index -= 1) {
     const cp = codePoints[index];

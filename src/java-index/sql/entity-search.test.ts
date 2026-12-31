@@ -314,7 +314,7 @@ test("covering posting lookup indexes eliminate primary-table hops and preserve 
   }
 });
 
-test("opening a schema v13 database rebuilds cleanly to v15 with covering posting indexes", () => {
+test("opening a schema v13 database rebuilds cleanly to v16 with covering posting indexes", () => {
   const db = openIndexDb(":memory:");
   try {
     ensureSchema(db);
@@ -333,7 +333,7 @@ test("opening a schema v13 database rebuilds cleanly to v15 with covering postin
       (db.prepare("SELECT value FROM meta WHERE key='schemaVersion'").get() as { value: string }).value,
       String(SCHEMA_VERSION)
     );
-    assert.equal(SCHEMA_VERSION, 15);
+    assert.equal(SCHEMA_VERSION, 16);
     assert.equal((db.prepare("SELECT count(*) AS n FROM file").get() as { n: number }).n, 0);
 
     const entityIdxSql = (

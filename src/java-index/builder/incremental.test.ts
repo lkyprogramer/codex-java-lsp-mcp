@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -12,6 +12,7 @@ import { encodeFacts, STATIC_EDGE_SELECT } from "../sql/rows.js";
 import { internSym } from "../sql/sym.js";
 import { probeLayout } from "../../layout-probe.js";
 import { runSqlColdBuild } from "../../index-builder/cold-build.js";
+import { DELTA_INPUT_LIMIT } from "../../index-builder/build-scheduler.js";
 import { applyBuilderJob } from "../../index-builder/incremental.js";
 import { readMeta } from "../../index-builder/progress.js";
 import { currentBuildKey } from "../sql/snapshot-manifest.js";
@@ -413,6 +414,175 @@ test("a stat row matching the disk but not the facts hash forces Java and XML re
     assert.deepEqual({ hash: java.hash, generation: Number(java.generation) }, { hash: javaHash, generation: 2 });
     const scanned = incremental.db.prepare("SELECT content_hash AS hash FROM resource_scan WHERE path=?").get(xmlRel) as { hash: string };
     assert.equal(scanned.hash, xmlHash);
+  } finally {
+    close(incremental.db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+async function writeJavaFiles(repo: string, files: Record<string, string>): Promise<void> {
+  for (const [rel, body] of Object.entries(files)) {
+    const abs = path.join(repo, rel);
+    await mkdir(path.dirname(abs), { recursive: true });
+    await writeFile(abs, body, "utf8");
+  }
+}
+
+function instrumentParseDeclareBundleReads(
+  db: ReturnType<typeof openIndexDb>,
+  changedPaths: ReadonlySet<string>
+): { getNegativeReads: () => string[]; finishParseDeclare: () => void } {
+  const negativeReads: string[] = [];
+  let active = true;
+  const origPrepare = db.prepare.bind(db);
+  db.prepare = ((sql: string) => {
+    const stmt = origPrepare(sql);
+    if (sql === "SELECT id, facts FROM file WHERE path=?") {
+      const origGet = stmt.get.bind(stmt);
+      stmt.get = ((...args: unknown[]) => {
+        if (active && typeof args[0] === "string" && !changedPaths.has(args[0])) {
+          negativeReads.push(args[0]);
+        }
+        return origGet(...(args as Parameters<typeof origGet>));
+      }) as typeof stmt.get;
+    }
+    return stmt;
+  }) as typeof db.prepare;
+  return {
+    getNegativeReads: () => negativeReads,
+    finishParseDeclare: () => { active = false; }
+  };
+}
+
+test("indexed nameDependentPaths covers all dependency rules, matches cold build, and skips readBundle on negative probes", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "iod-name-deps-"));
+  const initialFiles: Record<string, string> = {
+    "src/main/java/com/acme/core/Config.java": "package com.acme.core;\npublic class Config { public static void create() {} }\n",
+    "src/main/java/com/acme/core/Other.java": "package com.acme.core;\npublic class Other {}\n",
+    // Negative probes: import com.acme.core.Config, unrelated to com.acme.feature.Config
+    "src/main/java/com/acme/neg/NegA.java": "package com.acme.neg;\nimport com.acme.core.Config;\npublic class NegA { Config c; }\n",
+    "src/main/java/com/acme/neg/NegB.java": "package com.acme.neg;\nimport com.acme.core.Config;\npublic class NegB { Config get() { return null; } }\n",
+    // 1. Same package as newly added com.acme.feature.Config
+    "src/main/java/com/acme/feature/SamePkg.java": "package com.acme.feature;\npublic class SamePkg { Config c; }\n",
+    // 2. Explicit import of com.acme.feature.Config
+    "src/main/java/com/acme/dep/ExplicitImp.java": "package com.acme.dep;\nimport com.acme.feature.Config;\npublic class ExplicitImp { Config c; }\n",
+    // 3. Wildcard import of com.acme.feature.*
+    "src/main/java/com/acme/dep/WildcardImp.java": "package com.acme.dep;\nimport com.acme.feature.*;\npublic class WildcardImp { Config c; }\n",
+    // 4. Qualified type ref to com.acme.feature.Config
+    "src/main/java/com/acme/dep/QualRef.java": "package com.acme.dep;\npublic class QualRef { com.acme.feature.Config c; }\n",
+    // 5. Qualified call receiver com.acme.feature.Config.create()
+    "src/main/java/com/acme/dep/QualRecv.java": "package com.acme.dep;\npublic class QualRecv { void run() { com.acme.feature.Config.create(); } }\n",
+    // 6. Unqualified annotation @Config
+    "src/main/java/com/acme/dep/UnqualAnn.java": "package com.acme.dep;\n@Config\npublic class UnqualAnn {}\n",
+    // 7. Qualified annotation @com.acme.feature.Config
+    "src/main/java/com/acme/dep/QualAnn.java": "package com.acme.dep;\n@com.acme.feature.Config\npublic class QualAnn {}\n",
+    // 8. Constructor invocation without stable ambiguity (only 1 untouched main Config)
+    "src/main/java/com/acme/dep/CtorUse.java": "package com.acme.dep;\npublic class CtorUse { void run() { new Config(); } }\n",
+    // 9. REPO_UNIQUE_SIMPLE_NAME (initially resolves to com.acme.core.Config, becomes AMBIGUOUS when feature.Config is added)
+    "src/main/java/com/acme/dep/RepoUnique.java": "package com.acme.dep;\npublic class RepoUnique { Config c; }\n",
+    // 10. TYPE_VARIABLE named Config
+    "src/main/java/com/acme/dep/TypeVarUse.java": "package com.acme.dep;\npublic class TypeVarUse<Config> { Config c; }\n",
+    // 11. UNRESOLVED ref to Ghost (becomes RESOLVED_REPO when Ghost is added)
+    "src/main/java/com/acme/dep/UnresolvedUse.java": "package com.acme.dep;\npublic class UnresolvedUse { Ghost g; }\n",
+    // 12. AMBIGUOUS ref (two Dup classes exist initially; removing one resolves it)
+    "src/main/java/com/acme/a/Dup.java": "package com.acme.a;\npublic class Dup {}\n",
+    "src/main/java/com/acme/b/Dup.java": "package com.acme.b;\npublic class Dup {}\n",
+    "src/main/java/com/acme/dep/AmbiguousUse.java": "package com.acme.dep;\npublic class AmbiguousUse { Dup d; }\n",
+    // 13. repositoryEntityNames (extends BaseRepo<Config>)
+    "src/main/java/com/acme/dep/BaseRepo.java": "package com.acme.dep;\npublic interface BaseRepo<T> {}\n",
+    "src/main/java/com/acme/dep/ConfigRepository.java": "package com.acme.dep;\nimport com.acme.core.Config;\npublic interface ConfigRepository extends BaseRepo<Config> {}\n",
+    // 14. Default-package dependent
+    "src/main/java/com/acme/dep/DefaultPkgRef.java": "package com.acme.dep;\npublic class DefaultPkgRef { RootType r; }\n"
+  };
+  await writeJavaFiles(repo, initialFiles);
+  const incremental = await cold(repo, 1);
+  try {
+    const newFeatureConfig = path.join(repo, "src/main/java/com/acme/feature/Config.java");
+    const newGhost = path.join(repo, "src/main/java/com/acme/feature/Ghost.java");
+    const newRootType = path.join(repo, "src/main/java/RootType.java");
+    const deletedDup = path.join(repo, "src/main/java/com/acme/b/Dup.java");
+    await writeJavaFiles(repo, {
+      "src/main/java/com/acme/feature/Config.java": "package com.acme.feature;\npublic class Config { public static void create() {} }\n",
+      "src/main/java/com/acme/feature/Ghost.java": "package com.acme.feature;\npublic class Ghost {}\n",
+      "src/main/java/RootType.java": "public class RootType {}\n"
+    });
+    await rm(deletedDup);
+
+    const changedRel = new Set([
+      "src/main/java/com/acme/feature/Config.java",
+      "src/main/java/com/acme/feature/Ghost.java",
+      "src/main/java/RootType.java",
+      "src/main/java/com/acme/b/Dup.java"
+    ]);
+    const probe = instrumentParseDeclareBundleReads(incremental.db, changedRel);
+    const refreshed = await applyBuilderJob({
+      repoRoot: repo,
+      db: incremental.db,
+      job: { id: 1, kind: "refresh", generation: 2, changed: [newFeatureConfig, newGhost, newRootType], deleted: [deletedDup] },
+      onStage: async stage => {
+        if (stage === "parse-declare") probe.finishParseDeclare();
+      }
+    });
+    assert.equal(refreshed.ok, true, refreshed.error);
+    assert.equal(refreshed.stages?.mode, "delta");
+    assert.deepEqual(probe.getNegativeReads(), [], "nameDependentPaths must not call readBundle during parse-declare");
+
+    const recold = await cold(repo, 2);
+    try {
+      assert.deepEqual(edgeSnapshot(incremental.db), edgeSnapshot(recold.db));
+      assert.deepEqual(entitySnapshot(incremental.db), entitySnapshot(recold.db));
+      assert.equal(graphSnapshot(incremental.db).digest, graphSnapshot(recold.db).digest);
+    } finally {
+      close(recold.db);
+    }
+  } finally {
+    close(incremental.db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("stableConstructorAmbiguity filters unrelated constructor candidates when postings exceed DELTA_INPUT_LIMIT with zero readBundle probes", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "iod-stable-ctor-"));
+  const files: Record<string, string> = {
+    "src/main/java/com/acme/a/Config.java": "package com.acme.a;\npublic class Config {}\n",
+    "src/main/java/com/acme/b/Config.java": "package com.acme.b;\npublic class Config {}\n",
+    // True dependent via wildcard import of com.acme.feature.*
+    "src/main/java/com/acme/dep/FeatureWildcard.java": "package com.acme.dep;\nimport com.acme.feature.*;\npublic class FeatureWildcard { void run() { new Config(); } }\n"
+  };
+  // Create DELTA_INPUT_LIMIT + 5 files with explicit import of com.acme.a.Config + `new Config()`.
+  // Because two untouched main Config types exist, stableConstructorAmbiguity suppresses their ctor flag.
+  for (let i = 0; i < DELTA_INPUT_LIMIT + 5; i += 1) {
+    files[`src/main/java/com/acme/neg/Caller${i}.java`] =
+      `package com.acme.neg;\nimport com.acme.a.Config;\npublic class Caller${i} { Config make() { return new Config(); } }\n`;
+  }
+  await writeJavaFiles(repo, files);
+  const incremental = await cold(repo, 1);
+  try {
+    const newFeatureConfig = path.join(repo, "src/main/java/com/acme/feature/Config.java");
+    await writeJavaFiles(repo, {
+      "src/main/java/com/acme/feature/Config.java": "package com.acme.feature;\npublic class Config {}\n"
+    });
+    const probe = instrumentParseDeclareBundleReads(incremental.db, new Set(["src/main/java/com/acme/feature/Config.java"]));
+    const refreshed = await applyBuilderJob({
+      repoRoot: repo,
+      db: incremental.db,
+      job: { id: 1, kind: "refresh", generation: 2, changed: [newFeatureConfig], deleted: [] },
+      onStage: async stage => {
+        if (stage === "parse-declare") probe.finishParseDeclare();
+      }
+    });
+    assert.equal(refreshed.ok, true, refreshed.error);
+    assert.equal(refreshed.stages?.mode, "delta");
+    assert.deepEqual(probe.getNegativeReads(), [], "zero readBundle calls during parse-declare");
+    assert.equal(refreshed.stages?.resolve?.closure?.names, 1, "only FeatureWildcard should enter the names closure");
+
+    const recold = await cold(repo, 2);
+    try {
+      assert.deepEqual(edgeSnapshot(incremental.db), edgeSnapshot(recold.db));
+      assert.equal(graphSnapshot(incremental.db).digest, graphSnapshot(recold.db).digest);
+    } finally {
+      close(recold.db);
+    }
   } finally {
     close(incremental.db);
     await rm(repo, { recursive: true, force: true });

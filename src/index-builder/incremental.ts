@@ -2,14 +2,22 @@ import { computeExtractorVersion, computeInputFingerprints, DELTA_DEPTH_META, EX
 import { currentBuildKey } from "../java-index/sql/snapshot-manifest.js";
 import { sqlStage, compatibleDeltaBase, pipelineMetrics, type PipelineMetrics } from "./execution-plan.js";
 import { runSqlColdBuild } from "./cold-build.js";
-import { changedExportIds, dependentPaths, dispatchDependents, resolveHierarchyDependencies, typeChanges, type TypeChange } from "./incremental-dependencies.js";
+import {
+  bindsByRepoWideName,
+  changedExportIds,
+  dependentPaths,
+  dispatchDependents,
+  factMarkerMatchesPackage,
+  resolveHierarchyDependencies,
+  typeChanges,
+  type TypeChange
+} from "./incremental-dependencies.js";
 import { DELTA_CLOSURE_LIMIT, DELTA_INPUT_LIMIT } from "./build-scheduler.js";
 import { captureSource, type SourceCapture } from "../java-index/source-capture.js";
 import { captureCensus, finishCaptureCensus, type CaptureCensusEntry } from "./capture-census.js";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { probeLayout, type LayoutContext } from "../layout-probe.js";
-import { repositoryEntityNames } from "../java-knowledge/persistence-edge-builder.js";
 import { KnowledgeGraphBuilder } from "../java-knowledge/graph-builder.js";
 import { buildStaticEdges, resolveFileRefs, sameResolution } from "../java-index/edge-builder.js";
 import { recordsFromBundle } from "../java-index/entity-search.js";
@@ -22,7 +30,7 @@ import { extractMyBatisMapperFacts } from "../java-index/mybatis-xml-extractor.j
 import type { MyBatisMapperResourceFacts } from "../java-index/mybatis-types.js";
 import { JavaNameResolver } from "../java-index/name-resolver.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../java-index/builder/parse-cache.js";
-import { bindChunks, inClause, prepareCached, withTransaction, withAsyncTransaction, indexDbPath, isMemoryPath, type IndexDatabase } from "../java-index/sql/driver.js";
+import { prepareCached, toSafeInt, withTransaction, withAsyncTransaction, indexDbPath, isMemoryPath, type IndexDatabase } from "../java-index/sql/driver.js";
 import { replaceEntitiesForPath, withEntitySearchDelta } from "../java-index/sql/entity-tokens.js";
 import {
   commitSearchDocStats,
@@ -150,16 +158,22 @@ const LOCAL_DECLARATION = "local:";
  * inherited member types. Postings are case-sensitive, as Java names are: a
  * `scope` variable is not a use of type `Scope`.
  */
-function nameDependentPaths(
-  db: IndexDatabase,
+type NameCandidate = {
+  fileId: number;
+  packageName: string;
+  packages: Set<string>;
+  names: Set<string>;
+  repoWide: boolean;
+  ctorNames: Set<string>;
+};
+
+function changedNamePackages(
   before: ReadonlyMap<string, string>,
   after: ReadonlyMap<string, string>,
-  packages: ReadonlyMap<string, string>,
-  exclude: ReadonlySet<string>,
-  read: (relativePath: string) => JavaFileBundle | undefined
-): Map<string, ReadonlySet<string>> {
+  packages: ReadonlyMap<string, string>
+): Map<string, Set<string>> {
   const visibleFrom = new Map<string, Set<string>>();
-  const add = (key: string, simpleName: string) => {
+  const add = (key: string, simpleName: string): void => {
     const set = visibleFrom.get(simpleName) ?? new Set<string>();
     // A local type is visible by name only through the repo-wide fallback.
     if (!key.startsWith(LOCAL_DECLARATION)) set.add(packages.get(key) ?? "");
@@ -167,35 +181,93 @@ function nameDependentPaths(
   };
   for (const [key, simpleName] of before) if (!after.has(key)) add(key, simpleName);
   for (const [key, simpleName] of after) if (!before.has(key)) add(key, simpleName);
-  const candidates = new Map<string, { packageName: string; packages: Set<string>; names: Set<string> }>();
+  return visibleFrom;
+}
+
+function collectNameCandidates(
+  db: IndexDatabase,
+  visibleFrom: ReadonlyMap<string, ReadonlySet<string>>,
+  exclude: ReadonlySet<string>
+): Map<string, NameCandidate> {
+  const candidates = new Map<string, NameCandidate>();
+  const query = prepareCached(
+    db,
+    `SELECT f.id AS fileId, f.path AS path, f.package AS packageName, r.repo_wide AS repoWide, r.ctor AS ctor
+     FROM type_ref_name r JOIN file f ON f.id=r.file_id WHERE r.name_sym=?`
+  );
   for (const [name, declaredIn] of visibleFrom) {
     const nameSym = symId(db, name);
     if (nameSym === undefined) continue;
-    for (const row of prepareCached(db, "SELECT f.path AS path, f.package AS packageName FROM type_ref_name r JOIN file f ON f.id=r.file_id WHERE r.name_sym=?")
-      .all(nameSym) as Array<{ path: string; packageName: string | null }>) {
+    const rows = query.all(nameSym) as Array<{
+      fileId: number | bigint;
+      path: string;
+      packageName: string | null;
+      repoWide: number | bigint;
+      ctor: number | bigint;
+    }>;
+    for (const row of rows) {
       if (exclude.has(row.path)) continue;
-      const candidate = candidates.get(row.path) ?? { packageName: row.packageName ?? "", packages: new Set<string>(), names: new Set<string>() };
+      const candidate = candidates.get(row.path) ?? {
+        fileId: toSafeInt(row.fileId),
+        packageName: row.packageName ?? "",
+        packages: new Set<string>(),
+        names: new Set<string>(),
+        repoWide: false,
+        ctorNames: new Set<string>()
+      };
       for (const packageName of declaredIn) candidate.packages.add(packageName);
       candidate.names.add(name);
+      if (toSafeInt(row.repoWide) !== 0) candidate.repoWide = true;
+      if (toSafeInt(row.ctor) !== 0) candidate.ctorNames.add(name);
       candidates.set(row.path, candidate);
     }
   }
-  // Package-visible candidates need no bundle read here. Repo-wide graph
-  // lookups are checked after resolution, against both old and final facts.
+  return candidates;
+}
+
+function nameDependentPaths(
+  db: IndexDatabase,
+  before: ReadonlyMap<string, string>,
+  after: ReadonlyMap<string, string>,
+  packages: ReadonlyMap<string, string>,
+  exclude: ReadonlySet<string>
+): Map<string, ReadonlySet<string>> {
+  const visibleFrom = changedNamePackages(before, after, packages);
+  const candidates = collectNameCandidates(db, visibleFrom, exclude);
   const paths = new Map<string, ReadonlySet<string>>();
   // Reading additional declarations is worthwhile for broad name postings. A small
   // job already has room for their normal conservative re-resolution.
   const ambiguous = candidates.size > DELTA_INPUT_LIMIT ? stableConstructorAmbiguity(db, visibleFrom.keys(), exclude) : new Set<string>();
+  const remainingByPackage = new Map<string, Map<number, string>>();
   for (const [relativePath, candidate] of candidates) {
-    if (candidate.packages.has(candidate.packageName) || candidate.packages.has("")) {
+    if (
+      candidate.packages.has(candidate.packageName)
+      || candidate.packages.has("")
+      || candidate.repoWide
+      || [...candidate.ctorNames].some(name => !ambiguous.has(name))
+    ) {
       paths.set(relativePath, candidate.names);
       continue;
     }
-    const bundle = read(relativePath);
-    const repoWide = [...candidate.names].some(name => bindsByRepoWideName(bundle, name, ambiguous.has(name)));
-    if (repoWide) { paths.set(relativePath, candidate.names); continue; }
-    const text = JSON.stringify(bundle ?? null);
-    if ([...candidate.packages].some(packageName => text.includes(`${packageName}.`) || text.includes(`"${packageName}"`))) paths.set(relativePath, candidate.names);
+    for (const packageName of candidate.packages) {
+      let group = remainingByPackage.get(packageName);
+      if (!group) {
+        group = new Map<number, string>();
+        remainingByPackage.set(packageName, group);
+      }
+      group.set(candidate.fileId, relativePath);
+    }
+  }
+  for (const [packageName, group] of remainingByPackage) {
+    const uncheckedIds: number[] = [];
+    for (const [fileId, relativePath] of group) {
+      if (!paths.has(relativePath)) uncheckedIds.push(fileId);
+    }
+    for (const fileId of factMarkerMatchesPackage(db, packageName, uncheckedIds)) {
+      const relativePath = group.get(fileId);
+      const candidate = relativePath ? candidates.get(relativePath) : undefined;
+      if (relativePath && candidate) paths.set(relativePath, candidate.names);
+    }
   }
   return paths;
 }
@@ -216,25 +288,6 @@ function stableConstructorAmbiguity(db: IndexDatabase, names: Iterable<string>, 
     }
   }
   return stable;
-}
-
-/** Whether `bundle` binds `name` by a repo-wide simple-name lookup, or not at all: any declaration of `name` can change that. */
-function bindsByRepoWideName(bundle: JavaFileBundle | undefined, name: string, constructorAmbiguous = false): boolean {
-  const visit = (value: unknown, parentKey?: string): boolean => {
-    if (!value || typeof value !== "object") return false;
-    if (Array.isArray(value)) return value.some(item => visit(item, parentKey));
-    const record = value as Record<string, unknown>;
-    const resolution = record.resolution as { state?: string; strategy?: string } | undefined;
-    // Graph builders look up anything not bound in the repo or outside it by its simple name.
-    if (resolution && record.simpleName === name
-      && (resolution.state === "AMBIGUOUS" || resolution.state === "UNRESOLVED" || resolution.state === "TYPE_VARIABLE"
-        || resolution.strategy === "REPO_UNIQUE_SIMPLE_NAME")) return true;
-    // `new N()` and `@N` are resolved from their text when edges are built; the facts keep no resolution for them.
-    if (!constructorAmbiguous && record.kind === "CONSTRUCTOR_INVOCATION" && record.name === name) return true;
-    if (parentKey === "annotations" && record.name === name && record.qualifiedName === undefined) return true;
-    return Object.entries(record).some(([key, child]) => visit(child, key));
-  };
-  return bundle !== undefined && (visit([bundle.types, bundle.fields, bundle.methods]) || repositoryEntityNames(bundle).includes(name));
 }
 
 /**
@@ -271,7 +324,12 @@ function xmlTypeDependentPaths(
 
 /** Re-resolves each file from `raw` (its facts as last written), in order;
  * returns the files whose rows changed. */
-function resolveFacts(db: IndexDatabase, relativePaths: readonly string[], raw: (relativePath: string) => JavaFileBundle | undefined): Set<string> {
+function resolveFacts(
+  db: IndexDatabase,
+  relativePaths: readonly string[],
+  raw: (relativePath: string) => JavaFileBundle | undefined,
+  forceSyncFlags?: ReadonlyMap<string, unknown>
+): Set<string> {
   const store = new SqlFactsStore(db);
   const view = buildSqlRegistryView(store);
   const resolver = new JavaNameResolver(view);
@@ -282,7 +340,7 @@ function resolveFacts(db: IndexDatabase, relativePaths: readonly string[], raw: 
     const resolved = resolveFileRefs(bundle, resolver, view);
     // Only refs' resolution moves; edges and the transient capture/stat data
     // are not part of the facts updateBundleFacts persists.
-    if (sameResolution(bundle, resolved)) continue;
+    if (sameResolution(bundle, resolved) && !forceSyncFlags?.has(relativePath)) continue;
     if (!updateBundleFacts(db, { ...resolved, edges: [] })) continue;
     moved.add(relativePath);
     // Later files read this one's resolved facts, as after cold build's per-file clear.
@@ -328,8 +386,7 @@ function resolveClosure(
   deleted: readonly string[],
   log: ClosureLog,
   original: Map<string, JavaFileBundle | undefined>,
-  factsMoved: Set<string>,
-  namedInputs: ReadonlyMap<string, JavaFileBundle | undefined>
+  factsMoved: Set<string>
 ): void {
   const gone = new Set(deleted);
   let pending = [...rewritten].sort();
@@ -337,11 +394,10 @@ function resolveClosure(
   let removed = [...deleted];
   for (let round = 0; pending.length > 0 || removed.length > 0; round += 1) {
     if (round >= MAX_RESOLVE_ROUNDS) throw new DeltaEscalation(`resolution did not settle in ${MAX_RESOLVE_ROUNDS} rounds`);
-    const snapshot = new Map(pending.map(relativePath => [relativePath, previous.has(relativePath) ? previous.get(relativePath)
-      : round === 0 && namedInputs.has(relativePath) ? namedInputs.get(relativePath) : readBundle(db, relativePath)]));
+    const snapshot = new Map(pending.map(relativePath => [relativePath, previous.has(relativePath) ? previous.get(relativePath) : readBundle(db, relativePath)]));
     for (const [relativePath, bundle] of snapshot) if (!original.has(relativePath)) original.set(relativePath, bundle);
     // `previous` holds published facts this job has since overwritten.
-    const rewrote = resolveFacts(db, pending, relativePath => previous.has(relativePath) ? readBundle(db, relativePath) : snapshot.get(relativePath));
+    const rewrote = resolveFacts(db, pending, relativePath => previous.has(relativePath) ? readBundle(db, relativePath) : snapshot.get(relativePath), previous);
     for (const relativePath of rewrote) factsMoved.add(relativePath);
     const moved: ResolvedFileChange[] = [];
     for (const relativePath of removed) moved.push({ path: relativePath, before: previous.get(relativePath), changes: typeChanges(previous.get(relativePath), undefined) });
@@ -566,7 +622,6 @@ async function applyParsedRefreshRows(
   const bindingMoved = new Set<string>(changed);
   // Files whose graph rows read something that moved, without their own rows moving.
   const regraph = new Set<string>();
-  const namedInputs = new Map<string, JavaFileBundle | undefined>();
   let named = new Map<string, ReadonlySet<string>>();
   sqlStage(db, stages, () => {
     writeMeta(db,"pipelineComplete","0");
@@ -588,16 +643,7 @@ async function applyParsedRefreshRows(
       ...[...declaredBefore.keys()].map(key => [key, packagesBefore.get(key.slice(key.lastIndexOf("|") + 1)) ?? ""] as const),
       ...[...declaredAfter.keys()].map(key => [key, packagesAfter.get(key.slice(key.lastIndexOf("|") + 1)) ?? ""] as const)
     ]);
-    named = nameDependentPaths(db, declaredBefore, declaredAfter, packages, exclude, relativePath => {
-      const bundle = readBundle(db, relativePath);
-      namedInputs.set(relativePath, bundle);
-      return bundle;
-    });
-    // Name postings also visit unrelated constructors. Release negative probes before resolution.
-    for (const path of namedInputs.keys()) if (!named.has(path)) {
-      namedInputs.delete(path);
-      forgetBundle(db, path);
-    }
+    named = nameDependentPaths(db, declaredBefore, declaredAfter, packages, exclude);
     grow(rewritten, log, "names", named.keys());
     const xml = xmlTypeDependentPaths(db, declaredBefore, declaredAfter, exclude);
     grow(rewritten, log, "xml", xml);
@@ -614,7 +660,7 @@ async function applyParsedRefreshRows(
     const final = new Map<string, JavaFileBundle | undefined>();
     let edgesMoved = new Set<string>();
     sqlStage(db,stages,()=>{
-      resolveClosure(db, rewritten, before, deleted, log, original, factsMoved, namedInputs);
+      resolveClosure(db, rewritten, before, deleted, log, original, factsMoved);
       for (const relativePath of original.keys()) if (changedFiles.has(relativePath) || factsMoved.has(relativePath)) final.set(relativePath, readBundle(db, relativePath));
       for (const [relativePath, names] of named) {
         const prior = original.get(relativePath), current = final.has(relativePath) ? final.get(relativePath) : prior;

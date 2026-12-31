@@ -24,12 +24,15 @@ import { forgetPrepared, prepareCached, type IndexDatabase } from "./driver.js";
 // Three independent v14 candidates used different layouts. Rebuild all of them.
 // v15 combines import/annotation markers, covering postings and edge location
 // indexes with file source sets and UTF-16BE path keys for bounded references.
-export const SCHEMA_VERSION = 15;
+// v16 adds repo-wide fallback and constructor flags to type_ref_name and
+// indexes non-import qualified references in fact_marker.
+export const SCHEMA_VERSION = 16;
 
 export const FACT_MARKER_KIND = {
   IMPORT: 0,
   ANNOTATION: 1,
-  EDGE_ANNOTATION: 2
+  EDGE_ANNOTATION: 2,
+  QUALIFIED_REF: 3
 } as const;
 
 export type FactMarkerKind = (typeof FACT_MARKER_KIND)[keyof typeof FACT_MARKER_KIND];
@@ -67,13 +70,18 @@ CREATE INDEX edge_to_kind_loc ON edge(to_sym, kind_sym, file_id, sl, sc);
 CREATE INDEX edge_file ON edge(file_id);
 -- Every identifier a file uses in a type position (type refs, imports, call
 -- receivers, annotations), case-sensitive and interned: a superset of the names
--- whose declarations can change how this file resolves.
+-- whose declarations can change how this file resolves. repo_wide marks names
+-- bound via repo-wide fallback (AMBIGUOUS, UNRESOLVED, TYPE_VARIABLE,
+-- REPO_UNIQUE_SIMPLE_NAME, unqualified annotation, repository entity type arg);
+-- ctor marks CONSTRUCTOR_INVOCATION call sites.
 CREATE TABLE type_ref_name(name_sym INTEGER NOT NULL, file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
+  repo_wide INTEGER NOT NULL DEFAULT 0, ctor INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(name_sym, file_id)) WITHOUT ROWID;
 CREATE INDEX type_ref_name_file ON type_ref_name(file_id);
--- Distinct per-file import and annotation qualified names (kind: 0=import,
--- 1=annotation fact, 2=external ANNOTATED_WITH edge target) for indexed prefix
--- lookups in repositoryFactMarkers without scanning or decompressing BLOBs.
+-- Distinct per-file import, annotation, and qualified reference names (kind:
+-- 0=import, 1=annotation fact, 2=external ANNOTATED_WITH edge target,
+-- 3=qualified type ref / call receiver) for indexed prefix lookups without
+-- scanning or decompressing BLOBs.
 CREATE TABLE fact_marker(kind INTEGER NOT NULL, qualified_name TEXT NOT NULL,
   file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
   PRIMARY KEY(kind, qualified_name, file_id)) WITHOUT ROWID;

@@ -1,9 +1,19 @@
-import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts } from "../java-index/index-types.js";
+import type {
+  JavaAnnotationFact,
+  JavaCallSiteFact,
+  JavaFileBundle,
+  JavaMethodFacts,
+  JavaTypeFacts,
+  JavaTypeParameterFact,
+  JavaTypeRef
+} from "../java-index/index-types.js";
 import { bindChunks, inClause, prepareCached, toSafeInt, type IndexDatabase } from "../java-index/sql/driver.js";
-import { SqlFactsStore } from "../java-index/sql/facts-store.js";
+import { prefixUpperBound, SqlFactsStore } from "../java-index/sql/facts-store.js";
 import { decodeFacts } from "../java-index/sql/rows.js";
+import { FACT_MARKER_KIND } from "../java-index/sql/schema.js";
 import { symId } from "../java-index/sql/sym.js";
 import { MAX_DISPATCH, dispatchMethodShape, dispatchTypeShape } from "../java-knowledge/call-resolver.js";
+import { repositoryEntityNames } from "../java-knowledge/persistence-edge-builder.js";
 
 /** What other files' resolution reads from a declaration: all but its body and positions. */
 const INTERFACE_IGNORED = new Set(["range", "nameRange", "bodyRange", "argumentsStartLine", "capturedSignature", "leadingComments", "callSites", "localTypes"]);
@@ -278,4 +288,133 @@ export function dispatchDependents(db: IndexDatabase, changes: ReadonlyArray<Map
     }
   }
   return paths;
+}
+
+const NAME_DEPENDENT_MARKER_KINDS = [
+  FACT_MARKER_KIND.IMPORT,
+  FACT_MARKER_KIND.ANNOTATION,
+  FACT_MARKER_KIND.QUALIFIED_REF
+] as const;
+
+/** Candidate file IDs whose indexed fact_marker rows reference `packageName` (prefix `packageName.` or exact `packageName`). */
+export function factMarkerMatchesPackage(
+  db: IndexDatabase,
+  packageName: string,
+  fileIds: readonly number[]
+): Set<number> {
+  const matched = new Set<number>();
+  if (fileIds.length === 0) return matched;
+  const prefix = `${packageName}.`;
+  const upper = prefixUpperBound(prefix);
+  const recordRows = (rows: Array<{ fileId: unknown }>): void => {
+    for (const row of rows) matched.add(toSafeInt(row.fileId as number | bigint));
+  };
+  for (const kind of NAME_DEPENDENT_MARKER_KINDS) {
+    const remaining = matched.size === 0 ? fileIds : fileIds.filter(id => !matched.has(id));
+    if (remaining.length === 0) break;
+    const prefixExtraBinds = upper === undefined ? 2 : 3;
+    for (const chunk of bindChunks(remaining, prefixExtraBinds)) {
+      const sql = upper === undefined
+        ? `SELECT DISTINCT file_id AS fileId FROM fact_marker WHERE kind=? AND qualified_name>=? AND file_id IN ${inClause(chunk.length)}`
+        : `SELECT DISTINCT file_id AS fileId FROM fact_marker WHERE kind=? AND qualified_name>=? AND qualified_name<? AND file_id IN ${inClause(chunk.length)}`;
+      const rows = (upper === undefined
+        ? db.prepare(sql).all(kind, prefix, ...chunk)
+        : db.prepare(sql).all(kind, prefix, upper, ...chunk)) as Array<{ fileId: unknown }>;
+      recordRows(rows);
+    }
+    const afterPrefix = remaining.filter(id => !matched.has(id));
+    if (afterPrefix.length === 0) continue;
+    for (const chunk of bindChunks(afterPrefix, 2)) {
+      const rows = db.prepare(
+        `SELECT DISTINCT file_id AS fileId FROM fact_marker WHERE kind=? AND qualified_name=? AND file_id IN ${inClause(chunk.length)}`
+      ).all(kind, packageName, ...chunk) as Array<{ fileId: unknown }>;
+      recordRows(rows);
+    }
+  }
+  return matched;
+}
+
+function isRepoWideTypeRef(ref: JavaTypeRef, name: string): boolean {
+  if (ref.simpleName === name) {
+    const { resolution } = ref;
+    // Graph builders look up anything not bound in the repo or outside it by its simple name.
+    if (
+      resolution.state === "AMBIGUOUS"
+      || resolution.state === "UNRESOLVED"
+      || resolution.state === "TYPE_VARIABLE"
+      || (resolution.state === "RESOLVED_REPO" && resolution.strategy === "REPO_UNIQUE_SIMPLE_NAME")
+    ) {
+      return true;
+    }
+  }
+  for (const arg of ref.typeArguments) {
+    if (isRepoWideTypeRef(arg, name)) return true;
+  }
+  return false;
+}
+
+function hasRepoWideTypeRef(refs: readonly JavaTypeRef[], name: string): boolean {
+  for (const ref of refs) {
+    if (isRepoWideTypeRef(ref, name)) return true;
+  }
+  return false;
+}
+
+function hasRepoWideTypeParams(params: readonly JavaTypeParameterFact[], name: string): boolean {
+  for (const param of params) {
+    if (hasRepoWideTypeRef(param.bounds, name)) return true;
+  }
+  return false;
+}
+
+function hasUnqualifiedAnnotation(annotations: readonly JavaAnnotationFact[], name: string): boolean {
+  for (const annotation of annotations) {
+    if (annotation.name === name && annotation.qualifiedName === undefined) return true;
+  }
+  return false;
+}
+
+function hasRepoWideCallSite(callSites: readonly JavaCallSiteFact[], name: string, constructorAmbiguous: boolean): boolean {
+  for (const site of callSites) {
+    // `new N()` is resolved from its text when edges are built; the facts keep no resolution for it.
+    if (!constructorAmbiguous && site.kind === "CONSTRUCTOR_INVOCATION" && site.name === name) return true;
+    if (site.receiverDeclaredType && isRepoWideTypeRef(site.receiverDeclaredType, name)) return true;
+    if (hasRepoWideTypeRef(site.argumentTypeHints, name)) return true;
+  }
+  return false;
+}
+
+/** Whether `bundle` binds `name` by a repo-wide simple-name lookup, or not at all: any declaration of `name` can change that. */
+export function bindsByRepoWideName(bundle: JavaFileBundle | undefined, name: string, constructorAmbiguous = false): boolean {
+  if (!bundle) return false;
+  for (const type of bundle.types) {
+    if (
+      hasUnqualifiedAnnotation(type.annotations, name)
+      || hasRepoWideTypeParams(type.typeParameters, name)
+      || hasRepoWideTypeRef(type.extends, name)
+      || hasRepoWideTypeRef(type.implements, name)
+      || hasRepoWideTypeRef(type.permits, name)
+    ) {
+      return true;
+    }
+  }
+  for (const field of bundle.fields) {
+    if (hasUnqualifiedAnnotation(field.annotations, name) || isRepoWideTypeRef(field.type, name)) return true;
+  }
+  for (const method of bundle.methods) {
+    if (
+      hasUnqualifiedAnnotation(method.annotations, name)
+      || hasRepoWideTypeParams(method.typeParameters, name)
+      || (method.returnType !== undefined && isRepoWideTypeRef(method.returnType, name))
+      || hasRepoWideTypeRef(method.throws, name)
+      || hasRepoWideTypeRef(method.localTypes, name)
+      || hasRepoWideCallSite(method.callSites, name, constructorAmbiguous)
+    ) {
+      return true;
+    }
+    for (const parameter of method.parameters) {
+      if (hasUnqualifiedAnnotation(parameter.annotations, name) || isRepoWideTypeRef(parameter.type, name)) return true;
+    }
+  }
+  return repositoryEntityNames(bundle).includes(name);
 }
