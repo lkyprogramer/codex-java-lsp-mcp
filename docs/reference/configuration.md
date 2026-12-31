@@ -73,6 +73,8 @@ JDT LS、项目 JDK、私有 Gradle 与 Lombok javaagent 的启动变量已退�
 
 ## 缓存维护
 
+静态索引按 worktree 绑定回收。启用 `enforce` 后，未固定的 linked worktree 连续 48 小时没有前台静态读取才会解绑。正常重启延续计时，首次升级、异常退出、跟踪曾关闭或记录无效时重新计时。旧 schema 绑定在重建前返回 `NOT_READY`，也可按闲置规则解绑。共享快照等最后一个引用和租约释放后才可删除。该规则不删除 Git 工作树。上表的目录数、字节和 TTL 限制针对仓库哈希目录，不限制 `mac1` 快照。
+
 生产 cache 不要 `rm -rf` cache base，也不要手删其中的 snapshot、job 或 WAL 文件：snapshot 由 owner 的 GC 按绑定和租约回收。janitor 只处理按 hash 命名或带 `repoRoot` meta 的仓库目录，拒绝把 `/`、`$HOME` 及其祖先、`~/Library`、`~/Library/Caches` 当作 cache base。一次性收割（默认 dry-run）：
 
 ```bash

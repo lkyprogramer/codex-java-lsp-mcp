@@ -12,6 +12,7 @@ import { chmod, mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/prom
 import type { Dirent } from "node:fs";
 import path from "node:path";
 import { cloneSealedDatabase } from "../../mac-platform/clonefile.js";
+import { SCHEMA_VERSION } from "../sql/schema.js";
 import type { SnapshotManifest } from "../sql/snapshot-manifest.js";
 import { BINDING_FILE, BINDING_FORMAT, readBinding, removeStaleBindingTmp, sameRoot, workspaceDir, writeBinding, type RootIdentity, type WorkspaceBinding } from "./binding.js";
 import { SeedDigests } from "./seed-digest.js";
@@ -73,6 +74,7 @@ export type BuildJob = {
 };
 
 export type ReclaimTarget = { snapshotId: string } | { jobId: string } | { workspaceId: string };
+type QuarantinedBinding = WorkspaceBinding & { incompatibleSchema?: boolean };
 type ExpiredBinding = { binding: WorkspaceBinding; stillEligible: () => boolean };
 /**
  * `tracked`: a running tracker serves the binding's root; `root-live` / `root-unconfirmed`: the root still is, or may be, that workspace;
@@ -123,7 +125,7 @@ export class SnapshotStore {
   private readonly digests: SeedDigests;
   private readonly bindings = new Map<string, WorkspaceBinding>();
   /** Bindings that failed verification: not served; their snapshot is not reclaimed and their version not reused until rebound. */
-  private readonly quarantined = new Map<string, { snapshotId: string; bindingVersion: number; root: RootIdentity }>();
+  private readonly quarantined = new Map<string, QuarantinedBinding>();
   private readonly tracked = new Map<string, TrackedWorkspace>();
   private readonly leases = new Map<string, Set<SnapshotLease>>();
   private readonly reclaiming = new Set<string>();
@@ -182,15 +184,21 @@ export class SnapshotStore {
       catch { /* unreadable: not verified; the verifier writes a new one */ }
     }
     for (const workspaceId of await objects(layout.workspaces)) {
-      let named: { snapshotId: string; bindingVersion: number; root: RootIdentity } | undefined;
+      let named: QuarantinedBinding | undefined;
       try {
         recovery.removedBindingTmp.push(...(await removeStaleBindingTmp(layout, workspaceId)).map(name => `${workspaceId}/${name}`));
         const binding = await readBinding(layout, workspaceId);
         if (!binding) continue;
-        named = { snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion, root: binding.root };
+        named = binding;
         const manifest = await readSealedManifest(layout, binding.snapshotId);
         if (manifest.contentManifestId !== binding.contentManifestId || manifest.buildKey !== binding.buildKey) throw new Error("binding does not match its snapshot manifest");
         if (store.verdicts.get(binding.snapshotId)?.result === "FAILED") throw new Error(`snapshot ${binding.snapshotId} failed verification`);
+        // A request can read a STALE binding before the tracker checks its build key.
+        // Quarantine incompatible SQL layouts while preserving the binding version for replacement.
+        if (manifest.schemaVersion !== SCHEMA_VERSION) {
+          named = { ...binding, incompatibleSchema: true };
+          throw new Error(`incompatible snapshot schema ${manifest.schemaVersion}, expected ${SCHEMA_VERSION}`);
+        }
         store.bindings.set(workspaceId, binding);
         recovery.bindings.push({ workspaceId, snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion });
       } catch (error) {
@@ -229,9 +237,20 @@ export class SnapshotStore {
     return [...this.bindings.values()];
   }
 
+  /** Only valid bindings with an obsolete SQL layout may join normal idle GC.
+   * Failed verification and damaged manifests remain quarantined. */
+  idleBindings(): WorkspaceBinding[] {
+    return [...this.bindings.values(), ...[...this.quarantined.values()].filter(entry => entry.incompatibleSchema)];
+  }
+
+  private idleBinding(id: string): WorkspaceBinding | undefined {
+    const old = this.quarantined.get(id);
+    return old?.incompatibleSchema ? old : this.bindings.get(id);
+  }
+
   writeIdleObservation(workspaceId: string, observation: { observedAt: number; lastAccessAt?: number }): Promise<void> {
     return this.serial(async () => {
-      if (!this.bindings.has(workspaceId)) return;
+      if (!this.idleBinding(workspaceId)) return;
       this.options.assertOwner?.();
       const file = path.join(workspaceDir(this.layout, workspaceId), "observations.json");
       const tmp = `${file}.tmp`;
@@ -560,7 +579,7 @@ export class SnapshotStore {
           if (!this.failed(binding.snapshotId)) continue;
           // Not served from now on; its version stays the CAS base of the replacing publish.
           this.bindings.delete(workspaceId);
-          this.quarantined.set(workspaceId, { snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion, root: binding.root });
+          this.quarantined.set(workspaceId, binding);
           quarantined.push(workspaceId);
         }
         return { result: "FAILED" as const, error: verdict.error, quarantined: quarantined.sort() };
@@ -747,7 +766,7 @@ export class SnapshotStore {
     if ([...this.jobs.values()].some(job => job.workspaceId === workspaceId && job.state !== "FINISHED")) return { reclaimed: false, reason: "in-flight" };
     if (binding && this.leaseCount(binding.snapshotId) > 0) return { reclaimed: false, reason: "leased" };
     if (expired) {
-      const current = this.bindings.get(workspaceId);
+      const current = this.idleBinding(workspaceId);
       if (!current || current.bindingVersion !== expired.binding.bindingVersion || current.snapshotId !== expired.binding.snapshotId
         || !sameRoot(current.root, expired.binding.root) || await rootState(current.root) !== "live") {
         return { reclaimed: false, reason: "root-unconfirmed" };

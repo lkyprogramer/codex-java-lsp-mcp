@@ -12,8 +12,9 @@ import path from "node:path";
 import { builderJobFor, DeltaBuilder, type BuildStart } from "../../index-builder/build-process.js";
 import { BuildScheduler, DELTA_INPUT_LIMIT, eligibleJavaBatch, type BuildAttempt, type BuildHint, type BuildSelection } from "../../index-builder/build-scheduler.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
-import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
+import { JavaIntelligenceError, rethrowIfTerminal } from "../../runtime/intelligence-error.js";
 import { beginPrepareObservation } from "../../telemetry/impact-telemetry.js";
+import { WorktreeIdle } from "./worktree-idle.js";
 import { isLinkedWorktreeRoot } from "../../worktree-identity.js";
 import { computeExtractorVersion } from "../build-fingerprint.js";
 import type { ContentEntry } from "../sql/snapshot-manifest.js";
@@ -99,6 +100,7 @@ export type IndexOwnerOptions = {
     isUnpinned: (canonicalRoot: string) => boolean;
     /** Test seam for the idle clock, not the request budget. */
     now?: () => number;
+    wallNow?: () => number;
   };
 };
 
@@ -138,9 +140,7 @@ function maxDeltaLineage(): number {
  * UUIDs in the workspace identity would remove the need (deferred).
  */
 export const RENUMBERED_GRACE_MS = 10 * 60_000;
-export const WORKTREE_IDLE_MS = 48 * 60 * 60 * 1000;
 const WORKTREE_GC_BATCH = 8;
-type IdleObservation = { idleSince: number; observedAt?: number; lastAccessAt?: number; dirty: boolean };
 
 export function idleWorktreeBatch<T>(candidates: readonly T[], cursor: number): { batch: T[]; cursor: number } {
   if (candidates.length === 0) return { batch: [], cursor: 0 };
@@ -186,9 +186,7 @@ export class IndexOwner {
   private readonly starting = new Map<string, Promise<WorkspaceIndex>>();
   private readonly retiring = new Map<string, Promise<void>>();
   private readonly requests = new Map<string, number>();
-  // A throttled write cannot prove that the previous process recorded its last read.
-  // Start a fresh monotonic grace period on first confirmation after each owner open.
-  private readonly idleObservations = new Map<string, IdleObservation>();
+  private idle?: WorktreeIdle;
   private idleCursor = 0;
   private idleResults: Array<{ workspaceId: string; outcome: string }> = [];
   private readonly byId = new Map<string, WorkspaceIndex>();
@@ -227,8 +225,10 @@ export class IndexOwner {
   static async open(options: IndexOwnerOptions): Promise<IndexOwner> {
     const { store } = await SnapshotStore.open(options.cacheRoot, { assertOwner: options.assertOwner, faultAt: options.faultAt,
       renumberedGraceMs: options.renumberedGraceMs ?? RENUMBERED_GRACE_MS });
+    const idle = options.gc === false ? undefined : await WorktreeIdle.open(store, options.worktreeIdle, options.assertOwner);
     options.restored?.();
     const owner = new IndexOwner(store, options);
+    owner.idle = idle;
     // Recovery: what a dead incarnation left (jobs, unbound snapshots, tmp) goes in the first cycle.
     if (options.gc !== false) void owner.sweep();
     // Served but never fully verified (a delta publish before a restart): checked in the background.
@@ -336,27 +336,13 @@ export class IndexOwner {
   }
 
   noteStaticRead(workspaceId: string): void {
-    if (!this.options.worktreeIdle || !this.store.binding(workspaceId)) return;
-    const previous = this.idleObservations.get(workspaceId);
-    this.idleObservations.set(workspaceId, { observedAt: previous?.observedAt,
-      idleSince: this.idleNow(), lastAccessAt: Date.now(), dirty: true });
-  }
-
-  private idleNow(): number {
-    return this.options.worktreeIdle?.now?.() ?? performance.now();
+    if (!this.stopped && this.idle && this.store.binding(workspaceId)) this.idle.noteRead(workspaceId);
   }
 
   private async sweepIdleWorktrees(): Promise<string[]> {
-    const policy = this.options.worktreeIdle;
-    if (!policy) return [];
-    const bindings = this.store.boundWorkspaces();
-    for (const id of this.idleObservations.keys()) {
-      if (!this.store.binding(id)) this.idleObservations.delete(id);
-    }
-    const candidates = bindings.filter(binding => {
-      const seen = this.idleObservations.get(binding.workspaceId);
-      return seen?.observedAt === undefined || seen.dirty || this.idleNow() - seen.idleSince >= WORKTREE_IDLE_MS;
-    });
+    const policy = this.options.worktreeIdle, idle = this.idle;
+    if (!policy || !idle) return [];
+    const candidates = idle.candidates();
     const results: typeof this.idleResults = [];
     const removed: string[] = [];
     this.idleResults = results;
@@ -366,26 +352,15 @@ export class IndexOwner {
       if (this.stopped) break;
       const { workspaceId, root: { canonicalRoot } } = binding;
       if (!policy.isUnpinned(canonicalRoot) || !await isLinkedWorktreeRoot(canonicalRoot)) continue;
-      // A query can complete during Git I/O. Use its current observation after the await.
-      let seen = this.idleObservations.get(workspaceId);
-      if (seen?.observedAt === undefined) {
-        seen = { idleSince: this.idleNow(), observedAt: Date.now(), lastAccessAt: seen?.lastAccessAt, dirty: true };
-        this.idleObservations.set(workspaceId, seen);
+      try {
+        await idle.observe(workspaceId);
+      } catch (error) {
+        rethrowIfTerminal(error);
+        // An observation write failure must defer reclaim until a successful sweep.
+        results.push({ workspaceId, outcome: "observation-write-failed" });
+        continue;
       }
-      if (seen.dirty) {
-        try {
-          await this.store.writeIdleObservation(workspaceId, { observedAt: seen.observedAt!, lastAccessAt: seen.lastAccessAt });
-          seen.dirty = false;
-        } catch {
-          results.push({ workspaceId, outcome: "observation-write-failed" });
-          continue;
-        }
-      }
-      const eligible = () => {
-        const current = this.idleObservations.get(workspaceId);
-        return !this.stopped && current?.observedAt !== undefined && !current.dirty
-          && this.idleNow() - current.idleSince >= WORKTREE_IDLE_MS && policy.isUnpinned(canonicalRoot);
-      };
+      const eligible = () => !this.stopped && idle.expired(workspaceId) && policy.isUnpinned(canonicalRoot);
       if (!eligible()) continue;
       if (policy.mode === "observe") {
         results.push({ workspaceId, outcome: "eligible" });
@@ -405,7 +380,7 @@ export class IndexOwner {
         results.push({ workspaceId, outcome: result.reclaimed ? "unbound" : result.reason });
         if (result.reclaimed) {
           removed.push(workspaceId);
-          this.idleObservations.delete(workspaceId);
+          idle.forget(workspaceId);
         }
       });
       if (!retired) results.push({ workspaceId, outcome: "active" });
@@ -595,6 +570,16 @@ export class IndexOwner {
     await Promise.all([...this.list().filter(workspace => !this.retiring.has(workspace.canonicalRoot)).map(workspace => workspace.stop()),
       this.scheduler.stop(), this.deltaBuilder.stop(), this.pool.stop(), this.verifier.stop(),
       Promise.race([Promise.all(starts), grace]).finally(() => clearTimeout(graceTimer)), this.sweeping, ...this.retiring.values()]);
+    if (this.idle) {
+      this.options.assertOwner?.();
+      try {
+        await this.idle.close();
+      } catch (error) {
+        rethrowIfTerminal(error);
+        // No clean checkpoint: recovery grants a full grace period. Still release shutdown leases.
+        console.error("[codex-java-lsp] unable to checkpoint worktree idle time", error);
+      }
+    }
   }
 }
 
