@@ -7,7 +7,7 @@ import { rethrowIfTerminal } from "../../runtime/intelligence-error.js";
 import type { FrameworkIndexView } from "../framework-index-view.js";
 import type { ProviderOutcome } from "../evidence.js";
 import type { FrameworkAdapter, FrameworkAdapterContext, FrameworkAdapterMetadata } from "./adapter.js";
-import { createFrameworkPreflight } from "./shared.js";
+import { createFrameworkPreflight, errorMessage } from "./shared.js";
 
 export const FRAMEWORK_PROVIDER_ID = "framework";
 export const FRAMEWORK_PROVIDER_VERSION = "1";
@@ -55,10 +55,6 @@ const COMPLETION_SEVERITY: Record<Completion, number> = {
 
 function worseCompletion(left: Completion, right: Completion): Completion {
   return COMPLETION_SEVERITY[left] <= COMPLETION_SEVERITY[right] ? left : right;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 /**

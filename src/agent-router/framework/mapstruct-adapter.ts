@@ -10,7 +10,6 @@
 //      a same-package guess, then resolved from the mapper's file in the same typesByName batch as SOURCE/TARGET -
 //      an unresolved candidate produces no evidence, never a guess.
 import path from "node:path";
-import type { EvidenceCompleteness, EvidenceSignal } from "../evidence.js";
 import {
   type FrameworkAnnotation,
   type FrameworkFileFacts,
@@ -19,6 +18,9 @@ import {
 } from "../framework-index-view.js";
 import { frameworkEvidenceOriginIds, frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";
 import {
+  buildFrameworkCollectResult,
+  buildFrameworkEvidenceSignals,
+  frameworkEvidenceCompleteness,
   frameworkSeedFiles,
   frameworkStatus,
   isFrameworkAdapterActive,
@@ -147,7 +149,7 @@ function mappingMethodTouchesAnchor(method: { parameters: readonly { type: Frame
 async function collect(context: FrameworkAdapterContext): Promise<FrameworkCollectResult> {
   const startedAt = Date.now();
   const status = await frameworkStatus(context);
-  const completeness: EvidenceCompleteness = status.coverage === "complete" ? "COMPLETE" : status.coverage === "degraded" ? "UNKNOWN" : "PARTIAL";
+  const completeness = frameworkEvidenceCompleteness(status.coverage);
   const diagnostics: string[] = [];
   let timedOut = context.budget.expired();
 
@@ -233,48 +235,18 @@ async function collect(context: FrameworkAdapterContext): Promise<FrameworkColle
     : await resolveFrameworkTargets(context, pending.map(item => item.target));
   timedOut = timedOut || resolved.timedOut;
 
-  const evidence: EvidenceSignal[] = [];
-  let signalSeq = 0;
-  for (const item of pending) {
-    const relativePath = resolved.relativePathOf(item.target);
-    if (!relativePath) continue;
-    const targetAbsolutePath = path.resolve(context.repoRoot, relativePath);
-    for (const anchorId of item.anchorIds) {
-      signalSeq += 1;
-      evidence.push({
-        signalId: `${MAPSTRUCT_ADAPTER_ID}:${signalSeq}`,
-        candidateFile: targetAbsolutePath,
-        anchorId,
-        kind: item.kind,
-        family: "FRAMEWORK",
-        provenance: "FRAMEWORK_INFERRED",
-        confidence: CONFIDENCE,
-        completeness,
-        weight: item.weight,
-        sourceFile: item.sourceFile,
-        positions: [],
-        providerId: MAPSTRUCT_ADAPTER_ID,
-        providerVersion: MAPSTRUCT_ADAPTER_VERSION,
-        generation: context.generation,
-        detail: item.detail,
-        candidateMetadata: { categories: ["framework"], reasons: [item.kind], verifiedBy: [item.kind], matchCount: 0 }
-      });
-    }
-  }
+  const evidence = buildFrameworkEvidenceSignals(
+    pending.flatMap(item => {
+      const relativePath = resolved.relativePathOf(item.target);
+      return relativePath ? [{ ...item, candidateFile: path.resolve(context.repoRoot, relativePath), confidence: CONFIDENCE }] : [];
+    }),
+    { providerId: MAPSTRUCT_ADAPTER_ID, providerVersion: MAPSTRUCT_ADAPTER_VERSION, generation: context.generation, completeness }
+  );
 
-  if (timedOut) diagnostics.push("mapstruct adapter: deadline exhausted before all bounded framework work completed");
-
-  return {
-    outcome: {
-      providerId: MAPSTRUCT_ADAPTER_ID,
-      providerVersion: MAPSTRUCT_ADAPTER_VERSION,
-      evidence,
-      completion: timedOut ? "PARTIAL_TIMEOUT" : "COMPLETE",
-      elapsedMs: Date.now() - startedAt
-    },
-    metadata: {},
-    diagnostics
-  };
+  return buildFrameworkCollectResult({
+    providerId: MAPSTRUCT_ADAPTER_ID, providerVersion: MAPSTRUCT_ADAPTER_VERSION,
+    evidence, elapsedMs: Date.now() - startedAt, timedOut, diagnostics
+  });
 }
 
 export const mapstructAdapter: FrameworkAdapter = { id: MAPSTRUCT_ADAPTER_ID, version: MAPSTRUCT_ADAPTER_VERSION, isActive, collect };

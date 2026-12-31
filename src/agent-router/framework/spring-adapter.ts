@@ -1,5 +1,4 @@
 import path from "node:path";
-import type { EvidenceCompleteness, EvidenceSignal } from "../evidence.js";
 import {
   MAX_FRAMEWORK_CALLEE_METHODS,
   type FrameworkCallees,
@@ -12,6 +11,9 @@ import { sourceRangesEqual, type SourceRange } from "../../runtime/source-range.
 import type { TypeResolutionStrategy } from "../../java-index/index-types.js";
 import { frameworkEvidenceOriginIds, frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";
 import {
+  buildFrameworkCollectResult,
+  buildFrameworkEvidenceSignals,
+  frameworkEvidenceCompleteness,
   frameworkRepositoryFactMarkers,
   frameworkSeedFiles,
   frameworkStatus,
@@ -165,7 +167,7 @@ function candidateType(type: FrameworkTypeRef | undefined): FrameworkTypeRef | u
 async function collect(context: FrameworkAdapterContext): Promise<FrameworkCollectResult> {
   const startedAt = Date.now();
   const status = await frameworkStatus(context);
-  const completeness: EvidenceCompleteness = status.coverage === "complete" ? "COMPLETE" : status.coverage === "degraded" ? "UNKNOWN" : "PARTIAL";
+  const completeness = frameworkEvidenceCompleteness(status.coverage);
   const pending: PendingEvidence[] = [];
   const endpoints: SpringEndpointFact[] = [];
   const transactionalMethodIds: string[] = [];
@@ -332,49 +334,23 @@ async function collect(context: FrameworkAdapterContext): Promise<FrameworkColle
     : await resolveFrameworkTargets(context, pending.map(item => item.target));
   timedOut = timedOut || resolved.timedOut;
 
-  const evidence: EvidenceSignal[] = [];
-  let signalSeq = 0;
-  for (const item of pending) {
-    const relativePath = resolved.relativePathOf(item.target);
-    if (!relativePath) continue;
-    const targetAbsolutePath = path.resolve(context.repoRoot, relativePath);
-    for (const anchorId of frameworkEvidenceOriginIds(context, item.sourceFile, item.sourceRange)) {
-      signalSeq += 1;
-      evidence.push({
-        signalId: `${SPRING_ADAPTER_ID}:${signalSeq}`,
-        candidateFile: targetAbsolutePath,
-        anchorId,
-        kind: item.kind,
-        family: "FRAMEWORK",
-        provenance: "FRAMEWORK_INFERRED",
-        confidence: item.confidence,
-        completeness,
-        weight: item.weight,
-        sourceFile: item.sourceFile,
-        positions: [],
-        providerId: SPRING_ADAPTER_ID,
-        providerVersion: SPRING_ADAPTER_VERSION,
-        generation: context.generation,
-        detail: item.detail,
-        candidateMetadata: { categories: ["framework"], reasons: [item.kind], verifiedBy: [item.kind], matchCount: 0 }
-      });
-    }
-  }
+  const evidence = buildFrameworkEvidenceSignals(
+    pending.flatMap(item => {
+      const relativePath = resolved.relativePathOf(item.target);
+      return relativePath
+        ? [{ ...item, candidateFile: path.resolve(context.repoRoot, relativePath), anchorIds: frameworkEvidenceOriginIds(context, item.sourceFile, item.sourceRange) }]
+        : [];
+    }),
+    { providerId: SPRING_ADAPTER_ID, providerVersion: SPRING_ADAPTER_VERSION, generation: context.generation, completeness }
+  );
 
   if (resolved.truncated) diagnostics.push(`spring adapter: declarationsById truncated while resolving ${pending.length} evidence targets`);
   if (anyCalleesTruncated) diagnostics.push("spring adapter: resolvedCallees truncated for at least one Spring-managed method");
-  if (timedOut) diagnostics.push("spring adapter: deadline exhausted before all bounded framework work completed");
-  return {
-    outcome: {
-      providerId: SPRING_ADAPTER_ID,
-      providerVersion: SPRING_ADAPTER_VERSION,
-      evidence,
-      completion: timedOut ? "PARTIAL_TIMEOUT" : limited || resolved.truncated ? "PARTIAL_LIMIT" : "COMPLETE",
-      elapsedMs: Date.now() - startedAt
-    },
-    metadata: { endpoints, transactionalMethodIds: [...new Set(transactionalMethodIds)] },
-    diagnostics
-  };
+  return buildFrameworkCollectResult({
+    providerId: SPRING_ADAPTER_ID, providerVersion: SPRING_ADAPTER_VERSION,
+    evidence, elapsedMs: Date.now() - startedAt, timedOut, limited: limited || resolved.truncated,
+    metadata: { endpoints, transactionalMethodIds: [...new Set(transactionalMethodIds)] }, diagnostics
+  });
 }
 
 export const springAdapter: FrameworkAdapter = { id: SPRING_ADAPTER_ID, version: SPRING_ADAPTER_VERSION, isActive, collect };

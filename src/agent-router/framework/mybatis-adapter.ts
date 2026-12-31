@@ -12,7 +12,7 @@
 import path from "node:path";
 import type { ResolvedAnchor } from "../../agent-types.js";
 import { sourceRangeContainsPosition } from "../../runtime/source-range.js";
-import type { EvidenceCompleteness, EvidenceSignal } from "../evidence.js";
+import type { EvidenceSignal } from "../evidence.js";
 import {
   MAX_FRAMEWORK_MYBATIS_NAMESPACES,
   type FrameworkFileFacts,
@@ -22,6 +22,9 @@ import {
 import type { MyBatisMapperResourceFacts, MyBatisStatementFact } from "../../java-index/mybatis-types.js";
 import { frameworkEvidenceOriginIds, frameworkFactsForFiles, type FrameworkAdapter, type FrameworkAdapterContext, type FrameworkCollectResult } from "./adapter.js";
 import {
+  buildFrameworkCollectResult,
+  buildFrameworkEvidenceSignals,
+  frameworkEvidenceCompleteness,
   frameworkRepositoryFactMarkers,
   frameworkSeedFiles,
   frameworkStatus,
@@ -135,7 +138,7 @@ function statementMethodEvidence(
 async function collect(context: FrameworkAdapterContext): Promise<FrameworkCollectResult> {
   const startedAt = Date.now();
   const status = await frameworkStatus(context);
-  const completeness: EvidenceCompleteness = status.coverage === "complete" ? "COMPLETE" : status.coverage === "degraded" ? "UNKNOWN" : "PARTIAL";
+  const completeness = frameworkEvidenceCompleteness(status.coverage);
   const diagnostics: string[] = [];
   let timedOut = context.budget.expired();
   let limited = false;
@@ -279,46 +282,15 @@ async function collect(context: FrameworkAdapterContext): Promise<FrameworkColle
     });
   }
 
-  const evidence: EvidenceSignal[] = [];
-  let signalSeq = 0;
-  for (const item of resolvedEvidence) {
-    for (const anchorId of item.anchorIds) {
-      signalSeq += 1;
-      evidence.push({
-        signalId: `${MYBATIS_ADAPTER_ID}:${signalSeq}`,
-        candidateFile: item.targetAbsolutePath,
-        anchorId,
-        kind: item.kind,
-        family: "FRAMEWORK",
-        provenance: "FRAMEWORK_INFERRED",
-        confidence: item.confidence,
-        completeness,
-        weight: item.weight,
-        sourceFile: item.sourceFile,
-        positions: [],
-        ...item.statementReadTarget,
-        providerId: MYBATIS_ADAPTER_ID,
-        providerVersion: MYBATIS_ADAPTER_VERSION,
-        generation: context.generation,
-        detail: item.detail,
-        candidateMetadata: { categories: ["framework"], reasons: [item.kind], verifiedBy: [item.kind], matchCount: 0 }
-      });
-    }
-  }
+  const evidence = buildFrameworkEvidenceSignals(
+    resolvedEvidence.map(item => ({ ...item, candidateFile: item.targetAbsolutePath, ...item.statementReadTarget })),
+    { providerId: MYBATIS_ADAPTER_ID, providerVersion: MYBATIS_ADAPTER_VERSION, generation: context.generation, completeness }
+  );
 
-  if (timedOut) diagnostics.push("mybatis adapter: deadline exhausted before all bounded framework work completed");
-
-  return {
-    outcome: {
-      providerId: MYBATIS_ADAPTER_ID,
-      providerVersion: MYBATIS_ADAPTER_VERSION,
-      evidence,
-      completion: timedOut ? "PARTIAL_TIMEOUT" : limited ? "PARTIAL_LIMIT" : "COMPLETE",
-      elapsedMs: Date.now() - startedAt
-    },
-    metadata: {},
-    diagnostics
-  };
+  return buildFrameworkCollectResult({
+    providerId: MYBATIS_ADAPTER_ID, providerVersion: MYBATIS_ADAPTER_VERSION,
+    evidence, elapsedMs: Date.now() - startedAt, timedOut, limited, diagnostics
+  });
 }
 
 export const mybatisAdapter: FrameworkAdapter = { id: MYBATIS_ADAPTER_ID, version: MYBATIS_ADAPTER_VERSION, isActive, collect };

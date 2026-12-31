@@ -2,6 +2,8 @@
 // output: Request-local preflight reuse and pure traversal helpers shared by adapter packs.
 // pos: V3.2-10 - removes repeated STATUS/marker queries without merging framework rules.
 import path from "node:path";
+import type { Completion } from "../../runtime/completion.js";
+import type { EvidenceCompleteness, EvidenceSignal } from "../evidence.js";
 import {
   MAX_DECLARATION_IDS_PER_CALL,
   type FrameworkIndexStatus,
@@ -13,6 +15,8 @@ import {
 import {
   hasStaticStructureEvidence,
   type FrameworkAdapterContext,
+  type FrameworkAdapterMetadata,
+  type FrameworkCollectResult,
   type FrameworkPreflight
 } from "./adapter.js";
 
@@ -198,6 +202,80 @@ function memoizeRetryable<T>(
   return request;
 }
 
-function errorMessage(error: unknown): string {
+export function frameworkEvidenceCompleteness(coverage: FrameworkIndexStatus["coverage"]): EvidenceCompleteness {
+  return coverage === "complete" ? "COMPLETE" : coverage === "degraded" ? "UNKNOWN" : "PARTIAL";
+}
+
+export function buildFrameworkEvidenceSignals(
+  items: readonly {
+    candidateFile: string;
+    anchorIds: readonly string[];
+    kind: string;
+    confidence: number;
+    weight: number;
+    sourceFile: string;
+    detail: string;
+    candidateNodeId?: string;
+    positions?: EvidenceSignal["positions"];
+  }[],
+  options: { providerId: string; providerVersion: string; generation: number; completeness: EvidenceCompleteness }
+): EvidenceSignal[] {
+  const evidence: EvidenceSignal[] = [];
+  let signalSeq = 0;
+  for (const item of items) {
+    for (const anchorId of item.anchorIds) {
+      signalSeq += 1;
+      evidence.push({
+        signalId: `${options.providerId}:${signalSeq}`,
+        candidateFile: item.candidateFile,
+        ...(item.candidateNodeId !== undefined ? { candidateNodeId: item.candidateNodeId } : {}),
+        anchorId,
+        kind: item.kind,
+        family: "FRAMEWORK",
+        provenance: "FRAMEWORK_INFERRED",
+        confidence: item.confidence,
+        completeness: options.completeness,
+        weight: item.weight,
+        sourceFile: item.sourceFile,
+        positions: item.positions ? [...item.positions] : [],
+        providerId: options.providerId,
+        providerVersion: options.providerVersion,
+        generation: options.generation,
+        detail: item.detail,
+        candidateMetadata: { categories: ["framework"], reasons: [item.kind], verifiedBy: [item.kind], matchCount: 0 }
+      });
+    }
+  }
+  return evidence;
+}
+
+export function buildFrameworkCollectResult(options: {
+  providerId: string;
+  providerVersion: string;
+  evidence: EvidenceSignal[];
+  elapsedMs: number;
+  timedOut: boolean;
+  limited?: boolean;
+  metadata?: FrameworkAdapterMetadata;
+  diagnostics: readonly string[];
+}): FrameworkCollectResult {
+  const diagnostics = options.timedOut
+    ? [...options.diagnostics, `${options.providerId} adapter: deadline exhausted before all bounded framework work completed`]
+    : [...options.diagnostics];
+  const completion: Completion = options.timedOut ? "PARTIAL_TIMEOUT" : options.limited ? "PARTIAL_LIMIT" : "COMPLETE";
+  return {
+    outcome: {
+      providerId: options.providerId,
+      providerVersion: options.providerVersion,
+      evidence: options.evidence,
+      completion,
+      elapsedMs: options.elapsedMs
+    },
+    metadata: options.metadata ?? {},
+    diagnostics
+  };
+}
+
+export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

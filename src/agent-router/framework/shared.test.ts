@@ -4,8 +4,12 @@ import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import type { FrameworkIndexView } from "../framework-index-view.js";
 import { frameworkEvidenceOriginIds, type FrameworkAdapterContext } from "./adapter.js";
 import {
+  buildFrameworkCollectResult,
+  buildFrameworkEvidenceSignals,
   createFrameworkPreflight,
+  errorMessage,
   FRAMEWORK_BUILD_MARKER_NAMES,
+  frameworkEvidenceCompleteness,
   isFrameworkAdapterActive
 } from "./shared.js";
 
@@ -288,4 +292,159 @@ test("isFrameworkAdapterActive falls back to partial-coverage index status", asy
   assert.equal(await isFrameworkAdapterActive(completeContext, options), false);
   assert.equal(await isFrameworkAdapterActive(partialContext, options), true);
   assert.equal(await isFrameworkAdapterActive(degradedContext, options), true);
+});
+
+test("errorMessage formats Error instances and non-Error values", () => {
+  assert.equal(errorMessage(new Error("boom")), "boom");
+  assert.equal(errorMessage("plain failure"), "plain failure");
+  assert.equal(errorMessage(42), "42");
+});
+
+test("frameworkEvidenceCompleteness maps index coverage values", () => {
+  assert.equal(frameworkEvidenceCompleteness("complete"), "COMPLETE");
+  assert.equal(frameworkEvidenceCompleteness("partial"), "PARTIAL");
+  assert.equal(frameworkEvidenceCompleteness("degraded"), "UNKNOWN");
+});
+
+test("buildFrameworkEvidenceSignals numbers signals sequentially and applies optional read-target overrides", () => {
+  const signals = buildFrameworkEvidenceSignals(
+    [
+      {
+        candidateFile: "/repo/src/main/java/demo/TargetA.java",
+        anchorIds: ["A1", "A2"],
+        kind: "SPRING_INJECTION",
+        confidence: 0.95,
+        weight: 90,
+        sourceFile: "/repo/src/main/java/demo/Source.java",
+        detail: "Source constructor parameter"
+      },
+      {
+        candidateFile: "/repo/src/main/resources/mapper/OrderMapper.xml",
+        anchorIds: ["A1"],
+        kind: "MYBATIS_STATEMENT_METHOD",
+        confidence: 0.98,
+        weight: 110,
+        sourceFile: "/repo/src/main/java/demo/OrderMapper.java",
+        detail: "OrderMapper.findById() statement",
+        candidateNodeId: "stmt:findById",
+        positions: [{ line: 12, column: 3 }]
+      },
+      {
+        candidateFile: "/repo/src/main/java/demo/Skipped.java",
+        anchorIds: [],
+        kind: "MAPSTRUCT_SOURCE",
+        confidence: 0.95,
+        weight: 75,
+        sourceFile: "/repo/src/main/java/demo/OrderMapper.java",
+        detail: "no anchors"
+      }
+    ],
+    {
+      providerId: "mybatis",
+      providerVersion: "1",
+      generation: 7,
+      completeness: "PARTIAL"
+    }
+  );
+
+  assert.equal(signals.length, 3);
+  assert.deepEqual(signals[0], {
+    signalId: "mybatis:1",
+    candidateFile: "/repo/src/main/java/demo/TargetA.java",
+    anchorId: "A1",
+    kind: "SPRING_INJECTION",
+    family: "FRAMEWORK",
+    provenance: "FRAMEWORK_INFERRED",
+    confidence: 0.95,
+    completeness: "PARTIAL",
+    weight: 90,
+    sourceFile: "/repo/src/main/java/demo/Source.java",
+    positions: [],
+    providerId: "mybatis",
+    providerVersion: "1",
+    generation: 7,
+    detail: "Source constructor parameter",
+    candidateMetadata: {
+      categories: ["framework"],
+      reasons: ["SPRING_INJECTION"],
+      verifiedBy: ["SPRING_INJECTION"],
+      matchCount: 0
+    }
+  });
+  assert.equal("candidateNodeId" in signals[0], false);
+  assert.equal(signals[1]?.signalId, "mybatis:2");
+  assert.equal(signals[1]?.anchorId, "A2");
+  assert.deepEqual(signals[2], {
+    signalId: "mybatis:3",
+    candidateFile: "/repo/src/main/resources/mapper/OrderMapper.xml",
+    candidateNodeId: "stmt:findById",
+    anchorId: "A1",
+    kind: "MYBATIS_STATEMENT_METHOD",
+    family: "FRAMEWORK",
+    provenance: "FRAMEWORK_INFERRED",
+    confidence: 0.98,
+    completeness: "PARTIAL",
+    weight: 110,
+    sourceFile: "/repo/src/main/java/demo/OrderMapper.java",
+    positions: [{ line: 12, column: 3 }],
+    providerId: "mybatis",
+    providerVersion: "1",
+    generation: 7,
+    detail: "OrderMapper.findById() statement",
+    candidateMetadata: {
+      categories: ["framework"],
+      reasons: ["MYBATIS_STATEMENT_METHOD"],
+      verifiedBy: ["MYBATIS_STATEMENT_METHOD"],
+      matchCount: 0
+    }
+  });
+});
+
+test("buildFrameworkCollectResult computes completion and appends timeout diagnostic after existing diagnostics", () => {
+  const inputDiagnostics = ["spring adapter: resolvedCallees truncated for at least one Spring-managed method"];
+  const timedOutResult = buildFrameworkCollectResult({
+    providerId: "spring",
+    providerVersion: "3",
+    evidence: [],
+    elapsedMs: 12,
+    timedOut: true,
+    limited: true,
+    metadata: { endpoints: [], transactionalMethodIds: [] },
+    diagnostics: inputDiagnostics
+  });
+  assert.equal(timedOutResult.outcome.completion, "PARTIAL_TIMEOUT");
+  assert.equal(timedOutResult.outcome.elapsedMs, 12);
+  assert.deepEqual(timedOutResult.metadata, { endpoints: [], transactionalMethodIds: [] });
+  assert.deepEqual(timedOutResult.diagnostics, [
+    "spring adapter: resolvedCallees truncated for at least one Spring-managed method",
+    "spring adapter: deadline exhausted before all bounded framework work completed"
+  ]);
+  assert.deepEqual(inputDiagnostics, [
+    "spring adapter: resolvedCallees truncated for at least one Spring-managed method"
+  ]);
+
+  const limitedResult = buildFrameworkCollectResult({
+    providerId: "mybatis",
+    providerVersion: "1",
+    evidence: [],
+    elapsedMs: 5,
+    timedOut: false,
+    limited: true,
+    diagnostics: []
+  });
+  assert.equal(limitedResult.outcome.completion, "PARTIAL_LIMIT");
+  assert.deepEqual(limitedResult.metadata, {});
+  assert.deepEqual(limitedResult.diagnostics, []);
+
+  const completeResult = buildFrameworkCollectResult({
+    providerId: "mapstruct",
+    providerVersion: "1",
+    evidence: [],
+    elapsedMs: 3,
+    timedOut: false,
+    diagnostics: []
+  });
+  assert.equal(completeResult.outcome.completion, "COMPLETE");
+  assert.deepEqual(completeResult.metadata, {});
+  assert.deepEqual(completeResult.diagnostics, []);
 });
