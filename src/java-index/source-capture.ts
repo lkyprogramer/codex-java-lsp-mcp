@@ -17,15 +17,18 @@ function checkedPath(root: string, absolutePath: string, resolved: string): stri
 }
 /** A bounded attempt, never retries until a workspace becomes quiet. */
 export async function captureSource(repoRoot: string, absolutePath: string): Promise<SourceCapture> {
- // The root is resolved once per capture: every file of a full build or a seed verify comes through here.
- const root = await realpath(repoRoot);
- const readable = await resolvedWithin(root, absolutePath);
+ return captureSourceWithin(await realpath(repoRoot), absolutePath);
+}
+
+/** The caller already holds the root's canonical path. Each candidate still has to resolve within it. */
+export async function captureSourceWithin(canonicalRoot: string, absolutePath: string): Promise<SourceCapture> {
+ const readable = await resolvedWithin(canonicalRoot, absolutePath);
  const fd = await open(readable, "r");
  try {
   const before = await fd.stat({ bigint: true }); const bytes = await fd.readFile(); const after = await fd.stat({ bigint: true });
   const observed = fileStatOf(before);
   const stable = Number(before.size) === bytes.length && JSON.stringify(observed) === JSON.stringify(fileStatOf(after));
-  return {repoRoot: root,inputPath:path.resolve(absolutePath),bytes,contentHash:createHash("sha256").update(bytes).digest("hex"),...(stable ? {observed} : {})};
+  return {repoRoot: canonicalRoot,inputPath:path.resolve(absolutePath),bytes,contentHash:createHash("sha256").update(bytes).digest("hex"),...(stable ? {observed} : {})};
  } finally {await fd.close();}
 }
 

@@ -4,11 +4,38 @@
 # pos: User-level daemon control plane; never starts a second ad-hoc production daemon.
 set -euo pipefail
 
+usage() {
+  cat <<'EOF'
+Usage: daemonctl.sh <status|start|stop|restart|wait-ready|smoke|stats|harvest-cache|rollback-release>
+
+Commands:
+  status            Print LaunchAgent and health status without starting a daemon.
+  start             Bootstrap an absent service (RunAtLoad) or kickstart a loaded one, then wait for /readyz.
+  stop              bootout the managed daemon and wait for its recorded PID to exit.
+  restart           stop, then start the current immutable release.
+  wait-ready        Wait for the already managed daemon; never starts a process.
+  smoke             Connect to the already managed daemon and validate HTTP MCP tools.
+  stats [--since 7d] [--json]
+                    Summarize local tool telemetry; read-only, works whether or not the daemon runs.
+  harvest-cache [--dry-run|--apply] [--cache-base <dir>] [--projects-json <file>]
+                    Report or reclaim stale worktree caches using the installed release.
+  rollback-release  Stop, atomically restore the previous release and its managed config, then start it.
+EOF
+}
+
+command_name="${1:-}"
+case "$command_name" in
+  --help|-h|"") usage; exit 0 ;;
+  status|start|stop|restart|wait-ready|smoke|stats|harvest-cache|rollback-release) ;;
+  *) usage >&2; exit 2 ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The stable controller is installed at the runtime root. Prefer that directory
 # over a global default so an isolated canary cannot accidentally act on the
 # user's live daemon when invoked as "$CANARY_ROOT/runtime/daemonctl.sh".
 RUNTIME_DIR="${CODEX_JAVA_LSP_RUNTIME_DIR:-$SCRIPT_DIR}"
+RUNTIME_DIR="${RUNTIME_DIR/#\~/$HOME}"
 STATE_FILE="$RUNTIME_DIR/state/daemon.env"
 LAUNCHCTL_BIN="${LAUNCHCTL_BIN:-$(command -v launchctl || true)}"
 CURL_BIN="${CURL_BIN:-$(command -v curl || true)}"
@@ -19,6 +46,10 @@ if [[ ! -f "$STATE_FILE" ]]; then
 fi
 
 # The installer owns this mode-0600 file and writes shell-escaped assignments only.
+if [[ "$command_name" == "harvest-cache" ]]; then
+  unset NODE_BIN JAVA_LSP_CACHE_BASE JAVA_LSP_OWNERSHIP_BASE JAVA_LSP_PROJECTS_JSON
+  unset JAVA_LSP_WORKTREE_CACHE_TTL_DAYS JAVA_LSP_CACHE_UNPINNED_MAX_DIRS JAVA_LSP_CACHE_UNPINNED_MAX_BYTES
+fi
 # shellcheck disable=SC1090
 source "$STATE_FILE"
 export ILV2_NODE_BIN ILV2_RUNTIME_MANIFEST
@@ -26,6 +57,33 @@ export ILV2_NODE_BIN ILV2_RUNTIME_MANIFEST
 if [[ "${RUNTIME_DIR_FROM_STATE:-}" != "$RUNTIME_DIR" ]]; then
   echo "Daemon state runtime directory does not match CODEX_JAVA_LSP_RUNTIME_DIR." >&2
   exit 2
+fi
+if [[ "$command_name" == "harvest-cache" ]]; then
+  if [[ ! -x "${NODE_BIN:-}" || -z "${JAVA_LSP_CACHE_BASE:-}" || -z "${JAVA_LSP_OWNERSHIP_BASE:-}" ]]; then
+    echo "Managed daemon state is missing the Node, cache, or ownership path required for cache harvest." >&2
+    exit 2
+  fi
+  if ! release_dir="$(cd "$RUNTIME_DIR/current" && pwd -P)" ||
+    [[ ! -f "$release_dir/scripts/harvest-java-lsp-cache.mjs" ]]; then
+    echo "The current managed release is missing its cache harvest script." >&2
+    exit 2
+  fi
+  # A different cache or registry cannot safely share this installation's locks and pins.
+  apply=false
+  override=false
+  for arg in "${@:2}"; do
+    case "$arg" in
+      --apply) apply=true ;;
+      --cache-base|--projects-json) override=true ;;
+    esac
+  done
+  if [[ "$apply" == true && "$override" == true ]]; then
+    echo "Managed --apply cannot override --cache-base or --projects-json." >&2
+    exit 2
+  fi
+  export JAVA_LSP_WORKTREE_CACHE_TTL_DAYS JAVA_LSP_CACHE_UNPINNED_MAX_DIRS JAVA_LSP_CACHE_UNPINNED_MAX_BYTES
+  export JAVA_LSP_CACHE_BASE JAVA_LSP_OWNERSHIP_BASE JAVA_LSP_PROJECTS_JSON
+  exec "$NODE_BIN" "$release_dir/scripts/harvest-java-lsp-cache.mjs" "${@:2}"
 fi
 if [[ -z "$LAUNCHCTL_BIN" || ! -x "$LAUNCHCTL_BIN" ]]; then
   echo "launchctl is required." >&2
@@ -43,23 +101,6 @@ fi
 TARGET="gui/$UID/$LAUNCH_AGENT_LABEL"
 HEALTH_URL="http://127.0.0.1:$JAVA_LSP_HTTP_PORT/healthz"
 READY_URL="http://127.0.0.1:$JAVA_LSP_HTTP_PORT/readyz"
-
-usage() {
-  cat <<'EOF'
-Usage: daemonctl.sh <status|start|stop|restart|wait-ready|smoke|stats|rollback-release>
-
-Commands:
-  status            Print LaunchAgent and health status without starting a daemon.
-  start             Bootstrap an absent service (RunAtLoad) or kickstart a loaded one, then wait for /readyz.
-  stop              bootout the managed daemon and wait for its recorded PID to exit.
-  restart           stop, then start the current immutable release.
-  wait-ready        Wait for the already managed daemon; never starts a process.
-  smoke             Connect to the already managed daemon and validate HTTP MCP tools.
-  stats [--since 7d] [--json]
-                    Summarize local tool telemetry; read-only, works whether or not the daemon runs.
-  rollback-release  Stop, atomically restore the previous release and its managed config, then start it.
-EOF
-}
 
 service_pid() {
   "$LAUNCHCTL_BIN" print "$TARGET" 2>/dev/null \
@@ -437,7 +478,6 @@ restore_release_managed_configuration() {
   fi
 }
 
-command_name="${1:-}"
 case "$command_name" in
   status) status ;;
   start) start_daemon ;;
@@ -451,6 +491,4 @@ case "$command_name" in
       --dir "${JAVA_LSP_TELEMETRY_DIR:-$JAVA_LSP_CACHE_BASE/telemetry}" "$@"
     ;;
   rollback-release) rollback_release ;;
-  --help|-h|"") usage ;;
-  *) usage >&2; exit 2 ;;
 esac

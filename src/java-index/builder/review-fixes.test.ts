@@ -244,6 +244,38 @@ function xmlOwners(db: Db): Array<[string, string]> {
   ).all() as Array<{ owner: string; source: string }>).map(row => [row.source, row.owner]);
 }
 
+test("Java document refresh reads only MyBatis resources for the changed namespaces", async () => {
+  const mapper = "src/main/java/demo/OrderMapper.java";
+  const mapperXml = "src/main/resources/mapper/OrderMapper.xml";
+  const secondXml = "src/main/resources/mapper/OrderMapper归档.xml";
+  const unrelatedXml = "src/main/resources/mapper/OtherMapper.xml";
+  const packageInfo = "src/main/java/demo/package-info.java";
+  const { root, write } = await repo({
+    "pom.xml": "<project><artifactId>x</artifactId></project>",
+    [mapper]: MAPPER,
+    [mapperXml]: MAPPER_XML,
+    [secondXml]: MAPPER_XML.replace("SELECT 1", "SELECT 2"),
+    [unrelatedXml]: MAPPER_XML.replace("demo.OrderMapper", "demo.OtherMapper"),
+    [packageInfo]: "package demo;\n"
+  });
+  const { db, dir } = await cold(root);
+  try {
+    const expected = [[mapperXml, mapper], [secondXml, mapper]];
+    assert.deepEqual(xmlOwners(db), expected);
+    // An unrelated row must stay outside the document refresh's decode path.
+    assert.equal(Number(db.prepare("UPDATE mybatis_resource SET facts=? WHERE path=?")
+      .run(Buffer.from("invalid deflate"), unrelatedXml).changes), 1);
+    const changed = [await write(mapper, MAPPER.replace("int id", "int key")),
+      await write(packageInfo, "/** Demo package. */\npackage demo;\n")];
+    const result = await applyBuilderJob({ repoRoot: root, db, job: { id: 1, kind: "refresh", generation: 2, changed } });
+    assert.ok(result.ok, result.error);
+    assert.deepEqual(xmlOwners(db), expected);
+  } finally {
+    close(db);
+    await cleanup(dir, root);
+  }
+});
+
 test("R08 review: a mapper XML binds to its own module's namespace declaration when one exists", async () => {
   const files = {
     "pom.xml": "<project><modules><module>modules/a</module><module>modules/b</module></modules></project>\n",

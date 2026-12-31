@@ -24,3 +24,23 @@ test("symbol admission preserves scope validation before reporting a retired bac
   assert.throws(() => prepareJavaSymbol(parse({ backend: "jdt" })), { code: "JDT_REMOVED" });
   assert.doesNotThrow(() => prepareJavaSymbol(parse({ module: "." })));
 });
+
+test("static symbol admission rejects position arguments on a text query but keeps file-based repo selection", () => {
+  const schema = z.object(symbolSchema);
+  const query = { query: "支付", file: "src/支付.java" };
+  assert.doesNotThrow(() => prepareJavaSymbol(schema.parse(query)));
+  for (const operation of [undefined, "query"] as const) {
+    assert.throws(() => prepareJavaSymbol(schema.parse({ ...query, operation, line: 3, column: 4 })), {
+      code: "INVALID_INPUT", message: /line and column.*operation=evidence/
+    });
+  }
+});
+
+test("static evidence rejects discovery fields it would otherwise ignore", () => {
+  const schema = z.object(symbolSchema);
+  const position = { operation: "evidence", file: "src/支付.java", line: 3, column: 4 };
+  assert.doesNotThrow(() => prepareJavaSymbol(schema.parse(position)));
+  assert.throws(() => prepareJavaSymbol(schema.parse({ ...position, query: "支付", module: ".", limit: 1 })), {
+    code: "INVALID_INPUT", message: /query, limit, module/
+  });
+});

@@ -130,7 +130,19 @@ export async function collectImportGraphCandidates(input: CollectImportGraphInpu
     metrics.scannedAnchors += 1;
     const localImports = projectLocalImports(anchorFacts.imports, anchorFacts.packageName);
     const positionHint = { methodName: anchor.methodName, typeName: anchor.className };
-    for (const facts of await javaIndex.findTypeDefinitions(localImports, 40, true)) {
+    const typeName = anchor.className || path.basename(anchor.absolutePath, ".java");
+    const importerLookupName = anchorFacts.packageName ? `${anchorFacts.packageName}.${typeName}` : typeName;
+    // Drain both query promises, then preserve the declaration evidence if the reverse query timed out.
+    const [declarations, importers] = await Promise.allSettled([
+      javaIndex.findTypeDefinitions(localImports, 40, true),
+      javaIndex.findImporters(importerLookupName, 20, { typeId: anchorFacts.typeId, hydrate: true })
+    ]);
+    if (declarations.status === "rejected") {
+      rethrowIfTerminal(declarations.reason);
+      if (importers.status === "rejected") rethrowIfTerminal(importers.reason);
+      throw declarations.reason;
+    }
+    for (const facts of declarations.value) {
       if (facts.absolutePath === anchor.absolutePath) {
         continue;
       }
@@ -146,12 +158,8 @@ export async function collectImportGraphCandidates(input: CollectImportGraphInpu
         metrics.addedCandidates += 1;
       }
     }
-    const typeName = anchor.className || path.basename(anchor.absolutePath, ".java");
-    const importerLookupName = anchorFacts.packageName ? `${anchorFacts.packageName}.${typeName}` : typeName;
-    for (const facts of await javaIndex.findImporters(importerLookupName, 20, {
-      typeId: anchorFacts.typeId,
-      hydrate: true
-    })) {
+    if (importers.status === "rejected") throw importers.reason;
+    for (const facts of importers.value) {
       if (facts.absolutePath === anchor.absolutePath) {
         continue;
       }

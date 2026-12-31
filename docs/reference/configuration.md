@@ -76,9 +76,11 @@ JDT LS、项目 JDK、私有 Gradle 与 Lombok javaagent 的启动变量已退�
 生产 cache 不要 `rm -rf` cache base，也不要手删其中的 snapshot、job 或 WAL 文件：snapshot 由 owner 的 GC 按绑定和租约回收。janitor 只处理按 hash 命名或带 `repoRoot` meta 的仓库目录，拒绝把 `/`、`$HOME` 及其祖先、`~/Library`、`~/Library/Caches` 当作 cache base。一次性收割（默认 dry-run）：
 
 ```bash
-npm run cache:harvest
-npm run cache:harvest -- --apply
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/daemonctl.sh" harvest-cache
+"$HOME/Library/Application Support/codex-java-lsp-ilv2/daemonctl.sh" harvest-cache --apply
 ```
+
+自定义安装请调用对应 runtime 目录下的 `daemonctl.sh`。该命令读取安装时写入的缓存、ownership、项目配置、TTL 和容量上限，使用当前已安装 release 自带的回收脚本。仅预览时可覆盖缓存和项目路径。受管 `--apply` 拒绝路径覆盖，显式配置的项目文件缺失时中止。也可从已构建的源码 checkout 运行 `npm run cache:harvest`。
 
 ## 32GB 内存机器默认资源策略
 

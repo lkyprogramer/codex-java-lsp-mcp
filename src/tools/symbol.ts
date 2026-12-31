@@ -100,20 +100,7 @@ export function prepareJavaSymbol(args: SymbolArgs): (context: ToolContext, requ
   }
   if (args.symbolId !== undefined) validateSymbolIdArg(args, operation);
   if (operation === "query") {
-    const query = args.query;
-    if (!query) {
-      throw new JavaIntelligenceError("INVALID_INPUT", `java_symbol operation=query requires query. ${SYMBOL_QUERY_EXAMPLE}`);
-    }
-    if (args.backend === "jdt") {
-      if (args.module !== undefined || args.layer !== undefined || args.sourceSet !== undefined) {
-        throw new JavaIntelligenceError("INVALID_INPUT",
-          "java_symbol operation=query backend=jdt does not apply module/layer/sourceSet. Use the default static backend for module or sourceSet scope.");
-      }
-      throw retiredSymbolRequest();
-    }
-    if (args.layer !== undefined) {
-      throw new JavaIntelligenceError("INVALID_INPUT", "java_symbol operation=query scopes by module and sourceSet only.");
-    }
+    const query = validateQueryArgs(args);
     return (context, request) => javaSymbolQuery(context, args, query, request);
   }
   if (args.symbolId === undefined && (!args.file || !args.line || !args.column)) {
@@ -121,7 +108,35 @@ export function prepareJavaSymbol(args: SymbolArgs): (context: ToolContext, requ
     throw new JavaIntelligenceError("INVALID_INPUT", `java_symbol operation=${operation} requires file/line/column or symbolId. ${example}`);
   }
   if (operation !== "evidence" || args.backend === "jdt") throw retiredSymbolRequest();
+  const foreign = (["query", "terms", "searchMode", "preview", "limit", "module", "layer", "sourceSet"] as const)
+    .filter(key => args[key] !== undefined);
+  if (foreign.length > 0) {
+    throw new JavaIntelligenceError("INVALID_INPUT",
+      `operation=evidence does not combine with ${foreign.join(", ")}. ${SYMBOL_EVIDENCE_EXAMPLE}`);
+  }
   return (context, request) => javaSymbolEvidence(context, args, request);
+}
+
+function validateQueryArgs(args: SymbolArgs): string {
+  const query = args.query;
+  if (!query) {
+    throw new JavaIntelligenceError("INVALID_INPUT", `java_symbol operation=query requires query. ${SYMBOL_QUERY_EXAMPLE}`);
+  }
+  if (args.backend === "jdt") {
+    if (args.module !== undefined || args.layer !== undefined || args.sourceSet !== undefined) {
+      throw new JavaIntelligenceError("INVALID_INPUT",
+        "java_symbol operation=query backend=jdt does not apply module/layer/sourceSet. Use the default static backend for module or sourceSet scope.");
+    }
+    throw retiredSymbolRequest();
+  }
+  if (args.line !== undefined || args.column !== undefined) {
+    throw new JavaIntelligenceError("INVALID_INPUT",
+      `line and column are for operation=evidence. Omit them from a text query. ${SYMBOL_QUERY_EXAMPLE}`);
+  }
+  if (args.layer !== undefined) {
+    throw new JavaIntelligenceError("INVALID_INPUT", "java_symbol operation=query scopes by module and sourceSet only.");
+  }
+  return query;
 }
 
 function validateSymbolIdArg(args: SymbolArgs, operation: "query" | "evidence" | "position" | "references"): void {

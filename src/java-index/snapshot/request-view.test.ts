@@ -8,6 +8,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test, { after, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { bundlesToRequestedDeclarations, MAX_DECLARATION_IDS_PER_CALL } from "../../agent-router/framework-index-view.js";
 import { RouterJavaIndex } from "../../agent-router/java-index-router.js";
 import { startBuildProcess } from "../../index-builder/build-process.js";
 import type { BuildAttempt } from "../../index-builder/build-scheduler.js";
@@ -18,6 +19,7 @@ import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
 import { buildImpactDetail, noteImpactStage, noteTelemetryRequest, recordToolInvocation, withTelemetryRequestScope, type TelemetrySink } from "../../telemetry/impact-telemetry.js";
 import type { ImpactStage } from "../../telemetry/request-diagnostics.js";
 import { deferred } from "../../test-support/deferred.test.js";
+import { javaParameterId, scopedNamedTypeId } from "../stable-id.js";
 import { idleWorktreeBatch, IndexOwner, type IndexOwnerOptions, type OwnerEvent } from "./index-owner.js";
 import type { QueryRequest } from "./query-ops.js";
 import { snapshotIndexStatus, SnapshotJavaIndexClient, withRequestView, type RequestView } from "./request-view.js";
@@ -1243,6 +1245,80 @@ test("sealed lookup projections equal both raw projections and honor budget, can
     const expired = DeadlineBudget.fromTimeout(1, () => now);
     now = 2;
     await assert.rejects(client.queryRouterFacts(paths, { budget: expired }), { code: "DEADLINE_EXCEEDED" });
+  }).run;
+});
+
+test("sealed declaration lookup sends only requested uncached IDs and matches raw projection", async t => {
+  const fileOps: QueryRequest[] = [];
+  const declarationOps: string[][] = [];
+  const ctx = await setup(t, { queryTestBlockMs: query => {
+    if (query.op === "files") fileOps.push(query);
+    if (query.op === "declarationsById") declarationOps.push((query as QueryRequest<"declarationsById">).args.ids);
+    return undefined;
+  } });
+  const annotatedRel = "src/main/java/demospring/注释/AnnotatedHandler.java";
+  const annotatedFile = path.join(ctx.repo, annotatedRel);
+  const serviceFile = path.join(ctx.repo, serviceRel);
+  await mkdir(path.dirname(annotatedFile), { recursive: true });
+  await writeFile(annotatedFile, [
+    "package demospring;",
+    "import org.springframework.stereotype.Service;",
+    "import org.springframework.beans.factory.annotation.Autowired;",
+    "import org.springframework.beans.factory.annotation.Qualifier;",
+    "@Service public class AnnotatedHandler {",
+    "  @Autowired private OrderService service;",
+    "  @Deprecated public void handle(@Qualifier(\"primary\") Order order) {}",
+    "}"
+  ].join("\n"));
+  await bound(ctx);
+
+  await request(ctx, ctx.repo, 20_000, async view => {
+    const snapshot = await view.snapshotStatus();
+    const oracle = clientFor(view, snapshot);
+    const raw = await oracle.queryFiles([annotatedFile, serviceFile], { budget: view.budget });
+    const handler = raw.find(bundle => bundle.file.relativePath === annotatedRel);
+    const type = handler?.types.find(item => item.simpleName === "AnnotatedHandler");
+    const field = handler?.fields.find(item => item.name === "service");
+    const method = handler?.methods.find(item => item.name === "handle");
+    assert.ok(type && field && method);
+    const serviceId = scopedNamedTypeId(serviceRel, "demospring.OrderService");
+    const missing = scopedNamedTypeId("src/main/java/demospring/缺少.java", "demospring.Missing");
+    const ids = [type.typeId, field.fieldId, method.methodId, missing, serviceId];
+    const requested = [...ids, javaParameterId(method.methodId, 0), "method:type:demospring.OrderService#createOrder()"];
+    const client = clientFor(view, snapshot);
+    const router = new RouterJavaIndex(ctx.repo, client);
+    const budget = { budget: view.budget };
+    const lookup = (input: string[]) => router.withRequestOptions(budget, () => router.declarationsById(input));
+    fileOps.length = 0;
+    const actual = await lookup([...requested, method.methodId]);
+    assert.deepEqual(actual, bundlesToRequestedDeclarations(raw, requested));
+    assert.equal(actual.methods[0]?.parameters[0]?.annotations[0]?.resolvedFqn, "org.springframework.beans.factory.annotation.Qualifier");
+    assert.deepEqual(declarationOps, [ids]);
+    assert.deepEqual(fileOps, []);
+
+    await router.withRequestOptions(budget, () => router.frameworkFactsFor(serviceFile));
+    fileOps.length = 0;
+    assert.deepEqual(await lookup([serviceId, type.typeId]), bundlesToRequestedDeclarations(raw, [serviceId, type.typeId]));
+    assert.deepEqual(declarationOps.at(-1), [type.typeId]);
+    assert.deepEqual(fileOps, []);
+
+    const count = declarationOps.length;
+    assert.deepEqual(await lookup([]), { types: [], methods: [], fields: [], missingIds: [], truncated: false });
+    assert.equal(declarationOps.length, count);
+    const atCap = [type.typeId, ...Array.from({ length: MAX_DECLARATION_IDS_PER_CALL - 1 }, (_, index) =>
+      scopedNamedTypeId(`src/main/java/demospring/Cap${index}.java`, `demospring.Cap${index}`))];
+    assert.deepEqual(await lookup(atCap), bundlesToRequestedDeclarations(raw, atCap));
+    assert.deepEqual(await lookup([...atCap, missing]), {
+      ...bundlesToRequestedDeclarations(raw, atCap), missingIds: [...atCap.slice(1), missing], truncated: true
+    });
+
+    await assert.rejects(router.withRequestOptions({ ...budget, signal: AbortSignal.abort() },
+      () => router.declarationsById([type.typeId])), { code: "CANCELLED" });
+    let now = 0;
+    const expired = DeadlineBudget.fromTimeout(1, () => now);
+    now = 2;
+    await assert.rejects(router.withRequestOptions({ budget: expired },
+      () => router.declarationsById([type.typeId])), { code: "DEADLINE_EXCEEDED" });
   }).run;
 });
 
