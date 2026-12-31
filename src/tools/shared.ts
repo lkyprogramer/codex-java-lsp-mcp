@@ -2,6 +2,7 @@
 // output: Compact JSON-safe descriptions for MCP tools.
 // pos: Shared response formatting helpers for V6 tools.
 import { z } from "zod";
+import type { PathContainmentResolver } from "../path-utils.js";
 import { classifyPath, publicModule, sourcePreview } from "../repo-layout.js";
 import { normalizeRepoLocation } from "../semantic-location.js";
 import type { LspLocation, LspLocationLink } from "../jdtls-session.js";
@@ -15,6 +16,7 @@ export type ResponseDetail = CanonicalDetail | "locate";
 type LocationFormatOptions = {
   readonly detail?: ResponseDetail;
   readonly includePreview?: boolean;
+  readonly containment?: PathContainmentResolver;
 };
 
 /**
@@ -28,7 +30,7 @@ export async function describeLocation(
   options: LocationFormatOptions | boolean = false
 ): Promise<Record<string, unknown> | undefined> {
   const formatOptions = typeof options === "boolean" ? { includePreview: options } : options;
-  const normalized = normalizeRepoLocation(repoRoot, location);
+  const normalized = normalizeRepoLocation(repoRoot, location, formatOptions.containment);
   if (!normalized) {
     return undefined;
   }

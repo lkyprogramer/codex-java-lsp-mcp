@@ -3,7 +3,13 @@ import test from "node:test";
 import { mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { canonicalPotentialPath, isPotentiallyWithin, isWithin } from "./path-utils.js";
+import {
+  PathContainmentResolver,
+  canonicalPotentialPath,
+  isPotentiallyWithin,
+  isWithin,
+  resolveContainedRelativePath
+} from "./path-utils.js";
 
 function scratch(): { repo: string; outside: string } {
   // Canonicalize first: on macOS tmpdir is itself a symlink, which would make
@@ -72,4 +78,61 @@ test("canonicalPotentialPath resolves the deepest existing ancestor", () => {
   const resolved = canonicalPotentialPath(path.join(repo, "link", "Deep", "Missing.java"));
   assert.equal(resolved.startsWith(canonicalPotentialPath(outside)), true);
   assert.equal(path.basename(resolved), "Missing.java");
+});
+
+test("PathContainmentResolver matches isPotentiallyWithin across existing, missing, and symlinked paths", () => {
+  const { repo, outside } = scratch();
+  symlinkSync(path.join(repo, "src"), path.join(repo, "src-link"), "dir");
+  symlinkSync(outside, path.join(repo, "escape-link"), "dir");
+  const nonAsciiFile = path.join(repo, "src", "订单Service.java");
+  writeFileSync(nonAsciiFile, "class Order {}\n", "utf8");
+
+  const resolver = new PathContainmentResolver(repo);
+  const cases = [
+    path.join(repo, "src", "A.java"),
+    repo,
+    nonAsciiFile,
+    path.join(repo, "src", "NotYetWritten.java"),
+    path.join(repo, "src-link", "A.java"),
+    path.join(repo, "src-link", "MissingInside.java"),
+    path.join(repo, "..notes.java"),
+    path.join(outside, "Library.java"),
+    path.join(repo, "escape-link", "Library.java"),
+    path.join(repo, "escape-link", "MissingOutside.java"),
+    path.join(repo, "..", "Other.java"),
+    `${repo}-other/A.java`
+  ];
+
+  for (const candidate of cases) {
+    const expectedContained = isPotentiallyWithin(repo, candidate);
+    assert.equal(resolver.isWithin(candidate), expectedContained, `isWithin mismatch for ${candidate}`);
+    assert.equal(
+      resolver.resolveRelative(candidate),
+      resolveContainedRelativePath(repo, candidate),
+      `resolveRelative mismatch for ${candidate}`
+    );
+  }
+
+  assert.equal(resolver.resolveRelative(path.join(repo, "src-link", "A.java")), path.join("src", "A.java"));
+  assert.equal(resolver.resolveRelative(repo), "");
+  assert.equal(resolver.resolveRelative(path.join(repo, "escape-link", "MissingOutside.java")), undefined);
+});
+
+test("PathContainmentResolver memoizes both contained and rejected candidates", (t) => {
+  const { repo, outside } = scratch();
+  symlinkSync(outside, path.join(repo, "escape-link"), "dir");
+  const insideFile = path.join(repo, "src", "A.java");
+  const outsideFile = path.join(repo, "escape-link", "Library.java");
+
+  const realpathSpy = t.mock.method(realpathSync, "native");
+  const resolver = new PathContainmentResolver(repo);
+  assert.equal(realpathSpy.mock.callCount(), 1);
+
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(resolver.isWithin(insideFile), true);
+    assert.equal(resolver.isWithin(outsideFile), false);
+  }
+
+  // 1 call for root + 1 call for insideFile + 1 call for outsideFile.
+  assert.equal(realpathSpy.mock.callCount(), 3);
 });

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { normalizeRepoLocation } from "./semantic-location.js";
-import { canonicalPath } from "./path-utils.js";
+import { PathContainmentResolver, canonicalPath } from "./path-utils.js";
 
 function repoFixture(): string {
   const base = mkdtempSync(path.join(tmpdir(), "semantic-location-"));
@@ -115,4 +115,52 @@ test("a non-file uri is rejected", () => {
 test("the repo root itself is not a location", () => {
   const repo = repoFixture();
   assert.equal(normalizeRepoLocation(repo, locationFor(repo)), undefined);
+});
+
+test("normalizeRepoLocation with PathContainmentResolver matches default behavior across symlinks and missing files", () => {
+  const canonicalRepo = repoFixture();
+  const aliasBase = mkdtempSync(path.join(tmpdir(), "semantic-resolver-alias-"));
+  const aliasRepo = path.join(aliasBase, "alias");
+  symlinkSync(canonicalRepo, aliasRepo, "dir");
+
+  const outside = mkdtempSync(path.join(tmpdir(), "semantic-resolver-outside-"));
+  writeFileSync(path.join(outside, "External.java"), "class External {}\n", "utf8");
+  symlinkSync(outside, path.join(canonicalRepo, "escape"), "dir");
+  symlinkSync(path.join(canonicalRepo, "src"), path.join(canonicalRepo, "src-link"), "dir");
+
+  const resolver = new PathContainmentResolver(aliasRepo);
+  const candidates = [
+    path.join(canonicalRepo, "src/main/java/demo/A.java"),
+    path.join(aliasRepo, "src/main/java/demo/Missing.java"),
+    path.join(canonicalRepo, "src-link/main/java/demo/A.java"),
+    path.join(canonicalRepo, "escape/External.java"),
+    path.join(canonicalRepo, "escape/Missing.java"),
+    path.join(outside, "External.java"),
+    aliasRepo
+  ];
+
+  for (const file of candidates) {
+    const loc = locationFor(file);
+    assert.deepEqual(
+      normalizeRepoLocation(aliasRepo, loc, resolver),
+      normalizeRepoLocation(aliasRepo, loc),
+      `mismatch for ${file}`
+    );
+  }
+});
+
+test("normalizing 20 locations in the same file through one PathContainmentResolver resolves root and file once", (t) => {
+  const repo = repoFixture();
+  const file = path.join(repo, "src/main/java/demo/A.java");
+  const realpathSpy = t.mock.method(realpathSync, "native");
+
+  const resolver = new PathContainmentResolver(repo);
+  for (let i = 0; i < 20; i += 1) {
+    const normalized = normalizeRepoLocation(repo, locationFor(file, i, 1), resolver);
+    assert.equal(normalized?.relativePath, "src/main/java/demo/A.java");
+    assert.equal(normalized?.absolutePath, file);
+    assert.equal(normalized?.range.start.line, i + 1);
+  }
+
+  assert.equal(realpathSpy.mock.callCount(), 2);
 });

@@ -5,6 +5,7 @@
 //      cleared the plan's savedTokens>=200 merge gate).
 import { z } from "zod";
 import { JAVA_LAYOUT_SOURCE_SETS } from "../layout-probe.js";
+import { PathContainmentResolver } from "../path-utils.js";
 import { JavaIntelligenceError, rethrowIfTerminal } from "../runtime/intelligence-error.js";
 import { clampLimit, normalizeRepoFile } from "../repo-layout.js";
 import { DISCOVERY_DEFAULT_LIMIT, DISCOVERY_MAX_LIMIT, runStaticDiscovery, type DiscoveryResult } from "../discovery/query.js";
@@ -186,6 +187,7 @@ export async function javaSymbol(
     }
     const limit = clampLimit(args.limit);
     const result = await context.session.workspaceSymbols(args.query, limit, request?.budget ?? args.semanticTimeoutMs);
+    const containment = new PathContainmentResolver(context.repoRoot);
     return {
       mode: "query",
       query: args.query,
@@ -195,7 +197,7 @@ export async function javaSymbol(
       // entirely: without a location it is not actionable evidence.
       items: (await Promise.all(result.items.map(async item => {
         const location = item.location
-          ? await describeLocation(context.repoRoot, item.location, { detail: args.detail })
+          ? await describeLocation(context.repoRoot, item.location, { detail: args.detail, containment })
           : undefined;
         if (item.location && !location) {
           return undefined;
@@ -218,14 +220,15 @@ export async function javaSymbol(
   context.session.assertSemanticAdmission?.();
   const result = await context.session.symbolContext(file, args.line, args.column, request?.budget ?? args.semanticTimeoutMs);
   throwIfJdtImporting(context);
+  const containment = new PathContainmentResolver(context.repoRoot);
   return {
     mode: "position",
     file: isDiagnosticDetail(args.detail) ? file : describeFile(context.repoRoot, file).path,
     line: args.line,
     column: args.column,
     hover: normalizeHover(result.hover),
-    definitions: await describeContainedLocations(context.repoRoot, result.definitions, args.detail),
-    implementations: await describeContainedLocations(context.repoRoot, result.implementations, args.detail)
+    definitions: await describeContainedLocations(context.repoRoot, result.definitions, args.detail, containment),
+    implementations: await describeContainedLocations(context.repoRoot, result.implementations, args.detail, containment)
   };
 }
 
@@ -459,7 +462,8 @@ async function javaSymbolReferences(
     }
     throw error;
   }
-  const described = await Promise.all(result.items.map(location => describeLocation(context.repoRoot, location, { detail: args.detail })));
+  const containment = new PathContainmentResolver(context.repoRoot);
+  const described = await Promise.all(result.items.map(location => describeLocation(context.repoRoot, location, { detail: args.detail, containment })));
   // describeLocation returns undefined for hits outside this repo (jars, JDK
   // sources); they are counted, not rendered.
   const contained = described.filter((item): item is Record<string, unknown> => item !== undefined);
@@ -520,10 +524,11 @@ function groupReferences(items: Array<Record<string, unknown>>, positionsPerFile
 async function describeContainedLocations(
   repoRoot: string,
   locations: Array<LspLocation | LspLocationLink>,
-  detail: ResponseDetail | undefined
+  detail: ResponseDetail | undefined,
+  containment?: PathContainmentResolver
 ): Promise<Array<Record<string, unknown>>> {
   const described = await Promise.all(
-    locations.map(location => describeLocation(repoRoot, location, { detail }))
+    locations.map(location => describeLocation(repoRoot, location, { detail, containment }))
   );
   return described.filter((item): item is Record<string, unknown> => item !== undefined);
 }

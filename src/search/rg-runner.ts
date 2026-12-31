@@ -6,7 +6,7 @@ import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import type { Readable } from "node:stream";
-import { isWithin } from "../path-utils.js";
+import { PathContainmentResolver } from "../path-utils.js";
 import type { Completion } from "../runtime/completion.js";
 import type { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { BoundedLineDecoder } from "./bounded-line-decoder.js";
@@ -94,6 +94,7 @@ export class RgRunner {
       };
     }
     const closed = new Promise<number | null>(resolve => child.once("close", resolve));
+    const containment = new PathContainmentResolver(query.cwd);
 
     const consumeLine = (line: string): void => {
       const event = safeParseRgJson(line);
@@ -107,7 +108,7 @@ export class RgRunner {
       if (!relative) return;
       const absolute = path.resolve(query.cwd, relative);
       // rg can follow a symlink out of the repo; such a hit is not our evidence.
-      if (!isWithin(query.cwd, absolute)) return;
+      if (!containment.isWithin(absolute)) return;
       const existing = files.get(absolute) ?? {
         absolutePath: absolute,
         matchCount: 0,

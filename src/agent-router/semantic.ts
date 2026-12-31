@@ -1,3 +1,4 @@
+import { PathContainmentResolver } from "../path-utils.js";
 import { classifyPath } from "../repo-layout.js";
 import { normalizeRepoLocation } from "../semantic-location.js";
 import { classifySemanticError, isExpectedSemanticOutcome } from "../runtime/intelligence-error.js";
@@ -93,6 +94,7 @@ type LocationCandidateInput = {
   readonly repoRoot: string;
   readonly routingPolicy: RoutingPolicy;
   readonly suppressed: SemanticSuppressed;
+  readonly containment?: PathContainmentResolver;
 };
 
 export async function collectSemanticSeed(input: SemanticSeedInput): Promise<SemanticStageResult> {
@@ -102,6 +104,7 @@ export async function collectSemanticSeed(input: SemanticSeedInput): Promise<Sem
   }
   input.semantic.used = true;
   const suppressed: SemanticSuppressed = { externalLocations: 0 };
+  const containment = new PathContainmentResolver(input.repoRoot);
   const failedAnchors: string[] = [];
   const cancelledAnchors: string[] = [];
   const timeoutAnchors: string[] = [];
@@ -135,7 +138,8 @@ export async function collectSemanticSeed(input: SemanticSeedInput): Promise<Sem
             options: input.options,
             repoRoot: input.repoRoot,
             routingPolicy: input.routingPolicy,
-            suppressed
+            suppressed,
+            containment
           });
           if (described) {
             mergeCandidate(input.candidateMapForAnchor?.(anchor) ?? input.candidates, described);
@@ -202,6 +206,7 @@ export async function semanticVerify(input: SemanticVerifyInput): Promise<Semant
   // distinct (file,line,column), matching the openDocument lesson from the
   // gateway cutover (see v3-iteration-e-status memory).
   const resolveAnchorSymbol = createMemoizedAnchorResolver(input.javaIndex);
+  const containment = new PathContainmentResolver(input.repoRoot);
   await timed(input.phaseMs, "semanticVerify", async () => {
     for (let anchorIndex = 0; anchorIndex < input.anchors.length; anchorIndex += 1) {
       const anchor = input.anchors[anchorIndex]!;
@@ -228,7 +233,7 @@ export async function semanticVerify(input: SemanticVerifyInput): Promise<Semant
         const rawItems = references.items.slice(0, MAX_RAW_REFERENCE_LOCATIONS);
         const truncatedRaw = references.items.length > MAX_RAW_REFERENCE_LOCATIONS;
         for (const location of rawItems) {
-          const normalized = containedReferenceLocation(input.repoRoot, location, suppressed);
+          const normalized = containedReferenceLocation(input.repoRoot, location, suppressed, containment);
           if (normalized) {
             rawLocations.push(normalized);
           }
@@ -298,7 +303,7 @@ export async function semanticVerify(input: SemanticVerifyInput): Promise<Semant
           }
           for (const edge of hierarchy.edges.slice(0, 40)) {
             const location = hierarchyItemLocation(edge.from);
-            const candidate = location ? locationCandidate({ location, reason: "typeHierarchy", anchor, options: input.options, repoRoot: input.repoRoot, routingPolicy: input.routingPolicy, suppressed }) : undefined;
+            const candidate = location ? locationCandidate({ location, reason: "typeHierarchy", anchor, options: input.options, repoRoot: input.repoRoot, routingPolicy: input.routingPolicy, suppressed, containment }) : undefined;
             if (candidate) {
               candidate.confidence = "high";
               candidate.verifiedBy = ["typeHierarchy"];
@@ -398,7 +403,7 @@ function shouldUseSemanticVerify(options: ImpactOptions, semantic: { used: boole
 function locationCandidate(input: LocationCandidateInput): CandidateFile | undefined {
   // JDT resolves definitions into ~/.m2 jars and JDK sources. Those are real
   // answers but they are not this repository, and they must never reach output.
-  const normalized = normalizeRepoLocation(input.repoRoot, input.location);
+  const normalized = normalizeRepoLocation(input.repoRoot, input.location, input.containment);
   if (!normalized) {
     input.suppressed.externalLocations += 1;
     return undefined;
@@ -464,9 +469,10 @@ function createMemoizedAnchorResolver(javaIndex: RouterIndex): SymbolAnchorResol
 function containedReferenceLocation(
   repoRoot: string,
   location: LspLocation | LspLocationLink,
-  suppressed: SemanticSuppressed
+  suppressed: SemanticSuppressed,
+  containment?: PathContainmentResolver
 ): ReferenceLocation | undefined {
-  const normalized = normalizeRepoLocation(repoRoot, location);
+  const normalized = normalizeRepoLocation(repoRoot, location, containment);
   if (!normalized) {
     suppressed.externalLocations += 1;
     return undefined;

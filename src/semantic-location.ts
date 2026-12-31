@@ -3,7 +3,7 @@
 // pos: The single containment boundary for semantic results. JDT resolves into
 //      ~/.m2 jars and JDK sources; those are never this repository's evidence.
 import path from "node:path";
-import { canonicalPotentialPath, isPotentiallyWithin } from "./path-utils.js";
+import { resolveContainedRelativePath, type PathContainmentResolver } from "./path-utils.js";
 import { fromFileUri } from "./repo-layout.js";
 import type { LspLocation, LspLocationLink } from "./jdtls-lsp-types.js";
 import type { SourceRange } from "./runtime/source-range.js";
@@ -16,7 +16,8 @@ export type RepoLocation = {
 
 export function normalizeRepoLocation(
   repoRoot: string,
-  location: LspLocation | LspLocationLink
+  location: LspLocation | LspLocationLink,
+  containment?: PathContainmentResolver
 ): RepoLocation | undefined {
   const uri = "targetUri" in location ? location.targetUri : location.uri;
   const rawRange = "targetSelectionRange" in location
@@ -31,12 +32,12 @@ export function normalizeRepoLocation(
   } catch {
     return undefined;
   }
-  if (!rawPath || !isPotentiallyWithin(repoRoot, rawPath)) {
+  if (!rawPath) {
     return undefined;
   }
-  const root = canonicalPotentialPath(repoRoot);
-  const file = canonicalPotentialPath(rawPath);
-  const relativePath = path.relative(root, file);
+  const relativePath = containment
+    ? containment.resolveRelative(rawPath)
+    : resolveContainedRelativePath(repoRoot, rawPath);
   if (!relativePath || relativePath === ".") {
     return undefined;
   }
