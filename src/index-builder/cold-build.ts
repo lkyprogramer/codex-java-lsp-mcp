@@ -7,7 +7,7 @@ import { cpus } from "node:os";
 import { setImmediate } from "node:timers/promises";
 import path from "node:path";
 import { probeLayout, type LayoutContext } from "../layout-probe.js";
-import { buildStaticEdges, resolveFileRefs } from "../java-index/edge-builder.js";
+import { buildStaticEdges, resolveFileRefs, sameResolution } from "../java-index/edge-builder.js";
 import { recordsFromBundle } from "../java-index/entity-search.js";
 import type { JavaFileBundle } from "../java-index/index-types.js";
 import { parseJavaSourceFile } from "../java-index/java-index-file-parse.js";
@@ -30,7 +30,7 @@ import { buildSearchDocuments } from "../discovery/search-document.js";
 import { SqlFactsStore } from "../java-index/sql/facts-store.js";
 import { SqlKnowledgeGraph } from "../java-index/sql/knowledge-graph.js";
 import { buildSqlRegistryView } from "../java-index/sql/registry-view.js";
-import { beginBundleMemo, endBundleMemo, readBundle, readMyBatisResource, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
+import { beginBundleMemo, DEFAULT_BUNDLE_MEMO_LIMIT, endBundleMemo, readBundle, readMyBatisResource, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
 import { attachWorkspaceStat, clearStats, observedStats, recordStats, type StatRow } from "../java-index/sql/workspace-stat.js";
 import {
   clearIndexData,
@@ -53,6 +53,20 @@ import {
 } from "./parse-pool.js";
 
 export const COLD_BUILD_BATCH_SIZE = 200;
+const MAX_COLD_BUNDLE_MEMO_LIMIT = 32_768;
+
+function maxColdBundleMemoLimit(): number {
+  const fromEnv = Number(process.env.JAVA_LSP_COLD_BUNDLE_MEMO_LIMIT);
+  if (Number.isFinite(fromEnv) && fromEnv >= DEFAULT_BUNDLE_MEMO_LIMIT) {
+    return Math.floor(fromEnv);
+  }
+  return MAX_COLD_BUNDLE_MEMO_LIMIT;
+}
+
+function coldBuildBundleMemoLimit(fileCount: number): number {
+  const desired = Math.max(DEFAULT_BUNDLE_MEMO_LIMIT, fileCount * 2 + 2);
+  return Math.min(maxColdBundleMemoLimit(), desired);
+}
 
 export type SqlColdBuildOptions = {
   repoRoot: string;
@@ -357,7 +371,6 @@ async function runDeclarePhase(args: {
 }
 
 export async function runSqlColdBuild(options: SqlColdBuildOptions): Promise<SqlColdBuildResult> {
-  beginBundleMemo(options.db);
   try {
     return await runSqlColdBuildBody(options);
   } finally {
@@ -392,6 +405,7 @@ async function runSqlColdBuildBody(options: SqlColdBuildOptions): Promise<SqlCol
 
   const discovered = await discoverJavaFiles(resolvedRepoRoot, layout);
   const total = discovered.length;
+  beginBundleMemo(db, coldBuildBundleMemoLimit(total));
   const captures = new Map<string, SourceCapture>();
   const captureErrors = new Map<string, unknown>();
   await mapPool(discovered, parallelism, async file => {
@@ -486,7 +500,8 @@ async function runSqlColdBuildBody(options: SqlColdBuildOptions): Promise<SqlCol
         const raw = readBundle(db, file.relativePath);
         if (!raw) continue;
         const resolved = resolveFileRefs(raw, resolver, view);
-        updateBundleFacts(db, { ...resolved, edges: [] });
+        if (sameResolution(raw, resolved)) continue;
+        updateBundleFacts(db, { ...resolved, edges: [] }, raw);
         store.forgetFile(raw);
       }
       commitProgress(db, { phase: "resolve", done: progress.done, total });

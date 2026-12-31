@@ -96,8 +96,11 @@ export function decodeFacts<T>(value: SQLOutputValue): T {
 // function of its bytes alone, so nothing invalidates it, on any connection.
 // The same rows are decoded by every stage of a delta (snapshot, resolution,
 // edges, graph); callers already share decoded facts as immutable.
+export const DEFAULT_BUNDLE_MEMO_LIMIT = 4_096;
 const DECODED_LIMIT = 32_768;
+const DECODED_PER_BUNDLE = DECODED_LIMIT / DEFAULT_BUNDLE_MEMO_LIMIT;
 let decoded: BoundedCache<string, unknown> | undefined;
+let decodedLimit = 0;
 let decodeScopes = 0;
 
 function asRowId(value: number | bigint): number {
@@ -519,46 +522,130 @@ function fileIdByPath(db: IndexDatabase, path: string): number {
   return asRowId(row.id as number | bigint);
 }
 
+function sameRecordFacts(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
+  const leftKeys = Object.keys(left).filter(key => left[key] !== undefined);
+  const rightKeys = Object.keys(right).filter(key => right[key] !== undefined);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let i = 0; i < leftKeys.length; i += 1) {
+    const key = leftKeys[i];
+    if (key === undefined || key !== rightKeys[i]) return false;
+    if (!sameFacts(left[key], right[key])) return false;
+  }
+  return true;
+}
+
+function sameFacts(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") {
+    return false;
+  }
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (!sameFacts(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(right)) return false;
+  return sameRecordFacts(left as Record<string, unknown>, right as Record<string, unknown>);
+}
+
+function sameBundleFactMarkers(previous: JavaFileBundle, bundle: JavaFileBundle): boolean {
+  if (!sameFacts(previous.file.imports, bundle.file.imports)) return false;
+  if (previous.types.length !== bundle.types.length
+    || previous.fields.length !== bundle.fields.length
+    || previous.methods.length !== bundle.methods.length) return false;
+  for (let i = 0; i < bundle.types.length; i += 1) {
+    if (!sameFacts(previous.types[i]?.annotations, bundle.types[i]?.annotations)) return false;
+  }
+  for (let i = 0; i < bundle.fields.length; i += 1) {
+    if (!sameFacts(previous.fields[i]?.annotations, bundle.fields[i]?.annotations)) return false;
+  }
+  for (let i = 0; i < bundle.methods.length; i += 1) {
+    const prevMethod = previous.methods[i];
+    const currMethod = bundle.methods[i];
+    if (!prevMethod || !currMethod) return false;
+    if (!sameFacts(prevMethod.annotations, currMethod.annotations)) return false;
+    if (prevMethod.parameters.length !== currMethod.parameters.length) return false;
+    for (let j = 0; j < currMethod.parameters.length; j += 1) {
+      if (!sameFacts(prevMethod.parameters[j]?.annotations, currMethod.parameters[j]?.annotations)) return false;
+    }
+  }
+  return true;
+}
+
+function indexById<T>(items: readonly T[], id: (item: T) => string): Map<string, T> {
+  const map = new Map<string, T>();
+  for (const item of items) map.set(id(item), item);
+  return map;
+}
+
+function updateFileFactsRow(db: IndexDatabase, id: number, row: FileRow, previousFile: JavaFileFacts | undefined): number {
+  if (previousFile && sameFacts(previousFile, row.facts)) return 0;
+  // A dependent whose resolution did not change re-encodes the same bytes;
+  // the guards keep such a refresh from writing any page.
+  const facts = encodeFacts(row.facts);
+  return Number(prepareCached(
+    db,
+    "UPDATE file SET facts=?, source_set=?, parse_state=?, generation=? WHERE id=? AND (facts IS NOT ? OR source_set IS NOT ? OR parse_state IS NOT ?)"
+  ).run(
+    facts,
+    row.sourceSet,
+    row.parseState,
+    row.generation,
+    id,
+    facts,
+    row.sourceSet,
+    row.parseState
+  ).changes);
+}
+
+function updateMemberFactsRows(db: IndexDatabase, bundle: JavaFileBundle, baseline: JavaFileBundle | undefined): number {
+  let changes = 0;
+  const prevTypes = baseline ? indexById(baseline.types, type => type.typeId) : undefined;
+  const updateType = prepareCached(db, "UPDATE type SET facts=?, fqn=? WHERE sym=? AND (facts IS NOT ? OR fqn IS NOT ?)");
+  for (const type of typeRows(bundle)) {
+    const prev = prevTypes?.get(type.typeId);
+    if (prev && sameFacts(prev, type.facts)) continue;
+    const blob = encodeFacts(type.facts);
+    changes += Number(updateType.run(blob, type.fqn, internSym(db, type.typeId), blob, type.fqn).changes);
+  }
+  const prevFields = baseline ? indexById(baseline.fields, field => field.fieldId) : undefined;
+  const updateField = prepareCached(db, "UPDATE field SET facts=? WHERE sym=? AND facts IS NOT ?");
+  for (const field of fieldRows(bundle)) {
+    const prev = prevFields?.get(field.fieldId);
+    if (prev && sameFacts(prev, field.facts)) continue;
+    const blob = encodeFacts(field.facts);
+    changes += Number(updateField.run(blob, internSym(db, field.fieldId), blob).changes);
+  }
+  const prevMethods = baseline ? indexById(baseline.methods, method => method.methodId) : undefined;
+  const updateMethod = prepareCached(db, "UPDATE method SET facts=?, arity=? WHERE sym=? AND (facts IS NOT ? OR arity IS NOT ?)");
+  for (const method of methodRows(bundle)) {
+    const prev = prevMethods?.get(method.methodId);
+    if (prev && sameFacts(prev, method.facts)) continue;
+    const blob = encodeFacts(method.facts);
+    changes += Number(updateMethod.run(blob, method.arity, internSym(db, method.methodId), blob, method.arity).changes);
+  }
+  return changes;
+}
+
 /** Rewrites one file's facts in place; true when any row changed. */
-export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): boolean {
+export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle, previousBundle?: JavaFileBundle): boolean {
   bundle = uniqueMemberRows(bundle);
+  const baseline = previousBundle && previousBundle.file.relativePath === bundle.file.relativePath
+    ? uniqueMemberRows(previousBundle)
+    : undefined;
   const memo = memos.get(db);
   const previous = memo?.bundles.peek(bundle.file.relativePath);
   forgetBundle(db, bundle);
   return runInWriteTx(db, () => {
     const id = fileIdByPath(db, bundle.file.relativePath);
     const row = fileRow(bundle);
-    // A dependent whose resolution did not change re-encodes the same bytes;
-    // the guards keep such a refresh from writing any page.
-    const facts = encodeFacts(row.facts);
-    let changes = 0;
-    const count = (result: { changes: number | bigint }) => { changes += Number(result.changes); };
-    count(prepareCached(db, "UPDATE file SET facts=?, source_set=?, parse_state=?, generation=? WHERE id=? AND (facts IS NOT ? OR source_set IS NOT ? OR parse_state IS NOT ?)").run(
-      facts,
-      row.sourceSet,
-      row.parseState,
-      row.generation,
-      id,
-      facts,
-      row.sourceSet,
-      row.parseState
-    ));
-    const updateType = prepareCached(db, "UPDATE type SET facts=?, fqn=? WHERE sym=? AND (facts IS NOT ? OR fqn IS NOT ?)");
-    for (const type of typeRows(bundle)) {
-      const blob = encodeFacts(type.facts);
-      count(updateType.run(blob, type.fqn, internSym(db, type.typeId), blob, type.fqn));
-    }
-    const updateField = prepareCached(db, "UPDATE field SET facts=? WHERE sym=? AND facts IS NOT ?");
-    for (const field of fieldRows(bundle)) {
-      const blob = encodeFacts(field.facts);
-      count(updateField.run(blob, internSym(db, field.fieldId), blob));
-    }
-    const updateMethod = prepareCached(db, "UPDATE method SET facts=?, arity=? WHERE sym=? AND (facts IS NOT ? OR arity IS NOT ?)");
-    for (const method of methodRows(bundle)) {
-      const blob = encodeFacts(method.facts);
-      count(updateMethod.run(blob, method.arity, internSym(db, method.methodId), blob, method.arity));
-    }
-    const markersChanged = syncBundleFactMarkers(db, id, bundle, true);
+    let changes = updateFileFactsRow(db, id, row, baseline?.file);
+    changes += updateMemberFactsRows(db, bundle, baseline);
+    const markersChanged = baseline && sameBundleFactMarkers(baseline, bundle)
+      ? false
+      : syncBundleFactMarkers(db, id, bundle, true);
     if (memo) {
       if (previous) {
         setMemoBundle(memo, row.path, cachedBundleFrom(bundle, previous.edges));
@@ -660,7 +747,6 @@ export function replaceBundleEdges(db: IndexDatabase, filePath: string, edges: r
  * id, since a member row can move between files). A rollback drops it all.
  * Callers treat bundles as immutable, so a kept one is shared.
  */
-const DEFAULT_BUNDLE_MEMO_LIMIT = 4_096;
 type BundleMemo = { bundles: BoundedCache<string, JavaFileBundle | null>; memberPaths: Map<string, string> };
 const memos = new WeakMap<IndexDatabase, BundleMemo>();
 const memoRollbackHooked = new WeakSet<IndexDatabase>();
@@ -760,7 +846,12 @@ function setMemoBundle(memo: BundleMemo, path: string, bundle: JavaFileBundle | 
 /** Keeps readBundle's results on this connection until endBundleMemo. Only the
  * connection's writer may hold one: other writers' rows are not seen. */
 export function beginBundleMemo(db: IndexDatabase, limit = DEFAULT_BUNDLE_MEMO_LIMIT): void {
-  if (!memos.has(db) && decodeScopes++ === 0) decoded = new BoundedCache(DECODED_LIMIT);
+  const nextDecodedLimit = Math.max(DECODED_LIMIT, Math.ceil(limit * DECODED_PER_BUNDLE));
+  if (!memos.has(db)) decodeScopes += 1;
+  if (!decoded || nextDecodedLimit > decodedLimit) {
+    decoded = new BoundedCache(nextDecodedLimit);
+    decodedLimit = nextDecodedLimit;
+  }
   const memberPaths = new Map<string, string>();
   const bundles = new BoundedCache<string, JavaFileBundle | null>(limit, (evictedPath, evictedValue) => {
     if (evictedValue) unlinkMemberPaths(memberPaths, evictedPath, evictedValue);
@@ -776,7 +867,10 @@ export function beginBundleMemo(db: IndexDatabase, limit = DEFAULT_BUNDLE_MEMO_L
 }
 
 export function endBundleMemo(db: IndexDatabase): void {
-  if (memos.delete(db) && --decodeScopes === 0) decoded = undefined;
+  if (memos.delete(db) && --decodeScopes === 0) {
+    decoded = undefined;
+    decodedLimit = 0;
+  }
 }
 
 /** Drops the kept bundle of a path about to be written or deleted, and of every file holding one of `bundle`'s members. */

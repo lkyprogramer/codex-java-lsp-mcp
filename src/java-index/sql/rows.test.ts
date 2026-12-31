@@ -757,3 +757,100 @@ test("duplicate members and nested declarations keep the same markers and order 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("updateBundleFacts with previous bundle skips unchanged rows and fact markers while persisting changed rows", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "java-index-selective-update-"));
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const inputPath = path.join(root, "Selective.java");
+    await writeFile(inputPath, [
+      "package demo;",
+      "import demo.Mark;",
+      "@Mark",
+      "public class Selective {",
+      "  int keptField;",
+      "  String changedField;",
+      "  int keptMethod() { return keptField; }",
+      "  String changedMethod() { return changedField; }",
+      "  static class Inner { int innerVal; }",
+      "}"
+    ].join("\n"), "utf8");
+    const parsed = await parseJavaSourceFile({
+      repoRoot: root,
+      resolvedRepoRoot: await realpath(root),
+      inputPath,
+      generation: 1,
+      backend: await createJavaParserBackend(),
+      cache: new ParseTreeCache()
+    });
+    writeBundle(db, parsed);
+    const baseline = readBundle(db, parsed.file.relativePath);
+    assert.ok(baseline);
+    assert.equal(baseline.types.length, 2);
+    assert.equal(baseline.fields.length, 3);
+    assert.equal(baseline.methods.length, 2);
+
+    const sqlCounts = { updateFile: 0, updateType: 0, updateField: 0, updateMethod: 0, factMarkerSelect: 0 };
+    const originalPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      const stmt = originalPrepare(sql);
+      if (sql.startsWith("UPDATE file SET facts=?")) {
+        const orig = stmt.run.bind(stmt);
+        stmt.run = ((...args: Parameters<typeof stmt.run>) => { sqlCounts.updateFile += 1; return orig(...args); }) as typeof stmt.run;
+      } else if (sql.startsWith("UPDATE type SET facts=?")) {
+        const orig = stmt.run.bind(stmt);
+        stmt.run = ((...args: Parameters<typeof stmt.run>) => { sqlCounts.updateType += 1; return orig(...args); }) as typeof stmt.run;
+      } else if (sql.startsWith("UPDATE field SET facts=?")) {
+        const orig = stmt.run.bind(stmt);
+        stmt.run = ((...args: Parameters<typeof stmt.run>) => { sqlCounts.updateField += 1; return orig(...args); }) as typeof stmt.run;
+      } else if (sql.startsWith("UPDATE method SET facts=?")) {
+        const orig = stmt.run.bind(stmt);
+        stmt.run = ((...args: Parameters<typeof stmt.run>) => { sqlCounts.updateMethod += 1; return orig(...args); }) as typeof stmt.run;
+      } else if (sql.startsWith("SELECT qualified_name AS name FROM fact_marker")) {
+        const orig = stmt.all.bind(stmt);
+        stmt.all = ((...args: Parameters<typeof stmt.all>) => { sqlCounts.factMarkerSelect += 1; return orig(...args); }) as typeof stmt.all;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    // 1. Identical bundle skips all row updates and fact_marker queries.
+    const unchanged = structuredClone(baseline);
+    assert.equal(updateBundleFacts(db, unchanged, baseline), false);
+    assert.deepEqual(sqlCounts, { updateFile: 0, updateType: 0, updateField: 0, updateMethod: 0, factMarkerSelect: 0 });
+
+    // 2. Mutating one type, one field, and one method only writes those three rows.
+    const updated = structuredClone(baseline);
+    const outerType = updated.types.find(type => type.simpleName === "Selective");
+    const changedField = updated.fields.find(field => field.name === "changedField");
+    const changedMethod = updated.methods.find(method => method.name === "changedMethod");
+    assert.ok(outerType && changedField && changedMethod && changedMethod.returnType);
+    outerType.fqn = "demo.SelectiveResolved";
+    changedField.type = { ...changedField.type, qualifiedName: "java.lang.String" };
+    changedMethod.returnType = { ...changedMethod.returnType, qualifiedName: "java.lang.String" };
+
+    assert.equal(updateBundleFacts(db, updated, baseline), true);
+    assert.deepEqual(sqlCounts, { updateFile: 0, updateType: 1, updateField: 1, updateMethod: 1, factMarkerSelect: 0 });
+    assert.deepEqual(readBundle(db, parsed.file.relativePath), updated);
+
+    // 3. Changing an annotation triggers fact_marker sync and updates SQLite.
+    const reannotated = structuredClone(updated);
+    const reannotatedOuter = reannotated.types.find(type => type.simpleName === "Selective");
+    assert.ok(reannotatedOuter);
+    reannotatedOuter.annotations = reannotatedOuter.annotations.map(item => ({
+      ...item,
+      name: "UpdatedMark",
+      qualifiedName: "demo.UpdatedMark"
+    }));
+    assert.equal(updateBundleFacts(db, reannotated, updated), true);
+    assert.equal(sqlCounts.updateType, 2);
+    assert.ok(sqlCounts.factMarkerSelect > 0);
+    const markerNames = db.prepare("SELECT qualified_name AS name FROM fact_marker ORDER BY qualified_name").all()
+      .map(row => String(row.name));
+    assert.deepEqual(markerNames, ["demo.Mark", "demo.UpdatedMark"]);
+  } finally {
+    endBundleMemo(db);
+    close(db);
+    await rm(root, { recursive: true, force: true });
+  }
+});

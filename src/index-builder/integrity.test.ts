@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { close, openIndexDb } from "../java-index/sql/driver.js";
-import { ensureSchema, schemaVersionsMatch } from "../java-index/sql/schema.js";
+import { ensureSchema, FACT_MARKER_KIND, schemaVersionsMatch } from "../java-index/sql/schema.js";
 import { runSqlColdBuild } from "./cold-build.js";
 import { applyBuilderJob } from "./incremental.js";
 import { readMyBatisResource, readBundle } from "../java-index/sql/rows.js";
@@ -298,3 +298,91 @@ for (const closureFiles of [800, 801]) {
     } finally { close(db); await rm(repo, { recursive: true, force: true }); }
   });
 }
+
+test("cold build sizes bundle memo above 2,048 files with zero readBundleRows misses and skips unchanged pass-2 files", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "index-cold-memo-"));
+  const folder = path.join(repo, "src/main/java");
+  const dbPath = path.join(repo, "index.sqlite");
+  await mkdir(folder, { recursive: true });
+  const db = openIndexDb(dbPath);
+  try {
+    ensureSchema(db);
+    const primCount = 500;
+    const refCount = 1_600;
+    const totalFiles = primCount + refCount;
+    for (let offset = 0; offset < totalFiles; offset += 100) {
+      const batch: Array<Promise<void>> = [];
+      for (let i = offset; i < Math.min(totalFiles, offset + 100); i += 1) {
+        if (i < primCount) {
+          batch.push(writeFile(
+            path.join(folder, `Prim${i}.java`),
+            `class Prim${i} { int x; int get() { return x; } }`,
+            "utf8"
+          ));
+        } else {
+          const refIdx = i - primCount;
+          batch.push(writeFile(
+            path.join(folder, `Ref${refIdx}.java`),
+            `class Ref${refIdx} { int y; Prim0 ref; int getY() { return y; } Prim0 getRef() { return ref; } }`,
+            "utf8"
+          ));
+        }
+      }
+      await Promise.all(batch);
+    }
+
+    const counts = {
+      readBundleRows: 0,
+      updateFile: 0,
+      updateType: 0,
+      updateField: 0,
+      updateMethod: 0,
+      factMarkerSelect: 0
+    };
+    const originalPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      const stmt = originalPrepare(sql);
+      if (sql === "SELECT id, facts FROM file WHERE path=?") {
+        const orig = stmt.get.bind(stmt);
+        stmt.get = ((...args: Parameters<typeof stmt.get>) => { counts.readBundleRows += 1; return orig(...args); }) as typeof stmt.get;
+      } else if (sql.startsWith("UPDATE file SET facts=?")) {
+        const orig = stmt.run.bind(stmt);
+        stmt.run = ((...args: Parameters<typeof stmt.run>) => { counts.updateFile += 1; return orig(...args); }) as typeof stmt.run;
+      } else if (sql.startsWith("UPDATE type SET facts=?")) {
+        const orig = stmt.run.bind(stmt);
+        stmt.run = ((...args: Parameters<typeof stmt.run>) => { counts.updateType += 1; return orig(...args); }) as typeof stmt.run;
+      } else if (sql.startsWith("UPDATE field SET facts=?")) {
+        const orig = stmt.run.bind(stmt);
+        stmt.run = ((...args: Parameters<typeof stmt.run>) => { counts.updateField += 1; return orig(...args); }) as typeof stmt.run;
+      } else if (sql.startsWith("UPDATE method SET facts=?")) {
+        const orig = stmt.run.bind(stmt);
+        stmt.run = ((...args: Parameters<typeof stmt.run>) => { counts.updateMethod += 1; return orig(...args); }) as typeof stmt.run;
+      } else if (sql.startsWith("SELECT qualified_name AS name FROM fact_marker")) {
+        const orig = stmt.all.bind(stmt);
+        stmt.all = ((...args: Parameters<typeof stmt.all>) => {
+          // Pass 3 (replaceBundleEdges) syncs EDGE_ANNOTATION markers; pass 2 must not sync IMPORT/ANNOTATION markers.
+          if (args[1] !== FACT_MARKER_KIND.EDGE_ANNOTATION) counts.factMarkerSelect += 1;
+          return orig(...args);
+        }) as typeof stmt.all;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    const result = await runSqlColdBuild({ repoRoot: repo, db });
+    assert.equal(result.files, totalFiles);
+    assert.equal(counts.readBundleRows, 0, "passes 2-4 must incur zero readBundleRows misses above 2,048 files");
+    assert.equal(counts.updateFile, 0, "pass 2 must not rewrite unchanged file rows");
+    assert.equal(counts.updateType, 0, "pass 2 must not rewrite unchanged type rows");
+    assert.equal(counts.updateField, refCount, "pass 2 must only rewrite fields whose resolution changed");
+    assert.equal(counts.updateMethod, refCount, "pass 2 must only rewrite methods whose resolution changed");
+    assert.equal(counts.factMarkerSelect, 0, "pass 2 must skip fact_marker sync when imports and annotations are unchanged");
+
+    const sample = readBundle(db, "src/main/java/Ref0.java");
+    assert.ok(sample);
+    const refField = sample.fields.find(field => field.name === "ref");
+    assert.equal(refField?.type.resolution.state, "RESOLVED_REPO");
+  } finally {
+    close(db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});
