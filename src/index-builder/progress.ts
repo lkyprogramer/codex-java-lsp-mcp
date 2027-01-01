@@ -108,6 +108,57 @@ export function clearIndexData(db: IndexDatabase): void {
 /** Set when a job failed after its changes were lost; only a full traversal clears it. */
 export const COVERAGE_GAP = "coverageGap";
 
+/** Generation-scoped MyBatis delta scope recorded by incremental builds for seal-delta. */
+export const DELTA_MYBATIS_SCOPE_META = "deltaMyBatisScope";
+
+type DeltaMyBatisScope = {
+  generation: number;
+  resourcePaths: string[];
+  ownerPaths: string[];
+};
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === "string");
+}
+
+export function parseDeltaMyBatisScope(raw: string | undefined): DeltaMyBatisScope | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.generation !== "number" || !Number.isSafeInteger(record.generation) || record.generation <= 0) return undefined;
+    if (!isStringArray(record.resourcePaths) || !isStringArray(record.ownerPaths)) return undefined;
+    return {
+      generation: record.generation,
+      resourcePaths: record.resourcePaths,
+      ownerPaths: record.ownerPaths
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function recordDeltaMyBatisScope(
+  db: IndexDatabase,
+  generation: number,
+  resourcePaths: Iterable<string>,
+  ownerPaths: Iterable<string>
+): void {
+  const existing = parseDeltaMyBatisScope(readMeta(db, DELTA_MYBATIS_SCOPE_META));
+  const sameGeneration = existing?.generation === generation;
+  const resources = new Set(sameGeneration ? existing.resourcePaths : []);
+  const owners = new Set(sameGeneration ? existing.ownerPaths : []);
+  for (const resourcePath of resourcePaths) resources.add(resourcePath);
+  for (const ownerPath of ownerPaths) owners.add(ownerPath);
+  const scope: DeltaMyBatisScope = {
+    generation,
+    resourcePaths: [...resources].sort(),
+    ownerPaths: [...owners].sort()
+  };
+  writeMeta(db, DELTA_MYBATIS_SCOPE_META, JSON.stringify(scope));
+}
+
 /** The roots a publish reports: the indexed source roots and the symlinked (never walked) content roots. */
 export type CoverageRoots = { indexed: readonly string[]; symlinked: readonly string[] };
 

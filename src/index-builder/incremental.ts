@@ -39,7 +39,7 @@ import { buildSqlRegistryView } from "../java-index/sql/registry-view.js";
 import { beginBundleMemo, deleteResourceScan, endBundleMemo, forgetBundle, readBundle, readMyBatisResource, recordResourceScan, replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "../java-index/sql/rows.js";
 import { symId } from "../java-index/sql/sym.js";
 import { attachWorkspaceStat, deleteStats, observedStats, readStats, recordStats, statUnchanged, type StatRow } from "../java-index/sql/workspace-stat.js";
-import { COVERAGE_GAP, coverageRoots, readIndexCounts, readMeta, refreshIndexCounts, publishIndexCoverage, writeBuildProgress, writeMeta, type CoverageRoots } from "./progress.js";
+import { COVERAGE_GAP, coverageRoots, readIndexCounts, readMeta, recordDeltaMyBatisScope, refreshIndexCounts, publishIndexCoverage, writeBuildProgress, writeMeta, type CoverageRoots } from "./progress.js";
 
 export type BuilderJobKind = "refresh" | "resources" | "reconcile" | "full";
 export type BuilderJob = { id?: number; kind: BuilderJobKind; generation?: number; changed?: string[]; deleted?: string[];
@@ -455,6 +455,7 @@ function listMyBatisResources(db: IndexDatabase): MyBatisMapperResourceFacts[] {
 }
 
 function finishIndex(db: IndexDatabase, generation: number, roots: CoverageRoots): void {
+  recordDeltaMyBatisScope(db, generation, [], []);
   writeMeta(db,"pipelineComplete","1");
   publishIndexCoverage(db, generation, roots);
 }
@@ -568,6 +569,7 @@ async function applyParsedRefreshRows(
   const regraph = new Set<string>();
   const namedInputs = new Map<string, JavaFileBundle | undefined>();
   let named = new Map<string, ReadonlySet<string>>();
+  let myBatisOwners: string[] = [];
   sqlStage(db, stages, () => {
     writeMeta(db,"pipelineComplete","0");
     writeMeta(db,"buildState","BUILDING");
@@ -601,7 +603,8 @@ async function applyParsedRefreshRows(
     grow(rewritten, log, "names", named.keys());
     const xml = xmlTypeDependentPaths(db, declaredBefore, declaredAfter, exclude);
     grow(rewritten, log, "xml", xml);
-    for (const relativePath of [...xml, ...namespaceDeclarers(db, declaredBefore, declaredAfter)]) bindingMoved.add(relativePath);
+    myBatisOwners = [...xml, ...namespaceDeclarers(db, declaredBefore, declaredAfter)];
+    for (const relativePath of myBatisOwners) bindingMoved.add(relativePath);
   });
   await stages?.onStage?.("parse-declare");
     const resolveStart=performance.now();
@@ -650,6 +653,7 @@ async function applyParsedRefreshRows(
     if(stages) {stages.graphSearch.files+=ordered.length;stages.graphSearch.javaFiles=ordered.length;stages.graphSearch.graphFiles=rewrote.graphFiles;stages.graphSearch.documentFiles=rewrote.documentFiles;stages.graphSearch.elapsedMs+=performance.now()-graphStart;}
     await stages?.onStage?.("graph-search");
     sqlStage(db,stages,()=>{
+    recordDeltaMyBatisScope(db, generation, [], myBatisOwners);
     writeMeta(db,"pipelineComplete","1");
     publishIndexCoverage(db, generation, roots, discovered);
   });
@@ -736,7 +740,7 @@ async function applyRefresh(
   await applyParsedRefresh(db, repoRoot, generation, roots, [...uniqueDeleted, ...parsed.missing], parsed.bundles,undefined,stages);
 }
 
-function resyncNamespace(db: IndexDatabase, generation: number, namespace: string | undefined): number {
+function resyncNamespace(db: IndexDatabase, generation: number, namespace: string | undefined, ownerPaths?: Set<string>): number {
   if (!namespace) return 0;
   const store = new SqlFactsStore(db);
   // Every declaration of the namespace FQN is refreshed: resyncing more
@@ -748,7 +752,10 @@ function resyncNamespace(db: IndexDatabase, generation: number, namespace: strin
   for (const type of types) {
     const relativePath = type.fileId.startsWith("file:") ? type.fileId.slice("file:".length) : type.fileId;
     const bundle = readBundle(db, relativePath);
-    if (bundle) builder.replaceFile(bundle, store, generation);
+    if (bundle) {
+      builder.replaceFile(bundle, store, generation);
+      ownerPaths?.add(relativePath);
+    }
   }
   graph.flushMeta();
   return types.length;
@@ -838,9 +845,11 @@ async function applyResources(
     for (const relativePath of deletePaths) deleteResourceScan(db, relativePath);
     deleteStats(db, deletePaths);
     for (const relativePath of deletePaths) prepareCached(db, "DELETE FROM mybatis_resource WHERE path=?").run(relativePath);
+    const writtenResources: string[] = [];
     for (const write of writes) {
       if (write.facts) {
         writeMyBatisResource(db, write.facts);
+        writtenResources.push(write.relativePath);
         if (write.facts.namespace) namespaces.add(write.facts.namespace);
       } else {
         prepareCached(db, "DELETE FROM mybatis_resource WHERE path=?").run(write.relativePath);
@@ -850,7 +859,9 @@ async function applyResources(
     // XML-derived graph rows are owned by the binding Java files, so the
     // namespace resync below is what replaces or drops them.
     let affected=0;
-    for (const namespace of namespaces) affected+=resyncNamespace(db, generation, namespace);
+    const resyncedOwners = new Set<string>();
+    for (const namespace of namespaces) affected+=resyncNamespace(db, generation, namespace, resyncedOwners);
+    recordDeltaMyBatisScope(db, generation, writtenResources, resyncedOwners);
     for (const relativePath of deletePaths) replaceResourceDocuments(db, relativePath, undefined);
     for (const write of writes) replaceResourceDocuments(db, write.relativePath, write.facts);
     if (options.stages) {options.stages.graphSearch.files+=affected;options.stages.graphSearch.elapsedMs+=performance.now()-graphStarted;}
@@ -989,6 +1000,7 @@ async function applyJavaReconcile(
   if (changed.length === 0 && deleted.length === 0) {
     sqlStage(db,stages, () => {
       recordStats(db, "java", stamps);
+      recordDeltaMyBatisScope(db, generation, [], []);
       writeMeta(db,"pipelineComplete","1");
       publishIndexCoverage(db, generation, roots, discovered);
     });
