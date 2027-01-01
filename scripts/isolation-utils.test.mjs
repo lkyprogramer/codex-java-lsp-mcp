@@ -167,20 +167,6 @@ test("candidate commands bind writable and repository paths to private placehold
   );
 });
 
-test("nested JDT isolation broker retains its own repo and state placeholders", () => {
-  const command = [
-    "node",
-    "scripts/run-isolated-jdt-benchmark.mjs",
-    "--repo-root", "/source/repo",
-    "--",
-    "node", "dist/benchmark.js", "--repo-root", "{repo}", "--output", "{state}/result.json"
-  ];
-  assert.deepEqual(bindCandidateNodeCommand(command, {
-    candidateRoot: "/private/candidate",
-    stateRoot: "/private/state"
-  }), [process.execPath, ...command.slice(1)]);
-});
-
 test("test runs reject candidate test paths that do not exist instead of silently selecting nothing", async t => {
   const candidateRoot = await mkdtemp(path.join(os.tmpdir(), "candidate-tests-"));
   t.after(() => rm(candidateRoot, { recursive: true, force: true }));
@@ -195,7 +181,7 @@ test("test runs reject candidate test paths that do not exist instead of silentl
   assert.deepEqual(bind(["node", "scripts/missing.mjs"]).slice(1), ["scripts/missing.mjs"]);
 });
 
-test("isolatedDirectoryEnvironment builds all 13 isolated directory and marker keys", () => {
+test("isolatedDirectoryEnvironment builds isolated static directory and marker keys", () => {
   const root = "/tmp/isolated-root";
   assert.deepEqual(isolatedDirectoryEnvironment(root), {
     JAVA_LSP_CACHE_ROOT: path.join(root, "cache"),
@@ -204,10 +190,7 @@ test("isolatedDirectoryEnvironment builds all 13 isolated directory and marker k
     XDG_DATA_HOME: path.join(root, "xdg-data"),
     XDG_STATE_HOME: path.join(root, "xdg-state"),
     TMPDIR: path.join(root, "tmp"),
-    JDTLS_DATA_DIR: path.join(root, "cache", "jdt-workspace"),
-    JDTLS_LOG_DIR: path.join(root, "cache", "jdt-logs"),
     JAVA_LSP_PROJECTS_JSON: path.join(root, "projects.json"),
-    GRADLE_USER_HOME: path.join(root, "service-state", "jdt-gradle-home"),
     JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state"),
     MAVEN_USER_HOME: path.join(root, "maven-home"),
     JAVA_LSP_ISOLATED_VALIDATION: "1"

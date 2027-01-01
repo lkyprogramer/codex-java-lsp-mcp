@@ -4,11 +4,15 @@
 
 | 脚本 | 用途 | 入口 |
 |---|---|---|
+| `s5c-apfs/run.mjs` | 在隔离工作区比较 APFS 克隆属性与完整源码哈希。入口调用 `fixtures.mjs`、`compare.mjs` 和 `clone-attributes.c` | [S5c 实验与验收](../docs/s5c-apfs-source-reuse.md) |
+| `new-java-worktree.sh` | 从主仓创建 Java 工作区，检出成功后异步通知现有 owner | [工作区预热](../README.md#工作区预热) |
+| `managed-java-worktree.mjs` | 在私有目录安装 APFS 克隆和 Git index，向本机 owner 交接监听 | `new-java-worktree.sh` |
+| `notify-java-worktree.mjs` | 验证 linked worktree 并向受管本机 owner 发送一次通知 | `new-java-worktree.sh` |
 | `ilv2-mac-release.mjs` | 正式候选一次验收、复核和原地升级 | [发布流程](../docs/operations/mac-17-release.md) |
 | `check-repo-hygiene.mjs` | 仓库卫生门禁（基线模式） | `gate:pr`、AGENTS.md |
 | `ci-runtime-manifest.mjs` | CI 上为 runner 的 Node 生成 runtime manifest | `.github/workflows/gates.yml` |
 | `ilv2-mac-fixture-exec.mjs` | 隔离安装候选准入与受管进程组执行 | `install-runtime.sh` |
-| `ilv2-mac-gradle-prepare.mjs` | 安装阶段 Gradle 依赖与 JAR 索引准备（不启动 JDT 或服务） | `install-runtime.sh` |
+| `run-release-contracts.mjs` | 独立 K01–K32 合同验证，K26 检查静态隔离，K28 检查共享构建取消 | [K 矩阵](release-k-contract-matrix.json) |
 | `verify-candidate-health.mjs` | 校验候选实例健康检查响应与 `instanceId` | `install-runtime.sh` |
 | `verify-clean-source-tree.mjs` | 发布打包前校验源码树干净（无未提交或未跟踪改动） | `install-runtime.sh` |
 | `ilv2-mac-owner-scheduler.mjs` | G06C owner 调度测试入口（真实 `BuildScheduler` 与 `QueryPool`） | `src/index-builder/build-scheduler.test.ts` |
@@ -20,6 +24,12 @@
 | `check-facts-revision.mjs` | 检查 fact 写入代码变更是否同步递增修订号（F2 守卫） | [post-ilv2 acceptance](../docs/post-ilv2/acceptance.md) |
 
 存量中未被引用的脚本记录在 `repo-hygiene-baseline.json` 的 `unreferencedScripts`，删除或登记后用 `--write-baseline` 收紧。
+
+## Java 工作区创建通知
+
+`new-java-worktree.sh [<Twig 创建选项>] [--] <path> [<commit>]` 从创建命令的工作目录解析显式目标。支持 `-b`、`-B`、`-d` / `--detach`、`--track` / `--no-track`、`-f` / `--force`、`--no-checkout`、`--lock` 和 `--reason`。脚本在执行前读取 Twig 帮助。有已知选项缺失时选择 `git worktree add`。创建参数原样传递，创建只执行一次，退出码和输出由创建命令决定。
+
+已有完整 Git 或 Twig 命令的调用方保留原命令。在确认创建成功并完成检出后，立刻以确切的目标绝对路径调用 `new-java-worktree.sh --notify <path>` 一次。如果命令使用 `git -C` 或 Twig 从已采用的目录推导目标，调用方负责提供实际检出位置。注册而未检出的流程跳过通知。两种入口都支持 `JAVA_LSP_WORKTREE_PREWARM=0`，通知在后台执行。
 
 ## 同预算比较 Java 查询
 

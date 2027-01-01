@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# input: Local Java/JDT LS/Node environment plus optional runtime installer environment.
+# input: Frozen Node and native launcher identity plus optional runtime installer environment.
 # output: Delegates to the user-level codex-java-lsp MCP runtime installer.
 # pos: Compatibility entrypoint for installing the Codex MCP bridge.
 set -euo pipefail

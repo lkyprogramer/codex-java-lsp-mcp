@@ -16,13 +16,14 @@ import { extractMyBatisMapperFacts } from "../mybatis-xml-extractor.js";
 import { buildTypeRegistryView, JavaNameResolver } from "../name-resolver.js";
 import { javaFileId } from "../stable-id.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
-import { close, openIndexDb, statementCacheSizeForTesting, type IndexDatabase } from "./driver.js";
+import { close, openIndexDb, SQLITE_MAX_VARIABLE_NUMBER, statementCacheSizeForTesting, withTransaction, type IndexDatabase } from "./driver.js";
 import { dependentPaths, dispatchDependents, resolveHierarchyDependencies } from "../../index-builder/incremental-dependencies.js";
 import { loadOwnerMemberRows } from "./anchor-loader.js";
 import { BoundedCache } from "./bounded-cache.js";
 import { SqlFactsStore } from "./facts-store.js";
 import { ensureSchema, SCHEMA_VERSION } from "./schema.js";
 import { replaceBundleEdges, updateBundleFacts, writeBundle, writeMyBatisResource } from "./rows.js";
+import { internSym } from "./sym.js";
 
 const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
@@ -390,6 +391,170 @@ test("SqlFactsStore reference queries, anchor, and typeLookup match JavaIndexSto
   }
 });
 
+
+test("methodsWithParameterTypes returns each method once across parameter lookup chunks", async () => {
+  const bundles = await loadResolvedBundles();
+  const db = openIndexDb(":memory:");
+  try {
+    const sql = fill(db, bundles);
+    const parameter = bundles.flatMap(bundle => bundle.edges).find(edge => edge.kind === "PARAM_TYPE");
+    assert.ok(parameter);
+    const matching = sql.methodsWithParameterTypes([parameter.toId], Number.POSITIVE_INFINITY);
+    assert.ok(matching.includes(parameter.fromId));
+    const repeated = Array.from({ length: SQLITE_MAX_VARIABLE_NUMBER }, () => parameter.toId);
+    assert.deepEqual(sql.methodsWithParameterTypes(repeated, Number.POSITIVE_INFINITY), matching);
+
+    const filler = Array.from({ length: SQLITE_MAX_VARIABLE_NUMBER }, (_, index) => `unused:${index}`);
+    withTransaction(db, () => {
+      for (const id of filler) internSym(db, id);
+    });
+    const source = bundles.find(bundle => bundle.edges.includes(parameter));
+    assert.ok(source);
+    const lastTarget = "parameter:last";
+    assert.equal(replaceBundleEdges(db, source.file.relativePath, [
+      ...source.edges,
+      { ...parameter, edgeId: "parameter:last:edge", toId: lastTarget }
+    ]), true);
+    const typeIds = [parameter.toId, ...filler, lastTarget];
+    assert.deepEqual(sql.methodsWithParameterTypes(typeIds, Number.POSITIVE_INFINITY), matching);
+    assert.deepEqual(sql.methodsWithParameterTypes(typeIds, 1), matching.slice(0, 1));
+    assert.deepEqual(sql.methodsWithParameterTypes([...filler, lastTarget], 1), [parameter.fromId]);
+  } finally {
+    close(db);
+  }
+});
+
+test("declaration queries preserve UTF-16 position and ID order across limits and fact updates", async () => {
+  const bundles = await loadResolvedBundles();
+  const base = bundles.find(bundle => bundle.types.length > 0 && bundle.methods.length > 0);
+  const type = base?.types[0];
+  const method = base?.methods[0];
+  assert.ok(base && type && method);
+
+  const target = "type:target";
+  const filePaths = ["src/Ａ.java", "src/𠀀.java"];
+  const fixture = filePaths.map(relativePath => {
+    const fileId = javaFileId(relativePath);
+    const declarations = ["Ａ", "𠀀", "late"].map((name, index) => {
+      const typeId = `type:${relativePath}#${name}`;
+      const methodId = `method:${typeId}#receive()`;
+      const line = index === 2 ? 8 : 4;
+      const range = { start: { line, column: 1 }, end: { line, column: 8 } };
+      return {
+        type: { ...type, typeId, fileId, range, fieldIds: [], methodIds: [methodId] },
+        method: { ...method, methodId, ownerTypeId: typeId, range }
+      };
+    });
+    const typeIds = declarations.map(item => item.type.typeId);
+    const edges = declarations.flatMap(({ type, method }) =>
+      (["IMPLEMENTS", "EXTENDS", "PARAM_TYPE"] as const).map(kind => ({
+        edgeId: `${kind}:${type.typeId}`,
+        fromId: kind === "PARAM_TYPE" ? method.methodId : type.typeId,
+        toId: target,
+        kind,
+        range: type.range,
+        sourceFile: relativePath,
+        generation: 1,
+        confidence: 1,
+        resolution: { kind: "TYPE_REFERENCE" as const }
+      }))
+    );
+    return {
+      file: { ...base.file, fileId, relativePath, topLevelTypeIds: typeIds, allTypeIds: typeIds },
+      types: declarations.map(item => item.type),
+      methods: declarations.map(item => item.method),
+      fields: [],
+      edges
+    } satisfies JavaFileBundle;
+  });
+  const [last, first] = fixture;
+  assert.ok(last && first);
+  const compare = <T>(rows: T[], id: (row: T) => string, range: (row: T) => JavaTypeFacts["range"]) =>
+    rows.sort((a, b) => range(a).start.line - range(b).start.line
+      || range(a).start.column - range(b).start.column
+      || (id(a) < id(b) ? -1 : id(a) > id(b) ? 1 : 0));
+  const db = openIndexDb(":memory:");
+  try {
+    const store = fill(db, fixture);
+    const checkOrder = () => {
+      const expectedTypes = [first, last].flatMap(bundle => compare([...bundle.types], row => row.typeId, row => row.range));
+      const expectedMethods = [first, last].flatMap(bundle =>
+        compare([...bundle.methods], row => row.methodId, row => row.range).map(row => row.methodId)
+      );
+      for (const limit of [0, 1, 2, 3, 4, 5, 6, 7, 1.9, Number.NaN, Number.POSITIVE_INFINITY]) {
+        assert.deepEqual(jsonClone(store.implementers(target, limit)), jsonClone(expectedTypes.slice(0, limit)));
+        assert.deepEqual(store.methodsWithParameterTypes([target, target], limit), expectedMethods.slice(0, limit));
+      }
+    };
+    checkOrder();
+    const earlierRange = { start: { line: 4, column: 0 }, end: { line: 4, column: 8 } };
+    first.types = first.types.map(item => item.typeId.endsWith("#late") ? { ...item, range: earlierRange } : item);
+    first.methods = first.methods.map(item => item.methodId.endsWith("#late#receive()") ? { ...item, range: earlierRange } : item);
+    assert.equal(updateBundleFacts(db, first), true);
+    checkOrder();
+    const orphan = last.methods[0];
+    assert.ok(orphan);
+    writeBundle(db, {
+      ...last,
+      methods: last.methods.map(item => item === orphan ? { ...item, ownerTypeId: "type:missing" } : item)
+    });
+    assert.deepEqual(store.methodsWithParameterTypes([target], 1), [orphan.methodId]);
+    assert.deepEqual(store.implementers(target, -1), []);
+    assert.deepEqual(store.methodsWithParameterTypes([target], -1), []);
+
+    const earlier = first.types.find(item => item.typeId.endsWith("#late"));
+    const firstTie = first.types.find(item => item.typeId.endsWith("#𠀀"));
+    assert.ok(earlier && firstTie);
+    db.prepare("UPDATE type SET facts=x'00' WHERE sym NOT IN (?, ?)")
+      .run(internSym(db, earlier.typeId), internSym(db, firstTie.typeId));
+    assert.deepEqual(jsonClone(store.implementers(target, 2)), jsonClone([earlier, firstTie]));
+    db.exec("UPDATE type SET facts=x'00'; UPDATE method SET facts=x'00'; UPDATE file SET facts=x'00'");
+    assert.deepEqual(store.methodsWithParameterTypes([target], 1), [orphan.methodId]);
+  } finally {
+    close(db);
+  }
+});
+
+test("range facts preserve stored declaration order without decoding fields", async () => {
+  const bundles = await loadResolvedBundles();
+  const db = openIndexDb(":memory:");
+  try {
+    const sql = fill(db, bundles);
+    const source = bundles.find(bundle => bundle.fields.length > 0 && bundle.methods.length > 1);
+    assert.ok(source);
+    const [bundle] = sql.files([source.file.relativePath]);
+    assert.ok(bundle && bundle.fields.length > 0);
+    db.exec("UPDATE field SET facts=x'00'");
+    assert.deepEqual(sql.readRangeFacts(bundle.file.relativePath), {
+      contentHash: bundle.file.contentHash,
+      types: bundle.types,
+      methods: bundle.methods
+    });
+    assert.equal(sql.readRangeFacts("missing.java"), undefined);
+  } finally {
+    close(db);
+  }
+});
+
+test("annotation edge lookup preserves stored order and does not repeat duplicate requests", async () => {
+  const bundles = await loadResolvedBundles();
+  const db = openIndexDb(":memory:");
+  try {
+    const sql = fill(db, bundles);
+    const source = bundles.find(bundle => bundle.edges.some(edge => edge.kind === "ANNOTATED_WITH"));
+    assert.ok(source);
+    const [bundle] = sql.files([source.file.relativePath]);
+    assert.ok(bundle);
+    const selected = bundle.edges.find(edge => edge.kind === "ANNOTATED_WITH");
+    assert.ok(selected);
+    const expected = bundle.edges.filter(edge => edge.kind === "ANNOTATED_WITH" && edge.fromId === selected.fromId)
+      .map(({ fromId, toId, range }) => ({ fromId, toId, ...(range ? { range } : {}) }));
+    assert.deepEqual(sql.annotatedWithEdgesFor([]), new Map());
+    assert.deepEqual(sql.annotatedWithEdgesFor([selected.fromId, "missing", selected.fromId]), new Map([[selected.fromId, expected]]));
+  } finally {
+    close(db);
+  }
+});
 
 test("methodsNamed equals owner filtering for overloads, constructors, local owners and replaced cached facts", async()=>{
  const repo=await mkdtemp(path.join(tmpdir(),"methods-named-"));const db=openIndexDb(":memory:");ensureSchema(db);
@@ -1100,7 +1265,7 @@ function fullScanFactMarkersOracle(
 }
 
 test("repositoryFactMarkers stays in parity across incremental edits, updates, edge replacements, and deletions", async t => {
-  assert.equal(SCHEMA_VERSION, 16);
+  assert.equal(SCHEMA_VERSION, 18);
   const bundles = await loadResolvedBundles();
   const base = bundles.find(bundle => bundle.types.length > 0 && bundle.methods.length > 0);
   assert.ok(base);
@@ -1112,7 +1277,7 @@ test("repositoryFactMarkers stays in parity across incremental edits, updates, e
     ensureSchema(db);
     assert.equal(
       (db.prepare("SELECT value FROM meta WHERE key='schemaVersion'").get() as { value?: string } | undefined)?.value,
-      "16"
+      "18"
     );
 
     const store = new SqlFactsStore(db);

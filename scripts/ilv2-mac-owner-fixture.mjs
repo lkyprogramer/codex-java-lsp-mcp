@@ -95,8 +95,7 @@ export async function createOwnerFixture(t, options = {}) {
   const env = { PATH: process.env.PATH, HOME: path.join(root, "home"), TMPDIR: path.join(root, "tmp"),
     ILV2_RUNTIME_MANIFEST: process.env.ILV2_RUNTIME_MANIFEST,
     JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state"), JAVA_LSP_CACHE_ROOT: cacheRoot,
-    JDTLS_DATA_DIR: path.join(root, "jdt-data"), JDTLS_LOG_DIR: path.join(root, "jdt-logs"),
-    JAVA_LSP_ISOLATED_VALIDATION: "1", JAVA_HOME: options.javaHome ?? "", JDTLS_BIN: options.jdtlsBin ?? "/usr/bin/false" };
+    JAVA_LSP_ISOLATED_VALIDATION: "1" };
   const plist = path.join(root, "fixture.plist");
   const xml = `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict>
 <key>Label</key><string>${label}</string><key>ProgramArguments</key><array>${[launch.binary, ...launch.args].map(arg => `<string>${escapeXml(arg)}</string>`).join("")}</array>
@@ -107,10 +106,8 @@ export async function createOwnerFixture(t, options = {}) {
   await writeJson(path.join(root, "native-launch.json"), launch);
   const lease = direct ? await acquireFixtureSlot(MAC_WORK_ROOT) : await acquireLaunchdFixtureSlot(MAC_WORK_ROOT, { runRoot: root, label });
   let supervisor, supervisorClosed;
-  let externalCleanup;
   let closed = false;
   const fixture = { root, label, cacheRoot, lease,
-    beforeClose(operation) { if (externalCleanup) throw new Error("external cleanup already registered"); externalCleanup = operation; },
     async records() {
       let content;
       try { content = await readFile(path.join(root, "timeline.jsonl"), "utf8"); } catch (error) { if (error.code === "ENOENT") return []; throw error; }
@@ -148,7 +145,6 @@ export async function createOwnerFixture(t, options = {}) {
       let result;
       if (direct) {
         await fixture.stopOwned();
-        await externalCleanup?.();
         await lease.release();
         result = { route: "G01-direct-fixture", launchd: "NOT_RUN", residualProcesses: [] };
       } else result = await lease.close();

@@ -314,7 +314,7 @@ test("covering posting lookup indexes eliminate primary-table hops and preserve 
   }
 });
 
-test("opening a schema v13 database rebuilds cleanly to v15 with covering posting indexes", () => {
+test("opening a schema v13 database rebuilds cleanly to v17 with covering posting indexes", () => {
   const db = openIndexDb(":memory:");
   try {
     ensureSchema(db);
@@ -333,7 +333,7 @@ test("opening a schema v13 database rebuilds cleanly to v15 with covering postin
       (db.prepare("SELECT value FROM meta WHERE key='schemaVersion'").get() as { value: string }).value,
       String(SCHEMA_VERSION)
     );
-    assert.equal(SCHEMA_VERSION, 16);
+    assert.equal(SCHEMA_VERSION, 18);
     assert.equal((db.prepare("SELECT count(*) AS n FROM file").get() as { n: number }).n, 0);
 
     const entityIdxSql = (
@@ -346,5 +346,24 @@ test("opening a schema v13 database rebuilds cleanly to v15 with covering postin
     assert.match(docIdxSql, /\(token_sym,\s*doc_id,\s*tf\)/);
   } finally {
     close(db);
+  }
+});
+
+test("v15 and both incompatible v16 layouts rebuild with declaration locations and dependency flags", () => {
+  for (const [version, table, column] of [[15, "type", "start_line"], [16, "method", "start_col"], [16, "type_ref_name", "ctor"]] as const) {
+    const db = openIndexDb(":memory:");
+    try {
+      ensureSchema(db);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+      db.prepare("UPDATE meta SET value=? WHERE key='schemaVersion'").run(String(version));
+      assert.equal(schemaVersionsMatch(db), false);
+      ensureSchema(db);
+      assert.equal(schemaVersionsMatch(db), true);
+      db.prepare("SELECT start_line, start_col FROM type").all();
+      db.prepare("SELECT start_line, start_col FROM method").all();
+      db.prepare("SELECT repo_wide, ctor FROM type_ref_name").all();
+    } finally {
+      close(db);
+    }
   }
 });

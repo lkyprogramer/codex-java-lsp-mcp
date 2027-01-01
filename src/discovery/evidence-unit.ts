@@ -19,7 +19,7 @@ const TYPE_HEAD_MAX_LINES = 8;
 /** Java fragments take at most half the budget, so the indexed XML links that v1 delivered keep room. */
 const JAVA_SHARE = { lines: EVIDENCE_UNIT_LIMITS.maxLines / 2, bytes: EVIDENCE_UNIT_LIMITS.maxBytes / 2 } as const;
 
-export type EvidenceProof = "SOURCE_FACT" | "STATIC_CANDIDATE" | "JDT_BOUND";
+export type EvidenceProof = "SOURCE_FACT" | "STATIC_CANDIDATE";
 export type EvidenceRole = "anchor" | "signature" | "callsite" | "definition" | "resource";
 export type EvidenceUnit = Omit<EvidenceSource, "relativePath"> & {
   path: string;

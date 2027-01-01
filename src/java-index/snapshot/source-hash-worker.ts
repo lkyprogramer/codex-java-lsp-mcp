@@ -1,6 +1,6 @@
 // Keep short-lived readers independent of the SQL builder and parser.
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { parentPort, workerData } from "node:worker_threads";
 import { hashSourcesSync, statKey } from "../source-capture.js";
 
@@ -14,6 +14,9 @@ export function seedDigest(file: string) {
     const buffer = Buffer.allocUnsafe(1024 * 1024);
     const hash = createHash("sha256");
     for (let bytes = readSync(fd, buffer); bytes > 0; bytes = readSync(fd, buffer)) hash.update(buffer.subarray(0, bytes));
+    if (key !== statKey(fstatSync(fd, { bigint: true })) || key !== statKey(statSync(file, { bigint: true }))) {
+      throw new Error("seed database changed during digest");
+    }
     return { file, key, sha256: hash.digest("hex") };
   } finally { closeSync(fd); }
 }

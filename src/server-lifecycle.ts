@@ -1,6 +1,6 @@
 // input: MCP stdio lifecycle events and process signals.
 // output: Idempotent whole-server shutdown only when its transport actually ends.
-// pos: Process-level lifecycle owner; separate from per-repo JDT LS eviction.
+// pos: Process-level lifecycle owner; separate from per-repo runtime eviction.
 
 export type ServerShutdownReason =
   | "startup_failure"

@@ -24,15 +24,18 @@ import { forgetPrepared, prepareCached, type IndexDatabase } from "./driver.js";
 // Three independent v14 candidates used different layouts. Rebuild all of them.
 // v15 combines import/annotation markers, covering postings and edge location
 // indexes with file source sets and UTF-16BE path keys for bounded references.
-// v16 adds receiver_call for indexed receiver-typed call-site dependency lookups.
-export const SCHEMA_VERSION = 16;
+// Both experimental v16 layouts lack columns required by the other.
+// v17 rebuilds either one. Declaration positions are 1-based lines and UTF-16 columns.
+// v18 adds receiver_call for indexed receiver-typed call-site dependency lookups.
+export const SCHEMA_VERSION = 18;
 
 export const RECEIVER_METHOD_REF_ARITY = -1;
 
 export const FACT_MARKER_KIND = {
   IMPORT: 0,
   ANNOTATION: 1,
-  EDGE_ANNOTATION: 2
+  EDGE_ANNOTATION: 2,
+  QUALIFIED_REF: 3
 } as const;
 
 export type FactMarkerKind = (typeof FACT_MARKER_KIND)[keyof typeof FACT_MARKER_KIND];
@@ -46,7 +49,8 @@ CREATE TABLE file(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, path_order 
 CREATE INDEX file_content_hash ON file(content_hash);
 CREATE INDEX file_source_root ON file(source_root);
 CREATE TABLE type(sym INTEGER PRIMARY KEY REFERENCES sym(id), file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
-  fqn TEXT, simple_name TEXT NOT NULL, kind TEXT NOT NULL, owner_sym INTEGER, facts BLOB NOT NULL);
+  fqn TEXT, simple_name TEXT NOT NULL, kind TEXT NOT NULL, owner_sym INTEGER,
+  start_line INTEGER NOT NULL DEFAULT 0, start_col INTEGER NOT NULL DEFAULT 0, facts BLOB NOT NULL);
 CREATE INDEX type_fqn ON type(fqn);
 CREATE INDEX type_simple ON type(simple_name);
 CREATE INDEX type_file ON type(file_id);
@@ -56,7 +60,8 @@ CREATE TABLE field(sym INTEGER PRIMARY KEY REFERENCES sym(id), owner_sym INTEGER
 CREATE INDEX field_owner ON field(owner_sym);
 CREATE INDEX field_file ON field(file_id);
 CREATE TABLE method(sym INTEGER PRIMARY KEY REFERENCES sym(id), owner_sym INTEGER NOT NULL, file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
-  name TEXT NOT NULL, is_ctor INTEGER NOT NULL, arity INTEGER NOT NULL, facts BLOB NOT NULL);
+  name TEXT NOT NULL, is_ctor INTEGER NOT NULL, arity INTEGER NOT NULL,
+  start_line INTEGER NOT NULL DEFAULT 0, start_col INTEGER NOT NULL DEFAULT 0, facts BLOB NOT NULL);
 CREATE INDEX method_owner_name ON method(owner_sym, name);
 CREATE INDEX method_file ON method(file_id);
 CREATE TABLE edge(id INTEGER PRIMARY KEY, kind_sym INTEGER NOT NULL, from_sym INTEGER NOT NULL, to_sym INTEGER NOT NULL,
@@ -70,13 +75,18 @@ CREATE INDEX edge_to_kind_loc ON edge(to_sym, kind_sym, file_id, sl, sc);
 CREATE INDEX edge_file ON edge(file_id);
 -- Every identifier a file uses in a type position (type refs, imports, call
 -- receivers, annotations), case-sensitive and interned: a superset of the names
--- whose declarations can change how this file resolves.
+-- whose declarations can change how this file resolves. repo_wide marks names
+-- bound via repo-wide fallback (AMBIGUOUS, UNRESOLVED, TYPE_VARIABLE,
+-- REPO_UNIQUE_SIMPLE_NAME, unqualified annotation, repository entity type arg);
+-- ctor marks CONSTRUCTOR_INVOCATION call sites.
 CREATE TABLE type_ref_name(name_sym INTEGER NOT NULL, file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
+  repo_wide INTEGER NOT NULL DEFAULT 0, ctor INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(name_sym, file_id)) WITHOUT ROWID;
 CREATE INDEX type_ref_name_file ON type_ref_name(file_id);
--- Distinct per-file import and annotation qualified names (kind: 0=import,
--- 1=annotation fact, 2=external ANNOTATED_WITH edge target) for indexed prefix
--- lookups in repositoryFactMarkers without scanning or decompressing BLOBs.
+-- Distinct per-file import, annotation, and qualified reference names (kind:
+-- 0=import, 1=annotation fact, 2=external ANNOTATED_WITH edge target,
+-- 3=qualified type ref / call receiver) for indexed prefix lookups without
+-- scanning or decompressing BLOBs.
 CREATE TABLE fact_marker(kind INTEGER NOT NULL, qualified_name TEXT NOT NULL,
   file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
   PRIMARY KEY(kind, qualified_name, file_id)) WITHOUT ROWID;

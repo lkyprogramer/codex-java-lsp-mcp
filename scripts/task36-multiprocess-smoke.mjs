@@ -11,7 +11,6 @@ import { selectedSubtests } from "./task36-tap-evidence.mjs";
 const here = import.meta.dirname;
 const repoRoot = path.resolve(here, "..");
 const workerScript = path.join(here, "task36-multiprocess-worker.mjs");
-const JDT_SLOTS = 2;
 const SWEEP_SLOTS = 2;
 const WORKER_TIMEOUT_MS = 5_000;
 const ISOLATED_TEST_TIMEOUT_MS = 30_000;
@@ -33,7 +32,6 @@ class WorkerClient {
       env: {
         ...process.env,
         TASK36_LEASE_ROOT: leaseRoot,
-        TASK36_JDT_SLOTS: String(JDT_SLOTS),
         TASK36_SWEEP_SLOTS: String(SWEEP_SLOTS),
         TASK36_WORKER_ID: workerId
       },
@@ -181,68 +179,6 @@ async function withLeaseRoot(prefix, run) {
   }
 }
 
-async function machineJdtSlotsCase() {
-  return await withLeaseRoot("task36-jdt-cap-", async start => {
-    const [first, second, contender] = await Promise.all([
-      start("jdt-holder-a"),
-      start("jdt-holder-b"),
-      start("jdt-contender")
-    ]);
-    const holderResults = await Promise.all([
-      first.request("try-jdt", { repoHash: "jdt-a" }),
-      second.request("try-jdt", { repoHash: "jdt-b" })
-    ]);
-    const status = await first.request("status");
-    const contenderResult = await contender.request("try-jdt", { repoHash: "jdt-c" });
-    const acquiredCount = holderResults.filter(result => result.kind === "ACQUIRED").length;
-    const deniedCount = contenderResult.kind === "NO_GLOBAL_SLOT" ? 1 : 0;
-    await Promise.all([
-      first.request("release-jdt"),
-      second.request("release-jdt"),
-      contenderResult.kind === "ACQUIRED" ? contender.request("release-jdt") : Promise.resolve()
-    ]);
-    return {
-      execution: "subprocess",
-      configuredMax: status.configuredJdtSlots,
-      observedMax: status.claimedJdtSlots,
-      acquiredCount,
-      deniedCount,
-      gate: status.configuredJdtSlots === JDT_SLOTS
-        && status.claimedJdtSlots === JDT_SLOTS
-        && acquiredCount === JDT_SLOTS
-        && deniedCount === 1
-        ? "PASS"
-        : "FAIL"
-    };
-  });
-}
-
-async function sameWorktreeJdtCase() {
-  return await withLeaseRoot("task36-jdt-same-", async start => {
-    const [owner, contender] = await Promise.all([
-      start("same-worktree-owner"),
-      start("same-worktree-contender")
-    ]);
-    const ownerResult = await owner.request("try-jdt", { repoHash: "same-worktree" });
-    const secondResult = await contender.request("try-jdt", { repoHash: "same-worktree" });
-    const duplicateCount = secondResult.kind === "ACQUIRED" ? 1 : 0;
-    await Promise.all([
-      ownerResult.kind === "ACQUIRED" ? owner.request("release-jdt") : Promise.resolve(),
-      secondResult.kind === "ACQUIRED" ? contender.request("release-jdt") : Promise.resolve()
-    ]);
-    return {
-      execution: "subprocess",
-      secondAttempt: secondResult.kind,
-      duplicateCount,
-      gate: ownerResult.kind === "ACQUIRED"
-        && secondResult.kind === "BUSY_SAME_WORKTREE"
-        && duplicateCount === 0
-        ? "PASS"
-        : "FAIL"
-    };
-  });
-}
-
 async function machineSweepSlotsCase() {
   return await withLeaseRoot("task36-sweep-cap-", async start => {
     const [first, second, contender] = await Promise.all([
@@ -290,27 +226,27 @@ async function machineSweepSlotsCase() {
 async function reclaimAndLivePidCase() {
   return await withLeaseRoot("task36-reclaim-", async start => {
     const deadOwner = await start("dead-owner");
-    const deadOwnerAcquire = await deadOwner.request("try-jdt", { repoHash: "reclaim-worktree" });
+    const deadOwnerAcquire = await deadOwner.request("acquire-build", { repoHash: "reclaim-worktree", timeoutMs: 1000 });
     await deadOwner.crashWithoutRelease();
 
     const reclaimer = await start("dead-owner-reclaimer");
-    const deadOwnerResult = await reclaimer.request("try-jdt", { repoHash: "reclaim-worktree" });
+    const deadOwnerResult = await reclaimer.request("acquire-build", { repoHash: "reclaim-worktree", timeoutMs: 1000 });
     const reclaimStatus = await reclaimer.request("status");
-    if (deadOwnerResult.kind === "ACQUIRED") await reclaimer.request("release-jdt");
+    if (deadOwnerResult.kind === "BUILD_SLOT") await reclaimer.request("release-build");
     await reclaimer.shutdown();
 
     const liveOwner = await start("live-owner");
-    const liveOwnerAcquire = await liveOwner.request("try-jdt", { repoHash: "live-worktree" });
+    const liveOwnerAcquire = await liveOwner.request("acquire-build", { repoHash: "live-worktree", timeoutMs: 100 });
     const liveContender = await start("live-owner-contender");
-    const liveOwnerAttempt = await liveContender.request("try-jdt", { repoHash: "live-worktree" });
-    const livePidStolen = liveOwnerAttempt.kind === "ACQUIRED";
+    const liveOwnerAttempt = await liveContender.request("acquire-build", { repoHash: "live-worktree", timeoutMs: 100 });
+    const livePidStolen = liveOwnerAttempt.kind === "BUILD_SLOT";
     await Promise.all([
-      liveOwnerAcquire.kind === "ACQUIRED" ? liveOwner.request("release-jdt") : Promise.resolve(),
-      livePidStolen ? liveContender.request("release-jdt") : Promise.resolve()
+      liveOwnerAcquire.kind === "BUILD_SLOT" ? liveOwner.request("release-build") : Promise.resolve(),
+      livePidStolen ? liveContender.request("release-build") : Promise.resolve()
     ]);
 
-    const deadLeaseReclaimed = deadOwnerAcquire.kind === "ACQUIRED"
-      && deadOwnerResult.kind === "ACQUIRED"
+    const deadLeaseReclaimed = deadOwnerAcquire.kind === "BUILD_SLOT"
+      && deadOwnerResult.kind === "BUILD_SLOT"
       && reclaimStatus.staleLeaseReclaims >= 1;
     return {
       execution: "subprocess",
@@ -320,8 +256,8 @@ async function reclaimAndLivePidCase() {
       liveOwnerAttempt: liveOwnerAttempt.kind,
       livePidStolen,
       gate: deadLeaseReclaimed
-        && liveOwnerAcquire.kind === "ACQUIRED"
-        && liveOwnerAttempt.kind === "BUSY_SAME_WORKTREE"
+        && liveOwnerAcquire.kind === "BUILD_SLOT"
+        && liveOwnerAttempt.kind === "DEADLINE_EXCEEDED"
         && !livePidStolen
         ? "PASS"
         : "FAIL"
@@ -338,7 +274,7 @@ async function isolatedBehaviorCases() {
       references: ["src/worktree-cache-cleanup.test.ts: fast-only runtime ownerToken janitor protection"]
     },
     // MAC-08B deleted the fs.watch coordinator these two cases first exercised; they now point at
-    // the replacement call graph (layout probing for worktree containers, publish -> JDT batch).
+    // the replacement call graph (layout probing for worktree containers and snapshot publication).
     linked_worktree_ignore: {
       files: ["dist/layout-probe.test.js"],
       pattern: "^probeLayout never descends linked-worktree containers$",
@@ -347,13 +283,13 @@ async function isolatedBehaviorCases() {
     },
     storm_foreground_anchor: {
       files: ["dist/repo-runtime-manager.test.js"],
-      pattern: "^changeBatchFor maps build files and a build-key change to BUILD_CHANGE and a large publish to one storm$",
+      pattern: "^a large publish invalidates the static router once at a monotonically increasing generation$",
       expectedSelectedTestCount: 1,
-      references: ["src/repo-runtime-manager.test.ts: a 500-file publish is one storm batch with bounded affectedRoots"]
+      references: ["src/repo-runtime-manager.test.ts: a 500-file publish invalidates once"]
     },
     snapshot_generation_rebase: {
       files: ["dist/repo-generation.test.js"],
-      pattern: "^generation advances monotonically and dirty clear is compare-and-set$",
+      pattern: "^generation remains monotonic when a published snapshot is older$",
       expectedSelectedTestCount: 1,
       references: ["src/repo-generation.test.ts"]
     }
@@ -452,29 +388,23 @@ function tapCount(output, label) {
 async function runSmoke() {
   const isolatedCases = await isolatedBehaviorCases();
   const cases = {
-    machine_jdt_slots: await machineJdtSlotsCase(),
-    same_worktree_jdt: await sameWorktreeJdtCase(),
     machine_sweep_slots: await machineSweepSlotsCase(),
     dead_lease_reclaim_live_pid_non_steal: await reclaimAndLivePidCase(),
     ...isolatedCases
   };
   const subprocessCases = [
-    cases.machine_jdt_slots,
-    cases.same_worktree_jdt,
     cases.machine_sweep_slots,
     cases.dead_lease_reclaim_live_pid_non_steal
   ];
   const subprocessGate = subprocessCases.every(item => item.gate === "PASS") ? "PASS" : "FAIL";
   const isolatedBehaviorGate = Object.values(isolatedCases).every(item => item.gate === "PASS") ? "PASS" : "FAIL";
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     suite: "task36-step6a-multiprocess",
-    configuredMax: { jdt: JDT_SLOTS, sweep: SWEEP_SLOTS },
+    configuredMax: { sweep: SWEEP_SLOTS },
     observedMax: {
-      jdt: cases.machine_jdt_slots.observedMax,
       sweep: cases.machine_sweep_slots.observedMax
     },
-    duplicateCount: { sameWorktreeJdt: cases.same_worktree_jdt.duplicateCount },
     reclaim: {
       deadLeaseReclaimed: cases.dead_lease_reclaim_live_pid_non_steal.deadLeaseReclaimed,
       staleLeaseReclaims: cases.dead_lease_reclaim_live_pid_non_steal.staleLeaseReclaims,
@@ -500,7 +430,7 @@ try {
   report = await runSmoke();
 } catch (error) {
   report = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     suite: "task36-step6a-multiprocess",
     error: error instanceof Error ? error.message : String(error),
     evidence: { parentPid: process.pid, workerProcessCount, maxConcurrentWorkers, workerPids },

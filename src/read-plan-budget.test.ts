@@ -21,8 +21,17 @@ function candidate(overrides: Partial<CandidateFile> & { absolutePath: string })
 
 test("evidenceClassOf classifies anchor, verified, structural, naming, and support", () => {
   assert.equal(evidenceClassOf(candidate({ absolutePath: "/a", reasons: ["target"], verifiedBy: ["anchor"] })), "anchor");
-  assert.equal(evidenceClassOf(candidate({ absolutePath: "/b", reasons: ["reference"], verifiedBy: ["reference"] })), "verified");
-  assert.equal(evidenceClassOf(candidate({ absolutePath: "/c", reasons: ["persisted-reference"], verifiedBy: ["persisted-reference"] })), "verified");
+  for (const source of [
+    "reference", "typeHierarchy", "semantic-definition", "semantic-implementation",
+    "persisted-reference", "persisted-implementation", "persisted-typeHierarchy"
+  ]) {
+    const legacy = candidate({ absolutePath: "/b", reasons: [source], verifiedBy: [source] });
+    assert.equal(evidenceClassOf(legacy), "naming", `${source} must not consume the verified quota`);
+    assert.equal(evidenceClassOf({ ...legacy, verifiedBy: [source, "typeReference"] }), "structural");
+  }
+  assert.equal(evidenceClassOf(candidate({
+    absolutePath: "/c", categories: ["framework"], reasons: ["MYBATIS_STATEMENT_METHOD"], verifiedBy: ["MYBATIS_STATEMENT_METHOD"]
+  })), "verified");
   assert.equal(evidenceClassOf(candidate({ absolutePath: "/d", reasons: ["importGraph"], verifiedBy: ["importGraph"], categories: ["semantic"] })), "structural");
   assert.equal(evidenceClassOf(candidate({ absolutePath: "/e" })), "naming");
   assert.equal(evidenceClassOf(candidate({ absolutePath: "/f", sourceSet: "test" })), "support");

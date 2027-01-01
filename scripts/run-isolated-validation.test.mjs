@@ -70,8 +70,8 @@ test("isolated validation never inherits or accepts overrides for active LSP sta
   assert.equal(env.XDG_DATA_HOME, path.join(root, "xdg-data"));
   assert.equal(env.XDG_STATE_HOME, path.join(root, "xdg-state"));
   assert.equal(env.TMPDIR, path.join(root, "tmp"));
-  assert.equal(env.JDTLS_DATA_DIR, path.join(root, "cache", "jdt-workspace"));
-  assert.equal(env.JDTLS_LOG_DIR, path.join(root, "cache", "jdt-logs"));
+  assert.equal(env.JDTLS_DATA_DIR, undefined);
+  assert.equal(env.JDTLS_LOG_DIR, undefined);
   assert.equal(env.JAVA_LSP_PROJECTS_JSON, path.join(root, "projects.json"));
   assert.equal(env.JAVA_LSP_ISOLATED_VALIDATION, "1");
   assert.equal(env.JAVA_TOOL_OPTIONS, undefined);
@@ -85,10 +85,10 @@ test("isolated validation never inherits or accepts overrides for active LSP sta
   assert.equal(env.NODE_V8_COVERAGE, undefined);
   assert.equal(env.NODE_COMPILE_CACHE, undefined);
   assert.equal(env.NODE_REDIRECT_WARNINGS, undefined);
-  assert.equal(env.GRADLE_USER_HOME, path.join(root, "service-state", "jdt-gradle-home"));
+  assert.equal(env.GRADLE_USER_HOME, undefined);
   assert.equal(env.JAVA_LSP_SERVICE_STATE_ROOT, path.join(root, "service-state"));
   assert.equal(env.MAVEN_USER_HOME, path.join(root, "maven-home"));
-  assert.equal(env.JDTLS_BIN, "/usr/bin/false");
+  assert.equal(env.JDTLS_BIN, undefined);
   assert.equal(env.TASK_MARKER, "yes");
 });
 

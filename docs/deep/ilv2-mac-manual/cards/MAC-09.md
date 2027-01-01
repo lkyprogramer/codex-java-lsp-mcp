@@ -10,4 +10,4 @@
 
 **验收G09：** 有效reader/worker/base/publication lease文件不消失；恢复后没有半成绑定、越域删除、进程孤儿或泄漏lease；无引用tmp/快照两个GC周期内收敛；停止/超时后pending全部settle，原有绑定可读或明确失效；旧生产缓存和历史证据不被GC触及。
 
-**正式恢复集成（G09必需，不能由G02B/G06C代替）：** 使用已完成的新binding、stdio/HTTP transport、请求分流和GC，覆盖活动builder/query/base lease中杀owner并重启。正常路径证明两类遗留进程同一≤10 s退出、绑定恢复、静态正确查询和语义恢复；注入Gradle stop失败时，旧OWNER_PROCESS退出前不能准入，之后静态查询的snapshot/hash/coverage正确，required语义有界报告阻塞，auto明确静态缺口，无新JDT导入、无Gradle home越域GC。降级场景按故障oracle判定，不能抵扣正常完整恢复超时；清理成功后才能重新启动语义。此门通过后才能宣称产品具备§2.1完整恢复合同。
+**正式恢复集成（G09必需，不能由G02B/G06C代替）：** 使用已完成的新binding、stdio/HTTP transport、请求分流和GC，覆盖活动builder/query/base lease中杀owner并重启。正常路径从同一故障时刻起验证受管进程退出、锁交接、绑定恢复和正确查询，恢复预算 10 秒。旧持锁进程退出前不能准入。核对恢复后请求的 workspace、snapshot、hash 与 coverage。旧版本的 Gradle stop 与语义恢复结果仅用于历史和回滚定位。此门通过后才能宣称产品具备§2.1完整恢复合同。

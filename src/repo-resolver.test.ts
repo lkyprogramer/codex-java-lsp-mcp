@@ -8,10 +8,9 @@ import { resolveAnchor } from "./agent-router/anchor.js";
 import { AliasRegistry } from "./alias-registry.js";
 import { canonicalPath, isWithin, repoHash } from "./path-utils.js";
 import { findRepoRoot, normalizeRepoFile } from "./repo-layout.js";
-import { lspDisabledError, RepoResolver, resolveRegisterAliasCommand } from "./repo-resolver.js";
+import { RepoResolver } from "./repo-resolver.js";
 import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
-import { javaDiagnostics } from "./tools/diagnostics.js";
-import { javaSymbol } from "./tools/symbol.js";
+import { isVerifiedLinkedWorktree } from "./worktree-identity.js";
 
 test("isWithin respects path segment boundaries", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-root-"));
@@ -24,95 +23,21 @@ test("isWithin respects path segment boundaries", async () => {
   assert.equal(isWithin(root, sibling), false);
 });
 
-test("resolver uses deepest enabled absolute root", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-repo-"));
-  const nested = path.join(root, "nested");
-  await mkdir(path.join(root, "src", "main", "java"), { recursive: true });
-  await mkdir(path.join(nested, "src", "main", "java"), { recursive: true });
-  await writeFile(path.join(root, "pom.xml"), "<project><packaging>pom</packaging><modules></modules></project>");
-  await writeFile(path.join(nested, "pom.xml"), "<project></project>");
+test("resolver pins a canonical root when any matching alias opts in", async t => {
+  const root = await javaRepo("java-lsp-repo-pin-");
+  t.after(() => rm(root, { recursive: true, force: true }));
   const config = path.join(root, "projects.json");
   await writeFile(config, JSON.stringify({
     aliases: [
-      { id: "root", root, lspEnabled: true, layoutProfile: "maven-reactor" },
-      { id: "nested", root: nested, lspEnabled: true, layoutProfile: "generic-java" }
+      { id: "unpin", root, lspEnabled: true, pinned: false },
+      { id: "pin", root, pinned: true }
     ]
   }));
-
-  const registry = new AliasRegistry(config);
-  await registry.reloadIfChanged();
-  const resolved = await new RepoResolver(registry).resolveEnablement(nested);
-
-  assert.equal(resolved.enabled, true);
-  assert.equal(resolved.configuredRoot, canonicalPath(nested));
-  assert.equal(resolved.matchedBy, "direct-root");
-});
-
-test("resolver returns enable hint for unregistered repos", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-unregistered-"));
-  await mkdir(path.join(root, "src", "main", "java"), { recursive: true });
-  await writeFile(path.join(root, "pom.xml"), "<project></project>");
-  const config = path.join(root, "projects.json");
-  await writeFile(config, JSON.stringify({ aliases: [] }));
-
-  const registry = new AliasRegistry(config);
-  await registry.reloadIfChanged();
-  const resolved = await new RepoResolver(registry).resolve({ repoRoot: root });
-
-  assert.equal(resolved.lsp.enabled, false);
-  assert.equal(resolved.lsp.matchedBy, "unregistered");
-  assert.match(resolved.lsp.enableHint || "", /register-alias\.sh'? --enable-lsp/);
-});
-
-test("resolver formats enableHint with shell-quoted absolute register-alias.sh when runtime env is set", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-hint-中文-"));
-  await mkdir(path.join(root, "src", "main", "java"), { recursive: true });
-  await writeFile(path.join(root, "pom.xml"), "<project></project>");
-  const config = path.join(root, "projects.json");
-  await writeFile(config, JSON.stringify({ aliases: [] }));
-  const registry = new AliasRegistry(config);
-  await registry.reloadIfChanged();
-  const resolver = new RepoResolver(registry);
-
-  const prevRuntime = process.env.CODEX_JAVA_LSP_RUNTIME_DIR;
-  const prevState = process.env.JAVA_LSP_SERVICE_STATE_ROOT;
-  try {
-    process.env.CODEX_JAVA_LSP_RUNTIME_DIR = "/Users/dev/Library/Application Support/codex-java-lsp-ilv2";
-    delete process.env.JAVA_LSP_SERVICE_STATE_ROOT;
-    const fromRuntime = await resolver.resolve({ repoRoot: root });
-    assert.equal(
-      fromRuntime.lsp.enableHint,
-      `'/Users/dev/Library/Application Support/codex-java-lsp-ilv2/register-alias.sh' --enable-lsp <id> '${canonicalPath(root)}'`
-    );
-
-    delete process.env.CODEX_JAVA_LSP_RUNTIME_DIR;
-    process.env.JAVA_LSP_SERVICE_STATE_ROOT = "/Users/dev/Library/Application Support/codex-java-lsp-ilv2/state/";
-    const fromState = await resolver.resolve({ repoRoot: root });
-    assert.equal(
-      fromState.lsp.enableHint,
-      `'/Users/dev/Library/Application Support/codex-java-lsp-ilv2/register-alias.sh' --enable-lsp <id> '${canonicalPath(root)}'`
-    );
-
-    delete process.env.CODEX_JAVA_LSP_RUNTIME_DIR;
-    delete process.env.JAVA_LSP_SERVICE_STATE_ROOT;
-    const fallback = await resolver.resolve({ repoRoot: root });
-    assert.equal(
-      fallback.lsp.enableHint,
-      `./register-alias.sh --enable-lsp <id> '${canonicalPath(root)}'`
-    );
-  } finally {
-    if (prevRuntime === undefined) delete process.env.CODEX_JAVA_LSP_RUNTIME_DIR;
-    else process.env.CODEX_JAVA_LSP_RUNTIME_DIR = prevRuntime;
-    if (prevState === undefined) delete process.env.JAVA_LSP_SERVICE_STATE_ROOT;
-    else process.env.JAVA_LSP_SERVICE_STATE_ROOT = prevState;
-  }
-
-  assert.equal(
-    resolveRegisterAliasCommand({ CODEX_JAVA_LSP_RUNTIME_DIR: "/Users/o'neil/Library/Application Support/codex-java-lsp-ilv2" }),
-    `'/Users/o'\\''neil/Library/Application Support/codex-java-lsp-ilv2/register-alias.sh'`
-  );
-  assert.equal(resolveRegisterAliasCommand({ CODEX_JAVA_LSP_RUNTIME_DIR: "relative/path" }), "./register-alias.sh");
-  assert.equal(resolveRegisterAliasCommand({}), "./register-alias.sh");
+  const resolver = new RepoResolver(new AliasRegistry(config));
+  const resolved = await resolver.resolve({ projectId: "unpin" });
+  assert.equal(resolved.repoRoot, canonicalPath(root));
+  assert.equal(resolved.pinned, true);
+  assert.deepEqual(resolved.aliases, ["unpin", "pin"]);
 });
 
 test("resolver reports where the repo root came from", async () => {
@@ -180,7 +105,7 @@ test("daemon resolver rejects nonexistent selector files under an escaping symli
   );
 });
 
-test("resolver does not inherit LSP enablement for nonexistent directories under an escaping symlink", async () => {
+test("resolver does not inherit a pin for nonexistent directories under an escaping symlink", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-symlink-enablement-"));
   const outside = await mkdtemp(path.join(tmpdir(), "java-lsp-symlink-enablement-outside-"));
   await symlink(outside, path.join(root, "escape"), "dir");
@@ -196,13 +121,8 @@ test("resolver does not inherit LSP enablement for nonexistent directories under
   const resolver = new RepoResolver(registry);
   const escapedDir = path.join(root, "escape", "nonexistent-sub");
 
-  const enablement = await resolver.resolveEnablement(escapedDir);
-  assert.equal(enablement.enabled, false);
-  assert.equal(enablement.matchedBy, "unregistered");
-
   const resolved = await resolver.resolve({ repoRoot: escapedDir });
-  assert.equal(resolved.lsp.enabled, false);
-  assert.equal(resolved.lsp.matchedBy, "unregistered");
+  assert.equal(resolved.pinned, false);
 });
 
 test("daemon resolver rejects conflicting root identities", async () => {
@@ -232,7 +152,7 @@ test("registry rejects relative alias roots", async () => {
   await assert.rejects(() => registry.reloadIfChanged(), /root must be an absolute path/);
 });
 
-test("resolver lets Git worktrees inherit enablement without sharing runtime identity", { skip: !hasGit() }, async () => {
+test("resolver keeps Git worktree identity separate from an alias pin", { skip: !hasGit() }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-main-"));
   const reviewRoot = `${root}-review`;
   await mkdir(path.join(root, "src", "main", "java"), { recursive: true });
@@ -256,50 +176,11 @@ test("resolver lets Git worktrees inherit enablement without sharing runtime ide
 
   assert.equal(resolved.repoRoot, canonicalPath(reviewRoot));
   assert.notEqual(resolved.repoHash, repoHash(root));
-  assert.equal(resolved.lsp.enabled, true);
-  assert.equal(resolved.lsp.matchedBy, "git-worktree-family");
-  assert.equal(resolved.lsp.configuredRoot, canonicalPath(root));
-  assert.equal(resolved.lsp.effectiveRepoRoot, canonicalPath(reviewRoot));
+  assert.equal(resolved.pinned, false);
   // The resolved identity is canonical and matches the top-level ResolvedRepo.
   assert.equal(resolved.worktree.repoRoot, resolved.repoRoot);
   assert.equal(resolved.worktree.repoHash, resolved.repoHash);
   assert.equal(resolved.worktree.isLinkedWorktree, true);
-});
-
-test("resolver reports conflict reason and absolute enableHint when multiple enabled aliases share a Git common-dir", { skip: !hasGit() }, async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-conflict-"));
-  const worktreeA = `${root}-a`;
-  const worktreeB = `${root}-b`;
-  await mkdir(path.join(root, "src", "main", "java"), { recursive: true });
-  await writeFile(path.join(root, "pom.xml"), "<project></project>");
-  await writeFile(path.join(root, "src", "main", "java", "Demo.java"), "class Demo {}\n");
-  git(root, ["init"]);
-  git(root, ["add", "."]);
-  git(root, ["-c", "user.name=Codex", "-c", "user.email=codex@example.invalid", "commit", "-m", "init"]);
-  git(root, ["worktree", "add", "-b", "branch-a", worktreeA]);
-  git(root, ["worktree", "add", "-b", "branch-b", worktreeB]);
-
-  const config = path.join(root, "projects.json");
-  await writeFile(config, JSON.stringify({
-    aliases: [
-      { id: "main", root, lspEnabled: true },
-      { id: "wt-a", root: worktreeA, lspEnabled: true }
-    ]
-  }));
-
-  const registry = new AliasRegistry(config);
-  await registry.reloadIfChanged();
-  const resolved = await new RepoResolver(registry).resolve({ repoRoot: worktreeB });
-
-  assert.equal(resolved.lsp.enabled, false);
-  assert.equal(resolved.lsp.matchedBy, "conflict");
-  assert.match(resolved.lsp.reason || "", /Multiple enabled aliases \(main, wt-a\) share this Git common-dir/);
-  assert.match(resolved.lsp.enableHint || "", /register-alias\.sh'? --enable-lsp/);
-  assert.ok((resolved.lsp.enableHint || "").includes(resolveRegisterAliasCommand()));
-  const error = lspDisabledError(resolved.lsp);
-  assert.equal(error.code, "JDT_CONFIG_ERROR");
-  assert.ok(error.message.includes(resolved.lsp.reason || ""));
-  assert.ok(error.message.includes(resolved.lsp.enableHint || ""));
 });
 
 test("findRepoRoot and normalizeRepoFile throw classified JavaIntelligenceError", async () => {
@@ -429,7 +310,7 @@ test("stdio resolver enforces canonical selector containment across file, files,
   }
 });
 
-test("resolveAnchor, javaDiagnostics, and javaSymbol reject escaping symlinks before file reads or JDT calls", async () => {
+test("resolveAnchor rejects escaping symlinks before index reads", async () => {
   const repo = await javaRepo("java-lsp-tools-symlink-");
   const outside = await mkdtemp(path.join(tmpdir(), "java-lsp-tools-outside-"));
   try {
@@ -454,35 +335,15 @@ test("resolveAnchor, javaDiagnostics, and javaSymbol reject escaping symlinks be
     );
     assert.equal(indexTouched, false);
 
-    let sessionTouched = false;
-    const session = {
-      async diagnosticsFor() { sessionTouched = true; return {}; },
-      async symbolContext() { sessionTouched = true; return { definitions: [], implementations: [] }; },
-      async references() { sessionTouched = true; return { items: [] }; }
-    };
-    const context = { repoRoot: canonicalPath(repo), session } as never;
-
-    await assert.rejects(
-      () => javaDiagnostics(context, { files: ["src/main/java/Link.java"], waitMs: 0 }),
-      error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
-    );
-    await assert.rejects(
-      () => javaSymbol(context, { file: "src/main/java/Link.java", line: 1, column: 1 } as never),
-      error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
-    );
-    await assert.rejects(
-      () => javaSymbol(context, { operation: "references", file: "src/main/java/Link.java", line: 1, column: 1 } as never),
-      error => isCoded(error, "OUTSIDE_REPO", /File is outside repo root/)
-    );
-    assert.equal(sessionTouched, false);
   } finally {
     await rm(repo, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
   }
 });
 
-test("resolver rejects spoofed .git files pointing to an enabled repo or its worktree metadata", { skip: !hasGit() }, async () => {
+test("spoofed Git pointers confer neither a static pin nor verified worktree membership", { skip: !hasGit() }, async t => {
   const base = await mkdtemp(path.join(tmpdir(), "java-lsp-spoof-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
   const trustedRoot = path.join(base, "trusted-repo");
   const realWorktree = path.join(base, "real-worktree");
   const spoofPrimary = path.join(base, "untrusted-primary-gitdir");
@@ -519,14 +380,18 @@ test("resolver rejects spoofed .git files pointing to an enabled repo or its wor
   const registry = new AliasRegistry(config);
   await registry.reloadIfChanged();
   const resolver = new RepoResolver(registry);
+  const trusted = await resolver.resolve({ projectId: "trusted" });
+  assert.equal(trusted.pinned, true);
+  const trustedCommonDir = canonicalPath(path.join(trustedRoot, ".git"));
+  assert.equal(trusted.worktree.gitCommonDir, trustedCommonDir);
 
   const spoofPrimaryResult = await resolver.resolve({ repoRoot: spoofPrimary });
-  assert.equal(spoofPrimaryResult.lsp.enabled, false);
-  assert.equal(spoofPrimaryResult.lsp.matchedBy, "unregistered");
+  assert.equal(spoofPrimaryResult.pinned, false);
+  assert.equal(isVerifiedLinkedWorktree(spoofPrimaryResult.worktree, trustedCommonDir), false);
 
   const spoofWorktreeResult = await resolver.resolve({ repoRoot: spoofWorktree });
-  assert.equal(spoofWorktreeResult.lsp.enabled, false);
-  assert.equal(spoofWorktreeResult.lsp.matchedBy, "unregistered");
+  assert.equal(spoofWorktreeResult.pinned, false);
+  assert.equal(isVerifiedLinkedWorktree(spoofWorktreeResult.worktree, trustedCommonDir), false);
 
   // Spoof 3: symlinked .git file pointing to a legitimate worktree's .git file
   const spoofSymlink = path.join(base, "untrusted-symlink-git");
@@ -534,14 +399,14 @@ test("resolver rejects spoofed .git files pointing to an enabled repo or its wor
   await writeFile(path.join(spoofSymlink, "pom.xml"), "<project></project>");
   await symlink(path.join(realWorktree, ".git"), path.join(spoofSymlink, ".git"));
   const spoofSymlinkResult = await resolver.resolve({ repoRoot: spoofSymlink });
-  assert.equal(spoofSymlinkResult.lsp.enabled, false);
-  assert.equal(spoofSymlinkResult.lsp.matchedBy, "unregistered");
+  assert.equal(spoofSymlinkResult.pinned, false);
+  assert.equal(isVerifiedLinkedWorktree(spoofSymlinkResult.worktree, trustedCommonDir), false);
 
-  // Genuine worktree continues to inherit enablement.
+  // A genuine worktree retains its Git metadata and independent pin state.
   const realWorktreeResult = await resolver.resolve({ repoRoot: realWorktree });
-  assert.equal(realWorktreeResult.lsp.enabled, true);
-  assert.equal(realWorktreeResult.lsp.matchedBy, "git-worktree-family");
-  assert.equal(realWorktreeResult.lsp.configuredRoot, canonicalPath(trustedRoot));
+  assert.equal(realWorktreeResult.pinned, false);
+  assert.equal(isVerifiedLinkedWorktree(realWorktreeResult.worktree, trustedCommonDir), true);
+  assert.equal(realWorktreeResult.worktree.gitCommonDir, trustedCommonDir);
 });
 
 test("resolver scrubs spoofed Git env vars and supports symlinked and non-ASCII genuine worktrees", { skip: !hasGit() }, async () => {
@@ -587,16 +452,16 @@ test("resolver scrubs spoofed Git env vars and supports symlinked and non-ASCII 
 
     const resolver = new RepoResolver(registry);
     const untrustedResult = await resolver.resolve({ repoRoot: untrustedPlain });
-    assert.equal(untrustedResult.lsp.enabled, false);
-    assert.equal(untrustedResult.lsp.matchedBy, "unregistered");
+    assert.equal(untrustedResult.pinned, false);
+    assert.equal(untrustedResult.worktree.isLinkedWorktree, false);
 
     const unicodeResult = await resolver.resolve({ repoRoot: unicodeWorktree });
-    assert.equal(unicodeResult.lsp.enabled, true);
-    assert.equal(unicodeResult.lsp.matchedBy, "git-worktree-family");
+    assert.equal(unicodeResult.pinned, false);
+    assert.equal(unicodeResult.worktree.isLinkedWorktree, true);
 
     const symlinkResult = await resolver.resolve({ repoRoot: symlinkWorktree });
-    assert.equal(symlinkResult.lsp.enabled, true);
-    assert.equal(symlinkResult.lsp.matchedBy, "git-worktree-family");
+    assert.equal(symlinkResult.pinned, false);
+    assert.equal(symlinkResult.worktree.isLinkedWorktree, true);
     assert.equal(symlinkResult.repoRoot, canonicalPath(unicodeWorktree));
   } finally {
     restoreEnv("GIT_DIR", saved.GIT_DIR);

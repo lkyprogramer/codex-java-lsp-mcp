@@ -17,8 +17,8 @@ export type BuildOutcome =
   | { kind: "needs-full"; captures: readonly SourceCapture[]; reason: string };
 export type BuildGrant = { parserTokens: number; captures: readonly SourceCapture[] };
 /** `result` settles before the child closes: the adapter sends it only after
- * the job's writes are durable, then exits. */
-export type BuildAttempt = { child: ChildProcess; result: Promise<BuildOutcome> };
+ * the job's writes are durable. A reusable adapter acknowledges teardown with the result. */
+export type BuildAttempt = { serial?: number; child: ChildProcess; result: Promise<BuildOutcome>; park?: () => boolean };
 export type BuildSelection = {
   kind: BuildKind;
   baseId?: string;
@@ -42,10 +42,10 @@ export type BuildSchedulerEvent =
   | { type: "forced-exit"; workspaceId: string; pid?: number }
   | { type: "reap-overdue"; workspaceId: string; pid?: number; exited: boolean }
   /** Lifecycle telemetry (§5.3): queue → dispatch → result → close, with the slot occupancy at dispatch. */
-  | { type: "queued"; workspaceId: string; kind: BuildKind; queued: number }
-  | { type: "dispatched"; workspaceId: string; kind: BuildKind; pid?: number; baseId?: string; waitedMs: number; builders: number; full: number; parserTokens: number }
-  | { type: "result"; workspaceId: string; kind: BuildKind; pid?: number; ok: boolean; escalation?: string; files?: number; stages?: unknown; runMs: number }
-  | { type: "closed"; workspaceId: string; kind: BuildKind; pid?: number; code: number | null; signal: NodeJS.Signals | null; runMs: number; failure?: string; forcedExit?: boolean };
+  | { type: "queued"; large?: boolean; workspaceId: string; kind: BuildKind; queued: number }
+  | { type: "dispatched"; serial?: number; large?: boolean; workspaceId: string; kind: BuildKind; pid?: number; baseId?: string; waitedMs: number; builders: number; full: number; parserTokens: number }
+  | { type: "result"; serial?: number; workspaceId: string; kind: BuildKind; pid?: number; ok: boolean; escalation?: string; files?: number; stages?: unknown; runMs: number }
+  | { type: "closed"; serial?: number; parked?: boolean; workspaceId: string; kind: BuildKind; pid?: number; code: number | null; signal: NodeJS.Signals | null; runMs: number; failure?: string; forcedExit?: boolean };
 export type BuildSchedulerOptions = {
   /** Select from the owner's current bindings at admission, never from a queued CURRENT path. */
   select(hint: Readonly<BuildHint>): BuildSelection;
@@ -59,6 +59,7 @@ export type BuildSchedulerOptions = {
 type Change = { deleted: boolean; generation: number };
 /** One process run for an entry; a delta that escalates runs a second attempt. */
 type Attempt = {
+  serial?: number;
   selection: BuildSelection;
   startedAt: number;
   kind: BuildKind;
@@ -90,10 +91,26 @@ type Entry = {
   queuedAt: number;
 };
 
-/** Maximum changed plus deleted input paths eligible for incremental indexing. */
+/** Small-job threshold and default input budget for mixed changes and rescans. */
 export const DELTA_INPUT_LIMIT = 400;
 /** Maximum dependency closure computed by an incremental builder. */
 export const DELTA_CLOSURE_LIMIT = 800;
+// A path-only Java batch can use the closure budget, but only in the large
+// slot. The builder checks the captured bytes again before starting parsers.
+export const WIDE_SOURCE_BYTES = 16 * 1024 * 1024;
+export function eligibleJavaBatch(changed: readonly string[], deleted: readonly string[], bytes: number): boolean {
+  return changed.length > DELTA_INPUT_LIMIT && changed.length <= DELTA_CLOSURE_LIMIT
+    && !deleted.length && bytes <= WIDE_SOURCE_BYTES && changed.every(name => name.endsWith(".java"));
+}
+
+function large(hint: BuildHint): boolean {
+  return hint.kind === "full" || (hint.changed?.length ?? 0) > DELTA_INPUT_LIMIT;
+}
+
+function occupiesLarge(entry: Entry): boolean {
+  return entry.attempt?.kind === "full" || large(entry.hint);
+}
+
 export const MAX_BUILDERS = 2;
 export const PARSERS_PER_BUILDER = 2;
 const JOB_MS = { delta: 60_000, full: 1_230_000 };
@@ -135,7 +152,7 @@ export class BuildScheduler {
         const done = new Promise<void>(finish => { reaped = finish; });
         entry = { hint: { ...hint }, order: this.order++, changes: new Map(), waiters: [], captures: [], done, reaped, queuedAt: performance.now() };
         this.queue.push(entry);
-        this.options.onEvent?.({ type: "queued", workspaceId: hint.workspaceId, kind: hint.kind, queued: this.queue.length });
+        this.options.onEvent?.({ type: "queued", large: large(hint), workspaceId: hint.workspaceId, kind: hint.kind, queued: this.queue.length });
       }
       this.mergeHint(entry, hint);
       entry.waiters.push(resolve);
@@ -153,7 +170,7 @@ export class BuildScheduler {
       kind: entry.attempt.kind, state: entry.attempt.state, pid: entry.attempt.child?.pid, baseId: entry.baseId,
       exited: entry.attempt.exited, reapOverdue: entry.attempt.reapOverdue }] : []);
     return { stopped: this.stopped, admitted: this.admitted(), builders: this.active.size,
-      full: jobs.filter(job => job.kind === "full").length, parserTokens: this.active.size * PARSERS_PER_BUILDER,
+      full: [...this.active.values()].filter(occupiesLarge).length, parserTokens: this.active.size * PARSERS_PER_BUILDER,
       queued: this.queue.length, reapOverdue: jobs.filter(job => job.reapOverdue).length, jobs };
   }
 
@@ -210,11 +227,11 @@ export class BuildScheduler {
   private pump(): void {
     const considered = new Set<Entry>();
     while (!this.stopped && this.active.size < MAX_BUILDERS && this.admitted()) {
-      const fullBusy = [...this.active.values()].some(entry => entry.attempt?.kind === "full");
+      const fullBusy = [...this.active.values()].some(occupiesLarge);
       const eligible = this.queue.filter(entry => !considered.has(entry) && !this.active.has(entry.hint.workspaceId)
-        && (entry.hint.kind !== "full" || !fullBusy));
+        && (!large(entry.hint) || !fullBusy));
       // Once a full exits, an older waiting full gets the newly free slot.
-      eligible.sort((a, b) => Number(b.hint.kind === "full") - Number(a.hint.kind === "full") || a.order - b.order);
+      eligible.sort((a, b) => Number(large(b.hint)) - Number(large(a.hint)) || a.order - b.order);
       const entry = eligible[0];
       if (!entry) return;
       considered.add(entry);
@@ -253,19 +270,27 @@ export class BuildScheduler {
     const started = selection.start({ parserTokens: PARSERS_PER_BUILDER, captures: entry.captures });
     const child = started.child;
     attempt.child = child;
-    const full = [...this.active.values()].filter(item => item.attempt?.kind === "full").length;
-    this.options.onEvent?.({ type: "dispatched", workspaceId: entry.hint.workspaceId, kind: attempt.kind, pid: child.pid, ...(selection.baseId ? { baseId: selection.baseId } : {}),
+    attempt.serial = started.serial;
+    const full = [...this.active.values()].filter(occupiesLarge).length;
+    this.options.onEvent?.({ type: "dispatched", serial: attempt.serial, large: occupiesLarge(entry), workspaceId: entry.hint.workspaceId, kind: attempt.kind, pid: child.pid, ...(selection.baseId ? { baseId: selection.baseId } : {}),
       waitedMs: attempt.startedAt - entry.queuedAt, builders: this.active.size, full, parserTokens: this.active.size * PARSERS_PER_BUILDER });
     let resultSettled = false;
     const settledResult = started.result.then(outcome => {
       resultSettled = true;
       if (entry.attempt !== attempt || attempt.closed) return;
       attempt.outcome = outcome;
-      this.options.onEvent?.({ type: "result", workspaceId: entry.hint.workspaceId, kind: attempt.kind, pid: child.pid,
+      this.options.onEvent?.({ type: "result", serial: attempt.serial, workspaceId: entry.hint.workspaceId, kind: attempt.kind, pid: child.pid,
         ...(outcome.kind === "result" ? { ok: outcome.result.ok, files: outcome.result.files, stages: outcome.result.stages } : { ok: false, escalation: outcome.reason }),
         runMs: performance.now() - attempt.startedAt });
       if (attempt.state !== "RUNNING") return;
       attempt.state = "RESULT_RECEIVED";
+      if (outcome.kind === "result" && outcome.result.ok && started.park?.()) {
+        child.off("error", onError);
+        child.off("exit", onExit);
+        child.off("close", onClose);
+        this.closed(entry, attempt, null, null, true);
+        return;
+      }
       this.arm(attempt, this.exitGraceMs, () => {
         attempt.forcedExit = true;
         this.options.onEvent?.({ type: "forced-exit", workspaceId: entry.hint.workspaceId, pid: child.pid });
@@ -276,15 +301,18 @@ export class BuildScheduler {
       this.terminate(entry, attempt, error instanceof Error ? error.message : String(error));
     });
     // ChildProcess may emit "error" more than once (spawn, kill, send).
-    child.on("error", error => this.terminate(entry, attempt, error.message));
-    child.once("exit", () => { attempt.exited = true; });
-    child.once("close", (code, signal) => {
+    const onError = (error: Error) => this.terminate(entry, attempt, error.message);
+    const onExit = () => { attempt.exited = true; };
+    const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
       const finish = () => this.closed(entry, attempt, code, signal);
       // Only a child that exited on its own may still have a result in flight.
       if (resultSettled || attempt.state === "REAPING") { finish(); return; }
       const timer = setTimeout(finish, RESULT_AFTER_CLOSE_MS);
       void settledResult.then(() => { clearTimeout(timer); finish(); });
-    });
+    };
+    child.on("error", onError);
+    child.once("exit", onExit);
+    child.once("close", onClose);
     this.arm(attempt, JOB_MS[attempt.kind], () => this.terminate(entry, attempt, `${attempt.kind} build deadline exceeded`));
     if (this.stopped) this.terminate(entry, attempt, "scheduler stopped");
   }
@@ -317,17 +345,17 @@ export class BuildScheduler {
     attempt.child.kill("SIGKILL");
   }
 
-  private closed(entry: Entry, attempt: Attempt, code: number | null, signal: NodeJS.Signals | null): void {
+  private closed(entry: Entry, attempt: Attempt, code: number | null, signal: NodeJS.Signals | null, parked = false): void {
     if (attempt.closed) return;
     attempt.closed = true;
     for (const timer of attempt.timers) clearTimeout(timer);
     attempt.timers.clear();
-    this.options.onEvent?.({ type: "closed", workspaceId: entry.hint.workspaceId, kind: attempt.kind, pid: attempt.child?.pid, code, signal,
+    this.options.onEvent?.({ type: "closed", serial: attempt.serial, workspaceId: entry.hint.workspaceId, kind: attempt.kind, pid: attempt.child?.pid, code, signal, ...(parked ? { parked } : {}),
       runMs: performance.now() - attempt.startedAt, ...(attempt.failure ? { failure: attempt.failure } : {}), ...(attempt.forcedExit ? { forcedExit: true } : {}) });
     this.release(attempt.selection);
     if (entry.attempt !== attempt) return;
     const outcome = attempt.outcome;
-    if (!outcome || attempt.failure || (code !== 0 && !attempt.forcedExit)) {
+    if (!outcome || attempt.failure || (!parked && code !== 0 && !attempt.forcedExit)) {
       this.complete(entry, { ok: false, error: attempt.failure ?? `builder exited ${code ?? signal} without a successful result` });
       return;
     }

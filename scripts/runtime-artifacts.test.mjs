@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import { chmod, mkdtemp, mkdir, readFile, realpath, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import test from "node:test";
 import { renderLaunchAgent } from "./render-launch-agent-plist.mjs";
+import { sha256 } from "./ilv2-mac-contracts.mjs";
 
 const projectRoot = path.resolve(import.meta.dirname, "..");
 
@@ -20,7 +21,7 @@ test("LaunchAgent renderer escapes absolute paths and daemon environment values"
     cacheRoot: "/cache", serverEntry: "/release/dist/http-server.js",
     environment: new Map([
       ["JAVA_LSP_HTTP_PORT", "38456"],
-      ["JDTLS_EXTRA_ARGS", "--jvm-arg=-Dname=a&b"]
+      ["JAVA_LSP_PROJECTS_JSON", "/config/a&b.json"]
     ])
   });
   assert.equal(rendered.includes("__"), false);
@@ -52,7 +53,7 @@ test("stable daemon runner enters the native owner with canonical cache and immu
   await mkdir(path.join(release, "dist"), { recursive: true });
   await mkdir(path.join(fixture, "launcher/dist/native"), { recursive: true });
   await mkdir(path.join(fixture, "state"));
-  await writeFile(path.join(fixture, "state/daemon.env"), `JAVA_LSP_CACHE_BASE=${shellValue(fixture + "/cache")}\nJAVA_LSP_CACHE_ROOT=${shellValue(fixture + "/cache")}\nJAVA_LSP_SERVICE_STATE_ROOT=${shellValue(fixture + "/state")}\nGRADLE_USER_HOME=${shellValue(fixture + "/state/jdt-gradle-home")}\n`);
+  await writeFile(path.join(fixture, "state/daemon.env"), `JAVA_LSP_CACHE_BASE=${shellValue(fixture + "/cache")}\nJAVA_LSP_CACHE_ROOT=${shellValue(fixture + "/cache")}\nJAVA_LSP_SERVICE_STATE_ROOT=${shellValue(fixture + "/state")}\n`);
   await writeFile(path.join(release, "dist/http-server.js"), "// fixture\n");
   await symlink("releases/one", path.join(fixture, "current"));
   const capture = path.join(fixture, "arguments.txt");
@@ -156,7 +157,33 @@ test("install-hook.sh self-locates in installed runtime, respects override, and 
   );
 });
 
-test("check-codex-mcp.sh auto-resolves ILV2 over legacy, supports --runtime-dir, and quotes enableHint", async t => {
+for (const option of ["--repo-root", "--alias", "--runtime-dir"]) {
+  test(`check-codex-mcp.sh rejects missing and empty ${option} before checking registration`, () => {
+    for (const tail of [[], [""], ["--smoke"], ["-h"]]) {
+      const result = spawnSync("/bin/bash", [path.join(projectRoot, "check-codex-mcp.sh"), option, ...tail], {
+        env: { PATH: "/usr/bin:/bin", HOME: tmpdir() }, encoding: "utf8", timeout: 2000
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 2);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /^Usage:/);
+    }
+  });
+}
+
+test("check-codex-mcp.sh prints help and exits before checking registration", () => {
+  for (const option of ["--help", "-h"]) {
+    const result = spawnSync("/bin/bash", [path.join(projectRoot, "check-codex-mcp.sh"), option], {
+      env: { PATH: "/usr/bin:/bin", HOME: tmpdir() }, encoding: "utf8", timeout: 2000
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /^Usage:/);
+    assert.equal(result.stderr, "");
+  }
+});
+
+test("check-codex-mcp.sh auto-resolves ILV2 over legacy, supports --runtime-dir, and quotes the pin command", async t => {
   const fixture = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-doctor-"));
   t.after(() => rm(fixture, { recursive: true, force: true }));
   const doctorScript = readFileSync(path.join(projectRoot, "check-codex-mcp.sh"), "utf8");
@@ -197,6 +224,11 @@ test("check-codex-mcp.sh auto-resolves ILV2 over legacy, supports --runtime-dir,
     path.join(ilv2Dir, "register-alias.sh")
   ], { encoding: "utf8" });
   assert.equal(quoted, `'${path.join(ilv2Dir, "register-alias.sh")}'`);
+  const customPath = "/安装/Bob's ilv2/daemonctl.sh";
+  const customQuoted = execFileSync("/bin/bash", [
+    "-c", `${quoteFn}\nshell_quote "$1"`, "_", customPath
+  ], { encoding: "utf8" });
+  assert.equal(execFileSync("/bin/bash", ["-c", `printf %s ${customQuoted}`], { encoding: "utf8" }), customPath);
 
   // End-to-end --fast execution against mocked macOS/Codex/ILV2 daemon environment.
   const binDir = path.join(fixture, "bin");
@@ -220,8 +252,8 @@ test("check-codex-mcp.sh auto-resolves ILV2 over legacy, supports --runtime-dir,
     await chmod(file, 0o755);
   };
   await writeMock("uname", 'echo Darwin');
-  await writeMock("jdtls", 'exit 0');
-  await writeMock("java", 'echo "openjdk version 21" >&2');
+  await writeMock("jdtls", 'echo >&2 "unexpected jdtls execution"; exit 1');
+  await writeMock("java", 'echo >&2 "unexpected java execution"; exit 1');
   await writeMock("launchctl", 'exit 0');
   await writeMock("curl", 'printf \'{"status":"ok","instanceId":"managed-ilv2-test","buildSha":"abc1234"}\'');
   await writeMock("codex", 'printf \'{"transport":{"type":"streamable_http","url":"http://127.0.0.1:38456/mcp"}}\'');
@@ -247,7 +279,7 @@ test("check-codex-mcp.sh auto-resolves ILV2 over legacy, supports --runtime-dir,
   await chmod(fakeDaemonctl, 0o755);
   assert.equal(execFileSync("/bin/bash", ["-c", controlMatch[1]], { encoding: "utf8" }), "ran:status");
 
-  // Verify stdio mode emits quoted absolute register-alias.sh enable hint.
+  // Verify stdio mode emits quoted absolute register-alias.sh pin hint.
   const stdioCmd = path.join(ilv2Dir, "run.sh");
   await writeFile(stdioCmd, "#!/usr/bin/env bash\nexit 0\n");
   await chmod(stdioCmd, 0o755);
@@ -262,7 +294,7 @@ test("check-codex-mcp.sh auto-resolves ILV2 over legacy, supports --runtime-dir,
   });
   assert.match(
     stdioOut,
-    new RegExp(`Enable a project with: '${escapeRegex(path.join(ilv2Dir, "register-alias.sh"))}' --enable-lsp <id> <absolute-root>`)
+    new RegExp(`Pin a project for static warmup with: '${escapeRegex(path.join(ilv2Dir, "register-alias.sh"))}' --pin <id> <absolute-root>`)
   );
 });
 
@@ -284,8 +316,7 @@ test("HTTP entrypoint remains executable through the stable current symlink", as
       JAVA_LSP_HTTP_PORT: String(port),
       JAVA_LSP_CACHE_BASE: cache,
       JAVA_LSP_OWNERSHIP_BASE: ownership,
-      JAVA_LSP_PROJECTS_JSON: projects,
-      JDTLS_BIN: "/nonexistent"
+      JAVA_LSP_PROJECTS_JSON: projects
     },
     stdio: "ignore"
   });
@@ -319,17 +350,12 @@ test("installer refuses concurrent release changes and leaves the existing lock 
   const lock = path.join(runtime, "state", "install.lock");
   await mkdir(lock, { recursive: true });
   await writeFile(path.join(lock, "owner"), "existing-installer\n");
-  const binDir = path.join(fixture, "bin");
-  await mkdir(binDir);
-  await writeFile(path.join(binDir, "jdtls"), "#!/usr/bin/env bash\n");
-  await chmod(path.join(binDir, "jdtls"), 0o755);
   await assert.rejects(
     run(path.join(projectRoot, "install-runtime.sh"), [], {
-      PATH: `${binDir}:${process.env.PATH}`,
       CODEX_JAVA_LSP_RUNTIME_DIR: runtime,
       CODEX_JAVA_LSP_LAUNCH_AGENTS_DIR: path.join(fixture, "LaunchAgents"),
       CODEX_JAVA_LSP_LOG_DIR: path.join(fixture, "logs"),
-      JDTLS_BIN: path.join(binDir, "jdtls")
+      JDTLS_BIN: "/nonexistent"
     }),
     /Another installer owns/
   );
@@ -346,7 +372,7 @@ test("installer release tests isolate cache, ownership, projects, and XDG state 
   assert.match(installer, /"XDG_CONFIG_HOME=\$INSTALL_TEST_ROOT\/config"/);
   assert.match(installer, /"CODEX_HOME=\$INSTALL_TEST_ROOT\/codex-home"/);
   assert.match(installer, /"HOME=\$INSTALL_TEST_ROOT\/home"/);
-  assert.match(installer, /cd "\$SCRIPT_DIR"\n    exec env \\/);
+  assert.match(installer, /cd "\$SCRIPT_DIR"\n    exec env -u JAVA_LSP_TELEMETRY_DIR \\/);
   assert.match(installer, /cleanup_install_test_environment[\s\S]*release_install_lock/);
 });
 
@@ -357,10 +383,10 @@ test("installer candidate smoke isolates its process state from the managed daem
   assert.match(installer, /"JAVA_LSP_CACHE_BASE=\$candidate_cache"/);
   assert.match(installer, /"JAVA_LSP_OWNERSHIP_BASE=\$candidate_ownership"/);
   assert.match(installer, /"JAVA_LSP_PROJECTS_JSON=\$candidate_projects"/);
+  assert.match(installer, /--repo-root "\$candidate_repo" --query StaticInstallSmoke/);
   assert.match(installer, /"XDG_CONFIG_HOME=\$CANDIDATE_TEST_ROOT\/config"/);
   assert.match(installer, /"CODEX_HOME=\$CANDIDATE_TEST_ROOT\/codex-home"/);
   assert.match(installer, /"HOME=\$CANDIDATE_TEST_ROOT\/home"/);
-  assert.match(installer, /env -u JDTLS_DATA_DIR -u JDTLS_LOG_DIR/);
   assert.match(installer, /cleanup_candidate\n\s*cleanup_candidate_test_environment/);
 });
 
@@ -370,41 +396,236 @@ test("installer binds the canonical owner cache and independent persistent servi
   assert.match(installer, /JAVA_LSP_CACHE_BASE="\$\(cd "\$JAVA_LSP_CACHE_BASE" && pwd -P\)"/);
   assert.match(installer, /"JAVA_LSP_CACHE_ROOT=\$JAVA_LSP_CACHE_BASE"/);
   assert.match(installer, /"JAVA_LSP_SERVICE_STATE_ROOT=\$STATE_DIR"/);
-  assert.match(installer, /MANAGED_GRADLE_HOME="\$STATE_DIR\/jdt-gradle-home"/);
-  assert.match(installer, /"GRADLE_USER_HOME=\$MANAGED_GRADLE_HOME"/);
   assert.doesNotMatch(installer, /codex mcp|activate-http|copy_legacy_release_if_needed|verify_stdio_handoff/);
-  assert.match(installer, /merge_project_jdk_env/);
   assert.match(installer, /inherit_managed_environment/);
 });
 
-test("isolated Gradle install leaves a failed activation stopped", async () => {
+test("installer cleans sealed candidate and release-test caches without making symlink targets writable", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-sealed-cleanup-"));
+  const outside = path.join(root, "outside");
+  const roots = ["candidate", "install"].map(name => path.join(root, name));
+  const sealed = fixture => path.join(fixture, "cache/mac1/snapshots/sealed");
+  t.after(async () => {
+    for (const fixture of roots) await chmod(sealed(fixture), 0o755).catch(error => { if (error.code !== "ENOENT") throw error; });
+    await chmod(outside, 0o755);
+    await rm(root, { recursive: true, force: true });
+  });
+  await mkdir(outside);
+  await writeFile(path.join(outside, "sentinel"), "outside\n");
+  await chmod(outside, 0o555);
+  for (const fixture of roots) {
+    await mkdir(sealed(fixture), { recursive: true });
+    await writeFile(path.join(sealed(fixture), "index.sqlite"), "snapshot\n");
+    await chmod(sealed(fixture), 0o555);
+    await symlink(outside, path.join(fixture, "cache/external"));
+  }
   const installer = readFileSync(path.join(projectRoot, "install-runtime.sh"), "utf8");
-  const start = installer.indexOf("if ! managed_daemonctl start || ! managed_daemonctl smoke; then");
+  const functions = ["remove_private_test_root", "cleanup_candidate_test_environment", "cleanup_install_test_environment"];
+  await run("/bin/bash", ["-c", [
+    "set -euo pipefail",
+    ...functions.map(name => extractBashFunction(installer, name)),
+    'CANDIDATE_TEST_ROOT="$1"',
+    'INSTALL_TEST_ROOT="$2"',
+    "cleanup_candidate_test_environment",
+    "cleanup_install_test_environment",
+  ].join("\n"), "_", ...roots]);
+  for (const fixture of roots) await assert.rejects(stat(fixture), { code: "ENOENT" });
+  assert.equal((await stat(outside)).mode & 0o777, 0o555);
+  assert.equal(await readFile(path.join(outside, "sentinel"), "utf8"), "outside\n");
+});
+
+test("installer releases its lock when private cleanup fails", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-cleanup-lock-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lock = path.join(root, "install.lock");
+  await mkdir(lock);
+  await writeFile(path.join(lock, "owner"), "fixture\n");
+  const installer = readFileSync(path.join(projectRoot, "install-runtime.sh"), "utf8");
+  await assert.rejects(run("/bin/bash", ["-c", [
+    "set -euo pipefail",
+    'INSTALL_LOCK_DIR="$1"',
+    "INSTALL_LOCK_TOKEN=fixture",
+    "cleanup_candidate() { :; }",
+    "cleanup_candidate_test_environment() { echo 'cleanup failed' >&2; return 1; }",
+    "cleanup_install_test_environment() { :; }",
+    extractBashFunction(installer, "release_install_lock"),
+    extractBashFunction(installer, "cleanup_installer"),
+    "trap cleanup_installer EXIT",
+    "exit 7",
+  ].join("\n"), "_", lock]), /exited 7: cleanup failed/);
+  await assert.rejects(stat(lock), { code: "ENOENT" });
+});
+
+test("failed first activation stops the new instance and restores absent configuration", async () => {
+  const installer = readFileSync(path.join(projectRoot, "install-runtime.sh"), "utf8");
+  const start = installer.indexOf("if ! managed_daemonctl start || ! managed_daemonctl smoke; then", installer.indexOf('current_switched="true"'));
   assert.ok(start >= 0);
   const end = installer.indexOf("\nfi\n", start);
   assert.ok(end > start);
   const failureBranch = installer.slice(start, end + "\nfi".length);
   const shell = [
     "set -euo pipefail",
-    "INSTALL_WITH_GRADLE=true",
+    "current_switched=true",
+    "STATE_DIR=/nonexistent",
+    "CURRENT_LINK=/nonexistent",
     'managed_daemonctl() { echo "call: $1" >&2; [[ "$1" != "smoke" ]]; }',
-    'restore_previous_release() { echo "unexpected restore" >&2; }',
-    'restore_previous_managed_configuration() { echo "unexpected restore" >&2; }',
+    'restore_previous_release() { echo "call: release" >&2; }',
+    'restore_previous_managed_configuration() { echo "call: config" >&2; }',
+    'prune_unreferenced_releases() { :; }',
+    extractBashFunction(installer, "restore_before_daemon_restart"),
     failureBranch
   ].join("\n");
   await assert.rejects(run("/bin/bash", ["-c", shell]), error => {
     const calls = error.message.match(/\bcall: [a-z]+/g);
-    assert.deepEqual(calls, ["call: start", "call: smoke", "call: stop"]);
-    assert.match(error.message, /The new service is stopped/);
-    assert.doesNotMatch(error.message, /unexpected restore/);
+    assert.deepEqual(calls, ["call: start", "call: smoke", "call: stop", "call: release", "call: config"]);
+    assert.match(error.message, /restoring managed files before any daemon restart/);
     return true;
   });
 });
 
-test("installer handles an empty project JDK override list under nounset", () => {
+test("installer rejects retired Gradle options before checking runtime prerequisites", async () => {
+  const installer = path.join(projectRoot, "install-runtime.sh");
+  for (const option of ["--prepare-gradle", "--install-with-gradle"]) {
+    await assert.rejects(run("/bin/bash", [installer, option, "unused-plan.json"]), /exited 2: .*retired.*--sealed-release/);
+  }
+});
+
+test("an upgrade stops the old owner and blocks configuration switching while a private legacy daemon remains", async t => {
+  const state = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-upgrade-stop-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
   const installer = readFileSync(path.join(projectRoot, "install-runtime.sh"), "utf8");
-  const guards = installer.match(/if \(\( \$\{#PROJECT_JDK_ENV\[@\]\} > 0 \)\); then/g) || [];
-  assert.equal(guards.length, 3, "every empty-array expansion must be guarded when install-runtime.sh uses set -u");
+  const shell = [
+    "set -euo pipefail",
+    'STATE_DIR="$1"',
+    'export GRADLE_USER_HOME="/unrelated/ambient"',
+    "SCRIPT_DIR=/fixture",
+    "NODE_BIN=verify",
+    'verify() { printf "%s\\n" "$*" >&2; return 1; }',
+    'managed_daemonctl() { echo "daemon: $1" >&2; }',
+    extractBashFunction(installer, "stop_previous_managed_service"),
+    "stop_previous_managed_service",
+    'echo "switching configuration" >&2',
+  ].join("\n");
+  await writeFile(path.join(state, "daemon.env"), "JAVA_LSP_HTTP_PORT=38456\n");
+  await run("/bin/bash", ["-c", shell, "_", state]);
+  await writeFile(path.join(state, "daemon.env"), `GRADLE_USER_HOME=${shellValue(path.join(state, "jdt-gradle-home"))}\n`);
+  await assert.rejects(run("/bin/bash", ["-c", shell, "_", state]), error => {
+    assert.match(error.message, /daemon: stop\n.*--assert-legacy-daemons-exited/);
+    assert.match(error.message, /previous service is offline.*daemonctl.sh start.*daemonctl.sh smoke/);
+    assert.doesNotMatch(error.message, /switching configuration|\/unrelated\/ambient/);
+    return true;
+  });
+  assert.match(installer, /backup_managed_configuration\nif \[\[ -f "\$STATE_DIR\/daemon.env" \]\]; then stop_previous_managed_service; fi\ncurrent_switched="false"/);
+});
+
+test("sealed first installation activates a static release without invoking Java or Gradle", async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "codex-java-lsp-sealed-install-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const checkout = path.join(root, "checkout");
+  const candidate = path.join(root, "candidate");
+  const runtime = path.join(root, "installed runtime");
+  const temp = path.join(root, "tmp");
+  const manifest = path.join(root, "runtime.json");
+  const calls = path.join(root, "calls");
+  const seal = path.join(root, "seal.json");
+  const digest = "a".repeat(64);
+  const build = "0123456789ab";
+  for (const dir of [temp, "bin", "home", "checkout/scripts", "candidate/scripts", "candidate/dist", "candidate/macos"]) {
+    await mkdir(path.resolve(root, dir), { recursive: true });
+  }
+  await writeFile(path.join(root, "run-root.txt"), root + "\n");
+  await writeFile(manifest, JSON.stringify({
+    schema: "ilv2-mac-runtime/v1", execPath: process.execPath, nodeRealpath: await realpath(process.execPath),
+    nodeSha256: sha256(await readFile(process.execPath)), arch: process.arch, versions: process.versions,
+    os: execFileSync("/usr/bin/sw_vers", [], { encoding: "utf8" })
+  }));
+  await symlink(path.join(projectRoot, "install-runtime.sh"), path.join(checkout, "install-runtime.sh"));
+  for (const file of ["scripts/run-isolated-node.sh", "scripts/ilv2-mac-runtime.mjs"]) {
+    await symlink(path.join(projectRoot, file), path.join(checkout, file));
+  }
+  await writeFile(path.join(checkout, "scripts/ilv2-mac-sealed-release.mjs"), `
+    import assert from "node:assert/strict";
+    import { appendFile, cp } from "node:fs/promises";
+    import { validateInstallTarget } from ${JSON.stringify(path.join(projectRoot, "scripts/ilv2-mac-sealed-release.mjs"))};
+    const [phase, ...args] = process.argv.slice(2);
+    await appendFile(${JSON.stringify(calls)}, phase + "\\n");
+    if (phase === "--validate-install-target") await validateInstallTarget(args);
+    else {
+      assert.deepEqual(args.slice(0, 2), ${JSON.stringify([seal, digest])});
+      if (phase === "--materialize") await cp(${JSON.stringify(candidate)}, args[2], { recursive: true });
+      else assert.equal(phase, "--verify");
+      console.log(${JSON.stringify(build)});
+    }
+  `);
+  for (const file of ["scripts/verify-candidate-health.mjs", "scripts/render-launch-agent-plist.mjs",
+    "macos/com.lky.codex-java-lsp-mcp.plist.template", "run-daemon.sh", "run-stdio.sh", "run-hook-gate.sh",
+    "install-hook.sh", "register-alias.sh"]) {
+    await writeFile(path.join(candidate, file), await readFile(path.join(projectRoot, file)));
+  }
+  await writeFile(path.join(candidate, "scripts/managed-owner-launcher.mjs"), `
+    import assert from "node:assert/strict";
+    import { appendFile, mkdir, rename } from "node:fs/promises";
+    const [mode, source, target] = process.argv.slice(2);
+    await appendFile(${JSON.stringify(calls)}, mode + "\\n");
+    if (mode === "prepare") await mkdir(target);
+    else { assert.equal(mode, "replace"); await rename(source, target); }
+  `);
+  await writeFile(path.join(candidate, "scripts/ilv2-mac-fixture-exec.mjs"), `
+    import assert from "node:assert/strict";
+    import { createServer } from "node:http";
+    assert.equal(process.env.JAVA_LSP_TELEMETRY_DIR, undefined);
+    assert.match(process.env.JAVA_LSP_CACHE_BASE, /codex-java-lsp-candidate-test/);
+    const server = createServer((request, response) => {
+      response.end(JSON.stringify({ status: "ok", instanceId: process.env.JAVA_LSP_HTTP_INSTANCE_ID }));
+    });
+    server.on("error", error => { throw error; });
+    server.listen(Number(process.env.JAVA_LSP_HTTP_PORT), "127.0.0.1");
+  `);
+  await writeFile(path.join(candidate, "dist/build-stamp.json"), JSON.stringify({ gitSha: build }));
+  await writeFile(path.join(candidate, "dist/smoke-http.js"), `
+    const assert = require("node:assert/strict");
+    const { appendFileSync, readFileSync } = require("node:fs");
+    const path = require("node:path");
+    const args = process.argv.slice(2);
+    assert.deepEqual(args.slice(2, 5), ["--expect-build", ${JSON.stringify(build)}, "--repo-root"]);
+    assert.deepEqual(args.slice(6), ["--query", "StaticInstallSmoke"]);
+    assert.match(readFileSync(path.join(args[5], "src/main/java/StaticInstallSmoke.java"), "utf8"), /class StaticInstallSmoke/);
+    appendFileSync(${JSON.stringify(calls)}, "candidate smoke\\n");
+  `);
+  await writeFile(path.join(candidate, "daemonctl.sh"), `#!/bin/bash
+set -eu
+test -L "$CODEX_JAVA_LSP_RUNTIME_DIR/current"
+case "$1" in start|smoke) printf '%s\\n' "$1" >>${shellValue(calls)} ;; *) exit 1 ;; esac
+`);
+  await writeFile(path.join(root, "bin/launchctl"), '#!/bin/bash\necho "Could not find service" >&2\nexit 1\n', { mode: 0o755 });
+  for (const tool of ["java", "jdtls", "gradle"]) {
+    await writeFile(path.join(root, "bin", tool), `#!/bin/bash\necho ${tool} >>${shellValue(calls)}\nexit 1\n`, { mode: 0o755 });
+  }
+  const env = {
+    PATH: `${path.join(root, "bin")}:/usr/bin:/bin`,
+    HOME: path.join(root, "home"), TMPDIR: temp,
+    CODEX_HOME: "", XDG_CACHE_HOME: "", XDG_CONFIG_HOME: "", XDG_DATA_HOME: "", XDG_STATE_HOME: "",
+    ILV2_NODE_BIN: process.execPath, ILV2_RUNTIME_MANIFEST: manifest, ILV2_RUN_ROOT: root,
+    JAVA_LSP_ISOLATED_VALIDATION: "1",
+    JAVA_LSP_CACHE_BASE: path.join(root, "cache"), JAVA_LSP_OWNERSHIP_BASE: path.join(root, "ownership"),
+    JAVA_LSP_PROJECTS_JSON: path.join(root, "projects.json"), JAVA_LSP_HTTP_CANARY_PORT: "",
+    JAVA_LSP_TELEMETRY_DIR: path.join(root, "telemetry"),
+    CODEX_JAVA_LSP_RUNTIME_DIR: runtime,
+    CODEX_JAVA_LSP_LAUNCH_AGENTS_DIR: path.join(root, "LaunchAgents"),
+    CODEX_JAVA_LSP_LOG_DIR: path.join(root, "logs"),
+    CODEX_JAVA_LSP_LAUNCH_AGENT_LABEL: "com.lky.ilv2-mac-install.fixture"
+  };
+  await run("/bin/bash", [path.join(checkout, "install-runtime.sh"), "--sealed-release", seal, digest,
+    "--port", String(await unusedPort())], env);
+  assert.match(await readlink(path.join(runtime, "current")), new RegExp(`^releases/${build}-`));
+  assert.equal(await readFile(path.join(runtime, "state/runtime.json"), "utf8"), await readFile(manifest, "utf8"));
+  assert.doesNotMatch(await readFile(path.join(runtime, "state/daemon.env"), "utf8"), /JDTLS|GRADLE|JAVA_HOME/);
+  const plistFile = path.join(env.CODEX_JAVA_LSP_LAUNCH_AGENTS_DIR, env.CODEX_JAVA_LSP_LAUNCH_AGENT_LABEL + ".plist");
+  assert.equal(execFileSync("/usr/bin/plutil", ["-extract", "EnvironmentVariables.JAVA_LSP_TELEMETRY_DIR", "raw",
+    "-o", "-", plistFile], { encoding: "utf8" }).trim(), path.join(runtime, "state/telemetry"));
+  assert.deepEqual((await readFile(calls, "utf8")).trim().split("\n"), [
+    "--verify", "--validate-install-target", "--materialize", "prepare", "candidate smoke", "replace", "start", "smoke"
+  ]);
 });
 
 test("installer rejects dirty release provenance before assembling a new immutable release", () => {
@@ -457,6 +678,106 @@ test("prune_unreferenced_releases keeps current and previous-current only", asyn
   assert.equal(await readFile(path.join(releases, "keep-previous", "marker"), "utf8"), "previous\n");
   await assert.rejects(readFile(path.join(releases, "garbage-one", "blob")), { code: "ENOENT" });
   await assert.rejects(readFile(path.join(releases, "garbage-two", "marker")), { code: "ENOENT" });
+});
+
+test("daemon controller handles help and invalid commands before loading runtime state", async t => {
+  const fixture = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-daemonctl-cli-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const controller = path.join(projectRoot, "daemonctl.sh");
+  for (const args of [[], ["--help"], ["-h"], ["unknown-command"]]) {
+    const result = spawnSync("/bin/bash", [controller, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, CODEX_JAVA_LSP_RUNTIME_DIR: fixture },
+      timeout: 2000
+    });
+    assert.ifError(result.error);
+    const invalid = args[0] === "unknown-command";
+    assert.equal(result.status, invalid ? 2 : 0);
+    assert.match(invalid ? result.stderr : result.stdout, /Usage: daemonctl\.sh/);
+    assert.doesNotMatch(result.stderr, /Missing daemon state/);
+  }
+});
+
+test("daemon controller harvests through the installed Node and immutable release", async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "codex-java-lsp-harvest-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const release = path.join(root, "releases", "one");
+  const script = path.join(release, "scripts", "harvest-java-lsp-cache.mjs");
+  const controller = path.join(root, "daemonctl.sh");
+  await mkdir(path.dirname(script), { recursive: true });
+  await mkdir(path.join(root, "state"));
+  await symlink("releases/one", path.join(root, "current"));
+  await writeFile(controller, await readFile(path.join(projectRoot, "daemonctl.sh")));
+  await writeFile(script, `
+    console.log(JSON.stringify({
+      path: import.meta.filename,
+      options: process.argv.slice(2),
+      node: process.execPath,
+      cache: process.env.JAVA_LSP_CACHE_BASE,
+      ownership: process.env.JAVA_LSP_OWNERSHIP_BASE,
+      projects: process.env.JAVA_LSP_PROJECTS_JSON,
+      ttl: process.env.JAVA_LSP_WORKTREE_CACHE_TTL_DAYS,
+      maxBytes: process.env.JAVA_LSP_CACHE_UNPINNED_MAX_BYTES
+    }));
+  `);
+  const cache = path.join(root, "cache 中文");
+  const ownership = path.join(root, "shared ownership");
+  const projects = path.join(root, "config", "projects.json");
+  await writeFile(path.join(root, "state", "daemon.env"), [
+    `RUNTIME_DIR_FROM_STATE=${shellValue(root)}`,
+    `NODE_BIN=${shellValue(process.execPath)}`,
+    `JAVA_LSP_CACHE_BASE=${shellValue(cache)}`,
+    `JAVA_LSP_OWNERSHIP_BASE=${shellValue(ownership)}`,
+    "JAVA_LSP_WORKTREE_CACHE_TTL_DAYS=0",
+    `JAVA_LSP_PROJECTS_JSON=${shellValue(projects)}`
+  ].join("\n"));
+  const options = ["--dry-run", "--cache-base", path.join(root, "override")];
+  const result = spawnSync("/bin/bash", [controller, "harvest-cache", ...options], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      CODEX_JAVA_LSP_RUNTIME_DIR: "",
+      JAVA_LSP_CACHE_BASE: path.join(root, "ambient-cache"),
+      JAVA_LSP_WORKTREE_CACHE_TTL_DAYS: "1",
+      JAVA_LSP_CACHE_UNPINNED_MAX_BYTES: "1",
+      JAVA_LSP_PROJECTS_JSON: path.join(root, "ambient-projects"),
+      LAUNCHCTL_BIN: path.join(root, "absent-launchctl"),
+      CURL_BIN: path.join(root, "absent-curl")
+    },
+    timeout: 5000
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    path: script, options, node: process.execPath, cache, ownership, projects, ttl: "0"
+  });
+  for (const flag of ["--cache-base", "--projects-json"]) {
+    const unsafe = spawnSync("/bin/bash", [controller, "harvest-cache", flag, root, "--apply"], {
+      encoding: "utf8", env: { ...process.env, CODEX_JAVA_LSP_RUNTIME_DIR: root }
+    });
+    assert.equal(unsafe.status, 2, unsafe.stderr);
+    assert.match(unsafe.stderr, /--apply/);
+  }
+});
+
+test("installer and alias registration reject missing option values before runtime discovery", () => {
+  const cases = [
+    ["install-runtime.sh", [], "--port"],
+    ["install-runtime.sh", [], "--canary-port"],
+    ["register-alias.sh", ["--pin", "example", "/example"], "--layout-profile"]
+  ];
+  for (const [script, prefix, option] of cases) {
+    for (const tail of [[], [""], ["--help"]]) {
+      const result = spawnSync("/bin/bash", [path.join(projectRoot, script), ...prefix, option, ...tail], {
+        encoding: "utf8",
+        timeout: 2000
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 2, `${script} ${option} ${JSON.stringify(tail)}`);
+      assert.ok(result.stderr.includes(`${option} requires`));
+      assert.match(result.stderr, /Usage:/);
+    }
+  }
 });
 
 test("daemon controller defaults to its own runtime root, starts only its configured LaunchAgent, and waits for the fixed URL", async t => {
@@ -643,11 +964,26 @@ test("daemon controller restores the predecessor managed configuration before re
   assert.equal(await readFile(path.join(fixture.root, "launcher/identity"), "utf8"), "old launcher\n");
   assert.equal(await readFile(path.join(fixture.root, "run-daemon.sh"), "utf8"), "old daemon runner\n");
   assert.equal(await readFile(path.join(fixture.root, "run.sh"), "utf8"), "old stdio runner\n");
+  assert.match(fixture.oldState, /GRADLE_USER_HOME=/);
+  assert.equal(await readFile(path.join(fixture.root, "state", "jdt-gradle-home", "modules"), "utf8"), "rollback dependencies\n");
+  assert.equal(await readFile(fixture.plist, "utf8"), "old plist\n");
   const callLog = await readFile(fixture.calls, "utf8");
   assert.match(callLog, new RegExp(`launchctl bootout gui/${process.getuid()}/com.example.codex-java-lsp`));
   assert.match(callLog, new RegExp(`launchctl bootstrap gui/${process.getuid()} ${escapeRegex(fixture.plist)}`));
   assert.match(callLog, /node .*smoke-http\.js/);
   assert.equal(await readlink(path.join(fixture.root, "state", "previous-current")), "releases/older");
+});
+
+test("daemon controller refuses release rollback immediately after first installation", async t => {
+  const fixture = await createReleaseRollbackFixture(t);
+  await rm(path.join(fixture.root, "state", "previous-current"));
+  await assert.rejects(run(path.join(fixture.root, "daemonctl.sh"), ["rollback-release"], {
+    CODEX_JAVA_LSP_RUNTIME_DIR: fixture.root,
+    LAUNCHCTL_BIN: fixture.launchctl,
+    CURL_BIN: fixture.curl,
+  }), /exited 2: No previous immutable release is recorded/);
+  assert.equal(await readlink(path.join(fixture.root, "current")), "releases/new");
+  await assert.rejects(readFile(fixture.calls, "utf8"), { code: "ENOENT" });
 });
 
 test("daemon controller restores optional hook and alias entrypoints when rollback markers exist", async t => {
@@ -767,14 +1103,20 @@ async function createReleaseRollbackFixture(t, options = {}) {
     "JAVA_LSP_HTTP_INSTANCE_ID=managed-old",
     `NODE_BIN=${shellValue(node)}`,
   ].join("\n") + "\n";
+  const legacyToolchain = [
+    `GRADLE_USER_HOME=${shellValue(path.join(stateDir, "jdt-gradle-home"))}`,
+    "JDTLS_BIN=/previous/jdtls",
+  ].join("\n") + "\n";
   const newState = oldState.replace("JAVA_LSP_HTTP_PORT=38456", "JAVA_LSP_HTTP_PORT=6553").replace("managed-old", "managed-new");
+  await mkdir(path.join(stateDir, "jdt-gradle-home"));
+  await writeFile(path.join(stateDir, "jdt-gradle-home", "modules"), "rollback dependencies\n");
   await writeFile(path.join(stateDir, "daemon.env"), newState);
   await writeFile(path.join(root, "run-daemon.sh"), "new daemon runner\n");
   await writeFile(path.join(root, "run.sh"), "new stdio runner\n");
   await writeFile(path.join(root, "daemonctl.sh"), await readFile(path.join(projectRoot, "daemonctl.sh"), "utf8"));
   await chmod(path.join(root, "daemonctl.sh"), 0o755);
   for (const [name, contents] of [
-    ["daemon.env", oldState],
+    ["daemon.env", oldState + legacyToolchain],
     ["target-launch-agent.plist", "old plist\n"],
     ["run-daemon.sh", "old daemon runner\n"],
     ["run.sh", "old stdio runner\n"],
@@ -793,7 +1135,7 @@ if [[ "$1" == bootout ]]; then ${options.bootoutFails ? "exit 1" : "exit 0"}; fi
   await chmod(launchctl, 0o755);
   await chmod(curl, 0o755);
   await chmod(node, 0o755);
-  return { root, rollbackDir, plist, calls, launchctl, curl, oldState, newState };
+  return { root, rollbackDir, plist, calls, launchctl, curl, oldState: oldState + legacyToolchain, newState };
 }
 
 function run(command, args, extraEnv = {}) {
@@ -1042,4 +1384,100 @@ test("sealed upgrade presents the installed runtime manifest path unless given a
   assert.equal(await resolve(runtime, frozenCopy), installed, "a byte-identical frozen manifest maps to the installed path");
   assert.equal(await resolve(runtime, other), other, "a different manifest is kept, so the state check rejects it");
   assert.equal(await resolve(path.join(root, "absent"), frozenCopy), frozenCopy, "no installed copy: nothing to map to");
+});
+
+test("sealed upgrade keeps static options and leaves legacy files intact before backup", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "codex-java-lsp-static-upgrade-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const installer = readFileSync(path.join(projectRoot, "install-runtime.sh"), "utf8");
+  const functions = ["inherit_managed_environment", "stage_sealed_upgrade_configuration", "write_state", "write_launch_agent"]
+    .map(name => extractBashFunction(installer, name));
+  const fixture = path.join(root, "install-fixture.sh");
+  const projects = path.join(root, "中文 repo", "projects.json");
+  const legacyEnvironment = {
+    JAVA_HOME: "/retired/jdk",
+    JDTLS_BIN: "/retired/jdtls",
+    JAVA_LSP_PROJECT_JAVA_HOME_EXAMPLE: "/retired/project-jdk",
+    JAVA_LSP_PREPARED_JAR_INDEX_DIR: "/retired/index",
+    GRADLE_USER_HOME: "/retired/gradle",
+    JAVA_LSP_BACKGROUND_JVM_OPTIONS: "-Djava.awt.headless=true"
+  };
+  const legacy = Object.entries(legacyEnvironment).map(([key, value]) => `${key}=${shellValue(value)}`).join("\n");
+  await writeFile(fixture, `
+    ${installer.slice(0, installer.indexOf("\nusage() {"))}
+    ${functions.join("\n")}
+    RUNTIME_DIR="$1/runtime"
+    STATE_DIR="$RUNTIME_DIR/state"
+    LOG_DIR="$1/log"
+    LAUNCH_AGENT_LABEL="com.lky.codex-java-lsp-test-static"
+    LAUNCH_AGENT_PLIST="$1/agent.plist"
+    JAVA_LSP_CACHE_BASE="$1/cache"
+    JAVA_LSP_OWNERSHIP_BASE="$1/ownership"
+    JAVA_LSP_PROJECTS_JSON="$4"
+    JAVA_LSP_IDLE_TTL_MS=19000
+    JAVA_LSP_RG_CONCURRENCY=2
+    JAVA_LSP_WORKTREE_CACHE_TTL_DAYS=0
+    JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS=1
+    JAVA_LSP_TELEMETRY_DIR="$1/telemetry"
+    MANAGED_INSTANCE_ID="previous-instance"
+    NODE_BIN="$2"
+    ILV2_NODE_BIN="$NODE_BIN"
+    ILV2_RUNTIME_MANIFEST="$1/runtime.json"
+    RELEASE_DIR="$3"
+    ${legacy.split("\n").map(line => `export ${line}`).join("\n")}
+    mkdir -p "$STATE_DIR"
+    write_state
+    write_launch_agent
+    cp "$STATE_DIR/daemon.env" "$1/fresh.env"
+    cp "$LAUNCH_AGENT_PLIST" "$1/fresh.plist"
+
+    awk '!/^JAVA_LSP_TELEMETRY_DIR=/' "$1/fresh.env" >"$STATE_DIR/daemon.env"
+    cat <<'EOF' >>"$STATE_DIR/daemon.env"
+${legacy}
+EOF
+    ${Object.entries(legacyEnvironment).map(([key, value]) => `/usr/bin/plutil -insert EnvironmentVariables.${key} -string ${shellValue(value)} "$LAUNCH_AGENT_PLIST"`).join("\n")}
+    cp "$STATE_DIR/daemon.env" "$1/predecessor.env"
+    cp "$LAUNCH_AGENT_PLIST" "$1/predecessor.plist"
+    UPGRADE_FROM_RELEASE="$RELEASE_DIR"
+    RELEASE_DIR="$1/new-release"
+    MANAGED_INSTANCE_ID="next-instance"
+    CANDIDATE_STATE="$STATE_DIR/candidate.env"
+    CANDIDATE_PLIST="$1/candidate.plist"
+    JAVA_LSP_PROJECTS_JSON="$1/unrelated.json"
+    JAVA_LSP_WORKTREE_CACHE_TTL_DAYS=1
+    JAVA_LSP_RG_CONCURRENCY=99
+    JAVA_LSP_CACHE_UNPINNED_MAX_BYTES=1
+    stage_sealed_upgrade_configuration
+  `);
+  execFileSync("/bin/bash", [fixture, root, process.execPath, projectRoot, projects],
+    { env: { PATH: process.env.PATH, HOME: root }, encoding: "utf8" });
+  const env = name => readFile(path.join(root, name), "utf8");
+  const plist = file => JSON.parse(execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", path.join(root, file)], { encoding: "utf8" }));
+  for (const [stateFile, plistFile, instance] of [
+    ["fresh.env", "fresh.plist", "previous-instance"],
+    ["runtime/state/candidate.env", "candidate.plist", "next-instance"]
+  ]) {
+    const state = await env(stateFile);
+    const { EnvironmentVariables: variables } = plist(plistFile);
+    for (const key of Object.keys(legacyEnvironment)) {
+      assert.doesNotMatch(state, new RegExp(`^${key}=`, "m"));
+      assert.equal(Object.hasOwn(variables, key), false, key);
+    }
+    assert.match(state, new RegExp(`^JAVA_LSP_HTTP_INSTANCE_ID=${instance}$`, "m"));
+    assert.match(state, new RegExp(`^JAVA_LSP_TELEMETRY_DIR=${escapeRegex(path.join(root, "telemetry"))}$`, "m"));
+    assert.equal(variables.JAVA_LSP_HTTP_INSTANCE_ID, instance);
+    assert.equal(variables.JAVA_LSP_PROJECTS_JSON, projects);
+    assert.equal(variables.JAVA_LSP_IDLE_TTL_MS, "19000");
+    assert.equal(variables.JAVA_LSP_RG_CONCURRENCY, "2");
+    assert.match(state, /^JAVA_LSP_RG_CONCURRENCY=2$/m);
+    assert.match(state, /^JAVA_LSP_WORKTREE_CACHE_TTL_DAYS=0$/m);
+    assert.doesNotMatch(state, /^JAVA_LSP_CACHE_UNPINNED_MAX_BYTES=/m);
+    assert.equal(variables.JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS, "1");
+    assert.equal(variables.JAVA_LSP_TELEMETRY_DIR, path.join(root, "telemetry"));
+  }
+  assert.equal(plist("candidate.plist").ProgramArguments[3], path.join(root, "new-release/dist/http-server.js"));
+  assert.equal(await env("runtime/state/daemon.env"), await env("predecessor.env"));
+  assert.equal(await env("agent.plist"), await env("predecessor.plist"));
+  assert.match(await env("predecessor.env"), /GRADLE_USER_HOME=/);
+  assert.equal(plist("predecessor.plist").EnvironmentVariables.JDTLS_BIN, "/retired/jdtls");
 });

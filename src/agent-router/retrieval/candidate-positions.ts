@@ -244,8 +244,7 @@ export function callerReplacement(
     const head = file.positions.every(position => position.line === 1 && position.column === 1);
     if (lookup(file)) return prefer && file.absolutePath !== first && head && mergedRanges.every(range => range.startLine === 1);
     if (prefer) return !file.reasons.includes("implementation")
-      && !file.plannerEvidence?.some(evidence => match.implementation(evidence.kind)
-        || evidence.kind === "DEFINITION" || evidence.kind === "TYPEHIERARCHY");
+      && !file.plannerEvidence?.some(evidence => match.implementation(evidence.kind));
     if (match.signature(file)) return mergedRanges.every(range => range.startLine === 1);
     return head && mergedRanges.every(range => range.startLine === 1 && range.reason === "fixed-radius fallback");
   };

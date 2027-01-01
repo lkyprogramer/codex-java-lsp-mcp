@@ -309,7 +309,7 @@ test("MyBatis read plans keep large mapper files visible while bounding method-s
         files, ids: new Map([[mapper, ids[0]], [xml, ids[1]]]), javaIndex: router, generation: 1,
         options: {
           anchors: [{ file: mapper, line: requestAnchor.line, column: requestAnchor.column }],
-          mode, profile: "mapper", semanticPolicy: "fast", semanticTimeoutMs: 500,
+          mode, profile: "mapper", semanticPolicy: "fast",
           focusModules: [], excludeModules: [], taskKeywords: [], testReadMode: "defer", crossModulePolicy: "auto"
         }
       });

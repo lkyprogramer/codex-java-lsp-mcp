@@ -10,10 +10,13 @@ import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { execute, readJson, requireValue, sha256 } from "./ilv2-mac-contracts.mjs";
 import { ANSWER_CONTRACT_SCHEMA, GOLD_SCHEMA, ORACLE_SCHEMA, TASK_SCHEMA, verifyDataset } from "./ilv2-mac-eval-dataset.mjs";
+import { frozenJdk } from "./ilv2-mac-release-jdk.mjs";
 import { materializeCorpus } from "./ilv2-mac-retrieval-eval.mjs";
 import { ORACLE_STATE, evaluateOracle, javaIdentity } from "./ilv2-mac-repair-oracle.mjs";
 import { diffCandidateTrees } from "./eval-repair-adapter.mjs";
 import { buildSubmitAnswerTool } from "./eval-answer-contract.mjs";
+
+export { frozenJdk };
 
 export const MAC10_LIVE_ADAPTER = "mac10-live-adapter/v1";
 export const PILOT_RULE = "per (corpus, category) stratum, tasks ordered by sha256(seed, stratum, taskId); strata ordered by sha256(seed, stratum); one task per stratum per round until the count is reached";
@@ -105,24 +108,6 @@ export function selectPilot(tasks, { count, seed }) {
     }
   }
   return { tasks: tasks.filter(task => chosen.has(task.id)), identity: { count, seed, rule: PILOT_RULE, taskIds: [...chosen].sort() } };
-}
-
-/**
- * The frozen JDK of an ILV2 toolchains manifest: every listed file under javaHome (bin/java and bin/javac
- * required among them) must still hash to its frozen value. Drift fails closed.
- */
-export async function frozenJdk(toolchainsFile) {
-  requireValue(typeof toolchainsFile === "string" && toolchainsFile.length > 0, "repair tasks need the frozen JDK: set ILV2_TOOLCHAINS");
-  const frozen = await readJson(toolchainsFile);
-  const home = frozen?.javaHome;
-  requireValue(typeof home === "string" && path.isAbsolute(home) && Array.isArray(frozen.files), "toolchains manifest has no javaHome or files");
-  const prefix = home.endsWith(path.sep) ? home : `${home}${path.sep}`;
-  const jdkFiles = frozen.files.filter(entry => typeof entry?.path === "string" && entry.path.startsWith(prefix));
-  for (const binary of ["bin/java", "bin/javac"]) {
-    requireValue(jdkFiles.some(entry => entry.path === path.join(home, binary)), `toolchains manifest does not freeze ${binary}`);
-  }
-  for (const entry of jdkFiles) requireValue(sha256(await readFile(entry.path)) === entry.sha256, `frozen JDK drift: ${entry.path}`);
-  return { javaHome: home, toolchainsSha256: sha256(await readFile(toolchainsFile)), frozenFiles: jdkFiles.length };
 }
 
 /**

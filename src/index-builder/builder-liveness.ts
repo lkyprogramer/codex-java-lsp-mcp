@@ -25,7 +25,7 @@ export function noteBuilderStage(name: string): void {
 }
 
 /** Start the coordinator thread writing `{seq, at, stage, work}` lines to `fd` every `intervalMs` (at most 1 Hz). */
-export function startBuilderLiveness(fd: number, intervalMs = 1000): () => Promise<void> {
+export function startBuilderLiveness(fd: number, intervalMs = 1000, serial = 0): () => Promise<void> {
   if (shared) throw new Error("builder liveness already started");
   shared = new Int32Array(new SharedArrayBuffer(8));
   const worker = new Worker(`
@@ -35,13 +35,13 @@ export function startBuilderLiveness(fd: number, intervalMs = 1000): () => Promi
     let seq = 0;
     let timer;
     const beat = () => {
-      const line = JSON.stringify({ seq: ++seq, at: Date.now(), stage: workerData.stages[Atomics.load(view, 0)], work: Atomics.load(view, 1) }) + "\\n";
+      const line = JSON.stringify({ serial: workerData.serial, seq: ++seq, at: Date.now(), stage: workerData.stages[Atomics.load(view, 0)], work: Atomics.load(view, 1) }) + "\\n";
       try { writeSync(workerData.fd, line); } catch { clearInterval(timer); }
     };
     beat();
     timer = setInterval(beat, workerData.intervalMs);
-  `, { eval: true, workerData: { buffer: shared.buffer, fd, intervalMs: Math.max(1000, intervalMs), stages: STAGES } });
+  `, { eval: true, workerData: { serial, buffer: shared.buffer, fd, intervalMs: Math.max(1000, intervalMs), stages: STAGES } });
   worker.unref();
   worker.on("error", () => undefined);
-  return async () => { await worker.terminate(); };
+  return async () => { try { await worker.terminate(); } finally { shared = undefined; } };
 }
