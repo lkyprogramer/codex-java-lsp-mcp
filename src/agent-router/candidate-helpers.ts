@@ -8,6 +8,7 @@ import type {
   ResolvedAnchor,
   ScoreBreakdownItem
 } from "../agent-types.js";
+import { unique } from "../java-index/entity-scoring.js";
 
 export type FactPositionHint = {
   methodName?: string;
@@ -221,9 +222,7 @@ export function matchesAny(value: string, keywords: string[]): boolean {
   return keywords.some(keyword => keyword.length > 0 && lower.includes(keyword.toLowerCase()));
 }
 
-export function unique(values: string[]): string[] {
-  return [...new Set(values.filter(Boolean))];
-}
+export { unique };
 
 function maxConfidence(left: Confidence | undefined, right: Confidence | undefined): Confidence | undefined {
   if (!left) return right;

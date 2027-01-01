@@ -5,10 +5,11 @@
 //         <mapper> (any other resource XML under src/main/resources - Spring beans.xml, web.xml,
 //         etc. - is not a MyBatis concern and is never even attempted).
 // pos: Task 28 Slice A. fast-xml-parser has no offset/range API (plan's own note), so
-//      locateMapperElementRange re-scans the original UTF-8 text with a small hand-rolled
-//      tokenizer purely for source ranges; every fact value itself comes from the real parser.
+//      buildMapperElementRangeIndex / locateMapperElementRange scans the original text with a
+//      small hand-rolled tokenizer purely for source ranges; every fact value itself comes from
+//      the real parser.
 import { XMLParser, XMLValidator } from "fast-xml-parser";
-import type { SourcePosition, SourceRange } from "../runtime/source-range.js";
+import { lineStartOffsets, type SourcePosition, type SourceRange } from "../runtime/source-range.js";
 import {
   myBatisResourceId,
   myBatisResultMapId,
@@ -110,6 +111,7 @@ export function extractMyBatisMapperFacts(input: ExtractMyBatisInput): MyBatisMa
   const namespace = attr(mapper, "namespace");
   if (!mapper || !namespace) return failed();
 
+  const rangeIndex = buildMapperElementRangeIndex(input.content);
   const statements: MyBatisStatementFact[] = [];
   const includes: Array<{ fromStatementId: string; refid: string }> = [];
   for (const kind of STATEMENT_KINDS) {
@@ -121,7 +123,7 @@ export function extractMyBatisMapperFacts(input: ExtractMyBatisInput): MyBatisMa
       const parameterType = attr(record, "parameterType");
       const resultType = attr(record, "resultType");
       const resultMap = attr(record, "resultMap");
-      const range = locateMapperElementRange(input.content, kind, id);
+      const range = rangeIndex.get(mapperElementKey(kind, id));
       statements.push({
         statementId,
         namespace,
@@ -142,7 +144,7 @@ export function extractMyBatisMapperFacts(input: ExtractMyBatisInput): MyBatisMa
     const id = attr(record, "id");
     if (!record || !id) continue;
     const type = attr(record, "type");
-    const range = locateMapperElementRange(input.content, "resultMap", id);
+    const range = rangeIndex.get(mapperElementKey("resultMap", id));
     resultMaps.push({
       resultMapId: myBatisResultMapId(namespace, id),
       namespace,
@@ -241,16 +243,97 @@ function tokenizeTags(xml: string): XmlTag[] {
   return tags;
 }
 
-function offsetToPosition(xml: string, offset: number): SourcePosition {
-  let line = 1;
-  let lineStart = 0;
-  for (let i = 0; i < offset; i++) {
-    if (xml[i] === "\n") {
-      line++;
-      lineStart = i + 1;
+const MAPPER_ELEMENT_TAGS = new Set<string>([...STATEMENT_KINDS, "resultMap"]);
+
+function mapperElementKey(tag: string, id: string): string {
+  return `${tag}\0${id}`;
+}
+
+/**
+ * Converts a 0-based UTF-16 code-unit offset into a 1-based `{ line, column }`
+ * `SourcePosition` in O(log L) time using precomputed line-start offsets.
+ */
+function offsetToPositionFromLineStarts(lineStarts: readonly number[], offset: number): SourcePosition {
+  let low = 0;
+  let high = lineStarts.length - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >>> 1;
+    const midStart = lineStarts[mid];
+    if (midStart !== undefined && midStart <= offset) low = mid;
+    else high = mid - 1;
+  }
+  const lineStart = lineStarts[low] ?? 0;
+  return { line: low + 1, column: offset - lineStart + 1 };
+}
+
+type OpenElementFrame = {
+  name: string;
+  key?: string;
+  start: number;
+  invalid: boolean;
+};
+
+function uniqueTargetKey(tag: XmlTag, counts: ReadonlyMap<string, number>): string | undefined {
+  const id = tag.attrs.id;
+  if (id === undefined || !MAPPER_ELEMENT_TAGS.has(tag.name)) return undefined;
+  const key = mapperElementKey(tag.name, id);
+  return counts.get(key) === 1 ? key : undefined;
+}
+
+/**
+ * Indexes `SourceRange`s for all unique `(tag, id)` mapper elements in one tokenization
+ * pass and one line-start pass. Duplicate `(tag, id)` pairs, unterminated elements, and
+ * elements containing mismatched closing tags are omitted (yielding `undefined` on lookup),
+ * matching `locateMapperElementRange` semantics.
+ */
+function buildMapperElementRangeIndex(xml: string): Map<string, SourceRange> {
+  const tags = tokenizeTags(xml);
+  const counts = new Map<string, number>();
+  for (const tag of tags) {
+    if (tag.kind === "close" || !MAPPER_ELEMENT_TAGS.has(tag.name)) continue;
+    const id = tag.attrs.id;
+    if (id === undefined) continue;
+    const key = mapperElementKey(tag.name, id);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+
+  const lineStarts = lineStartOffsets(xml);
+  const ranges = new Map<string, SourceRange>();
+  const stack: OpenElementFrame[] = [];
+
+  for (const tag of tags) {
+    if (tag.kind === "selfclose") {
+      const key = uniqueTargetKey(tag, counts);
+      if (key !== undefined) {
+        ranges.set(key, {
+          start: offsetToPositionFromLineStarts(lineStarts, tag.start),
+          end: offsetToPositionFromLineStarts(lineStarts, tag.end)
+        });
+      }
+      continue;
+    }
+
+    if (tag.kind === "open") {
+      const key = uniqueTargetKey(tag, counts);
+      stack.push({ name: tag.name, ...(key !== undefined ? { key } : {}), start: tag.start, invalid: false });
+      continue;
+    }
+
+    const top = stack[stack.length - 1];
+    if (top && top.name === tag.name) {
+      stack.pop();
+      if (top.key !== undefined && !top.invalid) {
+        ranges.set(top.key, {
+          start: offsetToPositionFromLineStarts(lineStarts, top.start),
+          end: offsetToPositionFromLineStarts(lineStarts, tag.end)
+        });
+      }
+    } else {
+      for (const frame of stack) frame.invalid = true;
     }
   }
-  return { line, column: offset - lineStart + 1 };
+
+  return ranges;
 }
 
 /**
@@ -265,24 +348,5 @@ export function locateMapperElementRange(
   tag: MyBatisStatementKind | "resultMap",
   id: string
 ): SourceRange | undefined {
-  const tags = tokenizeTags(xml);
-  const matches = tags.filter(t => t.name === tag && t.kind !== "close" && t.attrs.id === id);
-  if (matches.length !== 1) return undefined;
-  const match = matches[0]!;
-  if (match.kind === "selfclose") {
-    return { start: offsetToPosition(xml, match.start), end: offsetToPosition(xml, match.end) };
-  }
-  const matchIndex = tags.indexOf(match);
-  const stack: string[] = [];
-  for (let k = matchIndex; k < tags.length; k++) {
-    const t = tags[k]!;
-    if (t.kind === "open") {
-      stack.push(t.name);
-    } else if (t.kind === "close") {
-      if (stack.length === 0 || stack[stack.length - 1] !== t.name) return undefined;
-      stack.pop();
-      if (stack.length === 0) return { start: offsetToPosition(xml, match.start), end: offsetToPosition(xml, t.end) };
-    }
-  }
-  return undefined;
+  return buildMapperElementRangeIndex(xml).get(mapperElementKey(tag, id));
 }

@@ -79,7 +79,6 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
   private opened = false;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly connIdleMs: number;
-  private hydratePhases: Record<string, number> = {};
 
   constructor(
     private readonly repoRoot: string,

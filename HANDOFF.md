@@ -17,7 +17,7 @@ MAC-17 完整 launcher bundle 位于 `<runtime>/launcher/`；launchd Program 指
 - **使用数据**：`daemonctl.sh stats` 读取工具遥测。早期行可能包含 `static/jdt` 与 JDT 参与字段。新静态影响分析保留请求策略和实际策略。日常失败记入 [failure-ledger](docs/failure-ledger.md)。发布 tag 为 `prod-YYYY-MM-DD`。
 - **改进线**：post-ILV2 的评测与关系类改进线已收尾，S2、S3 关闭（[decisions.md](docs/post-ilv2/decisions.md) P12、P13）。产品方向和封存集 v2 暂不投入。
 - **审计**：代码质量审计已收尾，逐项处理状态见[审计](docs/code-quality-audit-2026-11-16.md) §9。各步 Mac 门禁结果在 `docs/post-ilv2/results/AUDIT-*-MAC-GATE.json`。
-- **验证**：开发机内存不足，不在本地跑测试、tsc 或 eslint。`gate:pr` 由 GitHub macOS runner（`.github/workflows/gates.yml`）在发往 main 的 PR 和推到 main 时自动运行；正式发布验收使用冻结 Node、签名 launcher 和隔离运行根，按 [MAC-17 安装合同](docs/operations/mac-17-release.md) 封存。合入用 merge commit，须用户明确同意。
+- **验证**：允许在开发机运行测试、tsc 和 eslint。`gate:pr` 由 GitHub macOS runner（`.github/workflows/gates.yml`）在发往 main 的 PR 和推到 main 时自动运行；正式发布验收使用冻结 Node、签名 launcher 和隔离运行根，按 [MAC-17 安装合同](docs/operations/mac-17-release.md) 封存。本仓库任务范围内的提交、推送和合入无需逐次请求用户授权。PR 的 CI 通过后使用 merge commit 合入 main。
 - **边界**：不动生产 runtime、cache 与固定路径；生产部署、首次业务仓读取和升级复验须另行批准。不得新增第四个 live daemon；常驻测试只用已授权 `:38457`，fixture 全机最多 2 个。Mac 长时间验证按 `docs/deep/ilv2-mac-manual/` 执行。
 - **归档**：冻结 V3 证据（`artifacts/`）、两套冻结评测 kit（`java-specialist-devkit-v1`、`java-specialist-release-audit-v1.1`，仅保留 `contracts/`）、v4 sprint0 基线及其驱动脚本，以及无代码读取的历史 `docs/`（阶段报告、`deep` 历史计划、多数 `phase-*`、未被 status/决策引用的门禁证据）已从主分支移除，原样保存在 tag `archive/evidence-2026-11-17`，用 `git show archive/evidence-2026-11-17:<path>` 读取。
 - **历史**：2026-11-16 之前的任务边界与日志见 [docs/archive/handoff-history-2026-11-16.md](docs/archive/handoff-history-2026-11-16.md)，只作背景。

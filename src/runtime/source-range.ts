@@ -19,3 +19,12 @@ export function sourceRangesEqual(left: SourceRange | undefined, right: SourceRa
     && left.end.line === right.end.line
     && left.end.column === right.end.column;
 }
+
+/** Zero-based UTF-16 offsets, with one entry per LF-delimited line. */
+export function lineStartOffsets(content: string): number[] {
+  const starts = [0];
+  for (let index = 0; index < content.length; index += 1) {
+    if (content.charCodeAt(index) === 10) starts.push(index + 1);
+  }
+  return starts;
+}

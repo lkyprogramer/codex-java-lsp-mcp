@@ -5,6 +5,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { rethrowIfTerminal } from "./runtime/intelligence-error.js";
 import { z } from "zod";
 import { canonicalPath } from "./path-utils.js";
 
@@ -79,7 +80,15 @@ export class AliasRegistry {
       this.lastReloadError = undefined;
       this.lastReloadErrorAt = undefined;
     } catch (error) {
-      this.lastReloadError = error instanceof Error ? error.message : String(error);
+      rethrowIfTerminal(error);
+      // Keep the last good snapshot. Parser messages can include fragments of projects.json.
+      const reason = error instanceof SyntaxError ? "Invalid projects.json JSON"
+        : error instanceof z.ZodError ? "Invalid projects.json schema: " + error.issues.map(issue => issue.message).join(", ")
+        : "Cannot read projects.json";
+      if (this.loadedOnce && this.lastReloadError !== reason) {
+        console.error("[codex-java-lsp] failed to reload projects.json; keeping last-known-good aliases:", reason);
+      }
+      this.lastReloadError = reason;
       this.lastReloadErrorAt = new Date();
       // Before any valid config has ever loaded there is no last-known-good
       // to fall back to, so a broken first load must still fail loudly.
@@ -108,12 +117,30 @@ export class AliasRegistry {
 
   /** Destructive cache GC must use the current file, never the last-known-good request configuration. */
   isUnpinnedForReclaim(canonicalRoot: string): boolean {
+    let config: z.infer<typeof configSchema>;
     try {
-      const config = configSchema.parse(JSON.parse(readFileSync(this.configPath, "utf8")));
-      return !config.aliases.some(alias => isPinned(alias) && realpathSync.native(path.resolve(alias.root)) === canonicalRoot);
-    } catch {
+      config = configSchema.parse(JSON.parse(readFileSync(this.configPath, "utf8")));
+    } catch (error) {
+      rethrowIfTerminal(error);
+      // Fail closed if projects.json is unreadable or malformed.
       return false;
     }
+    for (const alias of config.aliases) {
+      if (!isPinned(alias)) continue;
+      try {
+        if (realpathSync.native(path.resolve(alias.root)) === canonicalRoot) {
+          return false;
+        }
+      } catch (error) {
+        rethrowIfTerminal(error);
+        const code = fsErrorCode(error);
+        // A deleted or non-directory alias path cannot match an existing worktree; skip it.
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        // Fail closed on ambiguous resolution errors (e.g. ELOOP, EACCES).
+        return false;
+      }
+    }
+    return true;
   }
 
   defaults(): Record<string, unknown> {
@@ -123,6 +150,10 @@ export class AliasRegistry {
   findById(projectId: string): ProjectAliasConfig | undefined {
     return this.snapshot.aliases.find(alias => alias.id === projectId);
   }
+}
+
+function fsErrorCode(error: unknown): string | undefined {
+  return error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
 }
 
 function defaultConfigPath(): string {

@@ -99,6 +99,77 @@ test("worktree reclaim keeps the binding when a fixed alias cannot be resolved",
   assert.equal(registry.isUnpinnedForReclaim(canonicalTarget), false);
 });
 
+test("post-startup reload failures log to console.error while keeping last-known-good aliases", async t => {
+  const { dir, configPath } = configPathFor();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(configPath, validConfig("repo-a"));
+  const registry = new AliasRegistry(configPath);
+  await registry.reloadIfChanged();
+
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  t.after(() => {
+    console.error = originalError;
+  });
+
+  writeFileSync(configPath, "{broken");
+  await registry.reloadIfChanged();
+  assert.equal(registry.aliases()[0].id, "repo-a");
+  assert.ok(registry.status().lastReloadError);
+  assert.ok(registry.status().lastReloadErrorAt);
+  assert.ok(logged.some(line => line.includes("failed to reload") && line.includes("JSON")));
+
+  logged.length = 0;
+  writeFileSync(configPath, JSON.stringify({ aliases: [{ id: "repo-b", root: "relative/path" }] }));
+  await registry.reloadIfChanged();
+  assert.equal(registry.aliases()[0].id, "repo-a");
+  assert.ok(registry.status().lastReloadError);
+  assert.ok(logged.some(line => line.includes("failed to reload") && line.includes("absolute path")));
+});
+
+test("isUnpinnedForReclaim skips ENOENT and ENOTDIR aliases while keeping valid pins and failing closed on ELOOP and malformed config", t => {
+  const { dir, configPath } = configPathFor();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pinned = path.join(dir, "pinned");
+  const unpinned = path.join(dir, "unpinned");
+  const deleted = path.join(dir, "deleted");
+  const regularFile = path.join(dir, "not-a-dir");
+  const notDirChild = path.join(regularFile, "child");
+  mkdirSync(pinned);
+  mkdirSync(unpinned);
+  writeFileSync(regularFile, "plain file");
+
+  writeFileSync(configPath, JSON.stringify({
+    aliases: [
+      { id: "stale-enoent", root: deleted, lspEnabled: true },
+      { id: "stale-enotdir", root: notDirChild, lspEnabled: true },
+      { id: "active-pin", root: pinned, lspEnabled: true }
+    ]
+  }));
+  const registry = new AliasRegistry(configPath);
+  const canonicalPinned = realpathSync.native(pinned);
+  const canonicalUnpinned = realpathSync.native(unpinned);
+
+  assert.equal(registry.isUnpinnedForReclaim(canonicalUnpinned), true, "missing ENOENT/ENOTDIR aliases must not block reclaim of unpinned worktrees");
+  assert.equal(registry.isUnpinnedForReclaim(canonicalPinned), false, "valid pinned alias after stale entries must remain protected");
+
+  const loopAlias = path.join(dir, "loop");
+  symlinkSync("loop", loopAlias);
+  writeFileSync(configPath, JSON.stringify({
+    aliases: [
+      { id: "stale-enoent", root: deleted, lspEnabled: true },
+      { id: "loop", root: loopAlias, lspEnabled: true }
+    ]
+  }));
+  assert.equal(registry.isUnpinnedForReclaim(canonicalUnpinned), false, "ELOOP must still fail closed");
+
+  writeFileSync(configPath, "{broken");
+  assert.equal(registry.isUnpinnedForReclaim(canonicalUnpinned), false, "malformed projects.json must still fail closed");
+});
+
 test("legacy aliases and explicit pins use the same canonical protection roots", async t => {
   const { dir, configPath } = configPathFor();
   t.after(() => rmSync(dir, { recursive: true, force: true }));

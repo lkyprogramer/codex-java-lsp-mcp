@@ -1,7 +1,7 @@
 import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { anchorWindows } from "../../discovery/anchor-windows.js";
-import { sourceRangeContainsPosition } from "../../runtime/source-range.js";
+import { lineStartOffsets, sourceRangeContainsPosition } from "../../runtime/source-range.js";
 import { resolvedPathWithinRepo } from "../java-index-file-parse.js";
 import type {
   IndexedCallerReadRange,
@@ -330,13 +330,7 @@ function mergeWorkerReadRanges(ranges: UnlocatedReadRange[], lastLine: number): 
   return merged;
 }
 
-export function lineStartOffsets(content: string): number[] {
-  const starts = [0];
-  for (let index = 0; index < content.length; index += 1) {
-    if (content.charCodeAt(index) === 10) starts.push(index + 1);
-  }
-  return starts;
-}
+export { lineStartOffsets };
 
 export function utf8BytesForLines(content: string, starts: readonly number[], startLine: number, endLine: number): number {
   const start = starts[Math.min(Math.max(startLine - 1, 0), starts.length - 1)]!;

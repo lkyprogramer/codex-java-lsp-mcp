@@ -3,6 +3,7 @@
 // pos: Shared lightweight layout probe; falls back to current broad scan behavior.
 import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { rethrowIfTerminal } from "./runtime/intelligence-error.js";
 import { Worker } from "node:worker_threads";
 
 export type LayoutKind = "gradle-multi" | "maven-multi" | "single" | "flat-layers";
@@ -19,6 +20,7 @@ export type SourceRootInfo = {
 };
 
 export type GradleProjectDirectory = { projectPath: string; modulePath: string };
+export type MavenArtifactDirectory = { artifactId: string; modulePath: string };
 
 export type LayoutContext = {
   layout: LayoutKind;
@@ -28,6 +30,7 @@ export type LayoutContext = {
   broadRoots: string[];
   moduleBases: string[];
   gradleProjectDirectories?: GradleProjectDirectory[];
+  mavenArtifactDirectories?: MavenArtifactDirectory[];
   /** Conventional integration-test roots whose registration the static probe could not verify. */
   unconfirmedSourceRoots?: string[];
   /**
@@ -53,8 +56,12 @@ export function probeLayout(repoRoot: string, layoutProfile = "generic-java"): L
   ])].sort();
   const { sourceRoots, unconfirmedSourceRoots } = sourceRootInfos(repoRoot, moduleBases, contentRoot, gradleProjectDirectories);
   const resourceRoots = resourceRootInfos(moduleBases, contentRoot);
+  const layout = detectLayout(repoRoot, sourceRoots);
+  const mavenArtifactDirectories = layout !== "gradle-multi" && gradleProjectDirectories.length === 0
+    ? readMavenArtifactDirectories(repoRoot, sourceRoots, unconfirmedSourceRoots)
+    : undefined;
   return {
-    layout: detectLayout(repoRoot, sourceRoots),
+    layout,
     layoutProfile,
     sourceRoots,
     resourceRoots,
@@ -62,6 +69,7 @@ export function probeLayout(repoRoot: string, layoutProfile = "generic-java"): L
     broadRoots: broadRoots(repoRoot, sourceRoots),
     ...(linked.size ? { symlinkedRoots: [...linked].sort() } : {}),
     ...(gradleProjectDirectories.length ? { gradleProjectDirectories } : {}),
+    ...(mavenArtifactDirectories !== undefined ? { mavenArtifactDirectories } : {}),
     ...(unconfirmedSourceRoots.length ? { unconfirmedSourceRoots } : {})
   };
 }
@@ -386,6 +394,40 @@ function compactBroadRoots(roots: string[]): string[] {
   const sorted = [...new Set(roots.filter(Boolean))].sort((left, right) => left.length - right.length || left.localeCompare(right));
   const compact = sorted.filter(root => !sorted.some(parent => parent !== root && (parent === "." || root.startsWith(`${parent}${path.sep}`))));
   return compact.length > 0 ? compact.sort() : ["."];
+}
+
+export function extractMavenArtifactId(pomXml: string): string | undefined {
+  const own = pomXml.replace(/<!--[\s\S]*?-->/g, "").replace(/<parent>[\s\S]*?<\/parent>/, "");
+  return /<artifactId>\s*([^<\s]+)\s*<\/artifactId>/.exec(own)?.[1];
+}
+
+function readMavenArtifactDirectories(
+  repoRoot: string,
+  sourceRoots: readonly SourceRootInfo[],
+  unconfirmedSourceRoots: readonly string[]
+): MavenArtifactDirectory[] {
+  const moduleDirs = [...new Set([
+    ...sourceRoots.map(root => moduleBaseRelative(root.relativePath)),
+    ...unconfirmedSourceRoots.map(moduleBaseRelative)
+  ])].sort();
+  const aliases: MavenArtifactDirectory[] = [];
+  for (const moduleDir of moduleDirs) {
+    const pomRelative = moduleDir === "." ? "pom.xml" : path.join(moduleDir, "pom.xml");
+    let pom: string;
+    try {
+      if (throughSymlink(repoRoot, pomRelative) !== false) continue;
+      pom = readFileSync(path.join(repoRoot, pomRelative), "utf8");
+    } catch (error) {
+      rethrowIfTerminal(error);
+      // A source root need not have a readable Maven descriptor.
+      continue;
+    }
+    const artifactId = extractMavenArtifactId(pom);
+    if (!artifactId) continue;
+    const modulePath = moduleDir === "." ? "." : moduleDir.split(path.sep).join("/");
+    aliases.push({ artifactId, modulePath });
+  }
+  return aliases;
 }
 
 function mavenModules(repoRoot: string): string[] {

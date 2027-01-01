@@ -26,7 +26,10 @@ import { forgetPrepared, prepareCached, type IndexDatabase } from "./driver.js";
 // indexes with file source sets and UTF-16BE path keys for bounded references.
 // Both experimental v16 layouts lack columns required by the other.
 // v17 rebuilds either one. Declaration positions are 1-based lines and UTF-16 columns.
-export const SCHEMA_VERSION = 17;
+// v18 adds receiver_call for indexed receiver-typed call-site dependency lookups.
+export const SCHEMA_VERSION = 18;
+
+export const RECEIVER_METHOD_REF_ARITY = -1;
 
 export const FACT_MARKER_KIND = {
   IMPORT: 0,
@@ -88,6 +91,13 @@ CREATE TABLE fact_marker(kind INTEGER NOT NULL, qualified_name TEXT NOT NULL,
   file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
   PRIMARY KEY(kind, qualified_name, file_id)) WITHOUT ROWID;
 CREATE INDEX fact_marker_file ON fact_marker(file_id, kind);
+-- Distinct per-file call sites with RESOLVED_REPO receiverDeclaredType
+-- (METHOD_INVOCATION arity or -1 sentinel for METHOD_REFERENCE) for indexed
+-- receiverCallerPaths lookups without decompressing method.facts BLOBs.
+CREATE TABLE receiver_call(receiver_sym INTEGER NOT NULL, name TEXT NOT NULL, arity INTEGER NOT NULL,
+  file_id INTEGER NOT NULL REFERENCES file(id) ON DELETE CASCADE,
+  PRIMARY KEY(receiver_sym, name, arity, file_id)) WITHOUT ROWID;
+CREATE INDEX receiver_call_file ON receiver_call(file_id);
 -- Every resource XML the builder has looked at (mapper or not) with its
 -- content hash; with a matching workspace stat row reconcile skips it.
 CREATE TABLE resource_scan(path TEXT PRIMARY KEY, content_hash TEXT NOT NULL);

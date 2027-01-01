@@ -15,7 +15,7 @@ import type {
   StaticEdge,
   StaticEdgeKind
 } from "../index-types.js";
-import { javaFileId, javaMethodId, splitOwnerMemberKey } from "../stable-id.js";
+import { javaFileId, javaMethodId, relativePathOfFileId, splitOwnerMemberKey } from "../stable-id.js";
 import type { JavaReadRangeFacts } from "../facts-reader.js";
 import { JavaNameResolver, locationOfFile, type DeclarationLocation, type TypeRegistryView } from "../name-resolver.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
@@ -51,10 +51,6 @@ function rangeContains(range: SourceRange, position: SourcePosition): boolean {
   const beforeEnd = position.line < range.end.line
     || (position.line === range.end.line && position.column <= range.end.column);
   return afterStart && beforeEnd;
-}
-
-function relativePathOfFileId(fileId: string): string {
-  return fileId.startsWith("file:") ? fileId.slice("file:".length) : fileId;
 }
 
 /** Strict upper bound for SQLite BINARY prefix range queries (`name >= prefix AND name < upper`). */
