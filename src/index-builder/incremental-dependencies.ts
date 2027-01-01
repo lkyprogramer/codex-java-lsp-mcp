@@ -1,7 +1,7 @@
-import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts } from "../java-index/index-types.js";
+import type { JavaFileBundle, JavaTypeFacts } from "../java-index/index-types.js";
 import { bindChunks, inClause, prepareCached, toSafeInt, type IndexDatabase } from "../java-index/sql/driver.js";
 import { SqlFactsStore } from "../java-index/sql/facts-store.js";
-import { decodeFacts } from "../java-index/sql/rows.js";
+import { RECEIVER_METHOD_REF_ARITY } from "../java-index/sql/schema.js";
 import { symId } from "../java-index/sql/sym.js";
 import { MAX_DISPATCH, dispatchMethodShape, dispatchTypeShape } from "../java-knowledge/call-resolver.js";
 
@@ -125,27 +125,37 @@ function receiverCallerPaths(
     }
     if (keys.size > 0 && !receiverKeys.has(receiver)) receiverKeys.set(receiver, keys);
   }
-  // Only the sites are needed. Loading the whole bundle holds all unrelated edges
-  // and declarations of every consumer until this delta finishes.
-  const methods = prepareCached(db, "SELECT m.facts FROM method m JOIN file f ON f.id=m.file_id WHERE f.path=?");
-  const affected = (site: JavaMethodFacts["callSites"][number]) => {
-    const resolution = site.receiverDeclaredType?.resolution;
-    if (resolution?.state !== "RESOLVED_REPO" || (site.kind !== "METHOD_INVOCATION" && site.kind !== "METHOD_REFERENCE")) return false;
-    const receiver = symId(db, resolution.typeId);
-    const keys = receiver === undefined ? undefined : receiverKeys.get(receiver);
-    if (!keys || keys === "*") return keys === "*";
-    // Method references require a unique name even across different arities.
-    return site.kind === "METHOD_REFERENCE"
-      ? [...keys].some(key => key.startsWith(`${site.name}/`))
-      : keys.has(callKey(site.name, site.arity));
+  const byReceiver = prepareCached(
+    db,
+    "SELECT DISTINCT f.path AS path FROM receiver_call r JOIN file f ON f.id=r.file_id WHERE r.receiver_sym=?"
+  );
+  const byReceiverCall = prepareCached(
+    db,
+    "SELECT f.path AS path FROM receiver_call r JOIN file f ON f.id=r.file_id WHERE r.receiver_sym=? AND r.name=? AND r.arity=?"
+  );
+  const paths = new Set<string>();
+  const collect = (rows: Array<{ path: string }>) => {
+    for (const row of rows) if (!exclude.has(row.path)) paths.add(row.path);
   };
-  return dependentPathsForSymbols(db, [...receiverKeys.keys()], exclude).filter(relativePath => {
-    for (const row of methods.iterate(relativePath)) {
-      if (row.facts === undefined) throw new Error("missing method facts");
-      if (decodeFacts<JavaMethodFacts>(row.facts).callSites.some(affected)) return true;
+  for (const [receiver, keys] of receiverKeys) {
+    if (keys === "*") {
+      collect(byReceiver.all(receiver) as Array<{ path: string }>);
+      continue;
     }
-    return false;
-  });
+    const refNames = new Set<string>();
+    for (const key of keys) {
+      const sep = key.lastIndexOf("/");
+      const name = key.slice(0, sep);
+      const arity = Number(key.slice(sep + 1));
+      collect(byReceiverCall.all(receiver, name, arity) as Array<{ path: string }>);
+      refNames.add(name);
+    }
+    // Method references require a unique name even across different arities.
+    for (const name of refNames) {
+      collect(byReceiverCall.all(receiver, name, RECEIVER_METHOD_REF_ARITY) as Array<{ path: string }>);
+    }
+  }
+  return [...paths];
 }
 
 export function dependentPaths(db: IndexDatabase, ids: readonly string[], exclude: ReadonlySet<string>): string[] {

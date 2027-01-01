@@ -316,7 +316,9 @@ const TEXT_BLOB_ALLOW = new Set([
   // mybatis_resource's path/hash), so reconcile can skip unchanged XML.
   "resource_scan.path", "resource_scan.content_hash",
   // v15: prefix-indexed import/annotation qualified names for repositoryFactMarkers.
-  "fact_marker.qualified_name"
+  "fact_marker.qualified_name",
+  // v16: indexed receiver-typed call-site method names for receiverCallerPaths.
+  "receiver_call.name"
 ]);
 
 test("schema v5 has no facts on reconstructable tables and no extra TEXT/BLOB columns", () => {
