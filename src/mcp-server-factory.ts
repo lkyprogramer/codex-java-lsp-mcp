@@ -2,7 +2,7 @@
 // output: A fresh MCP protocol server exposing the public read-only Java tools.
 // pos: Protocol-instance factory; never owns or closes the shared application lifecycle.
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, type ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { JavaLspApplication } from "./application.js";
 import { readRuntimeBuild } from "./build-info.js";
@@ -56,6 +56,20 @@ export function javaRuntimeDescription(transportMode: McpTransportMode): string 
     : "action=restart: restart JDT LS (clearCache=true also clears cache). action=shutdown: stop JDT LS (all=true stops every active repo).";
 }
 
+const READ_ONLY_LOCAL_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false
+};
+
+const RUNTIME_CONTROL_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false
+};
+
 type ToolResult = {
   content: Array<{ type: "text"; text: string }>;
   isError?: boolean;
@@ -92,7 +106,8 @@ export function createMcpServer(
   register(track("java_status"), {
     title: "Java Status",
     description: "Repo readiness. start=false reads memory only. On NOT_STARTED run the static query; follow retryAfterMs and nextAction during builds. start=true starts JDT LS.",
-    inputSchema: statusSchema
+    inputSchema: statusSchema,
+    annotations: READ_ONLY_LOCAL_ANNOTATIONS
   }, (args, signal) => javaStatusFor(args, signal));
 
   register(track("java_impact"), {
@@ -100,7 +115,8 @@ export function createMcpServer(
     description: JAVA_IMPACT_TOOL_DESCRIPTION,
     // Omit legacy `anchorRole` and `verbosity` from tools/list properties while allowing them
     // through to readLegacyProfile / readLegacyAnchorRoles / readLegacyVerbosity in javaImpact.
-    inputSchema: z.looseObject(impactSchema)
+    inputSchema: z.looseObject(impactSchema),
+    annotations: READ_ONLY_LOCAL_ANNOTATIONS
   }, (args, signal) => withContext(args, (context, request) => javaImpact(context, args, request), {
     observeStaticRead: true,
     mayStartLsp: args.semanticPolicy !== "fast",
@@ -117,7 +133,8 @@ export function createMcpServer(
   register(track("java_symbol"), {
     title: "Java Symbol",
     description: javaSymbolDescription(experimentalSymbolOps),
-    inputSchema: symbolSchemaFor(experimentalSymbolOps)
+    inputSchema: symbolSchemaFor(experimentalSymbolOps),
+    annotations: READ_ONLY_LOCAL_ANNOTATIONS
   }, (args, signal) => {
     // T06: the JDT admission predicate is computed per request and must match
     // the handler's own route, or a static query would be rejected by the
@@ -139,7 +156,8 @@ export function createMcpServer(
   register(track("java_diagnostics"), {
     title: "Java Diagnostics",
     description: "JDT diagnostics by file.",
-    inputSchema: diagnosticsSchema
+    inputSchema: diagnosticsSchema,
+    annotations: READ_ONLY_LOCAL_ANNOTATIONS
   }, (args, signal) => withContext(args, (context, request) => javaDiagnostics(context, args, request), {
     mayStartLsp: true,
     requireLspEnabled: true,
@@ -156,7 +174,8 @@ export function createMcpServer(
     description: javaRuntimeDescription(transportMode),
     // On streamable_http, omit `all` from tools/list properties while allowing legacy `all: true`
     // through to the defensive guard in runtimeFor.
-    inputSchema: transportMode === "streamable_http" ? z.looseObject(runtimeSchemaFor(false)) : runtimeSchemaFor(true)
+    inputSchema: transportMode === "streamable_http" ? z.looseObject(runtimeSchemaFor(false)) : runtimeSchemaFor(true),
+    annotations: RUNTIME_CONTROL_ANNOTATIONS
   }, (args, signal) => runtimeFor(args, signal));
 
   if (registered.join("\0") !== PUBLIC_JAVA_TOOLS.join("\0")) {
@@ -253,7 +272,7 @@ export function createMcpServer(
 
   function register<T extends z.ZodRawShape>(
     name: string,
-    config: { title: string; description: string; inputSchema: T | z.ZodObject<T> },
+    config: { title: string; description: string; inputSchema: T | z.ZodObject<T>; annotations: ToolAnnotations },
     handler: (args: z.infer<z.ZodObject<T>>, signal?: AbortSignal) => Promise<unknown>
   ): void {
     const callback = async (args: unknown, extra: { signal?: AbortSignal }): Promise<ToolResult> => {

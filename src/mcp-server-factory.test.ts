@@ -1047,8 +1047,8 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
     const configPath = path.join(root, "projects.json");
     await writeFile(configPath, JSON.stringify({ aliases: [] }));
 
-    const BASELINE_DEFAULT_BYTES = 7902;
-    const BASELINE_EXPERIMENTAL_BYTES = 8760;
+    const BASELINE_DEFAULT_BYTES = 8270;
+    const BASELINE_EXPERIMENTAL_BYTES = 9136;
 
     for (const transportMode of ["stdio", "streamable_http"] as const) {
       const runtimes = new RepoRuntimeManager(
@@ -1087,8 +1087,27 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
         }
 
         const byName = new Map(listed.tools.map(tool => [tool.name, tool]));
+        const readOnlyAnnotations = {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false
+        };
+        const runtimeAnnotations = {
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: false
+        };
+        for (const name of ["java_status", "java_impact", "java_symbol", "java_diagnostics"] as const) {
+          const tool = byName.get(name);
+          assert.ok(tool, `${name} must be registered`);
+          assert.deepEqual(tool.annotations, readOnlyAnnotations, `${transportMode} ${name} must expose local read-only annotations`);
+        }
+
         const runtime = byName.get("java_runtime");
         assert.ok(runtime, "java_runtime must be registered");
+        assert.deepEqual(runtime.annotations, runtimeAnnotations, `${transportMode} java_runtime must expose non-read-only destructive local annotations`);
         assert.equal(runtime.description, javaRuntimeDescription(transportMode));
         const runtimeProps = runtime.inputSchema.properties as Record<string, { description?: string }>;
         if (transportMode === "streamable_http") {
