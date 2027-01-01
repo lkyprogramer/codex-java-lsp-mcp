@@ -13,12 +13,11 @@ import { OUTLINE_DEFAULT_LIMIT, OUTLINE_MAX_LIMIT, OUTLINE_WIRE_MAX_BYTES, fitOu
   type OutlineDiagnostic, type OutlineInternalResult, type PublicOutlineEntry } from "../discovery/outline.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
 import type { DeadlineBudget } from "../runtime/deadline-budget.js";
-import type { LspLocation, LspLocationLink } from "../jdtls-session.js";
 import type { RequestContext } from "../runtime/request-context.js";
 import { declarationStability, formatSymbolId, type DeclarationIdentity } from "../java-index/symbol-identity.js";
 import type { ToolContext } from "./context.js";
 import { isSymbolIdLike, locateSymbol } from "./symbol-target.js";
-import { CANONICAL_DETAIL_VALUES, compact, describeFile, describeLocation, isDiagnosticDetail, normalizeHover, symbolKindName, type ResponseDetail } from "./shared.js";
+import { CANONICAL_DETAIL_VALUES, compact, describeContainedLocations, describeFile, describeLocation, isDiagnosticDetail, normalizeHover, resolveDetail, symbolKindName, type ResponseDetail } from "./shared.js";
 
 // R07: the static query limit contract comes from the one discovery/SQL
 // constant. The schema field is shared with references/jdt (clamped at
@@ -65,7 +64,7 @@ export const symbolSchema = {
   // small per-request cap), window (12-line windows) or none (locators only).
   preview: z.enum(["none", "head", "window"]).optional(),
   detail: z.enum([...CANONICAL_DETAIL_VALUES, "locate"]).optional()
-    .describe("compact (v2+symbolId on static query), summary (default), diagnostic, locate (static query v2).")
+    .describe("compact (default; v2+symbolId on static query), summary, diagnostic, locate (static query v2).")
 };
 
 /** Owner env switch for operation=outline and operation=evidence (java-evidence-unit/v2); off by default. */
@@ -115,8 +114,9 @@ export async function javaSymbol(
   args: SymbolArgs,
   request?: SymbolRequest
 ): Promise<unknown> {
+  const detail = resolveDetail(args.detail);
   const operation = args.operation ?? (args.query ? "query" : "position");
-  if (args.detail === "locate" && (operation !== "query" || args.backend === "jdt")) {
+  if (detail === "locate" && (operation !== "query" || args.backend === "jdt")) {
     throw new JavaIntelligenceError("INVALID_INPUT", 'detail=locate is only supported for static operation=query; use detail="compact", "summary", or "diagnostic" instead.');
   }
   if (operation === "outline") return javaSymbolOutline(context, args, request);
@@ -181,32 +181,36 @@ export async function javaSymbol(
         repoRoot: context.repoRoot,
         layout: context.layout,
         repoHash: context.repoHash,
-        budget: request ? { remainingMs: () => request.budget.remainingMs() } : undefined
-      }), context, request, args.detail === "locate"), context, request, args.detail);
+        budget: request ? { remainingMs: () => request.budget.remainingMs() } : undefined,
+        trace: isDiagnosticDetail(detail)
+      }), context, request, detail === "locate"), context, request, detail);
     }
     const limit = clampLimit(args.limit);
     const result = await context.session.workspaceSymbols(args.query, limit, request?.budget ?? args.semanticTimeoutMs);
+    // A workspace symbol whose only location is outside the repo is dropped
+    // entirely: without a location it is not actionable evidence.
+    const described = await Promise.all(result.items.map(async item => {
+      const location = item.location
+        ? await describeLocation(context.repoRoot, item.location, { detail })
+        : undefined;
+      if (item.location && !location) {
+        return undefined;
+      }
+      return {
+        name: item.name,
+        kind: symbolKindName(item.kind),
+        containerName: item.containerName,
+        location
+      };
+    }));
+    const items = described.filter((item): item is NonNullable<typeof item> => item !== undefined);
     return {
       mode: "query",
       query: args.query,
       limit,
       truncated: result.truncated,
-      // A workspace symbol whose only location is outside the repo is dropped
-      // entirely: without a location it is not actionable evidence.
-      items: (await Promise.all(result.items.map(async item => {
-        const location = item.location
-          ? await describeLocation(context.repoRoot, item.location, { detail: args.detail })
-          : undefined;
-        if (item.location && !location) {
-          return undefined;
-        }
-        return {
-          name: item.name,
-          kind: symbolKindName(item.kind),
-          containerName: item.containerName,
-          location
-        };
-      }))).filter(item => item !== undefined)
+      externalSymbolsSuppressed: described.length - items.length,
+      items
     };
   }
   if (!args.file || !args.line || !args.column) {
@@ -218,14 +222,20 @@ export async function javaSymbol(
   context.session.assertSemanticAdmission?.();
   const result = await context.session.symbolContext(file, args.line, args.column, request?.budget ?? args.semanticTimeoutMs);
   throwIfJdtImporting(context);
+  const [definitions, implementations] = await Promise.all([
+    describeContainedLocations(context.repoRoot, result.definitions, detail),
+    describeContainedLocations(context.repoRoot, result.implementations, detail)
+  ]);
   return {
     mode: "position",
-    file: isDiagnosticDetail(args.detail) ? file : describeFile(context.repoRoot, file).path,
+    file: isDiagnosticDetail(detail) ? file : describeFile(context.repoRoot, file).path,
     line: args.line,
     column: args.column,
     hover: normalizeHover(result.hover),
-    definitions: await describeContainedLocations(context.repoRoot, result.definitions, args.detail),
-    implementations: await describeContainedLocations(context.repoRoot, result.implementations, args.detail)
+    definitions: definitions.items,
+    externalDefinitionsSuppressed: definitions.externalSuppressed,
+    implementations: implementations.items,
+    externalImplementationsSuppressed: implementations.externalSuppressed
   };
 }
 
@@ -311,9 +321,10 @@ function compactDiscovery(result: DiscoveryResult, detail: "compact" | "locate")
 
 /** Snapshot coverage describes its build; freshness belongs to this request's held view. */
 function staticResultForView(result: DiscoveryResult | EvidenceUnitResult | OutlineInternalResult, context: ToolContext, request?: SymbolRequest, detail?: ResponseDetail): unknown {
+  const resolvedDetail = resolveDetail(detail);
   const view = context.indexView;
-  const brief = detail === "compact" || detail === "locate";
-  const labels = view ? { indexView: brief ? { state: view.state, workspaceId: view.workspaceId } : view } : {};
+  const brief = resolvedDetail === "compact" || resolvedDetail === "locate";
+  const labels = view ? { indexView: brief ? compact({ state: view.state, workspaceId: view.workspaceId }) : view } : {};
   const ready = (!view || view.state === "FRESH") && request?.negativeLookupAllowed !== false;
   // No verified binding of this workspace: say so instead of a partial answer.
   const scopeState = view?.state === "NOT_READY" ? "NOT_READY" : "PARTIAL";
@@ -328,7 +339,7 @@ function staticResultForView(result: DiscoveryResult | EvidenceUnitResult | Outl
   // empty vocabulary cannot establish absence while the workspace is changing.
   // A STALE view is behind edits on disk (source_changed); NOT_READY or a caller
   // that disallows negatives has no complete coverage (index_partial).
-  const discovery = brief ? compactDiscovery(result, detail) : result;
+  const discovery = brief ? compactDiscovery(result, resolvedDetail) : result;
   if (ready) return { ...discovery, ...labels };
   const { exact, emptyReason: _emptyReason, ...rest } = discovery;
   const stopReason = result.stopReason ?? (view?.state === "STALE" ? "source_changed" : "index_partial");
@@ -336,6 +347,7 @@ function staticResultForView(result: DiscoveryResult | EvidenceUnitResult | Outl
 }
 
 async function javaSymbolEvidence(context: ToolContext, args: SymbolArgs, request?: SymbolRequest): Promise<unknown> {
+  const detail = resolveDetail(args.detail);
   if (!args.file || !args.line || !args.column) {
     throw new JavaIntelligenceError("INVALID_INPUT",
       `java_symbol operation=evidence requires file/line/column or symbolId of a located Java type or method. ${SYMBOL_EVIDENCE_EXAMPLE}`);
@@ -356,7 +368,7 @@ async function javaSymbolEvidence(context: ToolContext, args: SymbolArgs, reques
     line: args.line,
     column: args.column,
     budget: request?.budget
-  }), context, request), context, request);
+  }), context, request), context, request, detail);
 }
 
 /**
@@ -364,6 +376,7 @@ async function javaSymbolEvidence(context: ToolContext, args: SymbolArgs, reques
  * Accepts file, nearLine, limit and detail; anything that names another route is refused.
  */
 async function javaSymbolOutline(context: ToolContext, args: SymbolArgs, request?: SymbolRequest): Promise<unknown> {
+  const detail = resolveDetail(args.detail);
   const foreign: string[] = (["query", "terms", "symbolId", "line", "column", "searchMode", "preview", "module", "layer", "sourceSet"] as const)
     .filter(key => args[key] !== undefined);
   if (args.backend === "jdt") foreign.push("backend=jdt");
@@ -379,7 +392,7 @@ async function javaSymbolOutline(context: ToolContext, args: SymbolArgs, request
     throw new JavaIntelligenceError("INDEX_PARTIAL",
       "java_symbol operation=outline requires the on-disk Java index, which is unavailable in this runtime. Check java_status(start=false) for index readiness.");
   }
-  const started = isDiagnosticDetail(args.detail) ? performance.now() : undefined;
+  const started = isDiagnosticDetail(detail) ? performance.now() : undefined;
   const indexNotReady = context.indexView?.state === "NOT_READY";
   if (!indexNotReady) await waitStaticIndexReady(client, request?.budget);
   const outline = await runOutline(client, {
@@ -390,7 +403,7 @@ async function javaSymbolOutline(context: ToolContext, args: SymbolArgs, request
     ...(args.nearLine !== undefined ? { nearLine: args.nearLine } : {}),
     ...(request?.budget ? { budget: request.budget } : {})
   });
-  const response = staticResultForView(await withPublicIdentity(outline, context, request), context, request) as {
+  const response = staticResultForView(await withPublicIdentity(outline, context, request), context, request, detail) as {
     entries: PublicOutlineEntry[]; omittedSymbols: number; reasons: string[]; scopeState: string; diagnostic?: OutlineDiagnostic };
   if (started !== undefined) {
     response.diagnostic = {
@@ -438,6 +451,7 @@ async function javaSymbolReferences(
   args: SymbolArgs,
   request?: Pick<RequestContext, "budget">
 ): Promise<unknown> {
+  const detail = resolveDetail(args.detail);
   if (!args.file || !args.line || !args.column) {
     throw new JavaIntelligenceError("INVALID_INPUT",
       `java_symbol operation=references requires file/line/column or symbolId. ${SYMBOL_REFERENCES_EXAMPLE}`);
@@ -459,27 +473,34 @@ async function javaSymbolReferences(
     }
     throw error;
   }
-  const described = await Promise.all(result.items.map(location => describeLocation(context.repoRoot, location, { detail: args.detail })));
-  // describeLocation returns undefined for hits outside this repo (jars, JDK
-  // sources); they are counted, not rendered.
-  const contained = described.filter((item): item is Record<string, unknown> => item !== undefined);
+  // describeContainedLocations drops hits outside this repo (jars, JDK
+  // sources) and reports how many were suppressed.
+  const { items: contained, externalSuppressed: externalReferencesSuppressed } =
+    await describeContainedLocations(context.repoRoot, result.items, detail);
   const matched = contained
     .filter(item => !args.module || item.module === args.module)
     .filter(item => !args.layer || item.layer === args.layer)
     .filter(item => !args.sourceSet || item.sourceSet === args.sourceSet);
   const filtered = matched.slice(0, limit);
+  const grouped = groupReferences(filtered, args.positionsPerFile);
   return {
     totalReferences: result.totalReferences,
     matchedReferences: matched.length,
     returnedReferences: filtered.length,
-    externalReferencesSuppressed: described.length - contained.length,
-    truncated: result.truncated || matched.length > filtered.length,
-    groups: groupReferences(filtered, args.positionsPerFile)
+    externalReferencesSuppressed,
+    truncated: result.truncated || matched.length > filtered.length || grouped.positionsTruncated,
+    groups: grouped.groups
   };
 }
 
-function groupReferences(items: Array<Record<string, unknown>>, positionsPerFile: number): Array<Record<string, unknown>> {
-  const groups = new Map<string, Record<string, unknown> & { files: Map<string, Record<string, unknown> & { positions: unknown[]; referenceCount: number }> }>();
+function groupReferences(
+  items: Array<Record<string, unknown>>,
+  positionsPerFile: number
+): { groups: Array<Record<string, unknown>>; positionsTruncated: boolean } {
+  const groups = new Map<string, Record<string, unknown> & {
+    files: Map<string, Record<string, unknown> & { positions: unknown[]; referenceCount: number; positionsTruncated?: true }>;
+  }>();
+  let positionsTruncated = false;
   for (const item of items) {
     const groupKey = `${item.module || "unknown"}/${item.layer || "unknown"}`;
     const fileKey = String(item.path || item.relativePath || item.absolutePath || item.uri);
@@ -507,23 +528,18 @@ function groupReferences(items: Array<Record<string, unknown>>, positionsPerFile
     file.referenceCount += 1;
     if (file.positions.length < positionsPerFile) {
       file.positions.push(compact({ line: item.line, column: item.column, range: item.range }));
+    } else {
+      file.positionsTruncated = true;
+      positionsTruncated = true;
     }
   }
-  return [...groups.values()].map(group => ({
-    module: group.module,
-    layer: group.layer,
-    referenceCount: group.referenceCount,
-    files: [...group.files.values()]
-  }));
-}
-
-async function describeContainedLocations(
-  repoRoot: string,
-  locations: Array<LspLocation | LspLocationLink>,
-  detail: ResponseDetail | undefined
-): Promise<Array<Record<string, unknown>>> {
-  const described = await Promise.all(
-    locations.map(location => describeLocation(repoRoot, location, { detail }))
-  );
-  return described.filter((item): item is Record<string, unknown> => item !== undefined);
+  return {
+    positionsTruncated,
+    groups: [...groups.values()].map(group => ({
+      module: group.module,
+      layer: group.layer,
+      referenceCount: group.referenceCount,
+      files: [...group.files.values()]
+    }))
+  };
 }

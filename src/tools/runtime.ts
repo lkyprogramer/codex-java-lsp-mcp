@@ -6,7 +6,7 @@
 //      merge - it needs the repo-runtime-manager singleton, not a per-repo ToolContext.
 import { z } from "zod";
 import type { ToolContext } from "./context.js";
-import { detailSchema, isDiagnosticDetail } from "./shared.js";
+import { detailSchema, isDiagnosticDetail, resolveDetail } from "./shared.js";
 import { summarizeSessionStatus } from "./status.js";
 
 export const runtimeSchema = {
@@ -15,7 +15,7 @@ export const runtimeSchema = {
   action: z.enum(["restart", "shutdown"]),
   clearCache: z.boolean().default(false),
   all: z.boolean().default(false),
-  detail: detailSchema.describe("compact/summary (default), diagnostic (full status).")
+  detail: detailSchema.describe("compact (default), summary, diagnostic (full status).")
 };
 
 export type RuntimeArgs = Omit<z.infer<z.ZodObject<typeof runtimeSchema>>, "all"> & { all?: boolean };
@@ -28,9 +28,10 @@ export function runtimeSchemaFor(allowAll: boolean): typeof runtimeSchema | Omit
 }
 
 export async function javaRuntime(context: ToolContext, args: RuntimeArgs): Promise<unknown> {
+  const detail = resolveDetail(args.detail);
   if (args.action === "restart") {
     const status = await context.session.restart(args.clearCache);
-    if (isDiagnosticDetail(args.detail)) {
+    if (isDiagnosticDetail(detail)) {
       return status;
     }
     return {
@@ -42,7 +43,7 @@ export async function javaRuntime(context: ToolContext, args: RuntimeArgs): Prom
   const before = context.session.status();
   await context.session.stop();
   context.router.clearRgCache();
-  if (!isDiagnosticDetail(args.detail)) {
+  if (!isDiagnosticDetail(detail)) {
     return {
       stopped: before.started,
       repoRoot: before.repoRoot,

@@ -7,10 +7,22 @@ import { normalizeRepoLocation } from "../semantic-location.js";
 import type { LspLocation, LspLocationLink } from "../jdtls-session.js";
 
 export const CANONICAL_DETAIL_VALUES = ["compact", "summary", "diagnostic"] as const;
+const DEFAULT_DETAIL: CanonicalDetail = "compact";
 export const detailSchema = z.enum(CANONICAL_DETAIL_VALUES).optional()
-  .describe("compact, summary (default), or diagnostic (full internals).");
+  .describe("compact (default), summary, or diagnostic (full internals).");
 export type CanonicalDetail = (typeof CANONICAL_DETAIL_VALUES)[number];
 export type ResponseDetail = CanonicalDetail | "locate";
+
+type ContainedLocationsResult = {
+  readonly items: Array<Record<string, unknown>>;
+  readonly externalSuppressed: number;
+};
+
+export function resolveDetail(detail?: CanonicalDetail): CanonicalDetail;
+export function resolveDetail(detail?: ResponseDetail): ResponseDetail;
+export function resolveDetail(detail?: ResponseDetail): ResponseDetail {
+  return detail ?? DEFAULT_DETAIL;
+}
 
 type LocationFormatOptions = {
   readonly detail?: ResponseDetail;
@@ -59,6 +71,22 @@ export async function describeLocation(
     result.preview = await sourcePreview(normalized.absolutePath, line);
   }
   return compact(result);
+}
+
+export async function describeContainedLocations(
+  repoRoot: string,
+  locations: ReadonlyArray<LspLocation | LspLocationLink>,
+  detail?: ResponseDetail
+): Promise<ContainedLocationsResult> {
+  const resolvedDetail = resolveDetail(detail);
+  const described = await Promise.all(
+    locations.map(location => describeLocation(repoRoot, location, { detail: resolvedDetail }))
+  );
+  const items = described.filter((item): item is Record<string, unknown> => item !== undefined);
+  return {
+    items,
+    externalSuppressed: described.length - items.length
+  };
 }
 
 export function describeFile(repoRoot: string, filePath: string, detail?: ResponseDetail): Record<string, unknown> {
@@ -123,6 +151,15 @@ export function symbolKindName(kind: number): string {
     "Operator",
     "TypeParameter"
   ][kind] || `Kind${kind}`;
+}
+
+const DIAGNOSTIC_SEVERITY_NAMES = [undefined, "error", "warning", "info", "hint"] as const;
+
+export function diagnosticSeverityName(severity?: number): string | undefined {
+  if (severity === undefined) {
+    return undefined;
+  }
+  return DIAGNOSTIC_SEVERITY_NAMES[severity] ?? `Severity${severity}`;
 }
 
 export function compact(value: Record<string, unknown>): Record<string, unknown> {

@@ -15,7 +15,7 @@ import type { RequestContext } from "./runtime/request-context.js";
 import { diagnosticsSchema, javaDiagnostics } from "./tools/diagnostics.js";
 import { JAVA_IMPACT_TOOL_DESCRIPTION, impactSchema, javaImpact } from "./tools/impact.js";
 import { javaRuntime, runtimeSchemaFor, type RuntimeArgs } from "./tools/runtime.js";
-import { isDiagnosticDetail } from "./tools/shared.js";
+import { isDiagnosticDetail, resolveDetail, type CanonicalDetail } from "./tools/shared.js";
 import { javaStatus, javaStatusFromMemory, statusSchema, summarizeResourceStatus } from "./tools/status.js";
 import { experimentalSymbolOpsFromEnvironment, javaSymbol, STATIC_QUERY_LIMIT_DESCRIPTION, symbolNeedsJdt, symbolSchemaFor } from "./tools/symbol.js";
 import { logToolFailure } from "./log.js";
@@ -166,39 +166,31 @@ export function createMcpServer(
   return server;
 
   async function javaStatusFor(args: z.infer<z.ZodObject<typeof statusSchema>>, signal?: AbortSignal): Promise<unknown> {
+    const detail = resolveDetail(args.detail);
     const hasSelector = Boolean(args.projectId || args.repoRoot || args.file);
     if (!hasSelector && !args.start) {
       noteTelemetryRequest({ scope: "daemon" });
       if (transportMode === "streamable_http") {
-        return daemonStatus(application, await application.runtimes.indexStatus());
+        return daemonStatus(application, await application.runtimes.indexStatus(), detail);
       }
       await application.registry.reloadIfChanged();
-      return {
-        server: {
-          name: "codex-java-lsp",
-          transport: transportMode,
-          activeRepos: application.runtimes.activeRepos().length
-        },
-        resource: application.runtimes.resourceStatus(),
-        aliases: application.registry.aliases(),
-        activeRepos: application.runtimes.activeRepos()
-      };
+      return stdioDaemonStatus(application, transportMode, detail);
     }
     if (!args.start) {
       // Contract §2.6: status without start reads memory only. It creates no runtime entry, starts no
       // workspace tracker, scans nothing and starts neither JDT nor a build.
       return application.runtimes.statusOnly(args, async state => ({ ...javaStatusFromMemory(state, args),
-        ...(args.detail && args.detail !== "compact" ? { resource: statusResources() } : {}),
+        ...(detail !== "compact" ? { resource: statusResources() } : {}),
         ...semanticAdmission(application) }), { signal });
     }
     function statusResources() {
       const resource = application.runtimes.resourceStatus();
-      return isDiagnosticDetail(args.detail) ? resource : summarizeResourceStatus(resource);
+      return isDiagnosticDetail(detail) ? resource : summarizeResourceStatus(resource);
     }
     const resourceView = statusResources();
     return withContext(args, async (context, request) => ({
       ...await javaStatus(context, args, request),
-      resource: resourceView,
+      ...(detail !== "compact" ? { resource: resourceView } : {}),
       ...semanticAdmission(application)
     }), {
       mayStartLsp: true,
@@ -341,21 +333,90 @@ function semanticAdmission(application: JavaLspApplication): { semantic?: Return
   return semantic ? { semantic } : {};
 }
 
-function daemonStatus(application: JavaLspApplication, index: Awaited<ReturnType<JavaLspApplication["runtimes"]["indexStatus"]>>): Record<string, unknown> {
+function stdioDaemonStatus(
+  application: JavaLspApplication,
+  transportMode: McpTransportMode,
+  detail: CanonicalDetail
+): Record<string, unknown> {
+  const aliases = application.registry.aliases();
+  const activeRepos = application.runtimes.activeRepos();
+  const server = {
+    name: "codex-java-lsp",
+    transport: transportMode,
+    activeRepos: activeRepos.length
+  };
+  if (detail === "compact") {
+    return {
+      version: 2,
+      server,
+      aliasCount: aliases.length
+    };
+  }
+  const resource = application.runtimes.resourceStatus();
+  if (isDiagnosticDetail(detail)) {
+    return {
+      server,
+      resource,
+      runtimeBuild: readRuntimeBuild(),
+      aliases,
+      activeRepos
+    };
+  }
+  return {
+    server,
+    resource: summarizeResourceStatus(resource),
+    aliases,
+    activeRepos
+  };
+}
+
+function daemonStatus(
+  application: JavaLspApplication,
+  index: Awaited<ReturnType<JavaLspApplication["runtimes"]["indexStatus"]>>,
+  detail: CanonicalDetail
+): Record<string, unknown> {
   const state = application.state();
   const resource = application.runtimes.resourceStatus();
+  if (detail === "compact") {
+    return {
+      version: 2,
+      server: {
+        name: "codex-java-lsp",
+        transport: "streamable_http",
+        state: state.state,
+        runtimeCount: resource.activeRepos,
+        activeJdtlsCount: resource.activeJdtlsPids.length
+      },
+      ...semanticAdmission(application),
+      index: index && ("unavailable" in index ? index : {
+        workspaceCount: index.workspaces.length,
+        builders: index.scheduler.builders,
+        queued: index.scheduler.queued
+      })
+    };
+  }
   const build = readRuntimeBuild();
+  const server = {
+    name: "codex-java-lsp",
+    transport: "streamable_http",
+    state: state.state,
+    uptimeMs: state.uptimeMs,
+    activeRequests: state.activeRequests,
+    runtimeCount: resource.activeRepos,
+    activeJdtlsCount: resource.activeJdtlsPids.length,
+    buildSha: build.gitSha
+  };
+  if (isDiagnosticDetail(detail)) {
+    return {
+      server,
+      resource,
+      runtimeBuild: build,
+      ...semanticAdmission(application),
+      index
+    };
+  }
   return {
-    server: {
-      name: "codex-java-lsp",
-      transport: "streamable_http",
-      state: state.state,
-      uptimeMs: state.uptimeMs,
-      activeRequests: state.activeRequests,
-      runtimeCount: resource.activeRepos,
-      activeJdtlsCount: resource.activeJdtlsPids.length,
-      buildSha: build.gitSha
-    },
+    server,
     resource: {
       maxActiveRepos: resource.maxActiveRepos,
       idleTtlMs: resource.idleTtlMs,

@@ -15,6 +15,7 @@ import type { ImpactOptions, ImpactResult } from "../agent-types.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { createRequestContext } from "../runtime/request-context.js";
+import { detailSchema, resolveDetail } from "./shared.js";
 import { NotReadyJavaIndexClient } from "../java-index/snapshot/request-view.js";
 
 test("public impact exposes canonical detail enum and omits legacy verbosity from schema", () => {
@@ -22,8 +23,11 @@ test("public impact exposes canonical detail enum and omits legacy verbosity fro
   assert.equal(Object.hasOwn(impactSchema, "detail"), true);
   assert.equal(Object.hasOwn(impactSchema, "verbosity"), false);
   assert.equal(schema.parse({ symbol: "Example" }).detail, undefined);
+  assert.equal(resolveDetail(undefined), "compact");
+  assert.match(detailSchema.description ?? "", /^compact \(default\)/);
   for (const detail of ["compact", "summary", "diagnostic"] as const) {
     assert.equal(schema.parse({ symbol: "Example", detail }).detail, detail);
+    assert.equal(resolveDetail(detail), detail);
   }
   assert.equal(schema.safeParse({ symbol: "Example", detail: "standard" }).success, false);
 });

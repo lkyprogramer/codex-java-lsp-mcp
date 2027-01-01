@@ -178,11 +178,13 @@ test("MAC11 stale view cannot return a confident static miss", async () => {
     assert.equal(stale.exact, undefined, "an old complete snapshot cannot prove a current miss");
     assert.equal(stale.emptyReason, undefined);
     assert.equal(stale.stopReason, "source_changed", "a view behind edits on disk is partial because the source changed");
-    assert.deepEqual(stale.indexView, held);
+    assert.deepEqual(stale.indexView, { state: held.state, workspaceId: held.workspaceId });
+    const staleSummary = await javaSymbol(context, args({ ...query, detail: "summary" }), { budget: DeadlineBudget.fromTimeout(15000) }) as Record<string, unknown>;
+    assert.deepEqual(staleSummary.indexView, held);
     const hit = await javaSymbol(context, args({ query: "com.acme.OrderService", searchMode: "exact", preview: "none" })) as Record<string, unknown>;
     assert.equal(hit.scopeState, "PARTIAL");
     assert.equal(hit.exact, "match", "verified positive evidence remains usable from the held view");
-    assert.deepEqual(hit.indexView, held);
+    assert.deepEqual(hit.indexView, { state: held.state, workspaceId: held.workspaceId });
     context.indexView = { ...held, state: "FRESH", bindingVersion: 8 };
     const fresh = await javaSymbol(context, query) as Record<string, unknown>;
     assert.equal(fresh.scopeState, "READY");
@@ -195,7 +197,7 @@ test("MAC11 stale view cannot return a confident static miss", async () => {
     assert.equal(cold.scopeState, "NOT_READY", "no verified binding is reported as such, not as a partial answer");
     assert.equal(cold.exact, undefined);
     assert.equal(cold.stopReason, "index_partial");
-    assert.deepEqual(stale.indexView, held, "later bindings cannot relabel an earlier response");
+    assert.deepEqual(staleSummary.indexView, held, "later bindings cannot relabel an earlier response");
     assert.equal(probe.startCalls, 0);
   } finally { await fixture.cleanup(); }
 });
@@ -209,8 +211,10 @@ test("MAC11 stale evidence exposes the held view and remains partial", async () 
     context.indexView = { state: "STALE", snapshotId: "snapshot-held", bindingVersion: 7 };
     const out = await javaSymbol(context, args({ operation: "evidence", file: "src/main/java/com/acme/OrderService.java", line: 4, column: 21 })) as Record<string, unknown>;
     assert.equal(out.scopeState, "PARTIAL");
-    assert.deepEqual(out.indexView, context.indexView);
+    assert.deepEqual(out.indexView, { state: "STALE" });
     assert.ok((out.reasons as string[]).includes("INDEX_VIEW_STALE"));
+    const outSummary = await javaSymbol(context, args({ operation: "evidence", file: "src/main/java/com/acme/OrderService.java", line: 4, column: 21, detail: "summary" })) as Record<string, unknown>;
+    assert.deepEqual(outSummary.indexView, context.indexView);
   } finally { await fixture.cleanup(); }
 });
 
@@ -264,7 +268,9 @@ test("Q03: outline lists bounded declarations by public identity without JDT", a
     assert.ok(entries.every(entry => typeof entry.symbolId === "string" && String(entry.symbolId).startsWith("jsym:mac1:workspace-outline:")));
     assert.equal(wire.includes("declarationKey"), false);
     assert.equal(/"(?:type:v2|method:v3|field):/.test(wire), false, "no raw declaration key on the wire");
-    assert.deepEqual(out.indexView, context.indexView);
+    assert.deepEqual(out.indexView, { state: "FRESH", workspaceId: "workspace-outline" });
+    const outSummary = await javaSymbol(context, args({ operation: "outline", file, nearLine: 10, limit: 2, detail: "summary" }), request) as Record<string, unknown>;
+    assert.deepEqual(outSummary.indexView, context.indexView);
     for (const bad of [{ query: "OrderService" }, { symbolId: entries[1]!.symbolId }, { backend: "jdt" }, { line: 10 }, { limit: 21 }, { limit: 0 }]) {
       await assert.rejects(javaSymbol(context, args({ operation: "outline", file, ...bad }), request), /operation=outline|limit 1\.\.20|positive/);
     }
@@ -293,7 +299,9 @@ test("Q03: outline under a held STALE or NOT_READY view is labelled by that view
     const stale = await javaSymbol(context, args({ operation: "outline", file }), request) as Record<string, unknown>;
     assert.equal(stale.scopeState, "PARTIAL");
     assert.ok((stale.reasons as string[]).includes("INDEX_VIEW_STALE"));
-    assert.deepEqual(stale.indexView, held);
+    assert.deepEqual(stale.indexView, { state: held.state, workspaceId: held.workspaceId });
+    const staleSummary = await javaSymbol(context, args({ operation: "outline", file, detail: "summary" }), request) as Record<string, unknown>;
+    assert.deepEqual(staleSummary.indexView, held);
     // Bytes still match the held snapshot, so its declarations stay usable, labelled partial.
     assert.deepEqual((stale.entries as Array<Record<string, unknown>>).map(entry => entry.name), ["OrderService", "updateOrder", "refundOrder"]);
     assert.ok(Buffer.byteLength(JSON.stringify(stale), "utf8") <= 4096);
@@ -309,7 +317,7 @@ test("Q03: outline under a held STALE or NOT_READY view is labelled by that view
     assert.deepEqual(cold.entries, []);
     assert.equal(cold.relativePath, file);
     assert.equal(JSON.stringify(cold).includes("symbolId"), false, "no workspace binding, no workspace-bound symbolId");
-    assert.deepEqual(stale.indexView, held, "later bindings cannot relabel an earlier outline");
+    assert.deepEqual(staleSummary.indexView, held, "later bindings cannot relabel an earlier outline");
     assert.deepEqual(probe, { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 });
   } finally { await fixture.cleanup(); }
 });
@@ -359,7 +367,9 @@ test("K25: static query succeeds with JDT disabled and zero JDT interactions", a
       semanticTimeoutMs: 3000
     }), { budget: DeadlineBudget.fromTimeout(15000) })) as Record<string, unknown>;
 
-    assert.equal(result.schemaVersion, "java-discovery/v1", "static query must return the docs/02 discovery contract");
+    assert.equal(result.schemaVersion, "java-discovery/v2", "static query defaults to compact v2");
+    assert.equal(result.detail, "compact");
+    assert.equal(Object.hasOwn(result, "trace"), false);
     assert.ok(["READY", "PARTIAL"].includes(String(result.scopeState)));
     const candidates = result.candidates as Array<Record<string, unknown>>;
     assert.ok(candidates.length > 0, "the fixture corpus must produce candidates");
@@ -370,6 +380,24 @@ test("K25: static query succeeds with JDT disabled and zero JDT interactions", a
       const selection = declaration.selection as { line: number; column: number };
       assert.ok(selection.line >= 1 && selection.column >= 1, "selection must be 1-based UTF-16");
     }
+    const summaryResult = (await javaSymbol(context, args({
+      query: "order refund payment",
+      searchMode: "text",
+      detail: "summary",
+      semanticTimeoutMs: 3000
+    }), { budget: DeadlineBudget.fromTimeout(15000) })) as Record<string, unknown>;
+    assert.equal(summaryResult.schemaVersion, "java-discovery/v1");
+    assert.equal(Object.hasOwn(summaryResult, "trace"), false);
+
+    const diagnosticResult = (await javaSymbol(context, args({
+      query: "order refund payment",
+      searchMode: "text",
+      detail: "diagnostic",
+      semanticTimeoutMs: 3000
+    }), { budget: DeadlineBudget.fromTimeout(15000) })) as Record<string, unknown>;
+    assert.equal(diagnosticResult.schemaVersion, "java-discovery/v1");
+    assert.ok(Array.isArray(diagnosticResult.trace) && (diagnosticResult.trace as unknown[]).length > 0, "detail=diagnostic forwards trace timings from runStaticDiscovery");
+
     // The comment-only word "ledger" exists in no identifier: it must resolve
     // through the source-linked document route.
     const docResult = (await javaSymbol(context, args({ query: "ledger", semanticTimeoutMs: 3000 }))) as Record<string, unknown>;
@@ -380,9 +408,12 @@ test("K25: static query succeeds with JDT disabled and zero JDT interactions", a
     }), "comment-only term must resolve to the declaration via its indexed document");
     // The 1-based locator must point at real source whose hash matches the
     // declaration, so java_impact never re-searches the line.
-    const first = candidates[0].declaration as { relativePath: string; contentHash: string; selection: { line: number } };
-    const onDisk = await readFile(path.join(fixture.repoRoot, first.relativePath), "utf8");
-    assert.equal(createHash("sha256").update(onDisk, "utf8").digest("hex"), first.contentHash);
+    const files = result.files as Array<{ relativePath: string; contentHash: string }> | undefined;
+    const firstDecl = candidates[0].declaration as { relativePath?: string; contentHash?: string; fileIndex?: number; selection: { line: number } };
+    const firstFile = firstDecl.fileIndex !== undefined ? files?.[firstDecl.fileIndex] : firstDecl;
+    assert.ok(firstFile?.relativePath && firstFile?.contentHash);
+    const onDisk = await readFile(path.join(fixture.repoRoot, firstFile.relativePath), "utf8");
+    assert.equal(createHash("sha256").update(onDisk, "utf8").digest("hex"), firstFile.contentHash);
 
     assert.equal(probe.startCalls, 0, "static discovery must never start JDT");
     assert.equal(probe.workspaceSymbolsCalls, 0);
@@ -429,7 +460,8 @@ test("K25: exact FQN query returns a unique source-declaration with a usable loc
   const context = makeContext(fixture.repoRoot, fixture.client, probe);
   try {
     const result = (await javaSymbol(context, args({ query: "com.acme.OrderService", semanticTimeoutMs: 3000 }))) as Record<string, unknown>;
-    assert.equal(result.schemaVersion, "java-discovery/v1");
+    assert.equal(result.schemaVersion, "java-discovery/v2");
+    assert.equal(result.detail, "compact");
     const candidates = result.candidates as Array<Record<string, unknown>>;
     assert.equal(candidates.length, 1, "an exact FQN match must stay unambiguous");
     const declaration = candidates[0].declaration as Record<string, unknown>;

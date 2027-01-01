@@ -17,7 +17,7 @@ import type { RequestContext } from "../runtime/request-context.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { indexPreparationStatus, type IndexPreparation } from "../runtime/index-readiness.js";
 import type { ToolContext } from "./context.js";
-import { compact, detailSchema, isDiagnosticDetail } from "./shared.js";
+import { compact, detailSchema, isDiagnosticDetail, resolveDetail } from "./shared.js";
 
 type SessionStatus = ReturnType<ToolContext["session"]["status"]>;
 
@@ -60,7 +60,7 @@ export const statusSchema = {
   repoRoot: z.string().min(1).optional(),
   file: z.string().min(1).optional(),
   start: z.boolean().default(false),
-  detail: detailSchema.describe("compact (v2, start=false default), summary (v1, start=true default), diagnostic.")
+  detail: detailSchema.describe("compact (default, v2), summary (v1), diagnostic.")
 };
 
 export async function javaStatus(
@@ -68,6 +68,7 @@ export async function javaStatus(
   _args: z.infer<z.ZodObject<typeof statusSchema>>,
   request?: Pick<RequestContext, "budget">
 ): Promise<Record<string, unknown>> {
+  const detail = resolveDetail(_args.detail);
   const layout = await probeLayoutOffThread(context.repoRoot, context.layoutProfile);
   const runtimeBuild = readRuntimeBuild();
   const warnings = rootWarnings(context.repoRoot);
@@ -86,7 +87,8 @@ export async function javaStatus(
         started: false,
         note: context.lsp.enableHint || "Enable this project in projects.json before starting JDT LS."
       };
-      return isDiagnosticDetail(_args.detail) ? disabled : disabledSummary(disabled);
+      if (isDiagnosticDetail(detail)) return disabled;
+      return detail === "compact" ? disabledCompact(disabled) : disabledSummary(disabled);
     }
     try {
       await context.session.ensureStarted(request?.budget);
@@ -98,6 +100,9 @@ export async function javaStatus(
   const javaIndex = await context.javaIndexClient?.status({ budget: request?.budget }).catch(
     () => context.javaIndexClient?.localStatus?.()
   );
+  if (detail === "compact") {
+    return statusCompact({ context, sessionStatus, javaIndex });
+  }
   const full = {
     ...sessionStatus,
     repoHash: context.repoHash,
@@ -115,7 +120,7 @@ export async function javaStatus(
     semanticAutoPolicy: AUTO_SEMANTIC_POLICY_EXPLANATION,
     note: "This MCP server is read-only and exposes the Java impact router."
   };
-  return isDiagnosticDetail(_args.detail)
+  return isDiagnosticDetail(detail)
     ? full
     : statusSummary({ context, sessionStatus, layout, runtimeBuild, warnings, javaIndex });
 }
@@ -170,6 +175,27 @@ function hasBuildFile(repoRoot: string): boolean {
   ].some(file => existsSync(path.join(repoRoot, file)));
 }
 
+function statusCompact(input: Pick<StatusSummaryInput, "context" | "sessionStatus" | "javaIndex">): Record<string, unknown> {
+  const backoff = input.sessionStatus.restartBackoff;
+  return compact({
+    version: 2,
+    repoRoot: input.context.repoRoot,
+    repoHash: input.context.repoHash,
+    runtime: "ACTIVE",
+    state: input.sessionStatus.state,
+    started: input.sessionStatus.started,
+    restartBackoff: backoff?.consecutiveFailures || backoff?.blockedUntilExplicitReset ? backoff : undefined,
+    lsp: input.context.lsp && compact({ enabled: input.context.lsp.enabled, reason: input.context.lsp.reason }),
+    indexView: input.context.indexView && compact({ state: input.context.indexView.state, snapshotId: input.context.indexView.snapshotId }),
+    javaIndex: input.javaIndex && compact({
+      state: input.javaIndex.state,
+      files: input.javaIndex.files,
+      coverage: summarizeCoverage(input.javaIndex),
+      pendingBackground: input.javaIndex.pendingBackground
+    })
+  });
+}
+
 function statusSummary(input: StatusSummaryInput): Record<string, unknown> {
   return compact({
     ...summarizeSessionStatus(input.sessionStatus),
@@ -195,10 +221,11 @@ export function javaStatusFromMemory(
   state: { resolved: ResolvedRepo; context?: ToolContext; labels: ViewLabels; javaIndex?: JavaIndexStatus; layout?: LayoutContext; indexPreparation?: IndexPreparation },
   args: z.infer<z.ZodObject<typeof statusSchema>>
 ): Record<string, unknown> {
+  const detail = resolveDetail(args.detail);
   const { resolved, context } = state;
   const sessionStatus = context?.session.status();
   const indexPreparation = state.indexPreparation && indexPreparationStatus(resolved.repoRoot, state.indexPreparation);
-  if (args.detail === undefined || args.detail === "compact") {
+  if (detail === "compact") {
     const { labels, javaIndex } = state;
     const backoff = sessionStatus?.restartBackoff;
     return compact({
@@ -231,7 +258,7 @@ export function javaStatusFromMemory(
     javaIndex: state.javaIndex,
     note: "Status without start reads memory only; it does not start a workspace index or JDT LS."
   });
-  if (isDiagnosticDetail(args.detail)) return full;
+  if (isDiagnosticDetail(detail)) return full;
   return compact({
     ...(sessionStatus ? summarizeSessionStatus(sessionStatus) : { state: "NEW", started: false }),
     repoRoot: resolved.repoRoot,
@@ -262,6 +289,17 @@ function summarizeJavaIndex(status: JavaIndexStatus): Record<string, unknown> {
     pendingBackground: status.pendingBackground,
     db: status.db,
     builder: status.builder
+  });
+}
+
+function disabledCompact(status: DisabledStatus): Record<string, unknown> {
+  return compact({
+    version: 2,
+    repoRoot: status.repoRoot,
+    repoHash: status.repoHash,
+    lsp: status.lsp && compact({ enabled: status.lsp.enabled, reason: status.lsp.reason }),
+    started: false,
+    note: status.note
   });
 }
 

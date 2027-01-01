@@ -80,16 +80,53 @@ test("java_diagnostics summarizes repo-relative diagnostics by default", async (
       async diagnosticsFor(files: string[], _waitMs: number, budget?: DeadlineBudget) {
         observedBudget = budget;
         return {
-          [files[0]]: [{
-            range: {
-              start: { line: 4, character: 8 },
-              end: { line: 4, character: 20 }
+          [files[0]]: [
+            {
+              range: {
+                start: { line: 4, character: 8 },
+                end: { line: 4, character: 20 }
+              },
+              severity: 1,
+              code: "compiler.err.cant.resolve",
+              source: "Java",
+              message: "cannot find symbol"
             },
-            severity: 1,
-            code: "compiler.err.cant.resolve",
-            source: "Java",
-            message: "cannot find symbol"
-          }]
+            {
+              range: {
+                start: { line: 5, character: 2 },
+                end: { line: 5, character: 10 }
+              },
+              severity: 2,
+              source: "Java",
+              message: "unused variable"
+            },
+            {
+              range: {
+                start: { line: 6, character: 2 },
+                end: { line: 6, character: 10 }
+              },
+              severity: 3,
+              source: "Java",
+              message: "informational note"
+            },
+            {
+              range: {
+                start: { line: 7, character: 2 },
+                end: { line: 7, character: 10 }
+              },
+              severity: 4,
+              source: "Java",
+              message: "hint message"
+            },
+            {
+              range: {
+                start: { line: 8, character: 2 },
+                end: { line: 8, character: 10 }
+              },
+              source: "Java",
+              message: "no severity"
+            }
+          ]
         };
       }
     }
@@ -101,22 +138,30 @@ test("java_diagnostics summarizes repo-relative diagnostics by default", async (
   const diagnostic = record(await javaDiagnostics(context, { files: ["src/main/java/demo/DemoService.java"], waitMs: 0, detail: "diagnostic" }, request));
 
   assert.equal(defaultCompact.version, 2);
-  assert.equal(defaultCompact.totalDiagnostics, 1);
-  assert.deepEqual(Object.keys((defaultCompact.files as Array<Record<string, unknown>>)[0] ?? {}).sort(), ["diagnostics", "path"]);
+  assert.equal(defaultCompact.totalDiagnostics, 5);
+  const compactFile = (defaultCompact.files as Array<Record<string, unknown>>)[0] ?? {};
+  assert.deepEqual(Object.keys(compactFile).sort(), ["diagnostics", "path"]);
+  const compactDiags = compactFile.diagnostics as Array<Record<string, unknown>>;
+  assert.deepEqual(compactDiags.map(item => item.severity), ["error", "warning", "info", "hint", undefined]);
+  assert.equal(Object.hasOwn(compactDiags[4] ?? {}, "severity"), false);
   assert.equal(Object.hasOwn(summary, "version"), false);
-  assert.equal(summary.totalDiagnostics, 1);
-  assert.equal((summary.files as Array<Record<string, unknown>>)[0]?.path, "src/main/java/demo/DemoService.java");
-  assert.equal((summary.files as Array<Record<string, unknown>>)[0]?.diagnosticCount, 1);
+  assert.equal(summary.totalDiagnostics, 5);
+  const summaryFile = (summary.files as Array<Record<string, unknown>>)[0] ?? {};
+  assert.equal(summaryFile.path, "src/main/java/demo/DemoService.java");
+  assert.equal(summaryFile.diagnosticCount, 5);
+  assert.deepEqual((summaryFile.diagnostics as Array<Record<string, unknown>>).map(item => item.severity), ["error", "warning", "info", "hint", undefined]);
   assert.equal(Object.hasOwn(summary, "diagnostics"), false);
   assert.equal((diagnostic.files as string[])[0], sourceFile);
   assert.equal(Object.hasOwn(diagnostic, "diagnostics"), true);
+  const rawDiags = (diagnostic.diagnostics as Record<string, Array<{ severity?: number }>>)[sourceFile] ?? [];
+  assert.deepEqual(rawDiags.map(item => item.severity), [1, 2, 3, 4, undefined], "diagnostic mode preserves raw JDT numeric severities");
   assert.equal(observedBudget, requestBudget, "the public request budget must reach diagnostics startup/wait work");
   const files = ["src/main/java/demo/DemoService.java", "src/main/java/demo/Other.java"];
   const slim = record(await javaDiagnostics(context, z.object(diagnosticsSchema).parse({ files, detail: "compact", waitMs: 0 }), request));
   const items = slim.files as Array<Record<string, unknown>>;
   assert.equal(slim.version, 2);
-  assert.equal(slim.totalDiagnostics, 1);
-  assert.deepEqual(items[0], { path: files[0], diagnostics: (defaultCompact.files as Array<Record<string, unknown>>)[0]?.diagnostics });
+  assert.equal(slim.totalDiagnostics, 5);
+  assert.deepEqual(items[0], { path: files[0], diagnostics: compactFile.diagnostics });
   assert.deepEqual(items[1], { path: files[1], diagnostics: [] });
 });
 
@@ -184,6 +229,11 @@ test("java_symbol (query/position/references operations) omits raw uri ranges un
   assert.equal(Object.hasOwn(symbolLocation, "range"), false);
   assert.equal(Object.hasOwn(diagnosticLocation, "uri"), true);
   assert.equal(Object.hasOwn(diagnosticLocation, "range"), true);
+  assert.equal(symbolSummary.externalSymbolsSuppressed, 0);
+  assert.equal(positionSummary.externalDefinitionsSuppressed, 0);
+  assert.equal(positionSummary.externalImplementationsSuppressed, 0);
+  assert.equal(referencesSummary.externalReferencesSuppressed, 0);
+  assert.equal(referencesSummary.truncated, false);
   assert.equal(positionSummary.file, "src/main/java/demo/DemoService.java");
   assert.equal(referencesSummary.matchedReferences, 2);
   assert.equal(referencesSummary.returnedReferences, 2);
@@ -254,15 +304,73 @@ test("semantic tools never emit locations from outside the repository", async ()
     ["DemoService"],
     "a symbol whose only location is outside the repo is dropped"
   );
+  assert.equal(symbolQuery.externalSymbolsSuppressed, 1);
 
   const positionResult = results[2];
   assert.equal((positionResult.definitions as unknown[]).length, 1);
+  assert.equal(positionResult.externalDefinitionsSuppressed, 1);
   assert.equal((positionResult.implementations as unknown[]).length, 0);
+  assert.equal(positionResult.externalImplementationsSuppressed, 1);
 
   const referencesResult = results[4];
   assert.equal(referencesResult.totalReferences, 3, "the raw JDT total is still reported");
   assert.equal(referencesResult.matchedReferences, 1);
   assert.equal(referencesResult.externalReferencesSuppressed, 2);
+});
+
+test("java_symbol operation=references sets positionsTruncated and top-level truncated on positionsPerFile boundary", async () => {
+  const otherFile = path.join(repoRoot, "src", "main", "java", "demo", "OtherService.java");
+  const otherUri = pathToFileURL(otherFile).toString();
+  const otherLocationAt = (line: number, column: number) => ({
+    uri: otherUri,
+    range: {
+      start: { line: line - 1, character: column - 1 },
+      end: { line: line - 1, character: column + 3 }
+    }
+  });
+  let returnedItems: Array<ReturnType<typeof locationAt>> = [];
+  const context = {
+    repoRoot,
+    session: {
+      status() { return { state: "READY" }; },
+      async references() {
+        return {
+          items: returnedItems,
+          totalReferences: returnedItems.length,
+          truncated: false
+        };
+      }
+    }
+  } as never;
+
+  // Empty
+  returnedItems = [];
+  const empty = record(await javaSymbol(context, { operation: "references", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 }));
+  assert.equal(empty.truncated, false);
+  assert.deepEqual(empty.groups, []);
+
+  // Exact limit (3 references in one file with positionsPerFile=3): not truncated
+  returnedItems = [locationAt(5, 9), locationAt(7, 9), locationAt(9, 9)];
+  const atLimit = record(await javaSymbol(context, { operation: "references", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 }));
+  assert.equal(atLimit.truncated, false);
+  const atLimitFile = ((atLimit.groups as Array<Record<string, unknown>>)[0]?.files as Array<Record<string, unknown>>)[0];
+  assert.equal(atLimitFile?.referenceCount, 3);
+  assert.equal((atLimitFile?.positions as unknown[]).length, 3);
+  assert.equal(Object.hasOwn(atLimitFile ?? {}, "positionsTruncated"), false);
+
+  // Limit + 1 (4 references in DemoService.java, 2 in OtherService.java with positionsPerFile=3)
+  returnedItems = [locationAt(5, 9), locationAt(7, 9), locationAt(9, 9), locationAt(11, 9), otherLocationAt(3, 5), otherLocationAt(4, 5)];
+  const overLimit = record(await javaSymbol(context, { operation: "references", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 }));
+  assert.equal(overLimit.truncated, true);
+  const files = ((overLimit.groups as Array<Record<string, unknown>>)[0]?.files as Array<Record<string, unknown>>);
+  const capped = files.find(f => f.path === "src/main/java/demo/DemoService.java");
+  const uncapped = files.find(f => f.path === "src/main/java/demo/OtherService.java");
+  assert.equal(capped?.referenceCount, 4);
+  assert.equal((capped?.positions as unknown[]).length, 3);
+  assert.equal(capped?.positionsTruncated, true);
+  assert.equal(uncapped?.referenceCount, 2);
+  assert.equal((uncapped?.positions as unknown[]).length, 2);
+  assert.equal(Object.hasOwn(uncapped ?? {}, "positionsTruncated"), false);
 });
 
 class NoLspSession {
@@ -513,26 +621,29 @@ test("java_symbol operation=outline: the public wire is the documented envelope 
   const allowedEntryKeys = new Set(["kind", "name", "signature", "signatureOmitted", "startLine", "endLine", "selection", "stability", "symbolId", "evidenceHandle", "containsNearLine"]);
   for (const call of [
     { operation: "outline", file: relativePath },
-    { operation: "outline", file: relativePath, nearLine: methodCount + 3, limit: 20 },
-    { operation: "outline", file: relativePath, nearLine: 30, limit: 20, detail: "diagnostic" },
-    { operation: "outline", file: relativePath, limit: 1, detail: "diagnostic" }
+    { operation: "outline", file: relativePath, nearLine: methodCount + 3, limit: 20, detail: "summary" as const },
+    { operation: "outline", file: relativePath, nearLine: 30, limit: 20, detail: "diagnostic" as const },
+    { operation: "outline", file: relativePath, limit: 1, detail: "diagnostic" as const }
   ]) {
     const out = record(await javaSymbol(context, call as unknown as Parameters<typeof javaSymbol>[1], request));
     const wire = JSON.stringify(out);
     assert.ok(Buffer.byteLength(wire, "utf8") <= 4096, `outline wire ${Buffer.byteLength(wire, "utf8")} B exceeds 4096 for ${JSON.stringify(call)}`);
     const envelope = ["contentHash", "entries", "generation", "indexView", "omittedSymbols", "reasons", "relativePath", "schemaVersion", "scopeState"];
-    if ("detail" in call) assert.deepEqual(Object.keys(out).sort(), [...envelope, "diagnostic"].sort());
+    if (call.detail === "diagnostic") assert.deepEqual(Object.keys(out).sort(), [...envelope, "diagnostic"].sort());
     else assert.deepEqual(Object.keys(out).sort(), envelope);
     assert.equal(out.schemaVersion, "java-outline/v1");
     assert.equal(out.relativePath, relativePath);
     assert.equal(out.generation, 4);
-    assert.deepEqual(out.indexView, indexView);
+    assert.deepEqual(
+      out.indexView,
+      call.detail === undefined ? { state: indexView.state, workspaceId: indexView.workspaceId } : indexView
+    );
     assert.equal(wire.includes("declarationKey"), false);
     assert.equal(/"(?:type:v2|method:v3|field):/.test(wire), false, "no raw declaration key on the wire");
     const entries = out.entries as Array<Record<string, unknown>>;
     assert.ok(entries.length > 0);
     assert.equal(Number(out.omittedSymbols) + entries.length, methodCount + 1, "every declaration is either listed or counted as omitted");
-    if ("detail" in call) {
+    if (call.detail === "diagnostic") {
       assert.ok(call.limit !== undefined);
       const diagnostic = record(out.diagnostic);
       assert.ok(typeof diagnostic.elapsedMs === "number" && Number.isFinite(diagnostic.elapsedMs) && diagnostic.elapsedMs >= 0);

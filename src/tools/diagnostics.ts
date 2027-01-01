@@ -6,7 +6,7 @@ import { normalizeRepoFile } from "../repo-layout.js";
 import type { LspDiagnostic } from "../jdtls-session.js";
 import type { RequestContext } from "../runtime/request-context.js";
 import type { ToolContext } from "./context.js";
-import { compact, describeFile, detailSchema, isDiagnosticDetail } from "./shared.js";
+import { compact, describeFile, detailSchema, diagnosticSeverityName, isDiagnosticDetail, resolveDetail } from "./shared.js";
 
 export const diagnosticsSchema = {
   projectId: z.string().min(1).optional(),
@@ -21,21 +21,22 @@ export async function javaDiagnostics(
   args: z.infer<z.ZodObject<typeof diagnosticsSchema>>,
   request?: Pick<RequestContext, "budget">
 ): Promise<unknown> {
+  const detail = resolveDetail(args.detail);
   const files = args.files.map(file => normalizeRepoFile(context.repoRoot, file));
   const diagnostics = await context.session.diagnosticsFor(files, args.waitMs, request?.budget);
-  if (isDiagnosticDetail(args.detail)) {
+  if (isDiagnosticDetail(detail)) {
     return {
       files,
       diagnostics
     };
   }
-  const brief = args.detail === undefined || args.detail === "compact";
+  const brief = detail === "compact";
   return {
     ...(brief ? { version: 2 } : {}),
     totalDiagnostics: files.reduce((sum, file) => sum + (diagnostics[file]?.length || 0), 0),
     files: files.map(file => {
       const items = diagnostics[file] || [];
-      const info = describeFile(context.repoRoot, file);
+      const info = describeFile(context.repoRoot, file, detail);
       return { ...(brief ? { path: info.path } : { ...info, diagnosticCount: items.length }), diagnostics: items.map(formatDiagnostic) };
     })
   };
@@ -43,7 +44,7 @@ export async function javaDiagnostics(
 
 function formatDiagnostic(diagnostic: LspDiagnostic): Record<string, unknown> {
   return compact({
-    severity: diagnostic.severity,
+    severity: diagnosticSeverityName(diagnostic.severity),
     source: diagnostic.source,
     code: diagnostic.code,
     message: diagnostic.message,

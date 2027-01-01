@@ -10,7 +10,7 @@ import { noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
 import { lspDisabledError } from "../repo-resolver.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { ToolContext } from "./context.js";
-import { detailSchema, type CanonicalDetail } from "./shared.js";
+import { detailSchema, resolveDetail, type CanonicalDetail } from "./shared.js";
 import { waitStaticIndexReady } from "./symbol.js";
 import { locateSymbol } from "./symbol-target.js";
 import type { ImpactAnchorInput, ImpactOptions, ImpactResult, ImpactVerbosity } from "../agent-types.js";
@@ -149,7 +149,11 @@ function resolveImpactVerbosity(detail?: CanonicalDetail, legacyVerbosity?: Impa
   if (mappedDetail !== undefined && legacyVerbosity !== undefined && mappedDetail !== legacyVerbosity) {
     throw new JavaIntelligenceError("INVALID_INPUT", 'Conflicting detail and legacy verbosity values; pass only detail="compact"|"summary"|"diagnostic".');
   }
-  return mappedDetail ?? legacyVerbosity ?? "compact";
+  if (legacyVerbosity !== undefined) {
+    return legacyVerbosity;
+  }
+  const resolved = resolveDetail(detail);
+  return resolved === "summary" ? "standard" : resolved;
 }
 
 function readLegacyProfile(args: unknown): z.infer<typeof impactProfileSchema> | undefined {

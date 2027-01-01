@@ -608,8 +608,8 @@ test("MAC11 public symbol freezes STALE labels, suppresses misses, then converge
     const workspace = await owner.workspace(root);
     await until(() => workspace.trackerStatus() === "FRESH" && !workspace.status().roundInFlight, "initial FRESH");
     const before = owner.store.binding(workspace.workspaceId)!;
-    const query = async (name: string) => {
-      const result = await client!.callTool({ name: "java_symbol", arguments: { repoRoot: root, query: name, searchMode: "exact", preview: "none" } });
+    const query = async (name: string, extra?: Record<string, unknown>) => {
+      const result = await client!.callTool({ name: "java_symbol", arguments: { repoRoot: root, query: name, searchMode: "exact", preview: "none", ...extra } });
       assert.notEqual(result.isError, true, toolText(result));
       return toolJson(result);
     };
@@ -621,7 +621,7 @@ test("MAC11 public symbol freezes STALE labels, suppresses misses, then converge
     emit(0x1000 | FSEVENT_FLAGS.ItemIsFile, path.join(root, relative));
     await until(() => entered, "held edit round");
     const started = performance.now();
-    const stale = await query("com.acme.Ready#addedMac11()");
+    const stale = await query("com.acme.Ready#addedMac11()", { detail: "summary" });
     const elapsedMs = performance.now() - started;
     assert.equal(stale.scopeState, "PARTIAL");
     assert.equal(stale.exact, undefined);
@@ -633,8 +633,8 @@ test("MAC11 public symbol freezes STALE labels, suppresses misses, then converge
     assert.ok(elapsedMs < 5000, `prepare must cap rather than wait for the held builder: ${elapsedMs}`);
     // Both static operations must keep the held view while the replacement round is paused.
     const [outline, evidence] = await Promise.all([
-      { operation: "outline", file: relative },
-      { operation: "evidence", file: relative, line: 1, column: 32 }
+      { operation: "outline", file: relative, detail: "summary" },
+      { operation: "evidence", file: relative, line: 1, column: 32, detail: "summary" }
     ].map(async args => {
       const result = await client!.callTool({ name: "java_symbol", arguments: { repoRoot: root, ...args } });
       assert.notEqual(result.isError, true, toolText(result));
@@ -824,7 +824,10 @@ test("MAC13 public symbolId survives an unrelated publish, misses after a signat
     assert.equal(Object.hasOwn(local[0]!.declaration, "symbolId"), false);
     assert.match(local[0]!.declaration.evidenceHandle!, /^jev:mac1:/);
     const jobs = "src/main/java/com/acme/Jobs.java";
-    const outline = await ok("java_symbol", { operation: "outline", file: jobs });
+    const outlineCompact = await ok("java_symbol", { operation: "outline", file: jobs });
+    assert.equal(outlineCompact.scopeState, "READY");
+    assert.deepEqual(outlineCompact.indexView, { state: "FRESH", workspaceId: workspace.workspaceId });
+    const outline = await ok("java_symbol", { operation: "outline", file: jobs, detail: "summary" });
     assert.equal(outline.scopeState, "READY");
     const entries = outline.entries as Declaration[];
     const localEntry = entries.find(entry => entry.kind === "type" && entry.name === "LocalStep");
@@ -1115,6 +1118,7 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
           assert.ok(tool, `${name} must be registered`);
           const props = tool.inputSchema.properties as Record<string, { description?: string; enum?: string[] }>;
           assert.ok(props.detail?.description && props.detail.description.length > 0, `${name}.detail must be described`);
+          assert.match(props.detail.description, /^compact \(default/, `${name}.detail must document compact as the default`);
           for (const value of ["compact", "summary", "diagnostic"]) {
             assert.ok(props.detail.enum?.includes(value), `${name}.detail enum must include ${value}`);
           }
@@ -1146,6 +1150,28 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
         const statusCompactJson = toolJson(statusCompact) as Record<string, unknown>;
         assert.equal(statusCompactJson.version, 2);
         assert.equal(Object.hasOwn(statusCompactJson, "resource"), false, "java_status(start=false, detail=compact) must omit resource");
+
+        // Daemon-level java_status (no repo selector) honors compact, summary, and diagnostic on both transports.
+        const daemonDefault = toolJson(await client.callTool({ name: "java_status", arguments: {} }));
+        const daemonCompact = toolJson(await client.callTool({ name: "java_status", arguments: { detail: "compact" } }));
+        const daemonSummary = toolJson(await client.callTool({ name: "java_status", arguments: { detail: "summary" } }));
+        const daemonDiagnostic = toolJson(await client.callTool({ name: "java_status", arguments: { detail: "diagnostic" } }));
+        assert.equal(daemonDefault.version, 2);
+        assert.deepEqual(daemonDefault, daemonCompact);
+        assert.equal(Object.hasOwn(daemonCompact, "resource"), false);
+        assert.equal(Object.hasOwn(daemonSummary, "version"), false);
+        assert.equal(Object.hasOwn(daemonSummary, "resource"), true);
+        assert.equal(Object.hasOwn(daemonDiagnostic, "runtimeBuild"), true);
+        assert.equal(Object.hasOwn(daemonDiagnostic, "resource"), true);
+        if (transportMode === "streamable_http") {
+          assert.equal(Object.hasOwn(daemonCompact.server, "uptimeMs"), false);
+          assert.equal(Object.hasOwn(daemonSummary.server, "uptimeMs"), true);
+        } else {
+          assert.equal(typeof daemonCompact.aliasCount, "number");
+          assert.equal(Object.hasOwn(daemonCompact, "aliases"), false);
+          assert.equal(Array.isArray(daemonSummary.aliases), true);
+          assert.equal(Array.isArray(daemonDiagnostic.activeRepos), true);
+        }
 
         // Invalid detail=locate on JDT operations must fail fast with INVALID_INPUT and a recovery hint.
         for (const args of [

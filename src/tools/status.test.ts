@@ -58,7 +58,7 @@ test("status summary and diagnostics expose cold-index preparation without probi
   assert.equal(explicitSummary.rootSource, "explicit");
 });
 
-test("java_status exposes runtime build and root source metadata", async () => {
+test("java_status exposes runtime build and root source metadata in summary mode", async () => {
   const context = {
     repoRoot: "/tmp/demo",
     repoHash: "demo",
@@ -82,7 +82,12 @@ test("java_status exposes runtime build and root source metadata", async () => {
     }
   } as unknown as ToolContext;
 
-  const result = await javaStatus(context, { start: false });
+  const compactDefault = await javaStatus(context, { start: false });
+  assert.equal(compactDefault.version, 2);
+  assert.equal(Object.hasOwn(compactDefault, "rootSource"), false);
+  assert.equal(Object.hasOwn(compactDefault, "runtimeBuild"), false);
+
+  const result = await javaStatus(context, { start: false, detail: "summary" });
 
   assert.equal(result.rootSource, "explicit");
   assert.equal((result.layout as Record<string, unknown>).layoutProfile, "generic-java");
@@ -90,7 +95,7 @@ test("java_status exposes runtime build and root source metadata", async () => {
   assert.equal(typeof (result.runtimeBuild as Record<string, unknown>).defaultsFingerprint, "string");
 });
 
-test("java_status returns summary by default and keeps diagnostics explicit", async () => {
+test("java_status returns compact v2 by default and honors summary and diagnostic modes", async () => {
   const context = {
     repoRoot: "/tmp/demo",
     repoHash: "demo",
@@ -169,14 +174,24 @@ test("java_status returns summary by default and keeps diagnostics explicit", as
     }
   } as unknown as ToolContext;
 
-  const summary = await javaStatus(context, { start: false });
+  const defaultStart = await javaStatus(context, { start: true });
   const compactResult = await javaStatus(context, { start: true, detail: "compact" });
+  const summary = await javaStatus(context, { start: false, detail: "summary" });
   const diagnostic = await javaStatus(context, { start: false, detail: "diagnostic" });
 
-  assert.equal(summary.started, true);
+  assert.deepEqual(defaultStart, compactResult);
+  assert.equal(compactResult.version, 2);
+  assert.equal(compactResult.runtime, "ACTIVE");
+  assert.equal(compactResult.state, "READY");
   assert.equal(compactResult.started, true);
+  assert.deepEqual(compactResult.lsp, { enabled: true });
   assert.equal(Object.hasOwn(compactResult, "dataDir"), false);
   assert.equal(Object.hasOwn(compactResult, "rgCache"), false);
+  assert.equal(Object.hasOwn(compactResult, "layout"), false);
+  assert.equal(Object.hasOwn(compactResult, "runtimeBuild"), false);
+  assert.equal(Object.hasOwn(compactResult, "projectJdk"), false);
+  assert.equal(summary.started, true);
+  assert.equal(Object.hasOwn(summary, "version"), false);
   assert.equal(Object.hasOwn(summary, "dataDir"), false);
   assert.equal(Object.hasOwn(summary, "logFile"), false);
   assert.equal(Object.hasOwn(summary, "rgCache"), false);
@@ -191,7 +206,38 @@ test("java_status returns summary by default and keeps diagnostics explicit", as
   assert.match(diagnostic.semanticAutoPolicy as string, /auto runs live JDT semantic lookups only for service-profile anchors/);
 });
 
-test("java_status exposes db and builder fields without requiring diagnostic detail", async () => {
+test("java_status disabled LSP path honors compact, summary, and diagnostic detail", async () => {
+  const context = {
+    repoRoot: "/tmp/demo",
+    repoHash: "demo",
+    aliases: ["demo"],
+    layoutProfile: "generic-java",
+    rootSource: "explicit",
+    lsp: {
+      enabled: false,
+      matchedBy: "none",
+      effectiveRepoRoot: "/tmp/demo",
+      reason: "disabled in projects.json",
+      enableHint: "Enable in projects.json"
+    },
+    session: { status: () => testSessionStatus(false) },
+    router: { rgCacheStatus: () => ({ entries: 0 }) }
+  } as never;
+
+  const compactDisabled = await javaStatus(context, { start: true });
+  const summaryDisabled = await javaStatus(context, { start: true, detail: "summary" });
+  const diagnosticDisabled = await javaStatus(context, { start: true, detail: "diagnostic" });
+
+  assert.equal(compactDisabled.version, 2);
+  assert.equal(compactDisabled.started, false);
+  assert.deepEqual(compactDisabled.lsp, { enabled: false, reason: "disabled in projects.json" });
+  assert.equal(Object.hasOwn(compactDisabled, "layout"), false);
+  assert.equal(Object.hasOwn(summaryDisabled, "version"), false);
+  assert.equal(Object.hasOwn(summaryDisabled, "layout"), true);
+  assert.equal(Object.hasOwn(diagnosticDisabled, "rootWarnings"), true);
+});
+
+test("java_status exposes db and builder fields in summary mode without requiring diagnostic detail", async () => {
   const context = {
     repoRoot: "/tmp/demo",
     session: { status: () => testSessionStatus(false) },
@@ -225,7 +271,13 @@ test("java_status exposes db and builder fields without requiring diagnostic det
     }
   } as unknown as ToolContext;
 
-  const result = await javaStatus(context, { start: false });
+  const compactResult = await javaStatus(context, { start: false });
+  const compactIndex = compactResult.javaIndex as Record<string, unknown>;
+  assert.equal(compactResult.version, 2);
+  assert.equal(compactIndex.files, 12);
+  assert.equal(Object.hasOwn(compactIndex, "db"), false);
+
+  const result = await javaStatus(context, { start: false, detail: "summary" });
   const javaIndex = result.javaIndex as Record<string, unknown>;
   assert.equal(javaIndex.files, 12);
   assert.deepEqual(javaIndex.db, { bytes: 4096, cacheKb: 32768 });
