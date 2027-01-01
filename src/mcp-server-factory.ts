@@ -9,7 +9,7 @@ import { readRuntimeBuild } from "./build-info.js";
 import type { ManagedToolContext } from "./repo-runtime-manager.js";
 import type { RequestOptionsInput } from "./runtime/request-context.js";
 import { lspDisabledError, type RepoSelector } from "./repo-resolver.js";
-import { JavaIntelligenceError, type JavaIntelligenceErrorCode } from "./runtime/intelligence-error.js";
+import { JAVA_INTELLIGENCE_ERROR_RECOVERY, JavaIntelligenceError, type JavaIntelligenceErrorCode } from "./runtime/intelligence-error.js";
 import { IndexNotReadyError, withIndexReadiness } from "./runtime/index-readiness.js";
 import type { RequestContext } from "./runtime/request-context.js";
 import { diagnosticsSchema, javaDiagnostics } from "./tools/diagnostics.js";
@@ -381,11 +381,51 @@ function jsonResult(value: unknown): ToolResult {
 }
 
 function errorResult(error: unknown): ToolResult {
-  const message = error instanceof IndexNotReadyError ? JSON.stringify(error.recovery) : error instanceof Error ? error.message : String(error);
+  if (error instanceof IndexNotReadyError) {
+    return {
+      isError: true,
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          ...error.recovery,
+          errorCode: error.code,
+          message: error.message
+        })
+      }],
+      // Not structuredContent: some clients show that instead of the text.
+      _meta: { errorCode: error.code }
+    };
+  }
+  if (error instanceof JavaIntelligenceError) {
+    const recovery = JAVA_INTELLIGENCE_ERROR_RECOVERY[error.code];
+    return {
+      isError: true,
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          status: "ERROR",
+          errorCode: error.code,
+          message: error.message,
+          retryable: recovery.retryable,
+          hint: recovery.hint
+        })
+      }],
+      // Not structuredContent: some clients show that instead of the text.
+      _meta: { errorCode: error.code }
+    };
+  }
+  const message = error instanceof Error ? error.message : String(error);
   return {
     isError: true,
-    content: [{ type: "text", text: message }],
+    content: [{
+      type: "text",
+      text: JSON.stringify({
+        status: "ERROR",
+        errorCode: "INTERNAL_ERROR",
+        message,
+        retryable: false
+      })
+    }]
     // Not structuredContent: some clients show that instead of the text.
-    ...(error instanceof JavaIntelligenceError ? { _meta: { errorCode: error.code } } : {})
   };
 }

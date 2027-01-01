@@ -38,6 +38,9 @@ function assertColdRecovery(result, repoRoot) {
   assert.equal(result._meta?.errorCode, "INDEX_PARTIAL");
   const value = JSON.parse(result.content.filter(item => item.type === "text").map(item => item.text).join(""));
   assert.equal(value.status, "INDEX_NOT_READY");
+  assert.equal(value.errorCode, "INDEX_PARTIAL");
+  assert.equal(typeof value.message, "string");
+  assert.ok(value.message.includes(repoRoot), value.message);
   assert.equal(value.repoRoot, repoRoot);
   assert.equal(value.indexView.state, "NOT_READY");
   assert.equal(value.retryable, true);
@@ -212,7 +215,14 @@ test("K12: public MCP rejects a zero deadline explicitly and settles the request
     const began = performance.now();
     const result = await raw("java_impact", { file: "m2/src/main/java/demo/WordService.java", line: 3, column: 14, semanticPolicy: "fast", deadlineMs: 0 });
     assert.equal(result.isError, true);
-    assert.match(JSON.stringify(result.content), /deadlineMs|greater|positive|>=1/);
+    assert.equal(result._meta?.errorCode, "INVALID_INPUT");
+    const envelope = JSON.parse(result.content.filter(item => item.type === "text").map(item => item.text).join(""));
+    assert.equal(envelope.status, "ERROR");
+    assert.equal(envelope.errorCode, "INVALID_INPUT");
+    assert.equal(envelope.retryable, false);
+    assert.equal(typeof envelope.hint, "string");
+    assert.ok(envelope.hint.length > 0);
+    assert.match(envelope.message, /deadlineMs|greater|positive|>=1/);
     assert.ok(performance.now() - began < 5000);
   });
 });

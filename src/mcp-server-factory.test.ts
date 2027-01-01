@@ -22,6 +22,7 @@ import { parseEvidenceHandle } from "./java-index/symbol-identity.js";
 import { FSEVENT_FLAGS } from "./java-index/snapshot/workspace-tracker.js";
 import { RepoRuntimeManager } from "./repo-runtime-manager.js";
 import { NoopCrossProcessLeaseStore } from "./cross-process-lease.js";
+import { JAVA_INTELLIGENCE_ERROR_RECOVERY, JavaIntelligenceError, type JavaIntelligenceErrorCode } from "./runtime/intelligence-error.js";
 import { deferred } from "./test-support/fake-jdtls.test.js";
 
 const expectedTools = [...PUBLIC_JAVA_TOOLS].sort();
@@ -276,11 +277,22 @@ test("protocol factory creates independent servers over one shared application",
     assert.equal(globalShutdown.isError, true);
     assert.match(toolText(globalShutdown), /not available on the shared daemon/);
     assert.deepEqual(globalShutdown._meta, { errorCode: "INVALID_INPUT" });
+    const globalShutdownError = toolJson(globalShutdown);
+    assert.equal(globalShutdownError.status, "ERROR");
+    assert.equal(globalShutdownError.errorCode, "INVALID_INPUT");
+    assert.equal(globalShutdownError.retryable, false);
+    assert.match(String(globalShutdownError.message), /not available on the shared daemon/);
+    assert.equal(globalShutdownError.hint, JAVA_INTELLIGENCE_ERROR_RECOVERY.INVALID_INPUT.hint);
 
     const implicitQuery = await second.client.callTool({ name: "java_symbol", arguments: { query: "Demo" } });
     assert.equal(implicitQuery.isError, true);
     assert.match(toolText(implicitQuery), /requires an explicit repoRoot/);
     assert.deepEqual(implicitQuery._meta, { errorCode: "INVALID_INPUT" });
+    const implicitQueryError = toolJson(implicitQuery);
+    assert.equal(implicitQueryError.status, "ERROR");
+    assert.equal(implicitQueryError.errorCode, "INVALID_INPUT");
+    assert.equal(implicitQueryError.retryable, false);
+    assert.match(String(implicitQueryError.message), /requires an explicit repoRoot/);
   } finally {
     await second.client.close();
     await application.close();
@@ -307,8 +319,11 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
   try {
     const symbol = await client.callTool({ name: "java_symbol", arguments: { projectId: "sample", query: "Sample" } });
     assert.equal(symbol.isError, true);
+    assert.equal(Object.hasOwn(symbol, "structuredContent"), false);
     const symbolRecovery = JSON.parse(toolText(symbol));
     assert.equal(symbolRecovery.status, "INDEX_NOT_READY");
+    assert.equal(symbolRecovery.errorCode, "INDEX_PARTIAL");
+    assert.equal(symbolRecovery.message, `Static Java index is not ready for ${repoRoot} (UNAVAILABLE).`);
     assert.equal(symbolRecovery.repoRoot, repoRoot);
     assert.equal(symbolRecovery.preparation.state, "UNAVAILABLE");
     assert.equal(symbolRecovery.retryable, false);
@@ -338,6 +353,11 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
       const badSymbol = await client.callTool({ name: "java_symbol", arguments: badSymbolArgs });
       assert.equal(badSymbol.isError, true, JSON.stringify(badSymbolArgs));
       assert.deepEqual(badSymbol._meta, { errorCode: "INVALID_INPUT" }, JSON.stringify(badSymbolArgs));
+      const badSymbolError = toolJson(badSymbol);
+      assert.equal(badSymbolError.status, "ERROR");
+      assert.equal(badSymbolError.errorCode, "INVALID_INPUT");
+      assert.equal(badSymbolError.retryable, false);
+      assert.equal(badSymbolError.hint, JAVA_INTELLIGENCE_ERROR_RECOVERY.INVALID_INPUT.hint);
     }
 
     const status = await client.callTool({ name: "java_status", arguments: { repoRoot, start: false } });
@@ -348,17 +368,26 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
     assert.equal(missingSelector.isError, true);
     assert.match(toolText(missingSelector), /requires an explicit repoRoot/);
     assert.deepEqual(missingSelector._meta, { errorCode: "INVALID_INPUT" });
+    assert.equal(toolJson(missingSelector).errorCode, "INVALID_INPUT");
+    assert.equal(toolJson(missingSelector).retryable, false);
 
     const outsideRepo = await client.callTool({ name: "java_symbol", arguments: { repoRoot, query: "Sample", file: "../outside.java" } });
     assert.equal(outsideRepo.isError, true);
     assert.match(toolText(outsideRepo), /outside resolved repo root/);
     assert.deepEqual(outsideRepo._meta, { errorCode: "OUTSIDE_REPO" });
+    assert.equal(toolJson(outsideRepo).errorCode, "OUTSIDE_REPO");
+    assert.equal(toolJson(outsideRepo).retryable, false);
 
     const lspDisabledDiag = await client.callTool({ name: "java_diagnostics", arguments: { repoRoot, files: ["Sample.java"] } });
     assert.equal(lspDisabledDiag.isError, true);
     assert.deepEqual(lspDisabledDiag._meta, { errorCode: "JDT_CONFIG_ERROR" });
     assert.match(toolText(lspDisabledDiag), /lspEnabled=false|not LSP-enabled/);
     assert.match(toolText(lspDisabledDiag), /register-alias\.sh'? --enable-lsp sample /);
+    const lspDisabledError = toolJson(lspDisabledDiag);
+    assert.equal(lspDisabledError.status, "ERROR");
+    assert.equal(lspDisabledError.errorCode, "JDT_CONFIG_ERROR");
+    assert.equal(lspDisabledError.retryable, false);
+    assert.equal(lspDisabledError.hint, JAVA_INTELLIGENCE_ERROR_RECOVERY.JDT_CONFIG_ERROR.hint);
 
     const lspDisabledImpact = await client.callTool({
       name: "java_impact",
@@ -373,7 +402,13 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
     });
     const uncoded = await client.callTool({ name: "java_status", arguments: { repoRoot, start: false } });
     assert.equal(uncoded.isError, true);
-    assert.equal(toolText(uncoded), "unexpected internal failure");
+    assert.equal(Object.hasOwn(uncoded, "structuredContent"), false);
+    assert.deepEqual(toolJson(uncoded), {
+      status: "ERROR",
+      errorCode: "INTERNAL_ERROR",
+      message: "unexpected internal failure",
+      retryable: false
+    });
     assert.equal(uncoded._meta, undefined);
   } finally {
     await client.close();
@@ -418,6 +453,11 @@ test("java_symbol static discovery returns DISCOVERY_UNSUPPORTED and java_impact
       const res = await client.callTool({ name: "java_symbol", arguments: unsupportedArgs });
       assert.equal(res.isError, true, JSON.stringify(unsupportedArgs));
       assert.deepEqual(res._meta, { errorCode: "DISCOVERY_UNSUPPORTED" }, JSON.stringify(unsupportedArgs));
+      const unsupportedError = toolJson(res);
+      assert.equal(unsupportedError.status, "ERROR");
+      assert.equal(unsupportedError.errorCode, "DISCOVERY_UNSUPPORTED");
+      assert.equal(unsupportedError.retryable, false);
+      assert.equal(unsupportedError.hint, JAVA_INTELLIGENCE_ERROR_RECOVERY.DISCOVERY_UNSUPPORTED.hint);
     }
 
     for (const target of [
@@ -429,6 +469,8 @@ test("java_symbol static discovery returns DISCOVERY_UNSUPPORTED and java_impact
       assert.deepEqual(res._meta, { errorCode: "INDEX_PARTIAL" }, JSON.stringify(target));
       const recovery = JSON.parse(toolText(res));
       assert.equal(recovery.status, "INDEX_NOT_READY");
+      assert.equal(recovery.errorCode, "INDEX_PARTIAL");
+      assert.equal(recovery.message, `Static Java index is not ready for ${repoRoot} (BUILDING).`);
       assert.deepEqual(recovery.preparation, { state: "BUILDING", phase: "full" });
       assert.equal(recovery.retryable, true);
       assert.equal(recovery.retryAfterMs, 15000);
@@ -950,13 +992,13 @@ test("MAC13 public symbolId survives an unrelated publish, misses after a signat
     // Mutually exclusive targets fail with a valid example.
     const both = await call("java_impact", { symbol: "com.acme.Orders#ship", file: "src/main/java/com/acme/Orders.java", line: 1, column: 1 });
     assert.equal(both.isError, true);
-    assert.match(toolText(both), /"symbol":"com\.example\.OrderService#create"/);
+    assert.match(String(toolJson(both).message), /"symbol":"com\.example\.OrderService#create"/);
     const neither = await call("java_impact", {});
     assert.equal(neither.isError, true);
-    assert.match(toolText(neither), /"symbol":"com\.example\.OrderService#create"/);
+    assert.match(String(toolJson(neither).message), /"symbol":"com\.example\.OrderService#create"/);
     const mixed = await call("java_symbol", { operation: "evidence", symbolId: ship.symbolId, line: 1 });
     assert.equal(mixed.isError, true);
-    assert.match(toolText(mixed), /"symbolId":"jsym:mac1:/);
+    assert.match(String(toolJson(mixed).message), /"symbolId":"jsym:mac1:/);
 
     // An unrelated publish keeps the id; a signature change makes it a miss with a re-locate hint, not a rebind.
     await publish("src/main/java/com/acme/Other.java", "package com.acme; public class Other { int changed; }\n");
@@ -1029,12 +1071,77 @@ test("aborting an in-flight MCP request returns CANCELLED in _meta.errorCode", {
     controller.abort();
     const result = await pending;
     assert.equal(result.isError, true);
-    assert.equal(toolText(result), "MCP request was cancelled.");
+    assert.equal(Object.hasOwn(result, "structuredContent"), false);
+    assert.deepEqual(toolJson(result), {
+      status: "ERROR",
+      errorCode: "CANCELLED",
+      message: "MCP request was cancelled.",
+      retryable: true,
+      hint: JAVA_INTELLIGENCE_ERROR_RECOVERY.CANCELLED.hint
+    });
     assert.deepEqual(result._meta, { errorCode: "CANCELLED" });
   } finally {
     release.resolve();
     await finished.promise;
     while (application.state().activeRequests > 0) await Promise.resolve();
+    await application.close();
+  }
+});
+
+test("MCP error boundary emits compact JSON envelopes for all 17 JavaIntelligenceErrorCode values and uncoded errors", { timeout: 10000 }, async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "java-lsp-factory-envelopes-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root, "pom.xml"), "<project></project>");
+  const config = path.join(root, "projects.json");
+  await writeFile(config, JSON.stringify({ aliases: [] }));
+  const registry = new AliasRegistry(config);
+  const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
+  const runtimes = new RepoRuntimeManager(resolver, { index: false, gradleDomain: false, transportMode: "streamable_http" },
+    undefined, undefined, new NoopCrossProcessLeaseStore());
+  const application = new JavaLspApplication({ transportMode: "streamable_http", registry, resolver, runtimes,
+    cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] }) });
+  await application.initialize();
+
+  let nextFailure: unknown;
+  t.mock.method(runtimes, "statusOnly", async () => {
+    throw nextFailure;
+  });
+
+  const { client } = await connect(application, "error-envelopes");
+  try {
+    const allCodes = Object.keys(JAVA_INTELLIGENCE_ERROR_RECOVERY) as JavaIntelligenceErrorCode[];
+    assert.equal(allCodes.length, 17);
+    for (const code of allCodes) {
+      const message = `Failure for ${code} in 试卷 repo`;
+      nextFailure = new JavaIntelligenceError(code, message);
+      const result = await client.callTool({ name: "java_status", arguments: { repoRoot: root, start: false } });
+      assert.equal(result.isError, true, code);
+      assert.equal(Object.hasOwn(result, "structuredContent"), false, code);
+      const raw = toolText(result);
+      assert.equal(raw.includes("\n"), false, `${code} envelope must be compact JSON`);
+      assert.deepEqual(JSON.parse(raw), {
+        status: "ERROR",
+        errorCode: code,
+        message,
+        retryable: JAVA_INTELLIGENCE_ERROR_RECOVERY[code].retryable,
+        hint: JAVA_INTELLIGENCE_ERROR_RECOVERY[code].hint
+      }, code);
+      assert.deepEqual(result._meta, { errorCode: code }, code);
+    }
+
+    nextFailure = "raw non-error failure 试卷";
+    const uncoded = await client.callTool({ name: "java_status", arguments: { repoRoot: root, start: false } });
+    assert.equal(uncoded.isError, true);
+    assert.equal(Object.hasOwn(uncoded, "structuredContent"), false);
+    assert.equal(uncoded._meta, undefined);
+    assert.deepEqual(toolJson(uncoded), {
+      status: "ERROR",
+      errorCode: "INTERNAL_ERROR",
+      message: "raw non-error failure 试卷",
+      retryable: false
+    });
+  } finally {
+    await client.close();
     await application.close();
   }
 });
