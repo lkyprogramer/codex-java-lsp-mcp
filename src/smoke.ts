@@ -1,57 +1,88 @@
-// input: Built MCP server artifact and local environment variables.
-// output: Minimal tools/list and java_status smoke-test result.
-// pos: Local verification client for the generic Java LSP MCP bridge. stdio only relays, so the
-//      smoke starts its own isolated owner on a throwaway cache (scripts/owner-daemon.mjs).
-import { mkdtempSync } from "node:fs";
+// input: Built MCP server artifact and an optional explicit repository selector.
+// output: MCP tool inventory, retired requests and a static query over a private fixture.
+// pos: Local stdio compatibility check through a dedicated owner on a throwaway cache.
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { AliasRegistry } from "./alias-registry.js";
+import { verifyStaticSmokeQuery } from "./smoke-http.js";
 
 type OwnerDaemon = { relayEnv: Record<string, string>; stop(): Promise<void> };
-type OwnerDaemonModule = { startOwnerDaemon(options: { serverJs: string; cacheRoot: string; env: NodeJS.ProcessEnv; ephemeralCache: boolean }): Promise<OwnerDaemon> };
+type OwnerDaemonModule = { startOwnerDaemon(options: {
+  serverJs: string;
+  cacheRoot: string;
+  env: NodeJS.ProcessEnv;
+  ephemeralCache: boolean;
+  projects?: { aliases: Array<{ id: string; root: string; pinned: false; layoutProfile?: string }>; defaults: Record<string, never> };
+}): Promise<OwnerDaemon> };
 
-const scriptDir = import.meta.dirname;
-const projectDir = path.resolve(scriptDir, "..");
-const repoRoot = process.env.LISHUEDU_ROOT || process.cwd();
-const expectedTools = ["java_status", "java_impact", "java_symbol", "java_diagnostics", "java_runtime"];
+const projectDir = path.resolve(import.meta.dirname, "..");
+const expectedTools = ["java_diagnostics", "java_impact", "java_runtime", "java_status", "java_symbol"];
 const serverJs = path.join(projectDir, "dist", "server.js");
 
 const { startOwnerDaemon } = await import(pathToFileURL(path.join(projectDir, "scripts", "owner-daemon.mjs")).href) as OwnerDaemonModule;
-const owner = await startOwnerDaemon({ serverJs, cacheRoot: mkdtempSync(path.join(os.tmpdir(), "java-lsp-smoke-cache-")), env: process.env, ephemeralCache: true });
-// The relay resolves selector-free calls against its cwd: the repository under test.
-const transport = new StdioClientTransport({ command: process.execPath, args: [serverJs], cwd: repoRoot, env: owner.relayEnv, stderr: "inherit" });
-
+const fixture = mkdtempSync(path.join(os.tmpdir(), "java-lsp-stdio-smoke-"));
+let owner: OwnerDaemon | undefined;
 const client = new Client({ name: "codex-java-lsp-smoke", version: "0.1.0" });
 
 try {
-  await client.connect(transport);
-  const tools = await client.listTools();
-  const names = tools.tools.map(tool => tool.name).sort();
-  const expected = [...expectedTools].sort();
-  if (JSON.stringify(names) !== JSON.stringify(expected)) {
+  const repoRoot = path.join(fixture, "repo");
+  const sourceDir = path.join(repoRoot, "src/main/java");
+  mkdirSync(sourceDir, { recursive: true });
+  writeFileSync(path.join(sourceDir, "StaticSmoke.java"), "class StaticSmoke {}\n");
+  const selectedRoot = process.env.JAVA_LSP_SMOKE_REPO_ROOT;
+  const projectId = process.env.JAVA_LSP_SMOKE_PROJECT_ID;
+  if (selectedRoot && projectId) throw new Error("Smoke repoRoot and projectId are mutually exclusive.");
+  const projects: NonNullable<Parameters<OwnerDaemonModule["startOwnerDaemon"]>[0]["projects"]> = { aliases: [], defaults: {} };
+  if (projectId) {
+    const registry = new AliasRegistry();
+    await registry.reloadIfChanged();
+    const alias = registry.findById(projectId);
+    if (!alias) throw new Error(`Unknown smoke project alias: ${projectId}`);
+    projects.aliases.push({ id: alias.id, root: alias.root, layoutProfile: alias.layoutProfile, pinned: false });
+  }
+  owner = await startOwnerDaemon({ serverJs, cacheRoot: path.join(fixture, "cache"), env: process.env, ephemeralCache: true, projects });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [serverJs], cwd: repoRoot, env: owner.relayEnv, stderr: "inherit" }));
+
+  const names = (await client.listTools()).tools.map(tool => tool.name).sort();
+  if (JSON.stringify(names) !== JSON.stringify(expectedTools)) {
     throw new Error(`Unexpected tools: ${names.join(", ")}`);
   }
-  const selector = { repoRoot, start: false };
-  const shutdownSelector = { repoRoot, action: "shutdown" };
-  const status = await client.callTool({ name: "java_status", arguments: selector }, undefined, {
-    timeout: 180000
-  });
+
+  const statusSelector = projectId ? { projectId } : { repoRoot: selectedRoot && selectedRoot !== "." ? selectedRoot : repoRoot };
+  const status = await client.callTool({ name: "java_status", arguments: { ...statusSelector, start: false } });
   if (status.isError) {
     throw new Error(`java_status smoke failed: ${JSON.stringify(status.content)}`);
   }
-  const shutdown = await client.callTool({ name: "java_runtime", arguments: shutdownSelector }, undefined, {
-    timeout: 180000
-  });
-  if (shutdown.isError) {
-    throw new Error(`java_runtime shutdown smoke failed: ${JSON.stringify(shutdown.content)}`);
+  const retiredStart = await client.callTool({ name: "java_status", arguments: { repoRoot, start: true } });
+  if (retiredStart.isError) {
+    throw new Error(`java_status start=true smoke failed: ${JSON.stringify(retiredStart.content)}`);
   }
-  console.log(JSON.stringify({
-    tools: names,
-    status: status.content,
-    shutdown: shutdown.content
-  }, null, 2));
+  const startPayload = toolPayload(retiredStart);
+  if (startPayload.started !== false || !/permanently retired/.test(String(startPayload.note))) {
+    throw new Error(`java_status start=true smoke failed: ${JSON.stringify(retiredStart.content)}`);
+  }
+  const shutdown = await client.callTool({ name: "java_runtime", arguments: { repoRoot, action: "shutdown" } });
+  if (!shutdown.isError || shutdown._meta?.errorCode !== "JDT_REMOVED") {
+    throw new Error(`java_runtime retirement smoke failed: ${JSON.stringify(shutdown.content)}`);
+  }
+  const query = await verifyStaticSmokeQuery(client, { repoRoot, query: "StaticSmoke" });
+  console.log(JSON.stringify({ tools: names, status: status.content, retiredStart: retiredStart.content, shutdown: shutdown._meta, query }, null, 2));
 } finally {
-  try { await client.close(); } finally { await owner.stop(); }
+  try { await client.close(); }
+  finally {
+    await owner?.stop();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+function toolPayload(result: Record<string, unknown>): Record<string, unknown> {
+  const item = Array.isArray(result.content) ? result.content[0] : undefined;
+  if (item?.type !== "text" || typeof item.text !== "string") {
+    throw new Error("Expected text in MCP tool result.");
+  }
+  return JSON.parse(item.text);
 }

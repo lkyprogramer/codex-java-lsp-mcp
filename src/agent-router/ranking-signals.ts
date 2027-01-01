@@ -118,9 +118,6 @@ export function kindPairingDelta(anchorFacts: JavaSourceFacts, candidateFacts: J
 }
 
 export function hasProtectedStructuralSignal(candidate: CandidateFile): boolean {
-  if ((candidate.verifiedBy || []).some(source => source === "persisted-reference" || source === "persisted-implementation" || source === "persisted-typeHierarchy")) {
-    return true;
-  }
   // MapStruct's `uses = Type.class` is an explicit annotation class literal
   // whose target has already been resolved to a repository declaration. It
   // is generated-code structural evidence, not a name-search hit; keep it
@@ -141,9 +138,6 @@ export function hasProtectedStructuralSignal(candidate: CandidateFile): boolean 
  * otherwise unchanged lexical tail.
  */
 function countsTowardStructuralTailDensity(candidate: CandidateFile): boolean {
-  if ((candidate.verifiedBy || []).some(source => source === "persisted-reference" || source === "persisted-implementation" || source === "persisted-typeHierarchy")) {
-    return true;
-  }
   return (candidate.scoreBreakdown || []).some(item => item.delta > 0 && STRUCTURAL_SIGNAL_IDS.has(item.id));
 }
 

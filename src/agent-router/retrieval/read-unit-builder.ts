@@ -135,7 +135,7 @@ function relationClassOf(
   if (window.file.sourceSet === "test") return "TEST_VERIFICATION";
   if ([...kinds].some(kind => kind === "CALLS")) return "SECOND_HOP_EXACT";
   if ([...kinds].some(kind => kind === "METHOD_RELATION")) return "SIGNATURE_COLLABORATOR";
-  if ([...kinds].some(kind => kind === "IMPLEMENTS" || kind === "IMPLEMENTATION" || kind === "TYPE_RELATION" || kind === "TYPE_SYMMETRIC")) {
+  if ([...kinds].some(kind => kind === "IMPLEMENTS" || kind === "TYPE_RELATION" || kind === "TYPE_SYMMETRIC")) {
     return "CLOSED_PORT_IMPLEMENTATION";
   }
   if ([...kinds].some(kind => kind.startsWith("SPRING_") || kind.startsWith("MYBATIS_") || kind.startsWith("MAPSTRUCT_"))) {

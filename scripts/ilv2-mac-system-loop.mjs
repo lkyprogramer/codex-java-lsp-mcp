@@ -49,7 +49,7 @@ export function fullSample({ rows, calls, loads, workspaceId, workspace, sinceEp
   const attempts = rows.filter(row => row.type === "scheduler" && row.event.type === "closed" && row.event.workspaceId === workspaceId
     && row.event.kind === "full" && row.at >= sinceEpoch && row.event.code === 0).map(closed => {
     const dispatch = rows.find(row => row.pid === closed.pid && row.type === "scheduler" && row.event.type === "dispatched"
-      && row.event.workspaceId === workspaceId && row.event.kind === "full" && row.event.pid === closed.event.pid && row.at <= closed.at);
+      && row.event.workspaceId === workspaceId && row.event.kind === "full" && row.event.pid === closed.event.pid && row.event.serial === closed.event.serial && row.at <= closed.at);
     const matches = dispatch ? rows.filter(row => row.pid === closed.pid && row.type === "round" && row.workspaceId === workspaceId
       && row.kind === "full" && row.at >= closed.at && row.at - row.elapsedMs <= dispatch.at + 1
       && row.at - row.elapsedMs >= sinceEpoch - 1) : [];
@@ -178,9 +178,16 @@ export function summarizeTimingAttempts(attempts, { limit, p = 0.95, min, strict
   return { ...result, ...detail };
 }
 
+function builderSettled(job) {
+  if (!job.parked) return job.code === 0;
+  return job.kind === "delta" && !job.large && job.ok === true && !job.escalation && job.code === null && job.signal === null
+    && Number.isInteger(job.serial) && job.serial > 0 && Number.isFinite(job.resultAt)
+    && job.dispatchAt <= job.resultAt && job.resultAt <= job.closeAt;
+}
+
 /**
  * Builder jobs from scheduler telemetry: queue time is dispatch − waitedMs, run from dispatch to close.
- * Keyed by owner incarnation and builder pid (each attempt is one builder process).
+ * Keyed by owner, builder PID and dispatch serial (legacy one-shot jobs have no serial).
  */
 export function jobsFrom(rows) {
   const jobs = new Map();
@@ -188,13 +195,13 @@ export function jobsFrom(rows) {
     if (row.type !== "scheduler") continue;
     const event = row.event;
     if (!["dispatched", "result", "closed"].includes(event.type) || event.pid === undefined) continue;
-    const key = `${row.pid}:${event.pid}`;
-    const job = jobs.get(key) ?? { owner: row.pid, pid: event.pid, workspaceId: event.workspaceId, kind: event.kind };
+    const key = `${row.pid}:${event.pid}:${event.serial ?? 0}:${event.workspaceId}:${event.kind}`;
+    const job = jobs.get(key) ?? { owner: row.pid, pid: event.pid, serial: event.serial, workspaceId: event.workspaceId, kind: event.kind };
     if (event.type === "dispatched") Object.assign(job, { dispatchAt: row.at, queueAt: row.at - event.waitedMs, waitedMs: event.waitedMs, baseId: event.baseId,
-      builders: event.builders, full: event.full, parserTokens: event.parserTokens });
+      large: event.large, builders: event.builders, full: event.full, parserTokens: event.parserTokens });
     // files is the resulting index's size; the files this job actually parsed are its touched set.
     if (event.type === "result") Object.assign(job, { resultAt: row.at, ok: event.ok, escalation: event.escalation, files: event.files, touched: event.stages?.parse?.files, stages: event.stages, resultRunMs: event.runMs });
-    if (event.type === "closed") Object.assign(job, { closeAt: row.at, code: event.code, signal: event.signal, runMs: event.runMs, failure: event.failure, forcedExit: event.forcedExit });
+    if (event.type === "closed") Object.assign(job, { closeAt: row.at, parked: event.parked, code: event.code, signal: event.signal, runMs: event.runMs, failure: event.failure, forcedExit: event.forcedExit });
     jobs.set(key, job);
   }
   return [...jobs.values()].sort((a, b) => (a.dispatchAt ?? a.closeAt) - (b.dispatchAt ?? b.closeAt));
@@ -242,7 +249,7 @@ export function heartbeatGaps(rows) {
   // separates a slow builder from an owner whose event loop delayed the arrival.
   for (const row of rows) {
     if (row.type !== "builder") continue;
-    const key = String(row.pid);
+    const key = `${row.pid}:${row.beat?.serial ?? 0}`;
     const previous = last.get(key);
     if (previous !== undefined) gaps.push({ pid: row.pid, workspaceId: row.workspaceId, gapMs: row.at - previous.at, emitGapMs: (row.beat?.at ?? NaN) - (previous.beat?.at ?? NaN), stage: row.beat?.stage });
     last.set(key, row);
@@ -266,7 +273,7 @@ export function starvation(rows, boundMs = LIMITS.starvationMs) {
   };
   for (const row of rows) {
     const event = row.event;
-    if (row.type === "scheduler" && event.type === "queued" && event.kind !== "full") {
+    if (row.type === "scheduler" && event.type === "queued" && event.kind !== "full" && !event.large) {
       queued += 1;
       const key = `${row.pid}:${event.workspaceId}`;
       open.set(key, [...(open.get(key) ?? []), { owner: row.pid, workspaceId: event.workspaceId, kind: event.kind, at: row.at }]);
@@ -327,9 +334,9 @@ export function leaseLeaks(rows, holdMs = LIMITS.leaseHoldMs) {
  * behind another full: its dispatch after the previous full's close.
  */
 export function fairness(jobs) {
-  const fulls = jobs.filter(job => job.kind === "full" && job.dispatchAt !== undefined);
+  const fulls = jobs.filter(job => (job.kind === "full" || job.large) && job.dispatchAt !== undefined);
   const running = (at, end) => fulls.some(full => full.dispatchAt <= end && (full.closeAt ?? Infinity) >= at);
-  const deltas = jobs.filter(job => job.kind !== "full" && job.dispatchAt !== undefined && running(job.queueAt, job.dispatchAt))
+  const deltas = jobs.filter(job => job.kind !== "full" && !job.large && job.dispatchAt !== undefined && running(job.queueAt, job.dispatchAt))
     .map(job => ({ owner: job.owner, workspaceId: job.workspaceId, pid: job.pid, waitedMs: job.waitedMs, queueAt: job.queueAt, dispatchAt: job.dispatchAt }));
   const handoffs = [];
   for (const full of fulls) {
@@ -471,7 +478,7 @@ export function analyze({ calls, telemetry, edits, seeds, physical, fulls, statu
     resources: gate(peaks.builders <= LIMITS.builders && peaks.full <= LIMITS.full && peaks.parserTokens <= LIMITS.parsers && peaks.queryWorkers <= LIMITS.queries
       && kills.length === 0 && (lifecycle?.ok ?? false) && floor.resources && leases.leaks.length === 0,
       { peaks, healthyKills: kills, lifecycle: lifecycle ?? null, dispatched, leaseLeaks: leases, evidenceFloor: floor.resources }),
-    noStarvation: gate(floor.noStarvation && starve.starved.length === 0 && jobs.filter(job => job.kind !== "full").every(job => job.closeAt !== undefined || job.dispatchAt !== undefined),
+    noStarvation: gate(floor.noStarvation && starve.starved.length === 0 && jobs.filter(job => job.kind !== "full" && !job.large).every(job => job.closeAt !== undefined || job.dispatchAt !== undefined),
       { queued: starve.queued, starved: starve.starved, cutOffByOwnerExit: starve.cutOff, boundMs: LIMITS.starvationMs, deltasDuringFull: fair.deltas.length,
         maxWaitedMs: fair.deltas.length ? Math.max(...fair.deltas.map(row => row.waitedMs)) : null, evidenceFloor: floor.noStarvation })
   };
@@ -487,7 +494,7 @@ export function analyze({ calls, telemetry, edits, seeds, physical, fulls, statu
           : [job.resultAt, job.closeAt].some(at => Number.isFinite(at) && at >= sample.startAt && at <= sample.endedAt))) : [];
     const full = sample.kind === "full" || matching.some(job => job.kind === "full" || job.escalation);
     const settled = job => Number.isFinite(job.dispatchAt) && job.dispatchAt >= sample.startAt && Number.isFinite(job.closeAt) && job.closeAt <= sample.endedAt
-      && Number.isFinite(job.runMs) && job.code === 0 && !job.signal && !job.failure && !job.forcedExit && (job.ok === true || Boolean(job.escalation));
+      && Number.isFinite(job.runMs) && builderSettled(job) && !job.signal && !job.failure && !job.forcedExit && (job.ok === true || Boolean(job.escalation));
     const sampleComplete = Number.isFinite(firstMs(sample)) && !sample.censored && !sample.error && sample.outcome !== "failed"
       && sample.status !== "error" && sample.status !== "pending"
       && [sample.loadStart, sample.loadEnd].every(load => Number.isFinite(load?.load1) && load.load1 >= 0);
@@ -513,7 +520,7 @@ export function analyze({ calls, telemetry, edits, seeds, physical, fulls, statu
       && Number.isFinite(edit.startAt) && Number.isFinite(edit.endedAt) && job.dispatchAt >= edit.startAt && job.dispatchAt <= edit.endedAt);
     if (!matching.length) return [{ editId: edit.id, ms: Infinity, missing: "no job in the normal edit window" }];
     return matching.filter(job => job.touched === 1 || job.touched === undefined).map(job => {
-      const complete = job.touched === 1 && job.ok === true && job.code === 0 && !job.signal && !job.failure && !job.forcedExit && Number.isFinite(job.closeAt) && job.closeAt <= edit.endedAt
+      const complete = job.touched === 1 && job.ok === true && builderSettled(job) && !job.signal && !job.failure && !job.forcedExit && Number.isFinite(job.closeAt) && job.closeAt <= edit.endedAt
         && Number.isFinite(job.runMs) && normalWindow(edit);
       return { editId: edit.id, ownerPid: job.owner, workspaceId: job.workspaceId, pid: job.pid,
         dispatchAt: job.dispatchAt, closeAt: job.closeAt, ok: job.ok, code: job.code, signal: job.signal, failure: job.failure, forcedExit: job.forcedExit, ms: complete ? job.runMs : Infinity,

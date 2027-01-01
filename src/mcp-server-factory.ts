@@ -8,16 +8,16 @@ import type { JavaLspApplication } from "./application.js";
 import { readRuntimeBuild } from "./build-info.js";
 import type { ManagedToolContext } from "./repo-runtime-manager.js";
 import type { RequestOptionsInput } from "./runtime/request-context.js";
-import { lspDisabledError, type RepoSelector } from "./repo-resolver.js";
+import type { RepoSelector } from "./repo-resolver.js";
 import { JavaIntelligenceError, type JavaIntelligenceErrorCode } from "./runtime/intelligence-error.js";
 import { IndexNotReadyError, withIndexReadiness } from "./runtime/index-readiness.js";
 import type { RequestContext } from "./runtime/request-context.js";
 import { diagnosticsSchema, javaDiagnostics } from "./tools/diagnostics.js";
-import { JAVA_IMPACT_TOOL_DESCRIPTION, impactSchema, javaImpact } from "./tools/impact.js";
+import { JAVA_IMPACT_TOOL_DESCRIPTION, impactSchema, prepareJavaImpact } from "./tools/impact.js";
 import { javaRuntime, runtimeSchemaFor, type RuntimeArgs } from "./tools/runtime.js";
 import { isDiagnosticDetail } from "./tools/shared.js";
-import { javaStatus, javaStatusFromMemory, statusSchema, summarizeResourceStatus } from "./tools/status.js";
-import { experimentalSymbolOpsFromEnvironment, javaSymbol, STATIC_QUERY_LIMIT_DESCRIPTION, symbolNeedsJdt, symbolSchemaFor } from "./tools/symbol.js";
+import { javaStatusFromMemory, statusSchema, summarizeResourceStatus } from "./tools/status.js";
+import { experimentalSymbolOpsFromEnvironment, prepareJavaSymbol, STATIC_QUERY_LIMIT_DESCRIPTION, symbolSchemaFor } from "./tools/symbol.js";
 import { logToolFailure } from "./log.js";
 import { noteTelemetryRequest, recordToolInvocation, withTelemetryRequestScope } from "./telemetry/impact-telemetry.js";
 
@@ -42,7 +42,7 @@ export type McpServerFactoryOptions = {
 
 const SYMBOL_DESCRIPTION_HEAD = "operation=query: static discovery over the on-disk index. " + STATIC_QUERY_LIMIT_DESCRIPTION + ". Use code words, terms, module/sourceSet, or Owner#method(Type,...). searchMode=exact excludes fuzzy/table fallback. preview=head|window|none. detail=compact keeps symbolId for follow-ups, locate omits IDs. Both use v2: fileIndex indexes files from zero; same-file evidence inherits path/hash. PARTIAL or NOT_READY cannot prove absence. ";
 const SYMBOL_DESCRIPTION_EXPERIMENTAL = "operation=evidence (explicit): hash-verified source units for a located Java type/method (file/line/column or symbolId): its declaration (whole method, or head plus a window around the line when large) and linked MyBatis XML, max 8 units/80 lines/16000 bytes; complete describes a source unit, not task coverage; no JDT. operation=outline: file (+ optional nearLine, limit 1..20 default 8) returns type/constructor/method/field declarations with public identities, line ranges and compact signatures. Selects nearest to nearLine, then returns in source order. detail=diagnostic adds preparation time and omission counts; no JDT. ";
-const SYMBOL_DESCRIPTION_TAIL = "Live JDT: backend=jdt workspace query, operation=position for hover/definition/implementation or references for grouped hits. Use file/line/column or symbolId.";
+const SYMBOL_DESCRIPTION_TAIL = "backend=jdt and operations position and references are retired. Use java_impact for static candidates.";
 
 /** java_symbol tools/list text: outline/evidence are described only when they are registered. */
 export function javaSymbolDescription(experimentalOps: boolean): string {
@@ -52,8 +52,8 @@ export function javaSymbolDescription(experimentalOps: boolean): string {
 /** java_runtime tools/list text: omits all=true on streamable_http where global shutdown is disallowed. */
 export function javaRuntimeDescription(transportMode: McpTransportMode): string {
   return transportMode === "streamable_http"
-    ? "action=restart: restart JDT LS (clearCache=true also clears cache). action=shutdown: stop JDT LS for the selected repo."
-    : "action=restart: restart JDT LS (clearCache=true also clears cache). action=shutdown: stop JDT LS (all=true stops every active repo).";
+    ? "Legacy restart, shutdown and clearCache controls are retired."
+    : "Legacy restart, shutdown (including all=true) and clearCache controls are retired.";
 }
 
 const READ_ONLY_LOCAL_ANNOTATIONS: ToolAnnotations = {
@@ -96,6 +96,7 @@ export function createMcpServer(
     instructions: "Use repoRoot directly. On NOT_STARTED run the static query; on retryable INDEX_NOT_READY follow retryAfterMs and nextAction. For incoming callers verify owner type, call expressions, receiver and overload via rg. For config use rg --files and follow classpath: within the module."
   });
 
+  const { gitSha } = readRuntimeBuild();
   const registered: string[] = [];
   const toolHandlers = new Map<string, RegisteredToolHandler>();
   const track = (name: string): string => {
@@ -105,7 +106,7 @@ export function createMcpServer(
 
   register(track("java_status"), {
     title: "Java Status",
-    description: "Repo readiness. start=false reads memory only. On NOT_STARTED run the static query; follow retryAfterMs and nextAction during builds. start=true starts JDT LS.",
+    description: "Repo readiness. start=false reads memory only. On NOT_STARTED run the static query; follow retryAfterMs and nextAction during builds. start=true reports permanent JDT retirement.",
     inputSchema: statusSchema,
     annotations: READ_ONLY_LOCAL_ANNOTATIONS
   }, (args, signal) => javaStatusFor(args, signal));
@@ -117,57 +118,41 @@ export function createMcpServer(
     // through to readLegacyProfile / readLegacyAnchorRoles / readLegacyVerbosity in javaImpact.
     inputSchema: z.looseObject(impactSchema),
     annotations: READ_ONLY_LOCAL_ANNOTATIONS
-  }, (args, signal) => withContext(args, (context, request) => javaImpact(context, args, request), {
-    observeStaticRead: true,
-    mayStartLsp: args.semanticPolicy !== "fast",
-    requireLspEnabled: args.semanticPolicy === "required",
-    requestOptions: {
-      mode: args.mode,
-      semanticPolicy: args.semanticPolicy,
-      deadlineMs: args.deadlineMs,
-      deadlineSource: args.deadlineMs === undefined ? undefined : "explicit"
-    },
-    signal
-  }));
+  }, async (args, signal) => {
+    const handler = await validateRetiredSelector(args, () => prepareJavaImpact(args));
+    return withContext(args, handler, {
+      requestOptions: {
+        mode: args.mode,
+        semanticPolicy: args.semanticPolicy,
+        deadlineMs: args.deadlineMs,
+        deadlineSource: args.deadlineMs === undefined ? undefined : "explicit"
+      },
+      signal
+    });
+  });
 
   register(track("java_symbol"), {
     title: "Java Symbol",
     description: javaSymbolDescription(experimentalSymbolOps),
     inputSchema: symbolSchemaFor(experimentalSymbolOps),
     annotations: READ_ONLY_LOCAL_ANNOTATIONS
-  }, (args, signal) => {
-    // T06: the JDT admission predicate is computed per request and must match
-    // the handler's own route, or a static query would be rejected by the
-    // outer policy (or worse, start JDT the handler never uses).
-    const needsJdt = symbolNeedsJdt(args);
-    return withContext(args, (context, request) => javaSymbol(context, args, request), {
-      observeStaticRead: true,
-      mayStartLsp: needsJdt,
-      requireLspEnabled: needsJdt,
-      requestOptions: {
-        mode: "balanced",
-        semanticPolicy: needsJdt ? "required" : "auto",
-        deadlineMs: needsJdt ? args.semanticTimeoutMs : 15000
-      },
+  }, async (args, signal) => {
+    const handler = await validateRetiredSelector(args, () => prepareJavaSymbol(args));
+    return withContext(args, handler, {
+      requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 15000 },
       signal
     });
   });
 
   register(track("java_diagnostics"), {
     title: "Java Diagnostics",
-    description: "JDT diagnostics by file.",
+    description: "JDT diagnostics are retired. Use your project's build for compiler diagnostics.",
     inputSchema: diagnosticsSchema,
     annotations: READ_ONLY_LOCAL_ANNOTATIONS
-  }, (args, signal) => withContext(args, (context, request) => javaDiagnostics(context, args, request), {
-    mayStartLsp: true,
-    requireLspEnabled: true,
-    requestOptions: {
-      mode: "balanced",
-      semanticPolicy: "required",
-      deadlineMs: Math.min(15000, Math.max(10000, args.waitMs + 5000))
-    },
-    signal
-  }));
+  }, async args => {
+    await application.resolver.validateSelector(args);
+    return javaDiagnostics();
+  });
 
   register(track("java_runtime"), {
     title: "Java Runtime",
@@ -176,7 +161,7 @@ export function createMcpServer(
     // through to the defensive guard in runtimeFor.
     inputSchema: transportMode === "streamable_http" ? z.looseObject(runtimeSchemaFor(false)) : runtimeSchemaFor(true),
     annotations: RUNTIME_CONTROL_ANNOTATIONS
-  }, (args, signal) => runtimeFor(args, signal));
+  }, async args => runtimeFor(args));
 
   if (registered.join("\0") !== PUBLIC_JAVA_TOOLS.join("\0")) {
     throw new Error(`MCP registration drifted from PUBLIC_JAVA_TOOLS: ${registered.join(",")}`);
@@ -189,9 +174,8 @@ export function createMcpServer(
     if (!hasSelector && !args.start) {
       noteTelemetryRequest({ scope: "daemon" });
       if (transportMode === "streamable_http") {
-        return daemonStatus(application, await application.runtimes.indexStatus());
+        return daemonStatus(application, await application.runtimes.indexStatus(), gitSha);
       }
-      await application.registry.reloadIfChanged();
       return {
         server: {
           name: "codex-java-lsp",
@@ -203,71 +187,51 @@ export function createMcpServer(
         activeRepos: application.runtimes.activeRepos()
       };
     }
-    if (!args.start) {
-      // Contract §2.6: status without start reads memory only. It creates no runtime entry, starts no
-      // workspace tracker, scans nothing and starts neither JDT nor a build.
-      return application.runtimes.statusOnly(args, async state => ({ ...javaStatusFromMemory(state, args),
-        ...(args.detail && args.detail !== "compact" ? { resource: statusResources() } : {}),
-        ...semanticAdmission(application) }), { signal });
-    }
+    return application.runtimes.statusOnly(args, async state => ({
+      ...javaStatusFromMemory(state, args),
+      ...(args.detail && args.detail !== "compact" ? { resource: statusResources() } : {})
+    }), { deadlineMs: args.start ? 15_000 : undefined, signal });
+
     function statusResources() {
       const resource = application.runtimes.resourceStatus();
       return isDiagnosticDetail(args.detail) ? resource : summarizeResourceStatus(resource);
     }
-    const resourceView = statusResources();
-    return withContext(args, async (context, request) => ({
-      ...await javaStatus(context, args, request),
-      resource: resourceView,
-      ...semanticAdmission(application)
-    }), {
-      mayStartLsp: true,
-      requestOptions: {
-        mode: "balanced",
-        semanticPolicy: "required",
-        deadlineMs: 15000
-      },
-      signal
-    });
   }
 
-  async function runtimeFor(args: RuntimeArgs, signal?: AbortSignal): Promise<unknown> {
-    if (args.action === "shutdown" && args.all) {
+  async function runtimeFor(args: RuntimeArgs): Promise<never> {
+    if (args.all !== undefined && typeof args.all !== "boolean") {
+      throw new JavaIntelligenceError("INVALID_INPUT", "java_runtime all must be a boolean.");
+    }
+    if (args.all) {
       noteTelemetryRequest({ scope: "daemon" });
       if (transportMode === "streamable_http") {
         throw new JavaIntelligenceError("INVALID_INPUT", "java_runtime(all=true) is not available on the shared daemon; select one worktree.");
       }
-      const activeRepos = application.runtimes.activeRepos();
-      await application.runtimes.stopAllSessions(signal);
-      return { stoppedRepos: activeRepos };
+    } else {
+      await application.resolver.validateSelector(args);
     }
-    return withContext(args, context => javaRuntime(context, args), {
-      control: true,
-      mayStartLsp: args.action === "restart",
-      requireLspEnabled: args.action === "restart",
-      signal
-    });
+    return javaRuntime();
+  }
+
+  async function validateRetiredSelector<T>(args: RepoSelector, prepare: () => T): Promise<T> {
+    try {
+      return prepare();
+    } catch (error) {
+      if (error instanceof JavaIntelligenceError && error.code === "JDT_REMOVED") {
+        await application.resolver.validateSelector(args);
+      }
+      throw error;
+    }
   }
 
   async function withContext<T>(
     args: RepoSelector,
     handler: (context: ManagedToolContext, request: RequestContext) => Promise<T>,
-    contextOptions: {
-      mayStartLsp?: boolean;
-      requireLspEnabled?: boolean;
-      control?: boolean;
-      observeStaticRead?: boolean;
-      requestOptions?: RequestOptionsInput;
-      signal?: AbortSignal;
-    } = {}
+    options: { requestOptions: RequestOptionsInput; signal?: AbortSignal }
   ): Promise<T> {
-    const route = contextOptions.control ? "withControl" : contextOptions.mayStartLsp ? "withQuery" : "withContext";
-    return application.runtimes[route](args, async (context, request) => {
-      if (contextOptions.requireLspEnabled && !context.lsp.enabled) {
-        throw lspDisabledError(context.lsp);
-      }
-      return withIndexReadiness(context, () => handler(context, request));
-    }, { mayStartLsp: contextOptions.mayStartLsp, observeStaticRead: contextOptions.observeStaticRead,
-      requestOptions: contextOptions.requestOptions, signal: contextOptions.signal });
+    return application.runtimes.withContext(args,
+      (context, request) => withIndexReadiness(context, () => handler(context, request)),
+      { ...options, observeStaticRead: true });
   }
 
   function register<T extends z.ZodRawShape>(
@@ -275,42 +239,40 @@ export function createMcpServer(
     config: { title: string; description: string; inputSchema: T | z.ZodObject<T>; annotations: ToolAnnotations },
     handler: (args: z.infer<z.ZodObject<T>>, signal?: AbortSignal) => Promise<unknown>
   ): void {
-    const callback = async (args: unknown, extra: { signal?: AbortSignal }): Promise<ToolResult> => {
-      const operation = application.runRequest(() => withTelemetryRequestScope(async () => {
+    const callback = (args: unknown, extra: { signal?: AbortSignal }): Promise<ToolResult> =>
+      withTelemetryRequestScope(async () => {
         const started = performance.now();
         try {
-          // The signal reaches the request view: cancelling stops its waits and kills its query worker.
-          const value = await handler(args as z.infer<z.ZodObject<T>>, extra.signal);
-          const elapsedMs = performance.now() - started;
+          // Drain tracks the underlying work. Telemetry ends when the caller receives a result or cancellation.
+          const operation = application.runRequest(() => handler(args as z.infer<z.ZodObject<T>>, extra.signal));
+          void operation.catch(() => undefined);
+          const value = await raceRequestAbort(operation, extra.signal);
+          const endedAt = performance.now();
           const result = jsonResult(value);
           recordToolInvocation({
             tool: name,
             args,
             value,
-            elapsedMs,
+            endedAt,
+            elapsedMs: endedAt - started,
             error: false
           });
           return result;
         } catch (error) {
+          const endedAt = performance.now();
           recordToolInvocation({
             tool: name,
             args,
             value: undefined,
-            elapsedMs: performance.now() - started,
+            endedAt,
+            elapsedMs: endedAt - started,
             error: true,
             failure: error
           });
           logToolFailure(name, error);
-          throw error;
+          return errorResult(error);
         }
-      }));
-      void operation.catch(() => undefined);
-      try {
-        return await raceRequestAbort(operation, extra.signal);
-      } catch (error) {
-        return errorResult(error);
-      }
-    };
+      });
     server.registerTool(name, config as any, callback as any);
     const schema = config.inputSchema instanceof z.ZodObject ? config.inputSchema : z.object(config.inputSchema);
     toolHandlers.set(name, { schema, callback });
@@ -354,16 +316,9 @@ function raceRequestAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promi
   });
 }
 
-/** Static/semantic admission (contract §2.1), kept apart from index freshness and coverage. */
-function semanticAdmission(application: JavaLspApplication): { semantic?: ReturnType<JavaLspApplication["runtimes"]["semanticStatus"]> } {
-  const semantic = application.runtimes.semanticStatus?.();
-  return semantic ? { semantic } : {};
-}
-
-function daemonStatus(application: JavaLspApplication, index: Awaited<ReturnType<JavaLspApplication["runtimes"]["indexStatus"]>>): Record<string, unknown> {
+function daemonStatus(application: JavaLspApplication, index: Awaited<ReturnType<JavaLspApplication["runtimes"]["indexStatus"]>>, buildSha: string): Record<string, unknown> {
   const state = application.state();
   const resource = application.runtimes.resourceStatus();
-  const build = readRuntimeBuild();
   return {
     server: {
       name: "codex-java-lsp",
@@ -372,16 +327,9 @@ function daemonStatus(application: JavaLspApplication, index: Awaited<ReturnType
       uptimeMs: state.uptimeMs,
       activeRequests: state.activeRequests,
       runtimeCount: resource.activeRepos,
-      activeJdtlsCount: resource.activeJdtlsPids.length,
-      buildSha: build.gitSha
+      buildSha
     },
-    resource: {
-      maxActiveRepos: resource.maxActiveRepos,
-      idleTtlMs: resource.idleTtlMs,
-      importConcurrency: resource.importConcurrency,
-      workspaceRetainedOnShutdown: resource.workspaceRetainedOnShutdown
-    },
-    ...semanticAdmission(application),
+    resource: summarizeResourceStatus(resource),
     index: index && ("unavailable" in index ? index : {
       workspaces: index.workspaces.map(workspace => ({ canonicalRoot: workspace.canonicalRoot, view: workspace.view, snapshotId: workspace.snapshotId,
         rounds: workspace.rounds, roundInFlight: workspace.roundInFlight })),

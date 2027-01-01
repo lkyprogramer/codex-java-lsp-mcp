@@ -14,6 +14,8 @@ export type SearchFileMatch = {
 
 export type SearchResult = {
   files: SearchFileMatch[];
+  /** Whether the search actually launched a process. */
+  commandStarted?: boolean;
   completion: Completion;
   rawBytes: number;
   totalMatches: number;
@@ -21,6 +23,22 @@ export type SearchResult = {
   stderrTail?: string;
   errorCode?: JavaIntelligenceErrorCode;
 };
+
+export function unstartedSearchResult(
+  completion: "COMPLETE" | "PARTIAL_TIMEOUT" | "FAILED",
+  elapsedMs = 0
+): SearchResult {
+  return {
+    files: [],
+    commandStarted: false,
+    completion,
+    rawBytes: 0,
+    totalMatches: 0,
+    elapsedMs,
+    errorCode: completion === "PARTIAL_TIMEOUT" ? "SEARCH_TIMEOUT"
+      : completion === "FAILED" ? "SEARCH_FAILED" : undefined
+  };
+}
 
 export type RgQuery = {
   pattern: string;

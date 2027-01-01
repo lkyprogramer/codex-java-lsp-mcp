@@ -16,13 +16,14 @@ import type {
   StaticEdgeKind
 } from "../index-types.js";
 import { javaFileId, javaMethodId, splitOwnerMemberKey } from "../stable-id.js";
+import type { JavaReadRangeFacts } from "../facts-reader.js";
 import { JavaNameResolver, locationOfFile, type DeclarationLocation, type TypeRegistryView } from "../name-resolver.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { myBatisQualifiedId } from "../mybatis-types.js";
 import { BoundedCache } from "./bounded-cache.js";
 import { loadFileForAnchor, loadOwnerMemberRows, loadTypesForAnchor, resolveAnchorMember } from "./anchor-loader.js";
 import { bindChunks, inClause, prepareCached, toSafeInt, type IndexDatabase } from "./driver.js";
-import { decodeFacts, readBundle, STATIC_EDGE_SELECT, staticEdgeFromSqlRow } from "./rows.js";
+import { decodeFacts, readBundle, readRangeFacts, STATIC_EDGE_SELECT, staticEdgeFromSqlRow } from "./rows.js";
 import { FACT_MARKER_KIND, type FactMarkerKind } from "./schema.js";
 import { internSym, symId } from "./sym.js";
 
@@ -36,6 +37,8 @@ export type PointLookup<V> = {
   has(key: string): boolean;
   readonly size: number;
 };
+
+type AnnotationEdge = Pick<StaticEdge, "fromId" | "toId" | "range">;
 
 export function asCount(row: Record<string, SQLOutputValue> | undefined): number {
   const value = row?.n;
@@ -75,8 +78,56 @@ function compareByLocation(fileIdA: string, rangeA: SourceRange, idA: string, fi
   return idA < idB ? -1 : idA > idB ? 1 : 0;
 }
 
-function compareTypes(a: JavaTypeFacts, b: JavaTypeFacts): number {
-  return compareByLocation(a.fileId, a.range, a.typeId, b.fileId, b.range, b.typeId);
+type DeclarationPositionRow = {
+  sym: number;
+  id: string;
+  pathOrder: Uint8Array;
+  startLine: number;
+  startCol: number;
+};
+
+function declarationPositionRow(row: Record<string, SQLOutputValue>): DeclarationPositionRow {
+  if (!(row.path_order instanceof Uint8Array) || typeof row.id !== "string") {
+    throw new Error("invalid declaration position row");
+  }
+  return {
+    sym: toSafeInt(row.sym),
+    id: row.id,
+    pathOrder: row.path_order,
+    startLine: toSafeInt(row.position_line),
+    startCol: toSafeInt(row.position_col)
+  };
+}
+
+function compareDeclarationPositions(a: DeclarationPositionRow, b: DeclarationPositionRow): number {
+  return Buffer.compare(a.pathOrder, b.pathOrder) || a.startLine - b.startLine || a.startCol - b.startCol;
+}
+
+function orderedDeclarations(
+  db: IndexDatabase,
+  select: string,
+  params: readonly (number | string)[],
+  limit: number
+): DeclarationPositionRow[] {
+  const count = Math.floor(limit);
+  const sqlLimit = Number.isSafeInteger(count + 1) ? count + 1 : -1;
+  const head = prepareCached(db, `${select} ORDER BY path_order, position_line, position_col, sym LIMIT ?`)
+    .all(...params, sqlLimit)
+    .map(declarationPositionRow);
+  const boundary = head[count - 1];
+  const overflow = head[count];
+  let rows = head;
+  // The path key matches JS UTF-16 order. At a shared source position the
+  // textual ID breaks ties, so include the entire boundary group before sorting IDs.
+  if (boundary && overflow && compareDeclarationPositions(boundary, overflow) === 0) {
+    const ties = prepareCached(db, `SELECT sym, id, path_order, position_line, position_col
+      FROM (${select}) WHERE path_order=? AND position_line=? AND position_col=?`)
+      .all(...params, boundary.pathOrder, boundary.startLine, boundary.startCol)
+      .map(declarationPositionRow);
+    rows = head.filter(row => compareDeclarationPositions(row, boundary) < 0).concat(ties);
+  }
+  return rows.sort((a, b) => compareDeclarationPositions(a, b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .slice(0, count);
 }
 
 function compareReferences(a: IndexedReference, b: IndexedReference): number {
@@ -221,6 +272,30 @@ export class SqlFactsStore {
 
   file(path: string): JavaFileFacts | undefined { return this.filesByPath.get(path); }
 
+  readRangeFacts(path: string): JavaReadRangeFacts | undefined {
+    return readRangeFacts(this.db, path);
+  }
+
+  annotatedWithEdgesFor(fromIds: readonly string[]): Map<string, AnnotationEdge[]> {
+    const byFromId = new Map<string, AnnotationEdge[]>();
+    if (fromIds.length === 0) return byFromId;
+    const kind = symId(this.db, "ANNOTATED_WITH");
+    if (kind === undefined) return byFromId;
+    const fromSyms = this.existingSymIds([...new Set(fromIds)]);
+    for (const chunk of bindChunks(fromSyms, 1)) {
+      const rows = this.db.prepare(`${STATIC_EDGE_SELECT}
+        WHERE e.kind_sym=? AND e.from_sym IN ${inClause(chunk.length)} ORDER BY e.id`).iterate(kind, ...chunk);
+      for (const row of rows) {
+        const { fromId, toId, range } = staticEdgeFromSqlRow(row);
+        const edge = { fromId, toId, ...(range ? { range } : {}) };
+        const matches = byFromId.get(fromId);
+        if (matches) matches.push(edge);
+        else byFromId.set(fromId, [edge]);
+      }
+    }
+    return byFromId;
+  }
+
   files(paths: readonly string[]): JavaFileBundle[] {
     const results: JavaFileBundle[] = [];
     for (const path of paths) {
@@ -308,29 +383,28 @@ export class SqlFactsStore {
   }
 
   implementers(typeId: string, limit = 40): JavaTypeFacts[] {
-    // Range lives in zlib facts, so ORDER BY/LIMIT cannot match compareTypes; sort then slice.
-    const results: JavaTypeFacts[] = [];
-    const seen = new Set<string>();
+    if (!(limit >= 1)) return [];
     const toSym = symId(this.db, typeId);
     const kindIds = this.existingSymIds(["IMPLEMENTS", "EXTENDS"]);
     if (toSym === undefined || kindIds.length === 0) {
       this.clearIfMutable();
       return [];
     }
-    for (const row of prepareCached(
-      this.db,
-      `SELECT DISTINCT fs.text AS id FROM edge e JOIN sym fs ON fs.id=e.from_sym
-       WHERE e.to_sym=? AND e.kind_sym IN ${inClause(kindIds.length)}`
-    ).all(toSym, ...kindIds)) {
-      if (typeof row.id !== "string" || seen.has(row.id)) continue;
-      const type = this.typesById.get(row.id);
-      if (!type) continue;
-      seen.add(row.id);
-      results.push(type);
-    }
-    results.sort(compareTypes);
+    const select = `SELECT t.sym AS sym, s.text AS id, f.path_order AS path_order,
+        t.start_line AS position_line, t.start_col AS position_col
+      FROM type t
+      JOIN file f ON f.id=t.file_id
+      JOIN sym s ON s.id=t.sym
+      WHERE t.sym IN (
+        SELECT e.from_sym FROM edge e WHERE e.to_sym=? AND e.kind_sym IN ${inClause(kindIds.length)}
+      )`;
+    const rows = orderedDeclarations(this.db, select, [toSym, ...kindIds], limit);
+    const results = prepareCached(this.db, `SELECT t.facts
+      FROM json_each(?) hit CROSS JOIN type t ON t.sym=hit.value ORDER BY hit.key`)
+      .all(JSON.stringify(rows.map(row => row.sym)))
+      .map(row => decodeFacts<JavaTypeFacts>(row.facts));
     this.clearIfMutable();
-    return results.slice(0, limit);
+    return results;
   }
 
   callers(methodId: string, limit = 80, callSitesOnly = false): IndexedReference[] {
@@ -379,37 +453,27 @@ export class SqlFactsStore {
   }
 
   methodsWithParameterTypes(typeIds: readonly string[], limit = 64): string[] {
-    if (typeIds.length === 0) return [];
+    if (typeIds.length === 0 || !(limit >= 1)) return [];
     const paramKind = symId(this.db, "PARAM_TYPE");
-    const toIds = this.existingSymIds(typeIds);
+    const toIds = this.existingSymIds([...new Set(typeIds)]);
     if (paramKind === undefined || toIds.length === 0) {
       this.clearIfMutable();
       return [];
     }
-    const rows: Array<Record<string, unknown>> = [];
-    for (const chunk of bindChunks(toIds, 1)) {
-      rows.push(
-        ...this.db.prepare(
-          `SELECT DISTINCT fs.text AS id FROM edge e
-           JOIN sym fs ON fs.id=e.from_sym
-           WHERE e.kind_sym=? AND e.to_sym IN ${inClause(chunk.length)}
-             AND EXISTS (SELECT 1 FROM method m WHERE m.sym=e.from_sym)`
-        ).all(paramKind, ...chunk)
-      );
-    }
-    const methods = rows
-      .map(row => typeof row.id === "string" ? this.methodsById.get(row.id) : undefined)
-      .filter((method): method is JavaMethodFacts => method !== undefined)
-      .sort((left, right) => compareByLocation(
-        this.typesById.get(left.ownerTypeId)?.fileId ?? "",
-        left.range,
-        left.methodId,
-        this.typesById.get(right.ownerTypeId)?.fileId ?? "",
-        right.range,
-        right.methodId
-      ));
+    // A single set of target symbols gives SQLite a global limit and deduplicates
+    // methods reached through multiple parameter edges, even above the bind limit.
+    const select = `SELECT m.sym AS sym, s.text AS id, COALESCE(f.path_order, x'') AS path_order,
+        m.start_line AS position_line, m.start_col AS position_col
+      FROM method m
+      LEFT JOIN type owner ON owner.sym=m.owner_sym
+      LEFT JOIN file f ON f.id=owner.file_id
+      JOIN sym s ON s.id=m.sym
+      WHERE m.sym IN (
+        SELECT e.from_sym FROM edge e WHERE e.kind_sym=? AND e.to_sym IN (SELECT value FROM json_each(?))
+      )`;
+    const methods = orderedDeclarations(this.db, select, [paramKind, JSON.stringify(toIds)], limit);
     this.clearIfMutable();
-    return methods.slice(0, Math.max(0, limit)).map(method => method.methodId);
+    return methods.map(method => method.id);
   }
 
   anchor(path: string, line: number, column: number): AnchorFacts | undefined {

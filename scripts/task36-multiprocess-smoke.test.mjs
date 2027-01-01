@@ -48,29 +48,14 @@ test("Task36 Step6a smoke enforces process lease caps and executes every isolate
   assert.equal(execution.signal, null);
 
   const report = JSON.parse(execution.stdout);
-  assert.equal(report.schemaVersion, 1);
+  assert.equal(report.schemaVersion, 2);
   assert.equal(report.suite, "task36-step6a-multiprocess");
-  assert.deepEqual(report.configuredMax, { jdt: 2, sweep: 2 });
-  assert.deepEqual(report.observedMax, { jdt: 2, sweep: 2 });
-  assert.deepEqual(report.duplicateCount, { sameWorktreeJdt: 0 });
+  assert.deepEqual(report.configuredMax, { sweep: 2 });
+  assert.deepEqual(report.observedMax, { sweep: 2 });
   assert.equal(report.reclaim.deadLeaseReclaimed, true);
   assert.ok(report.reclaim.staleLeaseReclaims >= 1);
   assert.equal(report.reclaim.livePidStolen, false);
 
-  assert.deepEqual(report.cases.machine_jdt_slots, {
-    execution: "subprocess",
-    configuredMax: 2,
-    observedMax: 2,
-    acquiredCount: 2,
-    deniedCount: 1,
-    gate: "PASS"
-  });
-  assert.deepEqual(report.cases.same_worktree_jdt, {
-    execution: "subprocess",
-    secondAttempt: "BUSY_SAME_WORKTREE",
-    duplicateCount: 0,
-    gate: "PASS"
-  });
   assert.deepEqual(report.cases.machine_sweep_slots, {
     execution: "subprocess",
     configuredMax: 2,
@@ -80,10 +65,10 @@ test("Task36 Step6a smoke enforces process lease caps and executes every isolate
     gate: "PASS"
   });
   assert.equal(report.cases.dead_lease_reclaim_live_pid_non_steal.execution, "subprocess");
-  assert.equal(report.cases.dead_lease_reclaim_live_pid_non_steal.deadOwnerResult, "ACQUIRED");
+  assert.equal(report.cases.dead_lease_reclaim_live_pid_non_steal.deadOwnerResult, "BUILD_SLOT");
   assert.equal(report.cases.dead_lease_reclaim_live_pid_non_steal.deadLeaseReclaimed, true);
   assert.ok(report.cases.dead_lease_reclaim_live_pid_non_steal.staleLeaseReclaims >= 1);
-  assert.equal(report.cases.dead_lease_reclaim_live_pid_non_steal.liveOwnerAttempt, "BUSY_SAME_WORKTREE");
+  assert.equal(report.cases.dead_lease_reclaim_live_pid_non_steal.liveOwnerAttempt, "DEADLINE_EXCEEDED");
   assert.equal(report.cases.dead_lease_reclaim_live_pid_non_steal.livePidStolen, false);
   assert.equal(report.cases.dead_lease_reclaim_live_pid_non_steal.gate, "PASS");
 
@@ -107,9 +92,9 @@ test("Task36 Step6a smoke enforces process lease caps and executes every isolate
   }
 
   assert.equal(report.evidence.parentPid, execution.pid);
-  assert.ok(report.evidence.workerProcessCount >= 10);
+  assert.equal(report.evidence.workerProcessCount, 7);
   assert.ok(report.evidence.maxConcurrentWorkers >= 3);
-  assert.ok(report.evidence.workerPids.length >= 10);
+  assert.equal(report.evidence.workerPids.length, report.evidence.workerProcessCount);
   assert.ok(report.evidence.workerPids.every(pid => pid !== report.evidence.parentPid));
   assert.deepEqual(report.gate, {
     subprocessCases: "PASS",

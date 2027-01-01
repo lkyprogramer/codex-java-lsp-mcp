@@ -47,7 +47,7 @@ test("normalizer deduplicates the same underlying evidence", () => {
 test("normalizer preserves independent evidence families", () => {
   const result = normalizeEvidence([
     signal({ candidateFile: "A.java", family: "STATIC_STRUCTURE", kind: "IMPLEMENTS" }),
-    signal({ candidateFile: "A.java", family: "EXACT_SEMANTIC", kind: "REFERENCE" })
+    signal({ candidateFile: "A.java", family: "FRAMEWORK", kind: "SPRING_INJECTION" })
   ]);
   assert.equal(result.get("A.java")!.signals.length, 2);
 });

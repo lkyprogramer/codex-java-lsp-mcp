@@ -135,51 +135,11 @@ async function impactOutcome(fixture: K11Fixture): Promise<ImpactOutcome> {
     await routerIndex.open(1);
     await routerIndex.reconcile(1);
     await waitForCompleteIndex(routerIndex);
-    const session = {
-      cacheStatus() {
-        return { invalidations: 0, entries: 0, hits: 0, misses: 0 };
-      },
-      drainPhaseMetrics() {
-        return {};
-      },
-      async start() {
-        throw new Error("JDT must not start for a static K11 impact");
-      },
-      async workspaceSymbols() {
-        throw new Error("JDT workspace symbols must not be used for static discovery");
-      },
-      async symbolContext() {
-        return { hover: undefined, definitions: [], implementations: [] };
-      },
-      async references() {
-        return { items: [], totalReferences: 0, truncated: false };
-      },
-      status() {
-        return { started: false, ready: false, progress: { active: 0 }, generatedCode: { lombok: { detected: false } } };
-      },
-      async stop() {
-        return { started: false, ready: false, progress: { active: 0 } };
-      },
-      async restart() {
-        throw new Error("JDT must not restart for a static K11 impact");
-      },
-      async diagnosticsFor() {
-        return {};
-      },
-      async documentSymbols() {
-        return [];
-      },
-      async executeCommand() {
-        throw new Error("unsupported in test");
-      }
-    } as unknown as ToolContext["session"];
-    const router = new AgentRouter(fixture.repoRoot, session as never, routerIndex, undefined, undefined, new EmptyRgRunner());
+    const router = new AgentRouter(fixture.repoRoot, routerIndex, undefined, undefined, new EmptyRgRunner());
     const context = {
       repoRoot: fixture.repoRoot,
       repoHash: "k11",
       rootSource: "explicit",
-      lsp: { enabled: false, matchedBy: "none", effectiveRepoRoot: fixture.repoRoot },
-      session,
       javaIndexClient: client,
       javaIndex: routerIndex,
       router
