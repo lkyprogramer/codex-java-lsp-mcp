@@ -189,54 +189,55 @@ test("flags build and non-build requirement conflicts as ambiguous even with an 
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-conflict-"));
   const previousHome = process.env.JAVA_HOME;
   try {
-    const fakeHome21 = path.join(root, "jdk-21");
-    await mkdir(path.join(fakeHome21, "bin"), { recursive: true });
-    await writeFile(path.join(fakeHome21, "bin", "java"), "#!/bin/sh\nexit 0\n");
-    process.env.JAVA_HOME = fakeHome21;
+    const fakeHome99 = path.join(root, "jdk-99");
+    await mkdir(path.join(fakeHome99, "bin"), { recursive: true });
+    await writeFile(path.join(fakeHome99, "bin", "java"), "#!/bin/sh\nexit 0\n");
+    process.env.JAVA_HOME = fakeHome99;
     resetInstalledJdksCacheForTests();
 
-    // Build file (21) conflicts with .java-version (17) while JDK 21 is installed.
+    // Build file (99) conflicts with .java-version (17) while JDK 99 is installed.
     const buildConflictDir = path.join(root, "build-conflict");
     await mkdir(buildConflictDir, { recursive: true });
     await writeFile(path.join(buildConflictDir, ".java-version"), "17\n");
     await writeFile(path.join(buildConflictDir, "pom.xml"), `
 <project>
   <properties>
-    <maven.compiler.release>21</maven.compiler.release>
+    <maven.compiler.release>99</maven.compiler.release>
   </properties>
 </project>`);
     const buildStatus = resolveProjectJdk(buildConflictDir);
     assert.equal(buildStatus.status, "ambiguous");
     assert.equal(buildStatus.primarySource, "maven");
-    assert.equal(buildStatus.requiredMajor, 21);
-    assert.equal(buildStatus.resolvedHome, fakeHome21);
+    assert.equal(buildStatus.requiredMajor, 99);
+    assert.equal(buildStatus.resolvedHome, fakeHome99);
     assert.deepEqual(buildStatus.allSources, ["java-version", "maven"]);
 
-    // Non-build files (.sdkmanrc = 21, .java-version = 17) conflict while JDK 21 is installed.
+    // Non-build files (.sdkmanrc = 99, .java-version = 17) conflict while JDK 99 is installed.
     const nonBuildConflictDir = path.join(root, "non-build-conflict");
     await mkdir(nonBuildConflictDir, { recursive: true });
-    await writeFile(path.join(nonBuildConflictDir, ".sdkmanrc"), "java=21.0.2-tem\n");
+    await writeFile(path.join(nonBuildConflictDir, ".sdkmanrc"), "java=99.0.2-tem\n");
     await writeFile(path.join(nonBuildConflictDir, ".java-version"), "17\n");
     const nonBuildStatus = resolveProjectJdk(nonBuildConflictDir);
     assert.equal(nonBuildStatus.status, "ambiguous");
     assert.equal(nonBuildStatus.primarySource, "sdkmanrc");
-    assert.equal(nonBuildStatus.requiredMajor, 21);
-    assert.equal(nonBuildStatus.resolvedHome, fakeHome21);
+    assert.equal(nonBuildStatus.requiredMajor, 99);
+    assert.equal(nonBuildStatus.resolvedHome, fakeHome99);
     assert.deepEqual(nonBuildStatus.allSources, ["sdkmanrc", "java-version"]);
 
     // Agreeing sources report allSources and resolve cleanly.
     const agreeingDir = path.join(root, "agreeing");
     await mkdir(agreeingDir, { recursive: true });
-    await writeFile(path.join(agreeingDir, ".java-version"), "21\n");
+    await writeFile(path.join(agreeingDir, ".java-version"), "99\n");
     await writeFile(path.join(agreeingDir, "pom.xml"), `
 <project>
   <properties>
-    <java.version>21</java.version>
+    <java.version>99</java.version>
   </properties>
 </project>`);
     const agreeingStatus = resolveProjectJdk(agreeingDir);
     assert.equal(agreeingStatus.status, "resolved");
     assert.equal(agreeingStatus.primarySource, "maven");
+    assert.equal(agreeingStatus.resolvedHome, fakeHome99);
     assert.deepEqual(agreeingStatus.allSources, ["java-version", "maven"]);
   } finally {
     resetInstalledJdksCacheForTests();
@@ -280,34 +281,36 @@ test("discovers JDTLS_JAVA_HOME and invalidates installed JDK cache when it chan
     await writeFile(path.join(repoDir, "pom.xml"), `
 <project>
   <properties>
-    <maven.compiler.release>21</maven.compiler.release>
+    <maven.compiler.release>99</maven.compiler.release>
   </properties>
 </project>`);
 
-    const brewHome21 = path.join(root, "opt", "openjdk@21", "libexec", "openjdk.jdk", "Contents", "Home");
-    await mkdir(path.join(brewHome21, "bin"), { recursive: true });
-    await writeFile(path.join(brewHome21, "release"), 'JAVA_VERSION="21.0.5"\n');
-    await writeFile(path.join(brewHome21, "bin", "java"), "#!/bin/sh\nexit 1\n");
+    const brewHome99 = path.join(root, "opt", "openjdk@99", "libexec", "openjdk.jdk", "Contents", "Home");
+    await mkdir(path.join(brewHome99, "bin"), { recursive: true });
+    await writeFile(path.join(brewHome99, "release"), 'JAVA_VERSION="99.0.5"\n');
+    await writeFile(path.join(brewHome99, "bin", "java"), "#!/bin/sh\nexit 1\n");
 
-    const brewHome17 = path.join(root, "opt", "openjdk@17", "libexec", "openjdk.jdk", "Contents", "Home");
-    await mkdir(path.join(brewHome17, "bin"), { recursive: true });
-    await writeFile(path.join(brewHome17, "release"), 'JAVA_VERSION="17.0.12"\n');
-    await writeFile(path.join(brewHome17, "bin", "java"), "#!/bin/sh\nexit 1\n");
+    const brewHome98 = path.join(root, "opt", "openjdk@98", "libexec", "openjdk.jdk", "Contents", "Home");
+    await mkdir(path.join(brewHome98, "bin"), { recursive: true });
+    await writeFile(path.join(brewHome98, "release"), 'JAVA_VERSION="98.0.12"\n');
+    await writeFile(path.join(brewHome98, "bin", "java"), "#!/bin/sh\nexit 1\n");
 
     delete process.env.JAVA_HOME;
-    process.env.JDTLS_JAVA_HOME = brewHome17;
+    process.env.JDTLS_JAVA_HOME = brewHome98;
     resetInstalledJdksCacheForTests();
 
     const firstStatus = resolveProjectJdk(repoDir);
-    assert.equal(firstStatus.candidates.includes(`17:${brewHome17}`), true);
-    assert.equal(firstStatus.candidates.includes(`21:${brewHome21}`), false);
+    assert.equal(firstStatus.status, "missing");
+    assert.equal(firstStatus.candidates.includes(`98:${brewHome98}`), true);
+    assert.equal(firstStatus.candidates.includes(`99:${brewHome99}`), false);
 
     // Changing JDTLS_JAVA_HOME without resetting the cache must invalidate installedJdksCache.
-    process.env.JDTLS_JAVA_HOME = brewHome21;
+    process.env.JDTLS_JAVA_HOME = brewHome99;
     const secondStatus = resolveProjectJdk(repoDir);
     assert.equal(secondStatus.status, "resolved");
-    assert.equal(secondStatus.resolvedHome, brewHome21);
-    assert.equal(secondStatus.candidates.includes(`21:${brewHome21}`), true);
+    assert.equal(secondStatus.resolvedHome, brewHome99);
+    assert.equal(secondStatus.candidates.includes(`99:${brewHome99}`), true);
+    assert.equal(secondStatus.candidates.includes(`98:${brewHome98}`), false);
   } finally {
     resetInstalledJdksCacheForTests();
     if (previousJavaHome === undefined) delete process.env.JAVA_HOME;
