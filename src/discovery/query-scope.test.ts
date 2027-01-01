@@ -13,7 +13,7 @@ import { DISCOVERY_DEFAULT_LIMIT, DISCOVERY_MAX_LIMIT, runStaticDiscovery } from
 import { symbolSchema, STATIC_QUERY_LIMIT_DESCRIPTION } from "../tools/symbol.js";
 import type { EntitySearchOptions } from "../java-index/entity-search.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
-import { probeLayout } from "../layout-probe.js";
+import { probeLayout, probeLayoutOffThread } from "../layout-probe.js";
 
 function client(roots: string[], state: "READY" | "BUILDING", calls: EntitySearchOptions[]): JavaIndexClientApi {
   return {
@@ -183,6 +183,83 @@ test("an integration-test root that appears after layout capture uses the resolv
       repoRoot: root, layout: cachedLayout, query: "example.ExampleIT", module: "svc", sourceSet: "integrationTest"
     });
     assert.deepEqual([result.scopeState, result.stopReason, result.exact], ["PARTIAL", "index_partial", undefined]);
+    assert.equal(calls.length, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("cached LayoutContext resolves Maven artifact aliases in memory without reading pom.xml and refreshes on re-probe", async () => {
+  const pom = (own: string) => `<project><parent><artifactId>platform-parent</artifactId></parent><artifactId>${own}</artifactId></project>\n`;
+  const roots = [
+    "svc-dir/src/main/java",
+    "dup-a/src/main/java",
+    "dup-b/src/main/java"
+  ];
+  const root = await layout(roots, {
+    "pom.xml": pom("order-service"),
+    "svc-dir/pom.xml": pom("order-service"),
+    "dup-a/pom.xml": pom("shared-id"),
+    "dup-b/pom.xml": pom("shared-id")
+  });
+  try {
+    const cachedLayout = await probeLayoutOffThread(root);
+    // Delete pom.xml files after probing: repeated queries must rely solely on cached LayoutContext.
+    await rm(path.join(root, "svc-dir/pom.xml"));
+    await rm(path.join(root, "dup-a/pom.xml"));
+    await rm(path.join(root, "dup-b/pom.xml"));
+
+    const calls: EntitySearchOptions[] = [];
+    const index = client(roots, "READY", calls);
+
+    for (let i = 0; i < 3; i += 1) {
+      const resolved = await runStaticDiscovery(index, { repoRoot: root, layout: cachedLayout, query: "Order", module: "order-service" });
+      assert.deepEqual(resolved.scope, { state: "RESOLVED", sourceRootIds: ["svc-dir/src/main/java"] });
+    }
+    assert.equal(calls.length, 3);
+
+    const ambiguous = await runStaticDiscovery(index, { repoRoot: root, layout: cachedLayout, query: "Order", module: "shared-id" });
+    assert.deepEqual(ambiguous.scope, { state: "EMPTY", reason: "AMBIGUOUS_MODULE", modulePaths: ["dup-a", "dup-b"] });
+
+    const unknown = await runStaticDiscovery(index, { repoRoot: root, layout: cachedLayout, query: "Order", module: "missing-artifact" });
+    assert.deepEqual(unknown.scope, { state: "EMPTY", reason: "UNKNOWN_MODULE" });
+
+    // A POM-only parent entry on LayoutContext does not collide with a child Java module of the same artifactId.
+    const withPomOnlyParent = {
+      ...cachedLayout,
+      mavenArtifactDirectories: [
+        ...(cachedLayout.mavenArtifactDirectories ?? []),
+        { artifactId: "order-service", modulePath: "." }
+      ]
+    };
+    const filtered = await runStaticDiscovery(index, { repoRoot: root, layout: withPomOnlyParent, query: "Order", module: "order-service" });
+    assert.deepEqual(filtered.scope, { state: "RESOLVED", sourceRootIds: ["svc-dir/src/main/java"] });
+
+    // Re-probing after editing pom.xml refreshes the cached alias mapping.
+    await writeFile(path.join(root, "svc-dir/pom.xml"), pom("renamed-order-service"), "utf8");
+    const refreshedLayout = await probeLayoutOffThread(root);
+    const afterRename = await runStaticDiscovery(index, { repoRoot: root, layout: refreshedLayout, query: "Order", module: "renamed-order-service" });
+    assert.deepEqual(afterRename.scope, { state: "RESOLVED", sourceRootIds: ["svc-dir/src/main/java"] });
+    const staleOldName = await runStaticDiscovery(index, { repoRoot: root, layout: refreshedLayout, query: "Order", module: "order-service" });
+    assert.deepEqual(staleOldName.scope, { state: "EMPTY", reason: "UNKNOWN_MODULE" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("empty cached mavenArtifactDirectories prevents disk fallback on unknown module queries", async () => {
+  const roots = ["svc-dir/src/main/java"];
+  const root = await layout(roots);
+  try {
+    const cachedLayout = probeLayout(root);
+    assert.deepEqual(cachedLayout.mavenArtifactDirectories, []);
+    // Add a pom.xml after probing without re-probing: cached [] must not trigger disk reads.
+    await writeFile(path.join(root, "svc-dir/pom.xml"), "<project><artifactId>late-artifact</artifactId></project>\n", "utf8");
+    const calls: EntitySearchOptions[] = [];
+    const result = await runStaticDiscovery(client(roots, "READY", calls), {
+      repoRoot: root, layout: cachedLayout, query: "Order", module: "late-artifact"
+    });
+    assert.deepEqual(result.scope, { state: "EMPTY", reason: "UNKNOWN_MODULE" });
     assert.equal(calls.length, 0);
   } finally {
     await rm(root, { recursive: true, force: true });

@@ -202,3 +202,59 @@ test("probeLayout discovers only declared Gradle fixtures and records explicit t
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("probeLayout and probeLayoutOffThread cache Maven artifact directories while skipping parent/comment tags and symlinked poms", async () => {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), "java-lsp-layout-maven-aliases-")));
+  const root = path.join(base, "repo");
+  const pom = (own: string) => `<project><parent><artifactId>platform-parent</artifactId></parent><!-- <artifactId>commented-id</artifactId> --><artifactId>${own}</artifactId></project>\n`;
+  try {
+    await mkdir(path.join(root, "src", "main", "java"), { recursive: true });
+    await mkdir(path.join(root, "svc-a", "src", "main", "java"), { recursive: true });
+    await mkdir(path.join(root, "svc-a", "src", "test", "java"), { recursive: true });
+    await mkdir(path.join(root, "group", "svc-b", "src", "main", "java"), { recursive: true });
+    await mkdir(path.join(root, "dup-1", "src", "main", "java"), { recursive: true });
+    await mkdir(path.join(root, "dup-2", "src", "main", "java"), { recursive: true });
+    await mkdir(path.join(root, "linked-pom", "src", "main", "java"), { recursive: true });
+    await mkdir(path.join(root, "pom-only"), { recursive: true });
+    await mkdir(path.join(base, "outside"), { recursive: true });
+    await writeFile(path.join(root, "pom.xml"), pom("root-app"));
+    await writeFile(path.join(root, "svc-a", "pom.xml"), pom("order-service"));
+    await writeFile(path.join(root, "group", "svc-b", "pom.xml"), pom("order-api"));
+    await writeFile(path.join(root, "dup-1", "pom.xml"), pom("shared-artifact"));
+    await writeFile(path.join(root, "dup-2", "pom.xml"), pom("shared-artifact"));
+    await writeFile(path.join(root, "pom-only", "pom.xml"), pom("order-service"));
+    await writeFile(path.join(base, "outside", "pom.xml"), pom("escaped-artifact"));
+    await symlink(path.join(base, "outside", "pom.xml"), path.join(root, "linked-pom", "pom.xml"));
+
+    const expected = [
+      { artifactId: "root-app", modulePath: "." },
+      { artifactId: "shared-artifact", modulePath: "dup-1" },
+      { artifactId: "shared-artifact", modulePath: "dup-2" },
+      { artifactId: "order-api", modulePath: "group/svc-b" },
+      { artifactId: "order-service", modulePath: "svc-a" }
+    ];
+    const syncLayout = probeLayout(root);
+    const workerLayout = await probeLayoutOffThread(root);
+    assert.deepEqual(syncLayout.mavenArtifactDirectories, expected);
+    assert.deepEqual(workerLayout.mavenArtifactDirectories, expected);
+    assert.deepEqual(workerLayout, syncLayout);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("probeLayout sets empty mavenArtifactDirectories when no Maven aliases exist and omits it for gradle-multi", async () => {
+  const plainRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-layout-no-pom-"));
+  const gradleRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-layout-gradle-no-maven-"));
+  try {
+    await mkdir(path.join(plainRoot, "svc", "src", "main", "java"), { recursive: true });
+    assert.deepEqual(probeLayout(plainRoot).mavenArtifactDirectories, []);
+
+    await mkdir(path.join(gradleRoot, "modules", "core", "src", "main", "java"), { recursive: true });
+    await writeFile(path.join(gradleRoot, "settings.gradle"), "include ':modules:core'\n");
+    assert.equal(probeLayout(gradleRoot).mavenArtifactDirectories, undefined);
+  } finally {
+    await rm(plainRoot, { recursive: true, force: true });
+    await rm(gradleRoot, { recursive: true, force: true });
+  }
+});
