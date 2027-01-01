@@ -1,55 +1,18 @@
-// input: java_diagnostics files and wait budget.
-// output: JDT LS diagnostics for opened files.
-// pos: Public V6 diagnostics tool handler.
+// input: Legacy java_diagnostics files and wait budget.
+// output: A migration error after input validation.
+// pos: Public diagnostics tool.
 import { z } from "zod";
-import { normalizeRepoFile } from "../repo-layout.js";
-import type { LspDiagnostic } from "../jdtls-session.js";
-import type { RequestContext } from "../runtime/request-context.js";
-import type { ToolContext } from "./context.js";
-import { compact, describeFile, detailSchema, isDiagnosticDetail } from "./shared.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
+import { detailSchema } from "./shared.js";
 
 export const diagnosticsSchema = {
   projectId: z.string().min(1).optional(),
   repoRoot: z.string().min(1).optional(),
   files: z.array(z.string()).min(1).max(50),
   waitMs: z.number().int().min(0).max(10000).default(1000),
-  detail: detailSchema.describe("compact (default, v2), summary (v1), diagnostic (raw JDT).")
+  detail: detailSchema.describe("Legacy compact, summary or diagnostic.")
 };
 
-export async function javaDiagnostics(
-  context: ToolContext,
-  args: z.infer<z.ZodObject<typeof diagnosticsSchema>>,
-  request?: Pick<RequestContext, "budget">
-): Promise<unknown> {
-  const files = args.files.map(file => normalizeRepoFile(context.repoRoot, file));
-  const diagnostics = await context.session.diagnosticsFor(files, args.waitMs, request?.budget);
-  if (isDiagnosticDetail(args.detail)) {
-    return {
-      files,
-      diagnostics
-    };
-  }
-  const brief = args.detail === undefined || args.detail === "compact";
-  return {
-    ...(brief ? { version: 2 } : {}),
-    totalDiagnostics: files.reduce((sum, file) => sum + (diagnostics[file]?.length || 0), 0),
-    files: files.map(file => {
-      const items = diagnostics[file] || [];
-      const info = describeFile(context.repoRoot, file);
-      return { ...(brief ? { path: info.path } : { ...info, diagnosticCount: items.length }), diagnostics: items.map(formatDiagnostic) };
-    })
-  };
-}
-
-function formatDiagnostic(diagnostic: LspDiagnostic): Record<string, unknown> {
-  return compact({
-    severity: diagnostic.severity,
-    source: diagnostic.source,
-    code: diagnostic.code,
-    message: diagnostic.message,
-    line: diagnostic.range.start.line + 1,
-    column: diagnostic.range.start.character + 1,
-    endLine: diagnostic.range.end.line + 1,
-    endColumn: diagnostic.range.end.character + 1
-  });
+export function javaDiagnostics(): never {
+  throw new JavaIntelligenceError("JDT_REMOVED", "JDT diagnostics are permanently retired. Use your project's build for compiler diagnostics.");
 }

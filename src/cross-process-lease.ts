@@ -1,5 +1,5 @@
 // input: A shared on-disk lease root plus injected PID-liveness/clock deps.
-// output: Mutex-guarded, atomically staged directory leases coordinating JDT/sweep
+// output: Mutex-guarded, atomically staged directory leases coordinating runtime/sweep
 //         capacity across every codex-java-lsp MCP process on this machine.
 // pos: Directory-based mutex/semaphore primitive. Destructive transitions are
 //      serialized via a node:sqlite BEGIN IMMEDIATE mutex inside the lease root,
@@ -19,51 +19,24 @@ export type LeaseOwner = {
   repoRoot: string;
   repoHash: string;
   familyHash?: string;
-  jdtlsPid?: number;
   acquiredAt: string;
   heartbeatAt: string;
 };
 
 export interface LeaseHandle {
-  readonly kind: "RUNTIME" | "JDT_WORKTREE" | "JDT_SLOT" | "SWEEP_SLOT" | "BUILD_SLOT";
+  readonly kind: "RUNTIME" | "SWEEP_SLOT" | "BUILD_SLOT";
   readonly path: string;
   readonly owner: LeaseOwner;
   heartbeat(): Promise<void>;
   release(): Promise<void>;
 }
 
-export interface CompositeJdtLease {
-  readonly worktree: LeaseHandle;
-  readonly slot: LeaseHandle;
-  heartbeat(): Promise<void>;
-  release(): Promise<void>;
-  /**
-   * Records the spawned Eclipse JDT LS child on both the worktree and slot
-   * leases (two sequential atomic renames, not one joint transaction).
-   * Returns false if either update failed, in which case the caller must kill
-   * the child and release this composite lease before ever reaching
-   * lifecycle READY (Task 12a Step 5) — that rollback is what makes a
-   * partial write safe, not atomicity across the two renames.
-   */
-  recordJdtlsPid(jdtlsPid: number): Promise<boolean>;
-}
-
-export type JdtLeaseAcquireResult =
-  | { kind: "ACQUIRED"; lease: CompositeJdtLease }
-  | { kind: "BUSY_SAME_WORKTREE"; owner?: LeaseOwner }
-  | { kind: "ORPHAN_JDT"; owner: LeaseOwner }
-  | { kind: "NO_GLOBAL_SLOT" };
-
 export type CrossProcessLeaseStatus = {
   opened: boolean;
-  configuredJdtSlots: number;
   configuredSweepSlots: number;
-  requestedJdtSlots: number;
   requestedSweepSlots: number;
   capacityConflict: boolean;
   runtimeLeases: number;
-  jdtWorktreeLeases: number;
-  claimedJdtSlots: number;
   claimedSweepSlots: number;
   claimedBuildSlots: number;
   staleLeaseReclaims: number;
@@ -71,10 +44,8 @@ export type CrossProcessLeaseStatus = {
 };
 
 export interface CrossProcessLeaseStore {
-  open(requested: { jdtSlots: number; sweepSlots: number }): Promise<void>;
+  open(requested: { sweepSlots: number }): Promise<void>;
   acquireRuntime(identity: WorktreeIdentity): Promise<LeaseHandle>;
-  tryAcquireJdt(identity: WorktreeIdentity): Promise<JdtLeaseAcquireResult>;
-  acquireJdt(identity: WorktreeIdentity, budget: DeadlineBudget): Promise<JdtLeaseAcquireResult>;
   acquireSweep(identity: WorktreeIdentity, budget: DeadlineBudget): Promise<LeaseHandle>;
   acquireBuild(identity: WorktreeIdentity, budget: DeadlineBudget): Promise<LeaseHandle>;
   activeRuntimeCount(familyHash?: string): Promise<number>;
@@ -89,25 +60,11 @@ export class LeaseConfigError extends Error {
   }
 }
 
-/**
- * Always-succeeds store. This is the default so every JdtlsSession-based test
- * (and any production code that hasn't wired a real store) behaves exactly as
- * it did before cross-process leases existed; only `createRuntime` passes a
- * real `FileCrossProcessLeaseStore`.
- */
 export class NoopCrossProcessLeaseStore implements CrossProcessLeaseStore {
   async open(): Promise<void> {}
 
   async acquireRuntime(): Promise<LeaseHandle> {
     return this.inertHandle("RUNTIME");
-  }
-
-  async tryAcquireJdt(): Promise<JdtLeaseAcquireResult> {
-    return { kind: "ACQUIRED", lease: this.inertJdtLease() };
-  }
-
-  async acquireJdt(): Promise<JdtLeaseAcquireResult> {
-    return { kind: "ACQUIRED", lease: this.inertJdtLease() };
   }
 
   async acquireSweep(): Promise<LeaseHandle> {
@@ -125,14 +82,10 @@ export class NoopCrossProcessLeaseStore implements CrossProcessLeaseStore {
   async status(): Promise<CrossProcessLeaseStatus> {
     return {
       opened: true,
-      configuredJdtSlots: 0,
       configuredSweepSlots: 0,
-      requestedJdtSlots: 0,
       requestedSweepSlots: 0,
       capacityConflict: false,
       runtimeLeases: 0,
-      jdtWorktreeLeases: 0,
-      claimedJdtSlots: 0,
       claimedSweepSlots: 0,
       claimedBuildSlots: 0,
       staleLeaseReclaims: 0
@@ -151,17 +104,6 @@ export class NoopCrossProcessLeaseStore implements CrossProcessLeaseStore {
     return { kind, path: "", owner, heartbeat: async () => {}, release: async () => {} };
   }
 
-  private inertJdtLease(): CompositeJdtLease {
-    const worktree = this.inertHandle("JDT_WORKTREE");
-    const slot = this.inertHandle("JDT_SLOT");
-    return {
-      worktree,
-      slot,
-      heartbeat: async () => {},
-      release: async () => {},
-      recordJdtlsPid: async () => true
-    };
-  }
 }
 
 export type LeaseClockDeps = {
@@ -249,7 +191,6 @@ export function defaultLeaseClockDeps(overrides: Partial<LeaseClockDeps> = {}): 
 
 type CapacityFile = {
   schemaVersion: number;
-  jdtSlots: number;
   sweepSlots: number;
   updatedAt: string;
 };
@@ -268,20 +209,16 @@ type ReclaimOutcome =
   | { state: "ABSENT" }
   | { state: "RECLAIMED" }
   | { state: "LIVE"; owner: LeaseOwner }
-  | { state: "ORPHAN_CHILD_ALIVE"; owner: LeaseOwner }
   | { state: "METADATA_LESS_GRACE" };
 
 type ClaimAttempt =
   | { ok: true; handle: LeaseHandle }
-  | { ok: false; reason: "BUSY"; owner?: LeaseOwner }
-  | { ok: false; reason: "ORPHAN_CHILD_ALIVE"; owner: LeaseOwner };
+  | { ok: false; reason: "BUSY"; owner?: LeaseOwner };
 
 export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
   private opened = false;
   private inLeaseMutex = false;
-  private jdtSlots = 0;
   private sweepSlots = 0;
-  private requestedJdtSlots = 0;
   private requestedSweepSlots = 0;
   private capacityConflict = false;
   private staleLeaseReclaims = 0;
@@ -289,9 +226,8 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
 
   constructor(private readonly root: string, private readonly deps: LeaseClockDeps) {}
 
-  async open(requested: { jdtSlots: number; sweepSlots: number }): Promise<void> {
+  async open(requested: { sweepSlots: number }): Promise<void> {
     mkdirSync(this.root, { recursive: true });
-    this.requestedJdtSlots = requested.jdtSlots;
     this.requestedSweepSlots = requested.sweepSlots;
     const lockDir = path.join(this.root, "capacity.lock");
     const capacityLockToken = await this.acquireCapacityLock(lockDir);
@@ -308,9 +244,8 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
         this.publishCapacity(requested);
         this.capacityConflict = false;
       } else if (read.state === "VALID" && anyLive) {
-        this.jdtSlots = read.value.jdtSlots;
         this.sweepSlots = read.value.sweepSlots;
-        this.capacityConflict = read.value.jdtSlots !== requested.jdtSlots || read.value.sweepSlots !== requested.sweepSlots;
+        this.capacityConflict = read.value.sweepSlots !== requested.sweepSlots;
       } else {
         // Either no capacity.json yet, or one exists but nothing live depends
         // on it: free to (re)publish the requested capacity atomically.
@@ -340,38 +275,6 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
     return this.makeHandle(dir, "RUNTIME", owner);
   }
 
-  async tryAcquireJdt(identity: WorktreeIdentity): Promise<JdtLeaseAcquireResult> {
-    this.assertOpen();
-    const worktreeDir = path.join(this.root, "jdt-worktree", identity.repoHash);
-    const worktreeAttempt = this.claimLeaseDir(worktreeDir, "JDT_WORKTREE", identity, true);
-    if (!worktreeAttempt.ok) {
-      return worktreeAttempt.reason === "ORPHAN_CHILD_ALIVE"
-        ? { kind: "ORPHAN_JDT", owner: worktreeAttempt.owner }
-        : { kind: "BUSY_SAME_WORKTREE", owner: worktreeAttempt.owner };
-    }
-    let slotHandle: LeaseHandle | undefined;
-    try {
-      slotHandle = this.claimFixedSlot("jdt-slots", this.jdtSlots, "JDT_SLOT", identity);
-    } catch (error) {
-      await worktreeAttempt.handle.release();
-      throw error;
-    }
-    if (!slotHandle) {
-      await worktreeAttempt.handle.release();
-      return { kind: "NO_GLOBAL_SLOT" };
-    }
-    return { kind: "ACQUIRED", lease: this.composeJdtLease(worktreeAttempt.handle, slotHandle) };
-  }
-
-  async acquireJdt(identity: WorktreeIdentity, budget: DeadlineBudget): Promise<JdtLeaseAcquireResult> {
-    for (;;) {
-      const attempt = await this.tryAcquireJdt(identity);
-      if (attempt.kind !== "NO_GLOBAL_SLOT") return attempt;
-      if (budget.expired()) return attempt;
-      await delay(Math.min(50, budget.remainingMs(50)));
-    }
-  }
-
   async acquireSweep(identity: WorktreeIdentity, budget: DeadlineBudget): Promise<LeaseHandle> {
     this.assertOpen();
     for (;;) {
@@ -384,7 +287,7 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
 
   /**
    * Machine-wide cold-build semaphore (M4 S3): exactly one BUILD_SLOT, independent
-   * of capacity.json so a live JDT/sweep config cannot oversubscribe child builds.
+   * of capacity.json so a live runtime/sweep config cannot oversubscribe child builds.
    */
   async acquireBuild(identity: WorktreeIdentity, budget: DeadlineBudget): Promise<LeaseHandle> {
     this.assertOpen();
@@ -416,14 +319,10 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
   async status(): Promise<CrossProcessLeaseStatus> {
     return {
       opened: this.opened,
-      configuredJdtSlots: this.jdtSlots,
       configuredSweepSlots: this.sweepSlots,
-      requestedJdtSlots: this.requestedJdtSlots,
       requestedSweepSlots: this.requestedSweepSlots,
       capacityConflict: this.capacityConflict,
       runtimeLeases: await this.activeRuntimeCount(),
-      jdtWorktreeLeases: this.countLiveIn(path.join(this.root, "jdt-worktree")),
-      claimedJdtSlots: this.countLiveIn(path.join(this.root, "jdt-slots")),
       claimedSweepSlots: this.countLiveIn(path.join(this.root, "sweep-slots")),
       claimedBuildSlots: this.countLiveIn(path.join(this.root, "build-slots")),
       staleLeaseReclaims: this.staleLeaseReclaims,
@@ -437,48 +336,15 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
     }
   }
 
-  private composeJdtLease(worktree: LeaseHandle, slot: LeaseHandle): CompositeJdtLease {
-    return {
-      worktree,
-      slot,
-      heartbeat: async () => {
-        await worktree.heartbeat();
-        await slot.heartbeat();
-      },
-      release: async () => {
-        // Release order does not matter for correctness (each handle guards
-        // its own directory by ownerToken), but slot-then-worktree frees the
-        // machine-wide resource first.
-        await slot.release();
-        await worktree.release();
-      },
-      recordJdtlsPid: async (jdtlsPid: number) => {
-        const worktreeOk = this.updateOwnerField(worktree, owner => ({ ...owner, jdtlsPid }));
-        const slotOk = this.updateOwnerField(slot, owner => ({ ...owner, jdtlsPid }));
-        return worktreeOk && slotOk;
-      }
-    };
-  }
-
-  /** Reread-then-write-if-still-ours; returns false if the lease was lost underneath us. */
-  private updateOwnerField(handle: LeaseHandle, update: (owner: LeaseOwner) => LeaseOwner): boolean {
-    const current = this.readOwner(handle.path);
-    if (!current || current.ownerToken !== handle.owner.ownerToken) return false;
-    const next = update(current);
-    (handle.owner as LeaseOwner).jdtlsPid = next.jdtlsPid;
-    this.writeMetadataAtomic(handle.path, next);
-    return true;
-  }
-
   private claimFixedSlot(
-    prefix: "jdt-slots" | "sweep-slots" | "build-slots",
+    prefix: "sweep-slots" | "build-slots",
     count: number,
-    kind: "JDT_SLOT" | "SWEEP_SLOT" | "BUILD_SLOT",
+    kind: "SWEEP_SLOT" | "BUILD_SLOT",
     identity: WorktreeIdentity
   ): LeaseHandle | undefined {
     for (let index = 0; index < count; index += 1) {
       const dir = path.join(this.root, prefix, `slot-${index}`);
-      const attempt = this.claimLeaseDir(dir, kind, identity, false);
+      const attempt = this.claimLeaseDir(dir, kind, identity);
       if (attempt.ok) return attempt.handle;
     }
     return undefined;
@@ -516,26 +382,18 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
   }
 
   /**
-   * The single mutex-guarded, atomically staged claim primitive shared by
-   * every exclusive lease kind. `checkOrphanChild` gates the JDT-worktree-only
-   * fail-closed rule: a dead owner whose recorded `jdtlsPid` is still alive
-   * must never be reclaimed automatically, or two Eclipse processes could
-   * attach to one workspace.
+   * The single mutex-guarded, atomically staged claim primitive for all exclusive slots.
    */
   private claimLeaseDir(
     dir: string,
     kind: LeaseHandle["kind"],
     identity: WorktreeIdentity,
-    checkOrphanChild: boolean
   ): ClaimAttempt {
     mkdirSync(path.dirname(dir), { recursive: true });
     return this.withLeaseMutex(() => {
-      const outcome = this.inspectAndReclaimInMutex(dir, checkOrphanChild);
+      const outcome = this.inspectAndReclaimInMutex(dir);
       if (outcome.state === "LIVE") {
         return { ok: false, reason: "BUSY", owner: outcome.owner };
-      }
-      if (outcome.state === "ORPHAN_CHILD_ALIVE") {
-        return { ok: false, reason: "ORPHAN_CHILD_ALIVE", owner: outcome.owner };
       }
       if (outcome.state === "METADATA_LESS_GRACE") {
         return { ok: false, reason: "BUSY" };
@@ -557,14 +415,14 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
   /**
    * Must be called inside `withLeaseMutex`. Inspects `dir` and, if stale,
    * re-reads metadata.json (or re-confirms expired METADATA_LESS state) and
-   * jdtlsPid liveness before quarantine-rename + rmSync.
+   * owner identity before quarantine-rename + rmSync.
    */
-  private inspectAndReclaimInMutex(dir: string, checkOrphanChild: boolean): ReclaimOutcome {
+  private inspectAndReclaimInMutex(dir: string): ReclaimOutcome {
     const inspection = this.inspectLeaseDir(dir);
     if (inspection.state === "ABSENT") return { state: "ABSENT" };
     if (inspection.state === "LIVE") return { state: "LIVE", owner: inspection.owner };
     if (inspection.state === "DEAD_OWNER") {
-      return this.confirmAndReclaimDeadOwner(dir, inspection.owner, checkOrphanChild);
+      return this.confirmAndReclaimDeadOwner(dir, inspection.owner);
     }
     if (this.deps.now() - inspection.createdAtMs < this.deps.orphanGraceMs) {
       return { state: "METADATA_LESS_GRACE" };
@@ -573,7 +431,7 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
     if (reinspect.state === "ABSENT") return { state: "ABSENT" };
     if (reinspect.state === "LIVE") return { state: "LIVE", owner: reinspect.owner };
     if (reinspect.state === "DEAD_OWNER") {
-      return this.confirmAndReclaimDeadOwner(dir, reinspect.owner, checkOrphanChild);
+      return this.confirmAndReclaimDeadOwner(dir, reinspect.owner);
     }
     if (this.deps.now() - reinspect.createdAtMs < this.deps.orphanGraceMs) {
       return { state: "METADATA_LESS_GRACE" };
@@ -584,11 +442,7 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
   private confirmAndReclaimDeadOwner(
     dir: string,
     observed: LeaseOwner,
-    checkOrphanChild: boolean
   ): ReclaimOutcome {
-    if (checkOrphanChild && observed.jdtlsPid !== undefined && this.deps.isAlive(observed.jdtlsPid)) {
-      return { state: "ORPHAN_CHILD_ALIVE", owner: observed };
-    }
     const confirmed = this.readOwner(dir);
     if (!confirmed) {
       return existsSync(dir) ? { state: "METADATA_LESS_GRACE" } : { state: "ABSENT" };
@@ -598,9 +452,6 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
     }
     if (confirmed.ownerToken !== observed.ownerToken) {
       return { state: "METADATA_LESS_GRACE" };
-    }
-    if (checkOrphanChild && confirmed.jdtlsPid !== undefined && this.deps.isAlive(confirmed.jdtlsPid)) {
-      return { state: "ORPHAN_CHILD_ALIVE", owner: confirmed };
     }
     return this.quarantineAndRemove(dir, "stale") ? { state: "RECLAIMED" } : { state: "ABSENT" };
   }
@@ -709,10 +560,10 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
       },
       release: async () => {
         if (released) return;
-        released = true;
         // Reread-and-confirm inside the mutex: never delete a directory when
         // metadata is missing or owned by another ownerToken.
         this.releaseOwnedDir(dir, owner.ownerToken);
+        released = true;
       }
     };
     return handle;
@@ -732,7 +583,7 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
 
   private tryAcquireCapacityLockOnce(lockDir: string): string | undefined {
     return this.withLeaseMutex(() => {
-      const outcome = this.inspectAndReclaimInMutex(lockDir, false);
+      const outcome = this.inspectAndReclaimInMutex(lockDir);
       if (outcome.state === "LIVE" || outcome.state === "METADATA_LESS_GRACE") {
         return undefined;
       }
@@ -750,7 +601,7 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
     if (!existsSync(file)) return { state: "ABSENT" };
     try {
       const parsed = JSON.parse(readFileSync(file, "utf8"));
-      if (typeof parsed?.jdtSlots !== "number" || typeof parsed?.sweepSlots !== "number") {
+      if (typeof parsed?.sweepSlots !== "number") {
         return { state: "CORRUPT" };
       }
       return { state: "VALID", value: parsed as CapacityFile };
@@ -759,32 +610,24 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
     }
   }
 
-  private publishCapacity(requested: { jdtSlots: number; sweepSlots: number }): void {
+  private publishCapacity(requested: { sweepSlots: number }): void {
     const file: CapacityFile = {
       schemaVersion: CAPACITY_SCHEMA_VERSION,
-      jdtSlots: requested.jdtSlots,
       sweepSlots: requested.sweepSlots,
       updatedAt: new Date(this.deps.now()).toISOString()
     };
     writeFileAtomicSync(path.join(this.root, "capacity.json"), JSON.stringify(file));
-    this.jdtSlots = requested.jdtSlots;
     this.sweepSlots = requested.sweepSlots;
   }
 
   /** Scans a flat (one-level) lease root, reclaiming dead/stale entries. */
   private anyLiveLeaseExists(): boolean {
-    // jdt-worktree is the only root that can hold an ORPHAN_JDT entry (a dead
-    // owner whose recorded jdtlsPid is still alive); that fail-closed rule
-    // must apply here too, or capacity negotiation would reclaim the very
-    // lease tryAcquireJdt refuses to touch.
-    if (this.scanFlatRootForLive(path.join(this.root, "jdt-worktree"), true)) return true;
-    if (this.scanFlatRootForLive(path.join(this.root, "jdt-slots"), false)) return true;
-    if (this.scanFlatRootForLive(path.join(this.root, "sweep-slots"), false)) return true;
-    if (this.scanFlatRootForLive(path.join(this.root, "build-slots"), false)) return true;
+    if (this.scanFlatRootForLive(path.join(this.root, "sweep-slots"))) return true;
+    if (this.scanFlatRootForLive(path.join(this.root, "build-slots"))) return true;
     return this.hasAnyRuntimeLease();
   }
 
-  private scanFlatRootForLive(root: string, checkOrphanChild: boolean): boolean {
+  private scanFlatRootForLive(root: string): boolean {
     if (!existsSync(root)) return false;
     let anyLive = false;
     for (const name of this.listDirs(root)) {
@@ -798,15 +641,8 @@ export class FileCrossProcessLeaseStore implements CrossProcessLeaseStore {
       if (inspection.state === "METADATA_LESS" && this.deps.now() - inspection.createdAtMs < this.deps.orphanGraceMs) {
         continue;
       }
-      if (inspection.state === "DEAD_OWNER"
-        && checkOrphanChild
-        && inspection.owner.jdtlsPid !== undefined
-        && this.deps.isAlive(inspection.owner.jdtlsPid)) {
-        anyLive = true;
-        continue;
-      }
-      const outcome = this.withLeaseMutex(() => this.inspectAndReclaimInMutex(dir, checkOrphanChild));
-      if (outcome.state === "LIVE" || outcome.state === "ORPHAN_CHILD_ALIVE") {
+      const outcome = this.withLeaseMutex(() => this.inspectAndReclaimInMutex(dir));
+      if (outcome.state === "LIVE") {
         anyLive = true;
       } else if (outcome.state === "RECLAIMED") {
         this.staleLeaseReclaims += 1;

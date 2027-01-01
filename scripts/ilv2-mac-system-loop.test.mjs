@@ -19,6 +19,12 @@ const pageDiff = async (before, after) => JSON.parse((await execute(process.exec
 
 // ---------------------------------------------------------------- analysis (always runs)
 
+function closedAttempt(start) {
+  return row => row.type === "scheduler" && row.event.type === "closed" && row.pid === start.pid
+    && row.event.pid === start.event.pid && row.event.serial === start.event.serial
+    && row.event.workspaceId === start.event.workspaceId && row.event.kind === start.event.kind;
+}
+
 const at = (ms, type, event, pid = 100) => ({ at: ms, pid, type, event });
 test("timing admission uses absolute load1 below 20 at both window edges", () => {
   const load = (load1, cpus) => ({ load1, cpus, perCpu: load1 / cpus });
@@ -1447,7 +1453,7 @@ test("G11 system loop on isolated lishu-v2 run copies", { skip: !INPUTS && "ILV2
       }
       const victim = [wt.w5, wt.w6].find(ws => ws.workspaceId === firstFull.event.workspaceId);
       state.injectedPids.push(firstFull.event.pid);
-      const killedClose = await telemetry.waitFor(row => row.type === "scheduler" && row.event.type === "closed" && row.event.pid === firstFull.event.pid, 30000);
+      const killedClose = await telemetry.waitFor(closedAttempt(firstFull), 30000);
       const failedRound = await roundOf(victim, killAt, row => row.outcome === "failed", 60000);
       setWindow("normal");
       await fairnessEdits;
@@ -1567,4 +1573,37 @@ test("G11 system loop on isolated lishu-v2 run copies", { skip: !INPUTS && "ILV2
     if (!QUICK) assert.equal(verdict.measurementComplete, true, `incomplete performance measurements: ${verdict.incompleteMeasurements.join(", ")}`);
     assert.equal(verdict.frozenInputUnchanged, true);
   }
+});
+
+test("reused builder PID keeps attempts and heartbeat windows separate", () => {
+  const rows = [1, 2].flatMap(serial => {
+    const start = serial * 10_000;
+    const job = { workspaceId: "w" + serial, kind: "delta", pid: 42, serial };
+    return [at(start, "scheduler", { ...job, type: "dispatched", waitedMs: 0 }),
+      { at: start + 1, pid: 42, type: "builder", beat: { serial, seq: 1, at: start + 1 } },
+      at(start + 4, "scheduler", { ...job, type: "result", ok: true, runMs: 4 }),
+      at(start + 5, "scheduler", { ...job, type: "closed", parked: true, code: null, signal: null, runMs: 5 })];
+  });
+  assert.deepEqual(jobsFrom(rows).map(job => [job.dispatchAt, job.closeAt, job.parked]), [[10000, 10005, true], [20000, 20005, true]]);
+  assert.deepEqual(heartbeatGaps(rows), []);
+});
+
+
+test("full SIGKILL matches its own close after a parked delta on the same PID", () => {
+  const full = { kind: "full", workspaceId: "w", pid: 42, serial: 2 };
+  const start = at(100, "scheduler", { ...full, type: "dispatched" });
+  const closed = { ...full, type: "closed", signal: "SIGKILL" };
+  const rows = [
+    at(95, "scheduler", { ...closed, kind: "delta", serial: 1, parked: true, signal: null }),
+    start, at(110, "scheduler", closed, 101), at(120, "scheduler", closed)
+  ];
+  assert.equal(rows.find(closedAttempt(start))?.at, 120);
+});
+
+test("wide Java batch waiting for a full does not count as a starving short delta", () => {
+  const wide = { kind: "delta", workspaceId: "wide", large: true };
+  const rows = [at(0, "scheduler", { ...wide, type: "queued" }),
+    at(60000, "scheduler", { ...wide, type: "dispatched", waitedMs: 60000, pid: 42 })];
+  assert.equal(starvation(rows).queued, 0);
+  assert.equal(jobsFrom(rows)[0].large, true);
 });

@@ -4,6 +4,8 @@
 //      repository's database runs for tens of seconds; on the owner thread it stalled every request,
 //      builder result and scheduler timer for that long (MAC-11 G11 evidence). Steps run in order,
 //      each on its own connection, so "checkpoint / close every writer" still precedes the checks.
+import { chmodSync, existsSync, statSync } from "node:fs";
+import { statKey } from "../source-capture.js";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
 import { compatibleDeltaBase } from "../../index-builder/execution-plan.js";
@@ -17,6 +19,7 @@ export type VerificationTask = { kind: "global" } | { kind: "common" } | { kind:
 export type VerificationPlan = { tables: VerificationTable[]; pageSize: number };
 
 export type SealStep =
+  | { step: "checkpoint-delta"; source: string; snapshotId: string }
   | { step: "checkpoint"; source: string }
   | { step: "verification-plan"; source: string; singleReader: boolean }
   | { step: "verify-parts"; source: string; tasks: VerificationTask[]; cursor: SharedArrayBuffer }
@@ -71,6 +74,19 @@ export function deltaScopes(db: DatabaseSync): Map<string, string | undefined> {
 }
 
 function run(input: SealStep): unknown {
+  if (input.step === "checkpoint-delta") {
+    // One worker, two separate connections. The writer closes before chmod and the read interval.
+    const { source, snapshotId } = input;
+    run({ step: "checkpoint", source });
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      if (existsSync(source + suffix)) throw new Error(`seal: index.sqlite${suffix} remains`);
+    }
+    chmodSync(source, 0o444);
+    const before = statSync(source, { bigint: true });
+    const started = performance.now();
+    const manifest = run({ step: "seal-delta", source, sealed: { snapshotId, bytes: Number(before.size) } });
+    return { manifest, key: statKey(before), verifyMs: performance.now() - started };
+  }
   const db = new DatabaseSync(input.source, { readOnly: input.step !== "checkpoint" });
   try {
     if (input.step === "checkpoint") {

@@ -129,13 +129,13 @@ export class MacFSEvents {
     });
   }
   private fail(error: Error): void { this.failure ??= error; if (!this.exited) this.child.kill("SIGKILL"); }
-  static async start(root: string, onEvent: (event: MacFsEvent) => void, onResume: (resume: MacFsResume) => void = () => {}): Promise<MacFSEvents> {
+  static async start(root: string, onEvent: (event: MacFsEvent) => void, onResume: (resume: MacFsResume) => void = () => {}, checkout = false): Promise<MacFSEvents> {
     const cache = ownerCacheRoot();
     if (!cache) throw new Error("FSEvents requires an owner binding");
     if (!root.startsWith("/") || await realpath(root) !== root) throw new Error("canonical FSEvents root required");
     await readMacNativeIdentity();
     const binary = path.resolve(import.meta.dirname, "../native/ilv2-mac");
-    const child = spawn(binary, ["watch", cache, root], { stdio: ownerChildStdio(["pipe", "pipe", "pipe"]), env: process.env });
+    const child = spawn(binary, [checkout ? "watch-checkout" : "watch", cache, root], { stdio: ownerChildStdio(["pipe", "pipe", "pipe"]), env: process.env });
     return new MacFSEvents(child as ChildProcessWithoutNullStreams, onEvent, onResume);
   }
   /** Covers the flushed prefix only. Events may arrive after this acknowledgement. */

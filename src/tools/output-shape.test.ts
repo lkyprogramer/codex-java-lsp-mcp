@@ -1,15 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import path from "node:path";
-import { homedir, tmpdir } from "node:os";
-import { pathToFileURL } from "node:url";
+import { tmpdir } from "node:os";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { z } from "zod";
-import { diagnosticsSchema, javaDiagnostics } from "./diagnostics.js";
 import { javaImpact } from "./impact.js";
-import { javaRuntime, runtimeSchema } from "./runtime.js";
-import { javaSymbol, symbolNeedsJdt, symbolSchema } from "./symbol.js";
+import { javaSymbol } from "./symbol.js";
 import type { ToolContext } from "./context.js";
 import { AgentRouter } from "../agent-router/index.js";
 
@@ -18,266 +14,6 @@ import { RouterJavaIndex } from "../agent-router/java-index-router.js";
 import { RgRunner } from "../search/rg-runner.js";
 import type { RgQuery, SearchResult } from "../search/search-types.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
-
-const repoRoot = "/tmp/demo";
-const sourceFile = path.join(repoRoot, "src", "main", "java", "demo", "DemoService.java");
-const sourceUri = pathToFileURL(sourceFile).toString();
-
-test("action tools return summaries by default and diagnostic status on request", async () => {
-  const restartContext = {
-    session: {
-      async restart(_clearCache: boolean) {
-        return sessionStatus(true);
-      }
-    }
-  } as unknown as ToolContext;
-
-  let stopped = false;
-  let rgCacheCleared = false;
-  const shutdownContext = {
-    session: {
-      status() {
-        return sessionStatus(!stopped);
-      },
-      async stop() {
-        stopped = true;
-      }
-    },
-    router: {
-      clearRgCache() {
-        rgCacheCleared = true;
-      }
-    }
-  } as unknown as ToolContext;
-
-  const restartSummary = record(await javaRuntime(restartContext, { action: "restart", clearCache: false, all: false }));
-  const restartCompact = record(await javaRuntime(restartContext, z.object(runtimeSchema).parse({ action: "restart", detail: "compact" })));
-  const restartDiagnostic = record(await javaRuntime(restartContext, { action: "restart", clearCache: false, all: false, detail: "diagnostic" }));
-  const shutdownSummary = record(await javaRuntime(shutdownContext, { action: "shutdown", clearCache: false, all: false }));
-  const shutdownCompact = record(await javaRuntime(shutdownContext, z.object(runtimeSchema).parse({ action: "shutdown", detail: "compact" })));
-
-  assert.equal(restartSummary.restarted, true);
-  assert.deepEqual(restartCompact, restartSummary);
-  assert.equal(Object.hasOwn(restartSummary, "dataDir"), false);
-  assert.equal(Object.hasOwn(restartSummary, "fileWatcher"), false);
-  assert.equal(restartDiagnostic.dataDir, "/tmp/demo/.jdtls");
-  assert.equal(shutdownSummary.stopped, true);
-  assert.equal(shutdownSummary.started, false);
-  assert.equal(shutdownSummary.rgCacheCleared, true);
-  assert.equal(shutdownCompact.started, false);
-  assert.equal(shutdownCompact.rgCacheCleared, true);
-  assert.equal(Object.hasOwn(shutdownCompact, "status"), false);
-  assert.equal(rgCacheCleared, true);
-  assert.equal(Object.hasOwn(shutdownSummary, "status"), false);
-});
-
-test("java_diagnostics summarizes repo-relative diagnostics by default", async () => {
-  const requestBudget = DeadlineBudget.fromTimeout(5000);
-  let observedBudget: DeadlineBudget | undefined;
-  const context = {
-    repoRoot,
-    session: {
-      async diagnosticsFor(files: string[], _waitMs: number, budget?: DeadlineBudget) {
-        observedBudget = budget;
-        return {
-          [files[0]]: [{
-            range: {
-              start: { line: 4, character: 8 },
-              end: { line: 4, character: 20 }
-            },
-            severity: 1,
-            code: "compiler.err.cant.resolve",
-            source: "Java",
-            message: "cannot find symbol"
-          }]
-        };
-      }
-    }
-  } as unknown as ToolContext;
-
-  const request = { budget: requestBudget } as never;
-  const defaultCompact = record(await javaDiagnostics(context, { files: ["src/main/java/demo/DemoService.java"], waitMs: 0 }, request));
-  const summary = record(await javaDiagnostics(context, { files: ["src/main/java/demo/DemoService.java"], waitMs: 0, detail: "summary" }, request));
-  const diagnostic = record(await javaDiagnostics(context, { files: ["src/main/java/demo/DemoService.java"], waitMs: 0, detail: "diagnostic" }, request));
-
-  assert.equal(defaultCompact.version, 2);
-  assert.equal(defaultCompact.totalDiagnostics, 1);
-  assert.deepEqual(Object.keys((defaultCompact.files as Array<Record<string, unknown>>)[0] ?? {}).sort(), ["diagnostics", "path"]);
-  assert.equal(Object.hasOwn(summary, "version"), false);
-  assert.equal(summary.totalDiagnostics, 1);
-  assert.equal((summary.files as Array<Record<string, unknown>>)[0]?.path, "src/main/java/demo/DemoService.java");
-  assert.equal((summary.files as Array<Record<string, unknown>>)[0]?.diagnosticCount, 1);
-  assert.equal(Object.hasOwn(summary, "diagnostics"), false);
-  assert.equal((diagnostic.files as string[])[0], sourceFile);
-  assert.equal(Object.hasOwn(diagnostic, "diagnostics"), true);
-  assert.equal(observedBudget, requestBudget, "the public request budget must reach diagnostics startup/wait work");
-  const files = ["src/main/java/demo/DemoService.java", "src/main/java/demo/Other.java"];
-  const slim = record(await javaDiagnostics(context, z.object(diagnosticsSchema).parse({ files, detail: "compact", waitMs: 0 }), request));
-  const items = slim.files as Array<Record<string, unknown>>;
-  assert.equal(slim.version, 2);
-  assert.equal(slim.totalDiagnostics, 1);
-  assert.deepEqual(items[0], { path: files[0], diagnostics: (defaultCompact.files as Array<Record<string, unknown>>)[0]?.diagnostics });
-  assert.deepEqual(items[1], { path: files[1], diagnostics: [] });
-});
-
-test("java_symbol (query/position/references operations) omits raw uri ranges unless diagnostic is requested", async () => {
-  const requestBudget = DeadlineBudget.fromTimeout(5000);
-  const observedBudgets: DeadlineBudget[] = [];
-  const context = {
-    repoRoot,
-    session: {
-      status() { return { state: "READY" }; },
-      async workspaceSymbols(_query: string, _limit: number, budget: DeadlineBudget) {
-        observedBudgets.push(budget);
-        return {
-          truncated: false,
-          items: [{
-            name: "DemoService",
-            kind: 5,
-            location: locationAt(5, 9)
-          }]
-        };
-      },
-      async symbolContext(_file: string, _line: number, _column: number, budget: DeadlineBudget) {
-        observedBudgets.push(budget);
-        return {
-          hover: { contents: "DemoService" },
-          definitions: [locationAt(5, 9)],
-          implementations: [locationAt(7, 11)]
-        };
-      },
-      async references(_file: string, _line: number, _column: number, _includeDeclaration: boolean, budget: DeadlineBudget) {
-        observedBudgets.push(budget);
-        return {
-          items: [locationAt(5, 9), locationAt(7, 11)],
-          totalReferences: 2,
-          truncated: false
-        };
-      }
-    }
-  } as unknown as ToolContext;
-
-  const request = { budget: requestBudget } as never;
-  const symbolSummary = record(await javaSymbol(context, { operation: "query", backend: "jdt", query: "DemoService", semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 }, request));
-  const symbolCompact = record(await javaSymbol(context, z.object(symbolSchema).parse({ operation: "query", backend: "jdt", query: "DemoService", detail: "compact" }), request));
-  const symbolDiagnostic = record(await javaSymbol(context, { operation: "query", backend: "jdt", query: "DemoService", semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3, detail: "diagnostic" }, request));
-  const positionSummary = record(await javaSymbol(context, { operation: "position", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 }, request));
-  const positionCompact = record(await javaSymbol(context, z.object(symbolSchema).parse({ operation: "position", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, detail: "compact" }), request));
-  const referencesSummary = record(await javaSymbol(context, { operation: "references", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 }, request));
-  const referencesCompact = record(await javaSymbol(context, z.object(symbolSchema).parse({ operation: "references", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, detail: "compact" }), request));
-  const referencesDiagnostic = record(await javaSymbol(context, { operation: "references", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3, detail: "diagnostic" }, request));
-
-  assert.equal(symbolNeedsJdt({ operation: "query", backend: "jdt", query: "DemoService", detail: "compact" }), true);
-  assert.equal(symbolNeedsJdt({ operation: "position", detail: "compact" }), true);
-  assert.equal(symbolNeedsJdt({ operation: "references", detail: "compact" }), true);
-  assert.deepEqual(symbolCompact, symbolSummary);
-  assert.deepEqual(positionCompact, positionSummary);
-  assert.deepEqual(referencesCompact, referencesSummary);
-
-  const symbolLocation = ((symbolSummary.items as Array<Record<string, unknown>>)[0]?.location) as Record<string, unknown>;
-  const diagnosticLocation = ((symbolDiagnostic.items as Array<Record<string, unknown>>)[0]?.location) as Record<string, unknown>;
-  const firstPosition = (((referencesSummary.groups as Array<Record<string, unknown>>)[0]?.files as Array<Record<string, unknown>>)[0]?.positions as Array<Record<string, unknown>>)[0];
-  const firstDiagnosticPosition = (((referencesDiagnostic.groups as Array<Record<string, unknown>>)[0]?.files as Array<Record<string, unknown>>)[0]?.positions as Array<Record<string, unknown>>)[0];
-
-  assert.equal(symbolLocation.path, "src/main/java/demo/DemoService.java");
-  assert.equal(Object.hasOwn(symbolLocation, "uri"), false);
-  assert.equal(Object.hasOwn(symbolLocation, "range"), false);
-  assert.equal(Object.hasOwn(diagnosticLocation, "uri"), true);
-  assert.equal(Object.hasOwn(diagnosticLocation, "range"), true);
-  assert.equal(positionSummary.file, "src/main/java/demo/DemoService.java");
-  assert.equal(referencesSummary.matchedReferences, 2);
-  assert.equal(referencesSummary.returnedReferences, 2);
-  assert.equal(Object.hasOwn(firstPosition, "range"), false);
-  assert.equal(Object.hasOwn(firstDiagnosticPosition, "range"), true);
-  assert.equal(observedBudgets.length, 8);
-  assert.equal(observedBudgets.every(budget => budget === requestBudget), true, "every java_symbol operation must consume one immutable request budget");
-});
-
-test("semantic tools never emit locations from outside the repository", async () => {
-  const externalUri = pathToFileURL(path.join(tmpdir(), "dependency", "Library.java")).toString();
-  const jarUri = pathToFileURL(path.join(homedir(), ".m2", "repository", "org", "example", "Lib.java")).toString();
-  const jdkUri = pathToFileURL("/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/lib/src/String.java").toString();
-  const external = (uri: string) => ({
-    uri,
-    range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }
-  });
-
-  const context = {
-    repoRoot,
-    session: {
-      status() { return { state: "READY" }; },
-      async workspaceSymbols() {
-        return {
-          truncated: false,
-          items: [
-            { name: "Library", kind: 5, location: external(jarUri) },
-            { name: "DemoService", kind: 5, location: locationAt(5, 9) }
-          ]
-        };
-      },
-      async symbolContext() {
-        return {
-          hover: { contents: "DemoService" },
-          definitions: [external(jarUri), locationAt(5, 9)],
-          implementations: [external(jdkUri)]
-        };
-      },
-      async references() {
-        return {
-          items: [external(externalUri), locationAt(5, 9), external(jdkUri)],
-          totalReferences: 3,
-          truncated: false
-        };
-      }
-    }
-  } as unknown as ToolContext;
-
-  const results = [
-    record(await javaSymbol(context, { operation: "query", backend: "jdt", query: "Library", semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 })),
-    record(await javaSymbol(context, { operation: "query", backend: "jdt", query: "Library", semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3, detail: "diagnostic" })),
-    record(await javaSymbol(context, { operation: "position", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 })),
-    record(await javaSymbol(context, { operation: "position", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3, detail: "diagnostic" })),
-    record(await javaSymbol(context, { operation: "references", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 })),
-    record(await javaSymbol(context, { operation: "references", file: "src/main/java/demo/DemoService.java", line: 5, column: 9, semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3, detail: "diagnostic" }))
-  ];
-
-  for (const result of results) {
-    const serialized = JSON.stringify(result);
-    assert.equal(serialized.includes(tmpdir()), false, "no temp-dir path leaks");
-    assert.equal(serialized.includes(".m2/repository"), false, "no Maven jar source leaks");
-    assert.equal(serialized.includes("Library/Java/JavaVirtualMachines"), false, "no JDK source leaks");
-  }
-
-  const symbolQuery = results[0];
-  assert.deepEqual(
-    (symbolQuery.items as Array<Record<string, unknown>>).map(item => item.name),
-    ["DemoService"],
-    "a symbol whose only location is outside the repo is dropped"
-  );
-
-  const positionResult = results[2];
-  assert.equal((positionResult.definitions as unknown[]).length, 1);
-  assert.equal((positionResult.implementations as unknown[]).length, 0);
-
-  const referencesResult = results[4];
-  assert.equal(referencesResult.totalReferences, 3, "the raw JDT total is still reported");
-  assert.equal(referencesResult.matchedReferences, 1);
-  assert.equal(referencesResult.externalReferencesSuppressed, 2);
-});
-
-class NoLspSession {
-  cacheStatus(): { invalidations: number; entries: number; hits: number; misses: number } {
-    return { invalidations: 0, entries: 0, hits: 0, misses: 0 };
-  }
-
-  status(): { started: boolean; progress: { active: number }; generatedCode: { lombok: { detected: false } } } {
-    return { started: false, progress: { active: 0 }, generatedCode: { lombok: { detected: false } } };
-  }
-
-  drainPhaseMetrics(): Record<string, number> {
-    return {};
-  }
-}
 
 class EmptyRgRunner extends RgRunner {
   override async run(_query: RgQuery, _budget: DeadlineBudget): Promise<SearchResult> {
@@ -328,10 +64,9 @@ test("java_impact standard output matches the ImpactResultV6 contract - present/
     await index.reconcile(0);
     await waitForCompleteIndex(index);
 
-    const session = new NoLspSession();
-    const router = new AgentRouter(root, session as never, index, undefined, undefined, new EmptyRgRunner());
-    const indexView = { state: "FRESH", snapshotId: "test-snapshot" };
-    const context = { repoRoot: root, session, router, indexView } as unknown as ToolContext;
+    const router = new AgentRouter(root, index, undefined, undefined, new EmptyRgRunner());
+    const indexView = { state: "FRESH" as const, snapshotId: "test-snapshot" };
+    const context: ToolContext = { repoRoot: root, router, javaIndex: index, indexView };
 
     const impactArgs = {
       anchors: [{ file: serviceFile, line: 6, column: 21 }],
@@ -409,70 +144,11 @@ test("java_impact standard output matches the ImpactResultV6 contract - present/
   }
 });
 
-function locationAt(line: number, column: number) {
-  return {
-    uri: sourceUri,
-    range: {
-      start: { line: line - 1, character: column - 1 },
-      end: { line: line - 1, character: column + 3 }
-    }
-  };
-}
-
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Expected object result.");
   }
   return value as Record<string, unknown>;
-}
-
-function sessionStatus(started: boolean) {
-  return {
-    repoRoot,
-    dataDir: "/tmp/demo/.jdtls",
-    logFile: "/tmp/demo/jdtls.log",
-    jdtlsBin: "/opt/homebrew/bin/jdtls",
-    state: started ? "READY" : "NEW",
-    started,
-    restartBackoff: { consecutiveFailures: 0, blockedUntilExplicitReset: false },
-    pid: started ? 1234 : undefined,
-    knownDiagnostics: 0,
-    openDocuments: 0,
-    startedAt: started ? "2026-07-01T00:00:00.000Z" : undefined,
-    cache: {
-      enabled: true,
-      entries: 1,
-      hits: 2,
-      misses: 3,
-      invalidations: 0
-    },
-    buildSystem: "maven",
-    projectJdk: {
-      requiredMajor: 21,
-      primarySource: "maven",
-      allSources: ["maven"],
-      status: "resolved",
-      candidates: ["21:/Library/Java/JavaVirtualMachines/jdk-21.jdk/Contents/Home"],
-      notes: []
-    },
-    generatedCode: {
-      lombok: {
-        detected: false,
-        agentEnabled: false,
-        status: "not-detected"
-      },
-      annotationProcessing: {
-        detectedProcessors: [],
-        enabled: false,
-        source: "not-detected"
-      },
-      generatedCodeSemantics: "not-detected"
-    },
-    progress: {
-      active: 0,
-      activeMessages: []
-    }
-  };
 }
 
 test("java_symbol operation=outline: the public wire is the documented envelope within 4096 bytes", async t => {
@@ -505,7 +181,6 @@ test("java_symbol operation=outline: the public wire is the documented envelope 
   const indexView = { state: "FRESH", workspaceId: "workspace-outline-shape", snapshotId: "snapshot-outline-shape", bindingVersion: 3, coveredThroughSeq: 3 };
   const context = {
     repoRoot: root,
-    session: { status() { throw new Error("outline must not consult JDT"); } },
     javaIndexClient: { queryFiles: async () => [bundle], status: async () => status },
     indexView
   } as unknown as ToolContext;

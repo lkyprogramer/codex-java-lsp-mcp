@@ -14,6 +14,7 @@
 //      against frozen gold; P-track outcomes come from externally frozen tests
 //      run against the candidate worktree. Path occurrences only ever feed the
 //      coverage proxy, never the task outcome.
+import { isMain } from "./ilv2-mac-contracts.mjs";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -889,7 +890,7 @@ export async function runLiveEvalRun({
         let agentStarted = false;
         const cacheFor = generation => path.join(outputDir, "mcp-cache", createHash("sha256").update(attemptKey).digest("hex").slice(0, 16), `w${generation}`);
         const openSession = async () => {
-          const opened = await openSessionImpl({ repoRoot: candidateRoot, serverJs, cacheRoot: cacheFor(sessionGeneration), env });
+          const opened = await openSessionImpl({ repoRoot: candidateRoot, serverJs, cacheRoot: cacheFor(sessionGeneration), env, prewarm: Boolean(indexReadyTimeoutMs) });
           sessions.push(opened);
           if (indexReadyTimeoutMs) {
             if (typeof opened.waitIndexFresh !== "function") throw new Error("product session cannot report index readiness");
@@ -1527,7 +1528,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+if (isMain(import.meta.url)) {
   main().then(code => process.exit(code)).catch(error => {
     console.error(String(error?.stack ?? error));
     process.exit(1);

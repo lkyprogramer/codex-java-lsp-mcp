@@ -98,3 +98,27 @@ test("worktree reclaim keeps the binding when a fixed alias cannot be resolved",
   assert.throws(() => realpathSync.native(alias), { code: "ELOOP" });
   assert.equal(registry.isUnpinnedForReclaim(canonicalTarget), false);
 });
+
+test("legacy aliases and explicit pins use the same canonical protection roots", async t => {
+  const { dir, configPath } = configPathFor();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pinnedRoot = path.join(dir, "工作树");
+  const unpinnedRoot = path.join(dir, "unpinned");
+  const link = path.join(dir, "link");
+  mkdirSync(pinnedRoot);
+  mkdirSync(unpinnedRoot);
+  symlinkSync(pinnedRoot, link);
+  writeFileSync(configPath, JSON.stringify({ aliases: [
+    { id: "first", root: pinnedRoot, pinned: false, lspEnabled: true },
+    { id: "legacy", root: link, lspEnabled: true },
+    { id: "duplicate", root: pinnedRoot, pinned: true, lspEnabled: false },
+    { id: "disabled", root: unpinnedRoot, pinned: false, lspEnabled: true }
+  ] }));
+  const registry = new AliasRegistry(configPath);
+  await registry.reloadIfChanged();
+
+  const canonicalPin = realpathSync.native(pinnedRoot);
+  assert.deepEqual(registry.pinnedAliases().map(alias => [alias.id, alias.root]), [["legacy", canonicalPin]]);
+  assert.equal(registry.isUnpinnedForReclaim(canonicalPin), false);
+  assert.equal(registry.isUnpinnedForReclaim(realpathSync.native(unpinnedRoot)), true);
+});

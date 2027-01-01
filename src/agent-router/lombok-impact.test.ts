@@ -1,5 +1,5 @@
 // input: a real JavaIndex fixture in which a service calls a Lombok-generated
-//        getter on a DTO, plus the JDT session's already-computed missing-agent status.
+//        getter on a DTO.
 // output: end-to-end AgentRouter proof that a selected Lombok DTO turns into a
 //         visible task-level completeness gap without re-scanning build files.
 import assert from "node:assert/strict";
@@ -22,7 +22,6 @@ function options<const T extends Partial<ImpactOptions>>(overrides: T): ImpactOp
     mode: "balanced",
     profile: "service",
     semanticPolicy: "fast",
-    semanticTimeoutMs: 200,
     testReadMode: "defer",
     focusModules: [],
     excludeModules: [],
@@ -38,24 +37,6 @@ class EmptyRgRunner extends RgRunner {
   }
 }
 
-class MissingLombokAgentSession {
-  cacheStatus(): { invalidations: number; entries: number; hits: number; misses: number } {
-    return { invalidations: 0, entries: 0, hits: 0, misses: 0 };
-  }
-
-  status() {
-    return {
-      started: false,
-      progress: { active: 0 },
-      generatedCode: {
-        lombok: { detected: true, agentEnabled: false, status: "missing-agent" as const },
-        annotationProcessing: { detectedProcessors: ["lombok"], enabled: true, source: "auto" as const },
-        generatedCodeSemantics: "incomplete" as const
-      }
-    };
-  }
-}
-
 async function waitForCompleteIndex(index: RouterJavaIndex): Promise<void> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     if ((await index.routerStatus()).coverage === "complete") return;
@@ -64,7 +45,7 @@ async function waitForCompleteIndex(index: RouterJavaIndex): Promise<void> {
   assert.fail("fixture JavaIndex did not reach complete coverage within 2 seconds");
 }
 
-test("service task that reads a Lombok-generated getter keeps its selected DTO and reports the missing-agent gap", async () => {
+test("service task that reads a Lombok-generated getter keeps its selected DTO and reports the generated-member gap", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "lombok-impact-"));
   const sourceDir = path.join(root, "src", "main", "java", "demo");
   const serviceFile = path.join(sourceDir, "OrderService.java");
@@ -97,10 +78,8 @@ test("service task that reads a Lombok-generated getter keeps its selected DTO a
     await index.open(0);
     await index.reconcile(0);
     await waitForCompleteIndex(index);
-    const session = new MissingLombokAgentSession();
     const router = new AgentRouter(
       root,
-      session as never,
       index,
       undefined,
       undefined,

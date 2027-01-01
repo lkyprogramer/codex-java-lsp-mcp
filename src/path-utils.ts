@@ -23,18 +23,13 @@ export function isWithin(root: string, candidate: string): boolean {
  * missing path, which lets `repo/link/Missing.java` look contained even when
  * `repo/link` is a symlink pointing outside the repo.
  *
- * A watcher can report a path that vanishes between the existence check and
- * the realpath call below (e.g. chokidar's ignore check racing its own
- * remove handling during the initial scan), so both realpath calls treat a
- * mid-flight ENOENT as "does not exist" instead of letting it crash the
- * process uncaught.
+ * Resolve an existing path in one filesystem call. A watcher may report a
+ * vanished path, so fall back to the deepest reachable ancestor.
  */
 export function canonicalPotentialPath(value: string): string {
   const resolved = path.resolve(value);
-  if (existsSync(resolved)) {
-    const settled = tryRealpathNative(resolved);
-    if (settled !== undefined) return settled;
-  }
+  const settled = tryRealpathNative(resolved);
+  if (settled !== undefined) return settled;
 
   const suffix: string[] = [];
   let cursor = resolved;
@@ -52,7 +47,9 @@ function tryRealpathNative(resolved: string): string | undefined {
   try {
     return realpathSync.native(resolved);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+    // Preserve the existence probe's treatment of inaccessible and dangling
+    // paths. Errors on paths that still exist belong to the caller.
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT" || !existsSync(resolved)) return undefined;
     throw error;
   }
 }

@@ -9,8 +9,9 @@ import type { Readable } from "node:stream";
 import { isWithin } from "../path-utils.js";
 import type { Completion } from "../runtime/completion.js";
 import type { DeadlineBudget } from "../runtime/deadline-budget.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { BoundedLineDecoder } from "./bounded-line-decoder.js";
-import type { RgQuery, SearchFileMatch, SearchResult } from "./search-types.js";
+import { unstartedSearchResult, type RgQuery, type SearchFileMatch, type SearchResult } from "./search-types.js";
 
 const DEFAULT_MAX_RAW_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_LINE_BYTES = 1024 * 1024;
@@ -48,7 +49,7 @@ export type RgRunnerOptions = {
 export class RgRunner {
   constructor(private readonly options: RgRunnerOptions = {}) {}
 
-  async run(query: RgQuery, budget: DeadlineBudget): Promise<SearchResult> {
+  async run(query: RgQuery, budget: DeadlineBudget, signal?: AbortSignal): Promise<SearchResult> {
     const startedAt = performance.now();
     const files = new Map<string, SearchFileMatch>();
     const decoder = new BoundedLineDecoder(
@@ -57,43 +58,23 @@ export class RgRunner {
     const killGraceMs = this.options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     let rawBytes = 0;
     let totalMatches = 0;
-    let timedOut = false;
     let limited = false;
     let parseFailed = false;
-    let spawnError: NodeJS.ErrnoException | undefined;
+    let spawnFailed = false;
     let stderrTail = Buffer.alloc(0);
 
-    const args = [
-      ...(this.options.prefixArgs ?? []),
-      "--json",
-      "--line-number",
-      "--color",
-      "never",
-      ...query.globs.flatMap(glob => ["-g", glob]),
-      // `-e` keeps a pattern that starts with `-` from being read as a flag.
-      "-e",
-      query.pattern,
-      "--",
-      ...query.roots
-    ];
+    const args = rgArgs(query, this.options.prefixArgs);
+    throwIfRgCancelled(signal);
+    if (budget.expired()) return unstartedSearchResult("PARTIAL_TIMEOUT", performance.now() - startedAt);
     let child: RgChild;
     try {
       child = spawn(this.options.binary ?? "rg", args, {
         cwd: query.cwd,
         stdio: ["ignore", "pipe", "pipe"]
       }) as RgChild;
-    } catch (error) {
-      spawnError = error as NodeJS.ErrnoException;
-      return {
-        files: [],
-        completion: "FAILED",
-        rawBytes: 0,
-        totalMatches: 0,
-        elapsedMs: performance.now() - startedAt,
-        errorCode: "SEARCH_FAILED"
-      };
+    } catch {
+      return unstartedSearchResult("FAILED", performance.now() - startedAt);
     }
-    const closed = new Promise<number | null>(resolve => child.once("close", resolve));
 
     const consumeLine = (line: string): void => {
       const event = safeParseRgJson(line);
@@ -144,15 +125,10 @@ export class RgRunner {
     child.stderr.on("data", (chunk: Buffer) => {
       stderrTail = Buffer.concat([stderrTail, chunk]).subarray(-DEFAULT_STDERR_TAIL_BYTES);
     });
-    child.once("error", error => { spawnError = error as NodeJS.ErrnoException; });
+    child.once("error", () => { spawnFailed = true; });
 
-    const timeoutMs = budget.remainingMs();
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      void terminateChild(child, killGraceMs);
-    }, Math.max(1, timeoutMs));
-    const status = await closed;
-    clearTimeout(timeout);
+    const { status, timedOut } = await waitForRgClose(child, budget, killGraceMs, signal);
+    throwIfRgCancelled(signal);
     if (!timedOut && !limited && !parseFailed) {
       try {
         for (const line of decoder.finish()) consumeLine(line);
@@ -162,7 +138,7 @@ export class RgRunner {
     }
 
     // rg exits 1 when it simply found nothing; that is a complete search.
-    const failed = Boolean(spawnError)
+    const failed = spawnFailed
       || parseFailed
       || (!timedOut && !limited && status !== 0 && status !== 1);
     const completion: Completion = failed
@@ -174,6 +150,7 @@ export class RgRunner {
           : "COMPLETE";
     return {
       files: [...files.values()],
+      commandStarted: child.pid !== undefined,
       completion,
       rawBytes,
       totalMatches,
@@ -185,6 +162,48 @@ export class RgRunner {
           ? "SEARCH_TIMEOUT"
           : undefined
     };
+  }
+}
+
+function rgArgs(query: RgQuery, prefixArgs: readonly string[] = []): string[] {
+  return [
+    ...prefixArgs,
+    "--json",
+    "--line-number",
+    "--color",
+    "never",
+    ...query.globs.flatMap(glob => ["-g", glob]),
+    // `-e` keeps a pattern that starts with `-` from being read as a flag.
+    "-e",
+    query.pattern,
+    "--",
+    ...query.roots
+  ];
+}
+
+export function throwIfRgCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new JavaIntelligenceError("CANCELLED", "ripgrep search cancelled", signal.reason);
+}
+
+async function waitForRgClose(child: RgChild, budget: DeadlineBudget, killGraceMs: number, signal?: AbortSignal) {
+  const closed = new Promise<number | null>(resolve => child.once("close", resolve));
+  const stop = () => { void terminateChild(child, killGraceMs); };
+  let timedOut = false;
+  const expire = () => {
+    timedOut = true;
+    stop();
+  };
+  const remainingMs = budget.remainingMs();
+  const timer = remainingMs > 0 ? setTimeout(expire, remainingMs) : undefined;
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    if (signal?.aborted) stop();
+    if (remainingMs === 0) expire();
+    const status = await closed;
+    return { status, timedOut: timedOut || budget.expired() };
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
   }
 }
 

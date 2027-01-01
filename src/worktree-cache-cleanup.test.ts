@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import fs, { existsSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
@@ -15,6 +16,7 @@ import {
 import {
   cleanupStaleWorktreeCaches,
   cleanupStaleWorktreeCachesAsync,
+  reclaimDeadRuntimeLeases,
   touchRepoCache,
   unsafeCacheBase
 } from "./worktree-cache-cleanup.js";
@@ -328,7 +330,7 @@ test("touchRepoCache does not probe Git while stamping request metadata", async 
   assert.equal(existsSync(marker), false, "request metadata must not launch Git on the owner thread");
 });
 
-test("touchRepoCache preserves ownership metadata and clears stopped JDT identity", async t => {
+test("touchRepoCache preserves ownership metadata without adding legacy child metadata", async t => {
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-touch-cache-root-"));
   const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-touch-cache-base-"));
   const previous = process.env.JAVA_LSP_CACHE_BASE;
@@ -353,11 +355,6 @@ test("touchRepoCache preserves ownership metadata and clears stopped JDT identit
   };
 
   touchRepoCache(root, { ownership });
-  touchRepoCache(root, {
-    jdtlsPid: process.pid,
-    jdtlsProcessStartIdentity: processStartIdentityForPid(process.pid)
-  });
-  touchRepoCache(root, { jdtlsPid: null, jdtlsProcessStartIdentity: null });
   const meta = JSON.parse(await import("node:fs/promises").then(fs => fs.readFile(
     path.join(repoCacheRoot(root), "repo-meta.json"),
     "utf8"
@@ -367,7 +364,7 @@ test("touchRepoCache preserves ownership metadata and clears stopped JDT identit
   assert.equal(meta.ownerToken, "owner-token");
   assert.equal("jdtlsPid" in meta, false);
   assert.equal("jdtlsProcessStartIdentity" in meta, false);
-  assert.equal("lastRequestAt" in meta, false, "JDT pid updates must not invent lastRequestAt");
+  assert.equal("lastRequestAt" in meta, false, "Ownership updates must not invent lastRequestAt");
 });
 
 test("the janitor never recursively deletes the global leases/ base, even though it lives inside the same cacheBase", async () => {
@@ -375,7 +372,7 @@ test("the janitor never recursively deletes the global leases/ base, even though
   const leaseBase = path.join(cacheBase, "leases");
   try {
     const leases = new FileCrossProcessLeaseStore(leaseBase, defaultLeaseClockDeps());
-    await leases.open({ jdtSlots: 4, sweepSlots: 1 });
+    await leases.open({ sweepSlots: 1 });
     const identity: WorktreeIdentity = { repoRoot: "/tmp/x", repoHash: "rh", familyHash: "fh", isLinkedWorktree: true };
     const runtimeLease = await leases.acquireRuntime(identity);
 
@@ -456,7 +453,7 @@ async function cacheJanitorFixture(updatedAtDaysAgo: number): Promise<JanitorFix
     isLinkedWorktree: true
   };
   const leases = new FileCrossProcessLeaseStore(leaseBase, defaultLeaseClockDeps());
-  await leases.open({ jdtSlots: 4, sweepSlots: 1 });
+  await leases.open({ sweepSlots: 1 });
   const cacheRoot = path.join(cacheBase, "fast-only");
   async function writeCacheMeta(extra: Record<string, unknown>): Promise<void> {
     await writeMeta(cacheBase, "fast-only", {
@@ -582,21 +579,21 @@ test("touchRepoCache merges independent writers instead of one clobbering the ot
   const repoRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-touch-"));
   try {
     touchRepoCache(repoRoot, { repoHash: "rh", familyHash: "fh", ownerPid: 111, ownerToken: "tok" });
-    touchRepoCache(repoRoot, { jdtlsPid: 222 });
+    touchRepoCache(repoRoot, { ownerToken: "updated" });
     const meta = JSON.parse(await (await import("node:fs/promises")).readFile(
       path.join(repoCacheRoot(repoRoot), "repo-meta.json"),
       "utf8"
     ));
-    assert.equal(meta.repoHash, "rh", "the request-touch fields survive the later JDT-lifecycle touch");
+    assert.equal(meta.repoHash, "rh", "the request-touch fields survive the later ownership touch");
     assert.equal(meta.ownerPid, 111);
-    assert.equal(meta.jdtlsPid, 222);
+    assert.equal(meta.ownerToken, "updated");
 
-    touchRepoCache(repoRoot, { jdtlsPid: undefined });
+    touchRepoCache(repoRoot, { ownerToken: undefined });
     const cleared = JSON.parse(await (await import("node:fs/promises")).readFile(
       path.join(repoCacheRoot(repoRoot), "repo-meta.json"),
       "utf8"
     ));
-    assert.equal(cleared.jdtlsPid, undefined, "an explicit undefined clears the field");
+    assert.equal(cleared.ownerToken, undefined, "an explicit undefined clears the field");
     assert.equal(cleared.repoHash, "rh", "unrelated fields are untouched by the clear");
     assert.equal("lastRequestAt" in cleared, false);
   } finally {
@@ -609,7 +606,7 @@ test("touchRepoCache stamps lastRequestAt only when touchLastRequest is set", as
   const repoRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-touch-last-"));
   try {
     touchRepoCache(repoRoot, { repoHash: "rh" });
-    touchRepoCache(repoRoot, { jdtlsPid: 222 });
+    touchRepoCache(repoRoot, { ownerToken: "updated" });
     const before = JSON.parse(await (await import("node:fs/promises")).readFile(
       path.join(repoCacheRoot(repoRoot), "repo-meta.json"),
       "utf8"
@@ -621,13 +618,13 @@ test("touchRepoCache stamps lastRequestAt only when touchLastRequest is set", as
       "utf8"
     ));
     assert.equal(typeof after.lastRequestAt, "string");
-    touchRepoCache(repoRoot, { jdtlsPid: 333 });
-    const jdt = JSON.parse(await (await import("node:fs/promises")).readFile(
+    touchRepoCache(repoRoot, { ownerToken: "updated-again" });
+    const updated = JSON.parse(await (await import("node:fs/promises")).readFile(
       path.join(repoCacheRoot(repoRoot), "repo-meta.json"),
       "utf8"
     ));
-    assert.equal(jdt.lastRequestAt, after.lastRequestAt);
-    assert.equal(jdt.jdtlsPid, 333);
+    assert.equal(updated.lastRequestAt, after.lastRequestAt);
+    assert.equal(updated.ownerToken, "updated-again");
   } finally {
     await rm(repoRoot, { recursive: true, force: true });
     await rm(repoCacheRoot(repoRoot), { recursive: true, force: true });
@@ -848,6 +845,107 @@ test("dry-run reports removals without deleting directories or retired files", a
   }
 });
 
+test("lease pruning preserves a new runtime published between listing and deletion", async t => {
+  const base = await mkdtemp(path.join(tmpdir(), "java-lsp-lease-race-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const repo = path.join(base, "runtime", "family", "repo");
+  const token = path.join(repo, "new-owner");
+  await mkdir(repo, { recursive: true });
+  const metadata = JSON.stringify({ pid: process.pid, ownerToken: "new-owner" });
+
+  // Publish at the deletion syscall boundary, after any emptiness check has returned.
+  let published = false;
+  function publish(dir: fs.PathLike) {
+    if (dir !== repo || published) return;
+    published = true;
+    fs.mkdirSync(token);
+    fs.writeFileSync(path.join(token, "metadata.json"), metadata);
+  }
+  const { rmSync, rmdirSync } = fs;
+  t.mock.method(fs, "rmSync", (dir: fs.PathLike, options?: fs.RmOptions) => {
+    publish(dir);
+    rmSync(dir, options);
+  });
+  t.mock.method(fs, "rmdirSync", (dir: fs.PathLike, options?: fs.RmDirOptions) => {
+    publish(dir);
+    rmdirSync(dir, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(reclaimDeadRuntimeLeases(base), 0);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(published, true);
+  assert.equal(await readFile(path.join(token, "metadata.json"), "utf8"), metadata);
+});
+
+test("lease pruning removes only empty parents and leaves dry runs and hidden files intact", async t => {
+  const base = await mkdtemp(path.join(tmpdir(), "java-lsp-lease-prune-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const empty = path.join(base, "runtime", "empty", "repo");
+  const hidden = path.join(base, "runtime", "busy", "repo", ".staging");
+  await mkdir(empty, { recursive: true });
+  await mkdir(path.dirname(hidden), { recursive: true });
+  await writeFile(hidden, "pending");
+  assert.equal(reclaimDeadRuntimeLeases(base, undefined, true), 0);
+  assert.ok(existsSync(empty));
+  assert.equal(reclaimDeadRuntimeLeases(base), 0);
+  assert.equal(existsSync(path.dirname(empty)), false);
+  assert.equal(await readFile(hidden, "utf8"), "pending");
+});
+
+for (const explicit of [false, true]) {
+  test(`cache cleanup uses ${explicit ? "the explicit leaseBase" : "leases under the selected cacheBase"} for liveness and reclamation`, async t => {
+    const root = await mkdtemp(path.join(tmpdir(), "java-lsp-lease-selection-"));
+    const cacheBase = path.join(root, "缓存");
+    const other = path.join(root, "other");
+    const previous = process.env.JAVA_LSP_CACHE_BASE;
+    process.env.JAVA_LSP_CACHE_BASE = other;
+    t.after(() => {
+      if (previous === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+      else process.env.JAVA_LSP_CACHE_BASE = previous;
+    });
+    const leaseBase = path.join(explicit ? other : cacheBase, "leases");
+    const untouched = path.join(explicit ? cacheBase : other, "leases");
+    const identity = { repoRoot: path.join(root, "work"), repoHash: "repo", familyHash: "family", isLinkedWorktree: true };
+    const store = new FileCrossProcessLeaseStore(leaseBase, defaultLeaseClockDeps());
+    await store.open({ sweepSlots: 1 });
+    const live = await store.acquireRuntime(identity);
+    t.after(async () => {
+      try { await live.release(); } finally { await rm(root, { recursive: true, force: true }); }
+    });
+    await writeMeta(cacheBase, "active", { ...identity, ownerToken: live.owner.ownerToken, ownerPid: process.pid });
+    const pinned = path.join(root, "pin");
+    await writeMeta(cacheBase, "pin", { repoRoot: pinned });
+    await writeMeta(cacheBase, "stale", { repoRoot: path.join(root, "gone"), repoHash: "stale", familyHash: "family" });
+    const dead = path.join("runtime", "family", "stale", "dead");
+    for (const base of [leaseBase, untouched]) {
+      await mkdir(path.join(base, dead), { recursive: true });
+      await writeFile(path.join(base, dead, "metadata.json"), JSON.stringify({ pid: -1, ownerToken: "dead" }));
+    }
+    const options = {
+      cacheBase, ...(explicit ? { leaseBase } : {}),
+      protectedRepoRoots: new Set([pinned]), isAlive: (pid: number) => pid === process.pid
+    };
+    const preview = cleanupStaleWorktreeCaches({ ...options, dryRun: true });
+    assert.deepEqual(preview.removedDirs, [path.join(cacheBase, "stale")]);
+    assert.equal(preview.reclaimedLeases, 1);
+    assert.ok(existsSync(path.join(leaseBase, dead)));
+    assert.ok(existsSync(path.join(cacheBase, "stale")));
+    const result = await cleanupStaleWorktreeCachesAsync(options);
+    assert.deepEqual(result.removedDirs, preview.removedDirs);
+    assert.equal(result.reclaimedLeases, preview.reclaimedLeases);
+    assert.equal(existsSync(path.join(cacheBase, "stale")), false);
+    assert.equal(existsSync(path.join(leaseBase, dead)), false);
+    assert.ok(existsSync(path.join(untouched, dead, "metadata.json")));
+    assert.ok(existsSync(path.join(live.path, "metadata.json")));
+    assert.ok(existsSync(path.join(cacheBase, "active")));
+    assert.ok(existsSync(path.join(cacheBase, "pin")));
+  });
+}
+
 test("cleanupStaleWorktreeCaches removes dead runtime lease directories", async () => {
   const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-lease-gc-"));
   const leaseBase = path.join(cacheBase, "leases");
@@ -950,3 +1048,25 @@ async function writeMeta(cacheBase: string, name: string, meta: Record<string, u
   await mkdir(dir, { recursive: true });
   await writeFile(path.join(dir, "repo-meta.json"), `${JSON.stringify({ schemaVersion: 1, ...meta }, null, 2)}\n`);
 }
+
+test("legacy semantic files survive expiration, quota pressure and missing metadata", async t => {
+  const cacheBase = await mkdtemp(path.join(tmpdir(), "legacy-cache-"));
+  t.after(() => rm(cacheBase, { recursive: true, force: true }));
+  const now = Date.now();
+  const entries = ["expired", "quota", "abcdef012345"];
+  for (const name of entries) {
+    const directory = path.join(cacheBase, name);
+    await mkdir(directory);
+    if (name !== entries[2]) {
+      await writeMeta(cacheBase, name, { repoRoot: tmpdir(), lastRequestAt: new Date(name === "expired" ? 0 : now).toISOString() });
+    }
+    await writeFile(path.join(directory, "semantic-edges-v2.json.gz"), "rollback data");
+  }
+  for (const clean of [cleanupStaleWorktreeCaches, cleanupStaleWorktreeCachesAsync]) {
+    const result = await clean({ cacheBase, now, noMetaGraceMs: 0, unpinnedMaxBytes: 1 });
+    assert.equal(result.removed, 0);
+    for (const name of entries) {
+      assert.equal(await readFile(path.join(cacheBase, name, "semantic-edges-v2.json.gz"), "utf8"), "rollback data");
+    }
+  }
+});

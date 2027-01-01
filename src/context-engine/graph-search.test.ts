@@ -7,7 +7,6 @@ import { knowledgeEdgeId } from "../java-knowledge/entity-id.js";
 import { compileIntent } from "./intent-compiler.js";
 import { navigateGraph, searchContextGraph } from "./graph-search.js";
 import { shouldLexicalFallback } from "./lexical-fallback.js";
-import { shouldEscalateToJdt } from "./semantic-escalation.js";
 
 function sqlGraph() {
   const db = openIndexDb(":memory:");
@@ -120,8 +119,6 @@ test("lexical fallback runs when task tokens are not in discovered file names ev
     closedObligations: []
   });
   assert.equal(shouldLexicalFallback(result, "save"), false);
-  assert.equal(shouldEscalateToJdt({ unresolvedRoles: ["implementers"], jdtlsBin: "/usr/bin/false" }), false);
-  assert.equal(shouldEscalateToJdt({ unresolvedRoles: ["implementers"], jdtlsBin: "/opt/jdtls" }), true);
 });
 
 test("optional startNodeIds do not walk source-root siblings; calls from the start method still land", () => {

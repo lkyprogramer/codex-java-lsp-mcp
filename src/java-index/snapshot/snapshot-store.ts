@@ -12,8 +12,10 @@ import { chmod, mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/prom
 import type { Dirent } from "node:fs";
 import path from "node:path";
 import { cloneSealedDatabase } from "../../mac-platform/clonefile.js";
+import { SCHEMA_VERSION } from "../sql/schema.js";
 import type { SnapshotManifest } from "../sql/snapshot-manifest.js";
 import { BINDING_FILE, BINDING_FORMAT, readBinding, removeStaleBindingTmp, sameRoot, workspaceDir, writeBinding, type RootIdentity, type WorkspaceBinding } from "./binding.js";
+import { SeedDigests } from "./seed-digest.js";
 import { recordSnapshotPublication, type PublicationDetails } from "./publication-history.js";
 import { assertId, DB_FILE, mac1Layout, MANIFEST_FILE, newSnapshotId, readSealedManifest, readVerification, sealJobDatabase, syncDir, verificationEntries,
   verificationFile, verifyDatabaseFile, writeVerification, type FaultHook, type Mac1Layout, type SealTimings, type SeedDigest, type VerificationRecord } from "./seal.js";
@@ -34,6 +36,8 @@ export type TrackedWorkspace = { root: RootIdentity; workspaceGeneration: number
 
 /** The confirmation a publish, noop or zero-diff bind asks for, frozen at dispatch. */
 export type BindPlan = {
+  /** A checkout can change between speculative capture and the binding rename. */
+  checkCheckout?: () => void;
   workspaceId: string;
   workspaceGeneration: number;
   trackerEpoch: string;
@@ -70,6 +74,7 @@ export type BuildJob = {
 };
 
 export type ReclaimTarget = { snapshotId: string } | { jobId: string } | { workspaceId: string };
+type QuarantinedBinding = WorkspaceBinding & { incompatibleSchema?: boolean };
 type ExpiredBinding = { binding: WorkspaceBinding; stillEligible: () => boolean };
 /**
  * `tracked`: a running tracker serves the binding's root; `root-live` / `root-unconfirmed`: the root still is, or may be, that workspace;
@@ -103,6 +108,8 @@ export type SnapshotStoreOptions = {
   assertOwner?: () => void;
   /** Test seam: called at each publish boundary; may throw or kill the process. */
   faultAt?: FaultHook;
+  /** Validation barrier before the worker starts or after the first streaming chunk. */
+  onSeedDigest?: (file: string, signal: AbortSignal, bytesRead: number) => Promise<void>;
   /**
    * For this long after open, a binding whose root still opens at its path with its recorded inode,
    * only on another device number, is kept rather than reclaimed as gone. The device number of a
@@ -115,9 +122,10 @@ export type SnapshotStoreOptions = {
 
 export class SnapshotStore {
   readonly layout: Mac1Layout;
+  private readonly digests: SeedDigests;
   private readonly bindings = new Map<string, WorkspaceBinding>();
   /** Bindings that failed verification: not served; their snapshot is not reclaimed and their version not reused until rebound. */
-  private readonly quarantined = new Map<string, { snapshotId: string; bindingVersion: number; root: RootIdentity }>();
+  private readonly quarantined = new Map<string, QuarantinedBinding>();
   private readonly tracked = new Map<string, TrackedWorkspace>();
   private readonly leases = new Map<string, Set<SnapshotLease>>();
   private readonly reclaiming = new Set<string>();
@@ -150,6 +158,7 @@ export class SnapshotStore {
 
   private constructor(readonly cacheRoot: string, private readonly options: SnapshotStoreOptions) {
     this.layout = mac1Layout(cacheRoot);
+    this.digests = new SeedDigests(this, options.onSeedDigest);
     this.renumberedUntil = performance.now() + (options.renumberedGraceMs ?? 0);
   }
 
@@ -175,15 +184,21 @@ export class SnapshotStore {
       catch { /* unreadable: not verified; the verifier writes a new one */ }
     }
     for (const workspaceId of await objects(layout.workspaces)) {
-      let named: { snapshotId: string; bindingVersion: number; root: RootIdentity } | undefined;
+      let named: QuarantinedBinding | undefined;
       try {
         recovery.removedBindingTmp.push(...(await removeStaleBindingTmp(layout, workspaceId)).map(name => `${workspaceId}/${name}`));
         const binding = await readBinding(layout, workspaceId);
         if (!binding) continue;
-        named = { snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion, root: binding.root };
+        named = binding;
         const manifest = await readSealedManifest(layout, binding.snapshotId);
         if (manifest.contentManifestId !== binding.contentManifestId || manifest.buildKey !== binding.buildKey) throw new Error("binding does not match its snapshot manifest");
         if (store.verdicts.get(binding.snapshotId)?.result === "FAILED") throw new Error(`snapshot ${binding.snapshotId} failed verification`);
+        // A request can read a STALE binding before the tracker checks its build key.
+        // Quarantine incompatible SQL layouts while preserving the binding version for replacement.
+        if (manifest.schemaVersion !== SCHEMA_VERSION) {
+          named = { ...binding, incompatibleSchema: true };
+          throw new Error(`incompatible snapshot schema ${manifest.schemaVersion}, expected ${SCHEMA_VERSION}`);
+        }
         store.bindings.set(workspaceId, binding);
         recovery.bindings.push({ workspaceId, snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion });
       } catch (error) {
@@ -222,9 +237,20 @@ export class SnapshotStore {
     return [...this.bindings.values()];
   }
 
+  /** Only valid bindings with an obsolete SQL layout may join normal idle GC.
+   * Failed verification and damaged manifests remain quarantined. */
+  idleBindings(): WorkspaceBinding[] {
+    return [...this.bindings.values(), ...[...this.quarantined.values()].filter(entry => entry.incompatibleSchema)];
+  }
+
+  private idleBinding(id: string): WorkspaceBinding | undefined {
+    const old = this.quarantined.get(id);
+    return old?.incompatibleSchema ? old : this.bindings.get(id);
+  }
+
   writeIdleObservation(workspaceId: string, observation: { observedAt: number; lastAccessAt?: number }): Promise<void> {
     return this.serial(async () => {
-      if (!this.bindings.has(workspaceId)) return;
+      if (!this.idleBinding(workspaceId)) return;
       this.options.assertOwner?.();
       const file = path.join(workspaceDir(this.layout, workspaceId), "observations.json");
       const tmp = `${file}.tmp`;
@@ -237,7 +263,7 @@ export class SnapshotStore {
    * Distinct snapshots that other workspaces bind under `buildKey`: the sealed bases a workspace without
    * a binding of its own may seed from. Content is judged by hash against its own capture, never assumed.
    */
-  seedCandidates(workspaceId: string, buildKey: string, root?: Pick<RootIdentity, "canonicalRoot" | "ino">, contentManifestId?: string): string[] {
+  seedCandidates(workspaceId: string, buildKey: string, root?: Pick<RootIdentity, "canonicalRoot" | "ino">, contentManifestId?: string, onExact?: (snapshotId: string, count: number) => void, preferred?: string): string[] {
     const own = this.bindings.get(workspaceId)?.snapshotId;
     // Retained seeds first, newest first (the snapshot a workspace left on a branch switch), then siblings.
     const retained = [...this.retained].reverse()
@@ -258,7 +284,11 @@ export class SnapshotStore {
     }
     // The scan is bounded: prefer larger time-prefixed IDs so old siblings cannot permanently
     // exclude later bases. This is a locality heuristic; content hashes still decide reuse.
-    return [...new Set([...exact, ...retained, ...own2, ...[...ids].sort().reverse()])];
+    const priority = preferred && exact.has(preferred) && this.isVerified(preferred) ? [preferred] : [];
+    const ranked = [...new Set([...priority, ...exact, ...retained, ...own2, ...[...ids].sort().reverse()])];
+    const first = ranked[0];
+    if (first && exact.has(first)) onExact?.(first, ranked.length);
+    return ranked;
   }
 
   /**
@@ -480,6 +510,11 @@ export class SnapshotStore {
     });
   }
 
+  /** The abort signal and single-use result belong to this workspace round only. */
+  prefetchSeed(snapshotId: string, signal: AbortSignal): Promise<SeedDigest> {
+    return this.digests.prefetch(snapshotId, signal);
+  }
+
   /**
    * Zero-diff: bind an existing snapshot whose manifest verifies against this workspace's capture.
    * A verified snapshot's file is re-hashed against its verdict; an unverified one is shared as
@@ -488,12 +523,23 @@ export class SnapshotStore {
   async bindVerified(plan: BindPlan, snapshotId: string, publication?: PublicationDetails, seedDigest?: SeedDigest): Promise<WorkspaceBinding> {
     const lease = this.acquire(snapshotId, "candidate-scan");
     try {
-      const manifest = await readSealedManifest(this.layout, snapshotId, { verifyFile: this.verdicts.has(snapshotId), seedDigest });
+      const verdict = this.verification(snapshotId);
+      const expected = verdict?.result === "VERIFIED" ? verdict : undefined;
+      const digest = expected && await this.digests.forBinding(expected, seedDigest);
       return await this.serial(async () => {
-        this.checkPlan(plan);
-        this.checkContent(plan, manifest);
         if (this.failed(snapshotId)) throw new BindRejected("base-failed", `snapshot ${snapshotId} failed verification`);
-        return this.commit(plan, manifest, publication);
+        const validate = async () => {
+          const manifest = await readSealedManifest(this.layout, snapshotId, { verifyFile: Boolean(expected), expected, seedDigest: digest });
+          // During a queued bind an initial verdict can be issued and withdrawn, leaving no verdict again.
+          if (this.verification(snapshotId) !== verdict || (!verdict && this.doubted.has(snapshotId))) {
+            throw new BindRejected("base-failed", `snapshot ${snapshotId} verification changed`);
+          }
+          // The tracker may replace the root or epoch during any await, including the temporary write.
+          this.checkPlan(plan);
+          this.checkContent(plan, manifest);
+          return manifest;
+        };
+        return this.commit(plan, await validate(), publication, undefined, validate);
       });
     } finally { lease.release(); }
   }
@@ -533,7 +579,7 @@ export class SnapshotStore {
           if (!this.failed(binding.snapshotId)) continue;
           // Not served from now on; its version stays the CAS base of the replacing publish.
           this.bindings.delete(workspaceId);
-          this.quarantined.set(workspaceId, { snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion, root: binding.root });
+          this.quarantined.set(workspaceId, binding);
           quarantined.push(workspaceId);
         }
         return { result: "FAILED" as const, error: verdict.error, quarantined: quarantined.sort() };
@@ -567,7 +613,7 @@ export class SnapshotStore {
   }
 
   private async commit(plan: BindPlan, manifest: SnapshotManifest, publication?: PublicationDetails,
-    cloneBaseSnapshotId?: string): Promise<WorkspaceBinding> {
+    cloneBaseSnapshotId?: string, beforeBind?: () => Promise<SnapshotManifest>): Promise<WorkspaceBinding> {
     this.options.assertOwner?.();
     const binding: WorkspaceBinding = { formatVersion: BINDING_FORMAT, workspaceId: plan.workspaceId, root: { ...plan.root },
       workspaceGeneration: plan.workspaceGeneration, bindingVersion: plan.bindingVersion + 1, snapshotId: manifest.snapshotId,
@@ -583,7 +629,11 @@ export class SnapshotStore {
         bindingVersion: binding.bindingVersion, snapshotId: binding.snapshotId, cloneBaseSnapshotId, bindingResult });
     };
     try {
-      await writeBinding(this.layout, binding, this.options.faultAt);
+      await writeBinding(this.layout, binding, this.options.faultAt, plan.checkCheckout ? async () => {
+        await beforeBind?.();
+        plan.checkCheckout?.();
+        this.checkPlan(plan);
+      } : beforeBind);
     } catch (error) {
       // Past the rename the new binding is the commit even though a later sync failed: memory follows the disk.
       const onDisk = await readBinding(this.layout, plan.workspaceId).catch(() => undefined);
@@ -716,7 +766,7 @@ export class SnapshotStore {
     if ([...this.jobs.values()].some(job => job.workspaceId === workspaceId && job.state !== "FINISHED")) return { reclaimed: false, reason: "in-flight" };
     if (binding && this.leaseCount(binding.snapshotId) > 0) return { reclaimed: false, reason: "leased" };
     if (expired) {
-      const current = this.bindings.get(workspaceId);
+      const current = this.idleBinding(workspaceId);
       if (!current || current.bindingVersion !== expired.binding.bindingVersion || current.snapshotId !== expired.binding.snapshotId
         || !sameRoot(current.root, expired.binding.root) || await rootState(current.root) !== "live") {
         return { reclaimed: false, reason: "root-unconfirmed" };

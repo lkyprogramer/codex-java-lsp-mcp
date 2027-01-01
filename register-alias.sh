@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # input: A project id and absolute Java repo root.
-# output: Upserts ~/.config/codex-java-lsp/projects.json with an optional LSP allowlist entry.
-# pos: Small operator helper for explicit per-project LSP enablement.
+# output: Upserts ~/.config/codex-java-lsp/projects.json with a static prewarm pin.
+# pos: Small operator helper for per-project static prewarm.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Usage:
-  ./register-alias.sh --enable-lsp <id> <absolute-root> [--layout-profile ddd-gradle|maven-reactor|generic-java]
-  ./register-alias.sh --disable-lsp <id> <absolute-root> [--layout-profile ddd-gradle|maven-reactor|generic-java]
+  ./register-alias.sh --pin <id> <absolute-root> [--layout-profile ddd-gradle|maven-reactor|generic-java]
+  ./register-alias.sh --unpin <id> <absolute-root> [--layout-profile ddd-gradle|maven-reactor|generic-java]
 
 Environment:
   JAVA_LSP_PROJECTS_JSON  Override config path. Defaults to ~/.config/codex-java-lsp/projects.json.
@@ -32,11 +32,11 @@ layout_profile=""
 shift 3
 
 case "$mode" in
-  --enable-lsp)
-    enabled="true"
+  --pin|--enable-lsp)
+    pinned="true"
     ;;
-  --disable-lsp)
-    enabled="false"
+  --unpin|--disable-lsp)
+    pinned="false"
     ;;
   *)
     usage >&2
@@ -47,7 +47,12 @@ esac
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --layout-profile)
-      layout_profile="${2:-}"
+      if [[ -z "${2:-}" || "$2" == --* || "$2" == -h ]]; then
+        echo "--layout-profile requires a profile name." >&2
+        usage >&2
+        exit 2
+      fi
+      layout_profile="$2"
       shift 2
       ;;
     *)
@@ -57,12 +62,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-node --input-type=module - "$id" "$root" "$enabled" "$layout_profile" <<'NODE'
+node --input-type=module - "$id" "$root" "$pinned" "$layout_profile" <<'NODE'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
-const [, , id, inputRoot, enabledRaw, layoutProfile] = process.argv;
+const [, , id, inputRoot, pinnedRaw, layoutProfile] = process.argv;
 if (!path.isAbsolute(inputRoot)) {
   throw new Error(`root must be absolute: ${inputRoot}`);
 }
@@ -86,7 +91,7 @@ const existingIndex = config.aliases.findIndex(alias => alias.id === id);
 const next = {
   id,
   root,
-  lspEnabled: enabledRaw === "true",
+  pinned: pinnedRaw === "true",
   ...(layoutProfile ? { layoutProfile } : {})
 };
 if (existingIndex >= 0) {

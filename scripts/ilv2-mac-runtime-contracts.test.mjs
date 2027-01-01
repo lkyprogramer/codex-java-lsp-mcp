@@ -6,7 +6,6 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { bindCandidateNodeCommand, expandCandidateTestGlobs } from "./isolation-utils.mjs";
-import { bindCommandToIsolatedRepository } from "./run-isolated-jdt-benchmark.mjs";
 import { captureCandidatePatch, matrixNativeBuildArguments } from "./run-three-repo-cold-matrix.mjs";
 import { buildMacNative } from "./build-macos-native.mjs";
 import { sha256, verifyRuntime } from "./ilv2-mac-contracts.mjs";
@@ -47,7 +46,7 @@ test("installer-preflight-uses-frozen-node-and-sqlite", async t => {
   await assert.rejects(execute("/bin/bash", ["install-runtime.sh", "--preflight-runtime"], { cwd: root, env: { ...env, ILV2_NODE_BIN: alternate } }), error => /runtime drift: execPath/.test(error.stderr));
 });
 
-test("nested-broker-binds-current-executable", async t => {
+test("validation-broker-binds-current-executable", async t => {
   const directory = await temporary(t);
   const foreign = await foreignNode(directory);
   const hostile = path.join(directory, "bin"); await mkdir(hostile); await symlink(foreign, path.join(hostile, "node"));
@@ -55,12 +54,10 @@ test("nested-broker-binds-current-executable", async t => {
   const env = { ...process.env, PATH: `${hostile}:${process.env.PATH}` };
   const baseline = JSON.parse((await execute("node", ["probe.mjs"], { cwd: directory, env })).stdout);
   assert.notEqual(baseline.execPath, process.execPath);
-  for (const command of [bindCandidateNodeCommand(["node", "probe.mjs"], { candidateRoot: directory, stateRoot: directory }),
-    bindCommandToIsolatedRepository(["node", "probe.mjs", "--repo-root", "{repo}"], directory)]) {
-    const actual = JSON.parse((await execute(command[0], command.slice(1), { cwd: directory, env })).stdout);
-    assert.equal(actual.execPath, process.execPath); assert.deepEqual(actual.versions, { ...process.versions });
-  }
-  assert.equal(bindCandidateNodeCommand(["node", "scripts/run-isolated-jdt-benchmark.mjs", "--repo-root", "/input"], { candidateRoot: directory, stateRoot: directory })[0], process.execPath);
+  const command = bindCandidateNodeCommand(["node", "probe.mjs"], { candidateRoot: directory, stateRoot: directory });
+  const actual = JSON.parse((await execute(command[0], command.slice(1), { cwd: directory, env })).stdout);
+  assert.equal(actual.execPath, process.execPath);
+  assert.deepEqual(actual.versions, { ...process.versions });
 });
 
 test("quoted-glob-is-expanded-in-candidate", async t => {
@@ -138,11 +135,17 @@ test("targeted-pr-release-k-descendants-ignore-host-path", async t => {
   await cp(path.join(root, "node_modules"), path.join(fixture, "node_modules"), { recursive: true, dereference: false, verbatimSymlinks: true });
   await rm(path.join(fixture, "src"), { recursive: true }); await mkdir(path.join(fixture, "src/java-index/sql"), { recursive: true });
   for (const name of await readdir(path.join(fixture, "scripts"))) if (name.endsWith(".test.mjs")) await rm(path.join(fixture, "scripts", name));
+  // The HTTP fixture now opens a verified static snapshot through the native
+  // owner launcher. Carry the actual fd4 guard into this dispatch-only repo.
+  await mkdir(path.join(fixture, "src/mac-platform"));
+  for (const file of ["owner-lock-guard", "owner-lock", "clonefile", "native-exec", "native-protocol"]) {
+    await cp(path.join(root, "src/mac-platform", file + ".ts"), path.join(fixture, "src/mac-platform", file + ".ts"));
+  }
   const trace = `import {createHash} from 'node:crypto';import {readFileSync} from 'node:fs';export function record(role:string){console.log(JSON.stringify({fixtureRuntime:true,role,execPath:process.execPath,versions:process.versions,nodeSha256:createHash('sha256').update(readFileSync(process.execPath)).digest('hex')}));}\n`;
   await writeFile(path.join(fixture, "src/trace.ts"), trace);
   await writeFile(path.join(fixture, "src/unit.test.ts"), "import test from 'node:test';import {record} from './trace.js';test('runtime unit',()=>record('unit'));\n");
   await writeFile(path.join(fixture, "src/java-index/sql/rows.test.ts"), "import test from 'node:test';import {record} from '../../trace.js';test('T02: parser-produced same-FQN runtime fixture',()=>record('k-dispatch'));\n");
-  await writeFile(path.join(fixture, "src/resource-defaults.ts"), "export function resourceDefaults(){return {idleTtlMs:1,importConcurrency:1,jdtlsXmx:'1m',maxActiveRepos:1};}\n");
+  await writeFile(path.join(fixture, "src/resource-defaults.ts"), "export function resourceDefaults(){return {idleTtlMs:1};}\n");
   await writeFile(path.join(fixture, "src/smoke.ts"), "import {record} from './trace.js';record('stdio-client');\n");
   await writeFile(path.join(fixture, "src/smoke-http.ts"), "import {record} from './trace.js';record('http-client');\n");
   await writeFile(path.join(fixture, "src/http-server.ts"), "import {createServer,Server} from 'node:http';export class JavaLspHttpServer {s:Server;constructor(public options:{port:number,instanceId:string}){this.s=createServer((_q,r)=>{r.setHeader('Content-Type','application/json');r.end(JSON.stringify({instanceId:options.instanceId}));});}async start(){await new Promise<void>(r=>this.s.listen(this.options.port,'127.0.0.1',r));const port=(this.s.address() as {port:number}).port;return {port,url:`http://127.0.0.1:${port}/mcp`};}async shutdown(){await new Promise<void>((r,j)=>this.s.close(e=>e?j(e):r()));}}export function installDaemonSignalHandling(_s:JavaLspHttpServer){}\n");

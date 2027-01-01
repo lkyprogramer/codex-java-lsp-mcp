@@ -95,6 +95,24 @@ test("method windows prefer exact UTF-16 positions while preserving line-only se
   assert.deepEqual(lineOnly.map(item => [item.startLine, item.endLine]), [[first.range.start.line, first.range.end.line]]);
 });
 
+test("read ranges stop at the last physical line and retain exact UTF-8 costs and UTF-16 bounds", () => {
+  const lastLine = "// 中文😀";
+  const source = ["package demo;", "", "class TextPriceClient {", "  String quote = \"é\";", "}", "", lastLine].join("\r\n");
+  for (const newline of ["", "\r\n"]) {
+    const content = source + newline;
+    const { ranges } = readRangesFor(undefined, undefined, content, [
+      { line: 1, column: 1 }, { line: 7, column: 4 }, { line: 80, column: 1 }
+    ]);
+    assert.deepEqual(ranges.map(({ startLine, endLine, range, estimatedBytes }) => ({ startLine, endLine, range, estimatedBytes })), [{
+      startLine: 1,
+      endLine: 7,
+      range: { start: { line: 1, column: 1 }, end: newline ? { line: 8, column: 1 } : { line: 7, column: lastLine.length + 1 } },
+      estimatedBytes: Buffer.byteLength(content, "utf8")
+    }]);
+  }
+  assert.deepEqual(readRangesFor(undefined, undefined, "", []).ranges, []);
+});
+
 test("MyBatis windows distinguish adjacent same-line statements by UTF-16 position", () => {
   const sharedLine = '  </select><!-- 中文🚀 -->  <update id="second">';
   const content = [
@@ -122,7 +140,7 @@ test("MyBatis windows distinguish adjacent same-line statements by UTF-16 positi
   const endExclusive = readRangesFor(undefined, resource, content, [second.end]).ranges;
   assert.deepEqual(endExclusive.map(({ kind }) => kind), ["fallback"]);
   const unknown = readRangesFor(undefined, resource, content, []).ranges;
-  assert.deepEqual(unknown.map(({ kind, startLine, endLine }) => [kind, startLine, endLine]), [["fallback", 1, 23]]);
+  assert.deepEqual(unknown.map(({ kind, startLine, endLine }) => [kind, startLine, endLine]), [["fallback", 1, 6]]);
 });
 
 test("MyBatis statement and fallback limits count physical UTF-8 bytes at each boundary", () => {
@@ -206,14 +224,18 @@ test("the worker prices complete indexed caller lines in UTF-8 without widening 
   const source = 'first\r\n  调用(\r\n    "é😀"\r\n  );\r\nlast\n';
   const indexed = { start: { line: 2, column: 3 }, end: { line: 4, column: 4 } };
   const lineBoundary = { start: { line: 2, column: 3 }, end: { line: 4, column: 1 } };
+  const eofBoundary = { start: { line: 5, column: 1 }, end: { line: 6, column: 1 } };
+  const beyondEof = { start: { line: 5, column: 1 }, end: { line: 6, column: 2 } };
   const outside = { start: { line: 8, column: 1 }, end: { line: 8, column: 3 } };
   const positions = [{ line: 1, column: 1 }];
-  const result = readRangesFor(undefined, undefined, source, positions, [indexed, lineBoundary, outside]);
+  const result = readRangesFor(undefined, undefined, source, positions, [indexed, lineBoundary, eofBoundary, beyondEof, outside]);
   assert.deepEqual(result.ranges, readRangesFor(undefined, undefined, source, positions).ranges);
   assert.deepEqual(result.callerRanges, [
     { startLine: 2, endLine: 4, range: { start: { line: 2, column: 1 }, end: { line: 5, column: 1 } },
       estimatedBytes: Buffer.byteLength('  调用(\r\n    "é😀"\r\n  );\r\n') },
     { startLine: 2, endLine: 3, range: { start: { line: 2, column: 1 }, end: { line: 4, column: 1 } },
-      estimatedBytes: Buffer.byteLength('  调用(\r\n    "é😀"\r\n') }
+      estimatedBytes: Buffer.byteLength('  调用(\r\n    "é😀"\r\n') },
+    { startLine: 5, endLine: 5, range: { start: { line: 5, column: 1 }, end: { line: 6, column: 1 } },
+      estimatedBytes: Buffer.byteLength("last\n") }
   ]);
 });

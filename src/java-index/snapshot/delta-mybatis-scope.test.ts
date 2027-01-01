@@ -72,7 +72,6 @@ async function createMyBatisFixture() {
 }
 
 test("unrelated Java edit records empty MyBatis delta scope, validates 0 mappers, and preserves logical parity", async () => {
-  assert.equal(SCHEMA_VERSION, 15);
   const f = await createMyBatisFixture();
   try {
     await writeFile(path.join(f.javaDir, "Service.java"), "package demo;\npublic class Service { public int run() { return 2; } }\n");
@@ -82,6 +81,7 @@ test("unrelated Java edit records empty MyBatis delta scope, validates 0 mappers
       job: { id: 1, kind: "refresh", generation: 2, changed: ["src/main/java/demo/Service.java"] }
     });
     assert.equal(result.ok, true, result.error);
+    assert.equal(readMeta(f.db, "schemaVersion"), String(SCHEMA_VERSION));
 
     const marker = parseDeltaMyBatisScope(readMeta(f.db, DELTA_MYBATIS_SCOPE_META));
     assert.deepEqual(marker, { generation: 2, resourcePaths: [], ownerPaths: [] });
