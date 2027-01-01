@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { detectBuildSystem, resetInstalledJdksCacheForTests, resolveProjectJdk, warmupInstalledJdks } from "./project-jdk.js";
+import { collectHomebrewJdkHomes, detectBuildSystem, resetInstalledJdksCacheForTests, resolveProjectJdk, warmupInstalledJdks } from "./project-jdk.js";
 
 test("detects Maven Java 8 requirement", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-maven-"));
@@ -133,5 +133,187 @@ test("listInstalledJdks survives a JAVA_HOME whose java -version has no stderr",
     resetInstalledJdksCacheForTests();
     if (previousHome === undefined) delete process.env.JAVA_HOME;
     else process.env.JAVA_HOME = previousHome;
+  }
+});
+
+test("resolves Maven ${java.version} and custom property placeholders", async () => {
+  const root1 = await mkdtemp(path.join(tmpdir(), "java-lsp-maven-placeholder-"));
+  const root2 = await mkdtemp(path.join(tmpdir(), "java-lsp-maven-custom-"));
+  const root3 = await mkdtemp(path.join(tmpdir(), "java-lsp-maven-cyclic-"));
+  try {
+    await writeFile(path.join(root1, "pom.xml"), `
+<project>
+  <properties>
+    <maven.compiler.release>\${java.version}</maven.compiler.release>
+    <java.version>21</java.version>
+  </properties>
+</project>`);
+    const status1 = resolveProjectJdk(root1);
+    assert.equal(status1.requiredMajor, 21);
+    assert.equal(status1.requiredRaw, "21");
+    assert.equal(status1.primarySource, "maven");
+
+    await writeFile(path.join(root2, "pom.xml"), `
+<project>
+  <properties>
+    <maven.compiler.source>\${custom.jdk.version}</maven.compiler.source>
+    <custom.jdk.version>17</custom.jdk.version>
+  </properties>
+</project>`);
+    const status2 = resolveProjectJdk(root2);
+    assert.equal(status2.requiredMajor, 17);
+    assert.equal(status2.requiredRaw, "17");
+    assert.equal(status2.primarySource, "maven");
+
+    await writeFile(path.join(root3, "pom.xml"), `
+<project>
+  <properties>
+    <maven.compiler.release>\${missing.17}</maven.compiler.release>
+    <maven.compiler.source>\${cycle.a}</maven.compiler.source>
+    <cycle.a>\${cycle.a}</cycle.a>
+    <java.version>11</java.version>
+  </properties>
+</project>`);
+    const status3 = resolveProjectJdk(root3);
+    assert.equal(status3.requiredMajor, 11);
+    assert.equal(status3.requiredRaw, "11");
+    assert.equal(status3.primarySource, "maven");
+  } finally {
+    await rm(root1, { recursive: true, force: true });
+    await rm(root2, { recursive: true, force: true });
+    await rm(root3, { recursive: true, force: true });
+  }
+});
+
+test("flags build and non-build requirement conflicts as ambiguous even with an exact JDK match and reports allSources", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-conflict-"));
+  const previousHome = process.env.JAVA_HOME;
+  try {
+    const fakeHome21 = path.join(root, "jdk-21");
+    await mkdir(path.join(fakeHome21, "bin"), { recursive: true });
+    await writeFile(path.join(fakeHome21, "bin", "java"), "#!/bin/sh\nexit 0\n");
+    process.env.JAVA_HOME = fakeHome21;
+    resetInstalledJdksCacheForTests();
+
+    // Build file (21) conflicts with .java-version (17) while JDK 21 is installed.
+    const buildConflictDir = path.join(root, "build-conflict");
+    await mkdir(buildConflictDir, { recursive: true });
+    await writeFile(path.join(buildConflictDir, ".java-version"), "17\n");
+    await writeFile(path.join(buildConflictDir, "pom.xml"), `
+<project>
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+  </properties>
+</project>`);
+    const buildStatus = resolveProjectJdk(buildConflictDir);
+    assert.equal(buildStatus.status, "ambiguous");
+    assert.equal(buildStatus.primarySource, "maven");
+    assert.equal(buildStatus.requiredMajor, 21);
+    assert.equal(buildStatus.resolvedHome, fakeHome21);
+    assert.deepEqual(buildStatus.allSources, ["java-version", "maven"]);
+
+    // Non-build files (.sdkmanrc = 21, .java-version = 17) conflict while JDK 21 is installed.
+    const nonBuildConflictDir = path.join(root, "non-build-conflict");
+    await mkdir(nonBuildConflictDir, { recursive: true });
+    await writeFile(path.join(nonBuildConflictDir, ".sdkmanrc"), "java=21.0.2-tem\n");
+    await writeFile(path.join(nonBuildConflictDir, ".java-version"), "17\n");
+    const nonBuildStatus = resolveProjectJdk(nonBuildConflictDir);
+    assert.equal(nonBuildStatus.status, "ambiguous");
+    assert.equal(nonBuildStatus.primarySource, "sdkmanrc");
+    assert.equal(nonBuildStatus.requiredMajor, 21);
+    assert.equal(nonBuildStatus.resolvedHome, fakeHome21);
+    assert.deepEqual(nonBuildStatus.allSources, ["sdkmanrc", "java-version"]);
+
+    // Agreeing sources report allSources and resolve cleanly.
+    const agreeingDir = path.join(root, "agreeing");
+    await mkdir(agreeingDir, { recursive: true });
+    await writeFile(path.join(agreeingDir, ".java-version"), "21\n");
+    await writeFile(path.join(agreeingDir, "pom.xml"), `
+<project>
+  <properties>
+    <java.version>21</java.version>
+  </properties>
+</project>`);
+    const agreeingStatus = resolveProjectJdk(agreeingDir);
+    assert.equal(agreeingStatus.status, "resolved");
+    assert.equal(agreeingStatus.primarySource, "maven");
+    assert.deepEqual(agreeingStatus.allSources, ["java-version", "maven"]);
+  } finally {
+    resetInstalledJdksCacheForTests();
+    if (previousHome === undefined) delete process.env.JAVA_HOME;
+    else process.env.JAVA_HOME = previousHome;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("collectHomebrewJdkHomes discovers openjdk kegs and skips missing or unrelated entries", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-brew-jdk-"));
+  try {
+    const optDir = path.join(root, "opt");
+    const defaultKeg = path.join(optDir, "openjdk", "libexec", "openjdk.jdk", "Contents", "Home");
+    const versionedKeg = path.join(optDir, "openjdk@21", "libexec", "openjdk.jdk", "Contents", "Home");
+    const incompleteKeg = path.join(optDir, "openjdk@17", "libexec", "openjdk.jdk", "Contents", "Home");
+    const unrelatedKeg = path.join(optDir, "gradle", "libexec", "openjdk.jdk", "Contents", "Home");
+
+    await mkdir(path.join(defaultKeg, "bin"), { recursive: true });
+    await writeFile(path.join(defaultKeg, "bin", "java"), "");
+    await mkdir(path.join(versionedKeg, "bin"), { recursive: true });
+    await writeFile(path.join(versionedKeg, "bin", "java"), "");
+    await mkdir(path.join(incompleteKeg, "bin"), { recursive: true });
+    await mkdir(path.join(unrelatedKeg, "bin"), { recursive: true });
+    await writeFile(path.join(unrelatedKeg, "bin", "java"), "");
+
+    const discovered = collectHomebrewJdkHomes([path.join(root, "missing-opt"), optDir]).sort();
+    assert.deepEqual(discovered, [defaultKeg, versionedKeg].sort());
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("discovers JDTLS_JAVA_HOME and invalidates installed JDK cache when it changes", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-jdtls-home-"));
+  const previousJavaHome = process.env.JAVA_HOME;
+  const previousJdtlsJavaHome = process.env.JDTLS_JAVA_HOME;
+  try {
+    const repoDir = path.join(root, "repo");
+    await mkdir(repoDir, { recursive: true });
+    await writeFile(path.join(repoDir, "pom.xml"), `
+<project>
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+  </properties>
+</project>`);
+
+    const brewHome21 = path.join(root, "opt", "openjdk@21", "libexec", "openjdk.jdk", "Contents", "Home");
+    await mkdir(path.join(brewHome21, "bin"), { recursive: true });
+    await writeFile(path.join(brewHome21, "release"), 'JAVA_VERSION="21.0.5"\n');
+    await writeFile(path.join(brewHome21, "bin", "java"), "#!/bin/sh\nexit 1\n");
+
+    const brewHome17 = path.join(root, "opt", "openjdk@17", "libexec", "openjdk.jdk", "Contents", "Home");
+    await mkdir(path.join(brewHome17, "bin"), { recursive: true });
+    await writeFile(path.join(brewHome17, "release"), 'JAVA_VERSION="17.0.12"\n');
+    await writeFile(path.join(brewHome17, "bin", "java"), "#!/bin/sh\nexit 1\n");
+
+    delete process.env.JAVA_HOME;
+    process.env.JDTLS_JAVA_HOME = brewHome17;
+    resetInstalledJdksCacheForTests();
+
+    const firstStatus = resolveProjectJdk(repoDir);
+    assert.equal(firstStatus.candidates.includes(`17:${brewHome17}`), true);
+    assert.equal(firstStatus.candidates.includes(`21:${brewHome21}`), false);
+
+    // Changing JDTLS_JAVA_HOME without resetting the cache must invalidate installedJdksCache.
+    process.env.JDTLS_JAVA_HOME = brewHome21;
+    const secondStatus = resolveProjectJdk(repoDir);
+    assert.equal(secondStatus.status, "resolved");
+    assert.equal(secondStatus.resolvedHome, brewHome21);
+    assert.equal(secondStatus.candidates.includes(`21:${brewHome21}`), true);
+  } finally {
+    resetInstalledJdksCacheForTests();
+    if (previousJavaHome === undefined) delete process.env.JAVA_HOME;
+    else process.env.JAVA_HOME = previousJavaHome;
+    if (previousJdtlsJavaHome === undefined) delete process.env.JDTLS_JAVA_HOME;
+    else process.env.JDTLS_JAVA_HOME = previousJdtlsJavaHome;
+    await rm(root, { recursive: true, force: true });
   }
 });

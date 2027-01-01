@@ -54,12 +54,16 @@ export function resolveProjectJdk(repoRoot: string, aliases: string[] = []): Pro
   const requirements = readRequirements(repoRoot);
   const buildReq = requirements.find(req => req.source === "gradle-toolchain" || req.source === "maven");
   const primary = buildReq || requirements[0];
-  const conflict = buildReq && requirements.some(req => req.major !== buildReq.major);
-  if (conflict && buildReq) {
-    return statusForRequirement(buildReq, installed, "ambiguous", ["JDK requirement sources conflict; build file wins but LSP start requires explicit override."]);
-  }
+  const allSources = requirements.map(req => req.source);
   if (primary) {
-    return statusForRequirement(primary, installed);
+    const conflict = requirements.some(req => req.major !== primary.major);
+    if (conflict) {
+      const note = buildReq
+        ? "JDK requirement sources conflict; build file wins but LSP start requires explicit override."
+        : "JDK requirement sources conflict; LSP start requires explicit override.";
+      return statusForRequirement(primary, installed, allSources, "ambiguous", [note]);
+    }
+    return statusForRequirement(primary, installed, allSources);
   }
 
   if (process.env.JAVA_LSP_PROJECT_JAVA_HOME && existsSync(process.env.JAVA_LSP_PROJECT_JAVA_HOME)) {
@@ -126,11 +130,35 @@ function readGradle(repoRoot: string): Requirement | undefined {
 
 function readMaven(repoRoot: string): Requirement | undefined {
   const text = readIfExists(path.join(repoRoot, "pom.xml"));
-  const raw = text?.match(/<maven\.compiler\.release>\s*([^<]+)\s*<\/maven\.compiler\.release>/)?.[1]
-    || text?.match(/<maven\.compiler\.source>\s*([^<]+)\s*<\/maven\.compiler\.source>/)?.[1]
-    || text?.match(/<java\.version>\s*([^<]+)\s*<\/java\.version>/)?.[1];
-  const major = parseMajor(raw || "");
-  return major ? { major, raw: raw || String(major), source: "maven", strict: false } : undefined;
+  if (!text) return undefined;
+  for (const tag of ["maven.compiler.release", "maven.compiler.source", "java.version"]) {
+    const raw = readXmlTag(text, tag);
+    if (!raw) continue;
+    const resolved = resolveMavenTagValue(text, raw);
+    const major = parseMajor(resolved);
+    if (major) {
+      return { major, raw: resolved || String(major), source: "maven", strict: false };
+    }
+  }
+  return undefined;
+}
+
+function readXmlTag(text: string, tagName: string): string | undefined {
+  const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.match(new RegExp(`<${escaped}>\\s*([^<]+?)\\s*</${escaped}>`))?.[1]?.trim();
+}
+
+function resolveMavenTagValue(text: string, raw: string): string | undefined {
+  const trimmed = raw.trim();
+  const placeholder = trimmed.match(/^\$\{([^}]+)\}$/)?.[1]?.trim();
+  if (!placeholder) {
+    return trimmed.includes("${") ? undefined : trimmed;
+  }
+  const referenced = readXmlTag(text, placeholder);
+  if (!referenced || referenced.includes("${")) {
+    return undefined;
+  }
+  return referenced;
 }
 
 function readMvnJvmConfig(repoRoot: string): Requirement | undefined {
@@ -140,14 +168,20 @@ function readMvnJvmConfig(repoRoot: string): Requirement | undefined {
   return major ? { major, raw: raw || String(major), source: "mvn-jvm-config", strict: false } : undefined;
 }
 
-function statusForRequirement(requirement: Requirement, installed: InstalledJdk[], forcedStatus?: ProjectJdkStatus["status"], extraNotes: string[] = []): ProjectJdkStatus {
+function statusForRequirement(
+  requirement: Requirement,
+  installed: InstalledJdk[],
+  allSources: string[],
+  forcedStatus?: ProjectJdkStatus["status"],
+  extraNotes: string[] = []
+): ProjectJdkStatus {
   const exact = installed.find(jdk => jdk.major === requirement.major);
   if (exact) {
-    return baseStatus(requirement, exact.home, "resolved", installed, extraNotes);
+    return baseStatus(requirement, exact.home, forcedStatus || "resolved", installed, allSources, extraNotes);
   }
   const higher = installed.filter(jdk => jdk.major > requirement.major).sort((a, b) => a.major - b.major)[0];
   if (higher && !requirement.strict) {
-    return baseStatus(requirement, higher.home, forcedStatus || "degraded", installed, [
+    return baseStatus(requirement, higher.home, forcedStatus || "degraded", installed, allSources, [
       `runtime path is newer than required source level; boot API may be imprecise (${higher.major} > ${requirement.major}).`,
       ...extraNotes
     ]);
@@ -157,21 +191,28 @@ function statusForRequirement(requirement: Requirement, installed: InstalledJdk[
     requiredRaw: requirement.raw,
     runtimeName: runtimeName(requirement.major),
     primarySource: requirement.source,
-    allSources: [requirement.source],
+    allSources,
     status: forcedStatus || "missing",
     candidates: installed.map(jdk => jdk.label),
     notes: [`Required Java ${requirement.raw} was not found.`, ...extraNotes]
   };
 }
 
-function baseStatus(requirement: Requirement, home: string, status: ProjectJdkStatus["status"], installed: InstalledJdk[], notes: string[]): ProjectJdkStatus {
+function baseStatus(
+  requirement: Requirement,
+  home: string,
+  status: ProjectJdkStatus["status"],
+  installed: InstalledJdk[],
+  allSources: string[],
+  notes: string[]
+): ProjectJdkStatus {
   return {
     requiredMajor: requirement.major,
     requiredRaw: requirement.raw,
     resolvedHome: home,
     runtimeName: runtimeName(requirement.major),
     primarySource: requirement.source,
-    allSources: [requirement.source],
+    allSources,
     status,
     candidates: installed.map(jdk => jdk.label),
     notes
@@ -222,7 +263,7 @@ function listInstalledJdks(): InstalledJdk[] {
 }
 
 function installedJdksCacheKey(): string {
-  return process.env.JAVA_HOME ?? "";
+  return `${process.env.JAVA_HOME ?? ""}\0${process.env.JDTLS_JAVA_HOME ?? ""}`;
 }
 
 function discoverInstalledJdks(): InstalledJdk[] {
@@ -241,6 +282,30 @@ async function discoverInstalledJdksAsync(): Promise<InstalledJdk[]> {
   return installed.sort((a, b) => a.major - b.major);
 }
 
+const HOMEBREW_OPT_DIRS = ["/opt/homebrew/opt", "/usr/local/opt"] as const;
+
+export function collectHomebrewJdkHomes(optDirs: readonly string[] = HOMEBREW_OPT_DIRS): string[] {
+  const homes: string[] = [];
+  for (const dir of optDirs) {
+    if (!existsSync(dir)) continue;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      // Skip unreadable Homebrew opt directories on Linux or restricted macOS hosts.
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry !== "openjdk" && !entry.startsWith("openjdk@")) continue;
+      const candidate = path.join(dir, entry, "libexec", "openjdk.jdk", "Contents", "Home");
+      if (existsSync(path.join(candidate, "bin", "java"))) {
+        homes.push(candidate);
+      }
+    }
+  }
+  return homes;
+}
+
 function collectJdkHomes(): string[] {
   const homes = new Set<string>();
   for (const dir of [path.join(homedir(), ".sdkman", "candidates", "java"), "/Library/Java/JavaVirtualMachines"]) {
@@ -252,12 +317,18 @@ function collectJdkHomes(): string[] {
       }
     }
   }
+  for (const candidate of collectHomebrewJdkHomes()) {
+    homes.add(candidate);
+  }
   const javaHomeOutput = spawnSync("/usr/libexec/java_home", ["-V"], { encoding: "utf8", timeout: 2000 });
   for (const match of `${javaHomeOutput.stdout}\n${javaHomeOutput.stderr}`.matchAll(/(\/[^\n]+\/Contents\/Home)/g)) {
     homes.add(match[1]!);
   }
   if (process.env.JAVA_HOME) {
     homes.add(process.env.JAVA_HOME);
+  }
+  if (process.env.JDTLS_JAVA_HOME) {
+    homes.add(process.env.JDTLS_JAVA_HOME);
   }
   return [...homes];
 }
