@@ -36,6 +36,10 @@ export function javaFileId(relativePath: string): string {
   return `file:${normalizeStableRelativePath(relativePath)}`;
 }
 
+export function relativePathOfFileId(fileId: string): string {
+  return fileId.startsWith("file:") ? fileId.slice("file:".length) : fileId;
+}
+
 export function javaTypeId(input: {
   fqn?: string;
   relativePath: string;

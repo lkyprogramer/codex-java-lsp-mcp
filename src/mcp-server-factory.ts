@@ -157,6 +157,7 @@ export function createMcpServer(
       if (transportMode === "streamable_http") {
         return daemonStatus(application, await application.runtimes.indexStatus(), gitSha);
       }
+      const registry = application.registry.status();
       return {
         server: {
           name: "codex-java-lsp",
@@ -165,7 +166,8 @@ export function createMcpServer(
         },
         resource: application.runtimes.resourceStatus(),
         aliases: application.registry.aliases(),
-        activeRepos: application.runtimes.activeRepos()
+        activeRepos: application.runtimes.activeRepos(),
+        ...(registry.lastReloadError ? { registry } : {})
       };
     }
     return application.runtimes.statusOnly(args, async state => ({
@@ -300,6 +302,7 @@ function raceRequestAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promi
 function daemonStatus(application: JavaLspApplication, index: Awaited<ReturnType<JavaLspApplication["runtimes"]["indexStatus"]>>, buildSha: string): Record<string, unknown> {
   const state = application.state();
   const resource = application.runtimes.resourceStatus();
+  const registry = application.registry.status();
   return {
     server: {
       name: "codex-java-lsp",
@@ -311,6 +314,7 @@ function daemonStatus(application: JavaLspApplication, index: Awaited<ReturnType
       buildSha
     },
     resource: summarizeResourceStatus(resource),
+    ...(registry.lastReloadError ? { registry } : {}),
     index: index && ("unavailable" in index ? index : {
       workspaces: index.workspaces.map(workspace => ({ canonicalRoot: workspace.canonicalRoot, view: workspace.view, snapshotId: workspace.snapshotId,
         rounds: workspace.rounds, roundInFlight: workspace.roundInFlight })),

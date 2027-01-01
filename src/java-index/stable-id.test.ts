@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { STABLE_ID_VERSION, javaEdgeId, javaFileId, javaMethodId, javaTypeId, scopedNamedTypeId, splitOwnerMemberKey } from "./stable-id.js";
+import { STABLE_ID_VERSION, javaEdgeId, javaFileId, javaMethodId, javaTypeId, relativePathOfFileId, scopedNamedTypeId, splitOwnerMemberKey } from "./stable-id.js";
 
 test("T02: named type IDs are source-scoped so duplicate FQNs across files stay distinct", () => {
   const a = javaTypeId({
@@ -116,4 +116,11 @@ test("owner#member keys split only for v2 and local owners; pre-v2 owners are ma
   assert.deepEqual(splitOwnerMemberKey("type-local:src/A.java:3:4#run()"), { owner: "type-local:src/A.java:3:4", member: "run()" });
   assert.equal(splitOwnerMemberKey("type:a.B#save(int)"), undefined);
   assert.equal(splitOwnerMemberKey("a.B#save(int)"), undefined);
+});
+
+test("relativePathOfFileId strips file: prefix and preserves plain paths", () => {
+  assert.equal(relativePathOfFileId(javaFileId("src/main/java/demo/A.java")), "src/main/java/demo/A.java");
+  assert.equal(relativePathOfFileId("file:src/main/java/示例/订单.java"), "src/main/java/示例/订单.java");
+  assert.equal(relativePathOfFileId("src/main/java/demo/A.java"), "src/main/java/demo/A.java");
+  assert.equal(relativePathOfFileId(""), "");
 });

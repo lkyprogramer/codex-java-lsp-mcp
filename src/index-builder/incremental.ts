@@ -515,6 +515,13 @@ async function applyParsedRefreshRows(
     let edgesMoved = new Set<string>();
     sqlStage(db,stages,()=>{
       resolveClosure(db, rewritten, before, deleted, log, original, factsMoved);
+      // A newly resolved receiver can change a dependent's rows without a source edit.
+      // Delta sealing selects these rows through the owning file's generation.
+      for (const relativePath of factsMoved) {
+        if (!changedFiles.has(relativePath)) {
+          prepareCached(db, "UPDATE file SET generation=? WHERE path=? AND generation<>?").run(generation, relativePath, generation);
+        }
+      }
       for (const relativePath of original.keys()) if (changedFiles.has(relativePath) || factsMoved.has(relativePath)) final.set(relativePath, readBundle(db, relativePath));
       edged = [...original.keys()].sort();
       edgesMoved = buildEdges(db, edged, relativePath => final.has(relativePath) ? final.get(relativePath) : original.get(relativePath));

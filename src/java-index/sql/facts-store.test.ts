@@ -14,7 +14,7 @@ import { createJavaParserBackend } from "../java-parser-backend.js";
 import { myBatisQualifiedId, type MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { extractMyBatisMapperFacts } from "../mybatis-xml-extractor.js";
 import { buildTypeRegistryView, JavaNameResolver } from "../name-resolver.js";
-import { javaFileId } from "../stable-id.js";
+import { javaFileId, relativePathOfFileId } from "../stable-id.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
 import { close, openIndexDb, SQLITE_MAX_VARIABLE_NUMBER, statementCacheSizeForTesting, withTransaction, type IndexDatabase } from "./driver.js";
 import { dependentPaths, dispatchDependents, resolveHierarchyDependencies } from "../../index-builder/incremental-dependencies.js";
@@ -221,10 +221,6 @@ test("SqlFactsStore point lookups, files, mybatis, and iterators match JavaIndex
     close(db);
   }
 });
-
-function relativePathOfFileId(fileId: string): string {
-  return fileId.startsWith("file:") ? fileId.slice("file:".length) : fileId;
-}
 
 function resolvedRepoTypeIds(ref: JavaTypeRef | undefined): string[] {
   if (!ref) return [];
@@ -1265,7 +1261,7 @@ function fullScanFactMarkersOracle(
 }
 
 test("repositoryFactMarkers stays in parity across incremental edits, updates, edge replacements, and deletions", async t => {
-  assert.equal(SCHEMA_VERSION, 17);
+  assert.equal(SCHEMA_VERSION, 18);
   const bundles = await loadResolvedBundles();
   const base = bundles.find(bundle => bundle.types.length > 0 && bundle.methods.length > 0);
   assert.ok(base);
@@ -1277,7 +1273,7 @@ test("repositoryFactMarkers stays in parity across incremental edits, updates, e
     ensureSchema(db);
     assert.equal(
       (db.prepare("SELECT value FROM meta WHERE key='schemaVersion'").get() as { value?: string } | undefined)?.value,
-      "17"
+      "18"
     );
 
     const store = new SqlFactsStore(db);

@@ -390,7 +390,9 @@ export class JavaLspApplication {
       this.cacheJanitorTickInFlight = true;
       void this.registry.reloadIfChanged()
         .then(() => (this.currentState === "ready" ? this.runCacheJanitor() : undefined))
-        .catch(() => undefined)
+        .catch(error => {
+          console.error("[codex-java-lsp] cache janitor tick failed", error);
+        })
         .finally(() => {
           this.cacheJanitorTickInFlight = false;
         });

@@ -758,7 +758,7 @@
   },
   "src/java-index/mybatis-xml-extractor.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 3
+      "count": 1
     }
   },
   "src/java-index/name-resolver.test.ts": {

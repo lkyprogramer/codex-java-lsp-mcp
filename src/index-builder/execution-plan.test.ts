@@ -10,6 +10,7 @@ import {logicalDigest,exportLogical,diffLogical} from "../java-index/sql/logical
 import {runSqlColdBuild} from "./cold-build.js";
 import {applyBuilderJob} from "./incremental.js";
 import {changedExportIds} from "./incremental-dependencies.js";
+import {clearIndexData} from "./progress.js";
 import {readBundle} from "../java-index/sql/rows.js";
 
 test("delta-body-edit-is-local-and-df-equals-full", async()=>{
@@ -198,7 +199,7 @@ test("a line-shift-only delta rewrites no graph row, entity, posting or type-nam
  const writes=recordWrites(db);
  const result=await applyBuilderJob({repoRoot:repo,db,job:{kind:"refresh",changed:["src/main/java/A.java"]}});assert.equal(result.ok,true,result.error);
  const tables=changed(writes);
- for(const table of ["kg_node","kg_node_owner","kg_edge","kg_edge_owner","entity","entity_token","entity_df","search_doc_token","search_doc_df","type_ref_name","fact_marker"]) assert.equal(tables[table],undefined,`${table}: ${JSON.stringify(tables)}`);
+ for(const table of ["kg_node","kg_node_owner","kg_edge","kg_edge_owner","entity","entity_token","entity_df","search_doc_token","search_doc_df","type_ref_name","fact_marker","receiver_call"]) assert.equal(tables[table],undefined,`${table}: ${JSON.stringify(tables)}`);
  assert.ok(tables.file && tables.search_doc,"the moved ranges are still written");
  assertIndexInvariants(db);
  const full=openIndexDb(":memory:");ensureSchema(full);try{await runSqlColdBuild({repoRoot:repo,db:full});assert.equal(logicalDigest(db).digest,logicalDigest(full).digest);}finally{close(full);}
@@ -762,6 +763,114 @@ test("overload changes refresh matching receivers and method references without 
   } finally { close(db); await rm(repo, { recursive: true, force: true }); }
 });
 
+test("receiver_call uses PRIMARY KEY search, matches subtype/ref/wildcard closures, cleans up orphans, and never scans method.facts", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "pipeline-receiver-call-"));
+  const db = openIndexDb(":memory:");
+  ensureSchema(db);
+  const java = (name: string) => `src/main/java/demo/${name}.java`;
+  const write = (name: string, text: string) => writeFile(path.join(repo, java(name)), `package demo; ${text}`);
+  try {
+    // Verify EXPLAIN QUERY PLAN uses PRIMARY KEY on receiver_call with zero table scans.
+    for (const [sql, params] of [
+      ["SELECT DISTINCT f.path AS path FROM receiver_call r JOIN file f ON f.id=r.file_id WHERE r.receiver_sym=?", [1]],
+      ["SELECT f.path AS path FROM receiver_call r JOIN file f ON f.id=r.file_id WHERE r.receiver_sym=? AND r.name=? AND r.arity=?", [1, "find", 1]]
+    ] as const) {
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail?: string }>;
+      assert.ok(
+        plan.some(row => typeof row.detail === "string" && row.detail.includes("SEARCH r USING PRIMARY KEY")),
+        `expected PRIMARY KEY search for ${sql}, got ${JSON.stringify(plan)}`
+      );
+      assert.equal(
+        plan.some(row => typeof row.detail === "string" && row.detail.includes("SCAN ")),
+        false,
+        `unexpected table scan for ${sql}: ${JSON.stringify(plan)}`
+      );
+    }
+
+    await mkdir(path.dirname(path.join(repo, java("Api"))), { recursive: true });
+    await write("Api", "class Api { int find(int n) { return n; } int size() { return 0; } }");
+    await write("SubApi", "class SubApi extends Api {}");
+    await write("SubCall", "class SubCall { int call(SubApi sub) { return sub.find(1); } }");
+    await write("RefCaller", "class RefCaller { Object ref(SubApi sub) { return sub::find; } }");
+    await write("UnrelatedCaller", "class UnrelatedCaller { int other(Api api) { return api.size(); } }");
+    await write("OtherArity", "class OtherArity { int other(Api api) { return api.find(1); } }");
+    await runSqlColdBuild({ repoRoot: repo, db });
+
+    // Confirm receiver_call populated both METHOD_INVOCATION (arity >= 0) and METHOD_REFERENCE (arity = -1).
+    const initialRows = db.prepare("SELECT name, arity FROM receiver_call").all() as Array<{ name: string; arity: number }>;
+    assert.ok(initialRows.some(row => row.name === "find" && row.arity === 1));
+    assert.ok(initialRows.some(row => row.name === "find" && row.arity === -1));
+    assert.ok(initialRows.some(row => row.name === "size" && row.arity === 0));
+
+    // Corrupt method.facts on UnrelatedCaller (which references Api via api.size()).
+    // If receiverCallerPaths fell back to scanning method.facts, decodeFacts would throw on invalid deflate bytes.
+    const savedFacts = db.prepare(
+      "SELECT m.sym AS sym, m.facts AS facts FROM method m JOIN file f ON f.id=m.file_id WHERE f.path=?"
+    ).all(java("UnrelatedCaller")) as Array<{ sym: number; facts: Uint8Array }>;
+    assert.ok(savedFacts.length > 0);
+    db.prepare("UPDATE method SET facts=? WHERE file_id=(SELECT id FROM file WHERE path=?)")
+      .run(Buffer.from([0xff, 0x00, 0xfe]), java("UnrelatedCaller"));
+
+    // Add a 2-arg overload of find on Api: RefCaller (method ref, arity -1) must refresh even though
+    // its arity is insensitive, while UnrelatedCaller and 1-arg callers must not be scanned/decompressed.
+    await write("Api", "class Api { int find(int n) { return n; } int find(String a, int b) { return b; } int size() { return 0; } }");
+    const overloadDelta = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "refresh", changed: [java("Api")] } });
+    assert.equal(overloadDelta.ok, true, overloadDelta.error);
+    assert.equal(overloadDelta.stages?.mode, "delta");
+    // Api, SubApi (hierarchy descendant), and RefCaller (method ref on SubApi::find) refresh edges;
+    // receiver-calls adds only RefCaller, and UnrelatedCaller is never touched or decompressed.
+    assert.equal(overloadDelta.stages?.resolve.closure?.["receiver-calls"], 1);
+    assert.equal(overloadDelta.stages?.resolve.edgeFiles, 3);
+
+    // Restore valid facts on UnrelatedCaller before checking full-build parity.
+    const restore = db.prepare("UPDATE method SET facts=? WHERE sym=?");
+    for (const row of savedFacts) restore.run(row.facts, row.sym);
+    const assertMatchesFull = async () => {
+      assertIndexInvariants(db);
+      const oracle = openIndexDb(":memory:");
+      try {
+        ensureSchema(oracle);
+        await runSqlColdBuild({ repoRoot: repo, db: oracle });
+        assert.equal(logicalDigest(db).digest, logicalDigest(oracle).digest, JSON.stringify(diffLogical(exportLogical(db), exportLogical(oracle))));
+      } finally { close(oracle); }
+    };
+    await assertMatchesFull();
+
+    // Wildcard '*' type change on Api (adding a superinterface) refreshes all receiver callers including UnrelatedCaller.
+    await write("Marker", "interface Marker {}");
+    await write("Api", "class Api implements Marker { int find(int n) { return n; } int find(String a, int b) { return b; } int size() { return 0; } }");
+    const starDelta = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "refresh", changed: [java("Marker"), java("Api")] } });
+    assert.equal(starDelta.ok, true, starDelta.error);
+    assert.equal(starDelta.stages?.mode, "delta");
+    await assertMatchesFull();
+
+    // Delete caller files and verify zero orphaned receiver_call rows remain.
+    await rm(path.join(repo, java("SubCall")));
+    await rm(path.join(repo, java("RefCaller")));
+    const deleteDelta = await applyBuilderJob({
+      repoRoot: repo,
+      db,
+      job: { kind: "refresh", deleted: [java("SubCall"), java("RefCaller")] }
+    });
+    assert.equal(deleteDelta.ok, true, deleteDelta.error);
+    const orphansAfterDelete = db.prepare(
+      "SELECT count(*) AS n FROM receiver_call r WHERE NOT EXISTS (SELECT 1 FROM file f WHERE f.id=r.file_id)"
+    ).get() as { n: number };
+    assert.equal(orphansAfterDelete.n, 0);
+    const remainingRefs = db.prepare("SELECT count(*) AS n FROM receiver_call WHERE arity=-1").get() as { n: number };
+    assert.equal(remainingRefs.n, 0);
+    await assertMatchesFull();
+
+    // clearIndexData must cascade-delete all receiver_call rows with zero orphans.
+    clearIndexData(db);
+    const remainingAfterClear = db.prepare("SELECT count(*) AS n FROM receiver_call").get() as { n: number };
+    assert.equal(remainingAfterClear.n, 0);
+  } finally {
+    close(db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
 test("573 local Java changes publish one delta identical to cold build", async () => {
   const repo = await mkdtemp(path.join(tmpdir(), "w7-wide-"));
   const db = openIndexDb(":memory:"), full = openIndexDb(":memory:");
@@ -782,4 +891,30 @@ test("573 local Java changes publish one delta identical to cold build", async (
     await runSqlColdBuild({ repoRoot: repo, db: full });
     assert.equal(logicalDigest(db).digest, logicalDigest(full).digest);
   } finally { close(db); close(full); await rm(repo, {recursive:true, force:true}); }
+});
+
+test("delta seal covers an unchanged caller when its receiver becomes resolvable", async () => {
+  const repoRoot = await mkdtemp(path.join(tmpdir(), "pipeline-receiver-resolution-"));
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const dir = "src/main/java/demo";
+    await mkdir(path.join(repoRoot, dir), { recursive: true });
+    await writeFile(path.join(repoRoot, dir, "Caller.java"), "package demo; class Caller { void use(Api api) { api.run(); } }");
+    await runSqlColdBuild({ repoRoot, db });
+    assert.equal(db.prepare("SELECT 1 FROM receiver_call").get(), undefined);
+    const api = dir + "/Api.java";
+    await writeFile(path.join(repoRoot, api), "package demo; class Api { void run() {} }");
+    const result = await applyBuilderJob({ repoRoot, db, job: { kind: "refresh", changed: [api] } });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.stages?.mode, "delta");
+    assert.ok(db.prepare("SELECT 1 FROM receiver_call WHERE name='run'").get());
+    const { deltaScopes } = await import("../java-index/snapshot/seal-worker.js");
+    const scope = deltaScopes(db).get("receiver_call");
+    assert.ok(scope);
+    assert.ok(db.prepare(`SELECT 1 FROM receiver_call t WHERE t.name='run' AND ${scope}`).get());
+  } finally {
+    close(db);
+    await rm(repoRoot, { recursive: true, force: true });
+  }
 });

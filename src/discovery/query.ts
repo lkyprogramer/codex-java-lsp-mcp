@@ -6,14 +6,14 @@
 // pos: Discovery layer for the java_symbol static backend. Assembles index
 //      results only; it never starts or queries JDT.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { open, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { classifyQuery } from "./query-intent.js";
 import { QueryTrace, type QueryStageTrace } from "./query-budget.js";
 import { qualifiedSqlTable, redactPreviewLine } from "./search-document.js";
 import { resolveSearchScope, sourceRootRecordFromPath, type ModuleDirectories, type ResolvedSearchScope, type SourceRootRecord, type DiscoverySourceSetFilter } from "./scope.js";
-import { JAVA_LAYOUT_SOURCE_SETS, type LayoutContext } from "../layout-probe.js";
+import { extractMavenArtifactId, JAVA_LAYOUT_SOURCE_SETS, type LayoutContext, type MavenArtifactDirectory } from "../layout-probe.js";
 import { publicModule } from "../repo-layout.js";
 import { JavaIntelligenceError, rethrowIfTerminal } from "../runtime/intelligence-error.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
@@ -272,21 +272,39 @@ export function sourceRootRecords(coverage: ReadonlyArray<{ root: string }> | un
     .filter((record): record is SourceRootRecord => record !== undefined);
 }
 
-/** Maven artifactIds of known Java modules, read only for an unresolved Maven module name. */
-function mavenArtifactAliases(repoRoot: string, records: readonly SourceRootRecord[]): ReadonlyMap<string, readonly string[]> {
+/** Maven artifactIds of known Java modules, read asynchronously only when layout aliases are absent. */
+async function mavenArtifactAliases(
+  repoRoot: string,
+  records: readonly SourceRootRecord[]
+): Promise<ReadonlyMap<string, readonly string[]>> {
   const aliases = new Map<string, string[]>();
-  for (const modulePath of new Set(records.map(record => record.modulePath))) {
+  const modulePaths = [...new Set(records.map(record => record.modulePath))];
+  await runBoundedPool(modulePaths, DISCOVERY_READ_CONCURRENCY, async modulePath => {
     let pom: string;
     try {
-      pom = readFileSync(path.join(repoRoot, modulePath, "pom.xml"), "utf8");
-    } catch {
-      continue;
+      pom = await readFile(path.join(repoRoot, modulePath, "pom.xml"), "utf8");
+    } catch (error) {
+      rethrowIfTerminal(error);
+      // Missing Maven descriptors leave directory-based resolution available.
+      return;
     }
-    const own = pom.replace(/<!--[\s\S]*?-->/g, "").replace(/<parent>[\s\S]*?<\/parent>/, "");
-    const artifactId = /<artifactId>\s*([^<\s]+)\s*<\/artifactId>/.exec(own)?.[1];
-    if (artifactId) aliases.set(artifactId, [...(aliases.get(artifactId) ?? []), modulePath]);
-  }
+    const artifactId = extractMavenArtifactId(pom);
+    if (!artifactId) return;
+    const existing = aliases.get(artifactId);
+    if (existing) existing.push(modulePath);
+    else aliases.set(artifactId, [modulePath]);
+  });
   return aliases;
+}
+
+function cachedMavenArtifactPaths(
+  directories: readonly MavenArtifactDirectory[],
+  module: string,
+  knownModulePaths: ReadonlySet<string>
+): string[] {
+  return directories
+    .filter(entry => entry.artifactId === module && knownModulePaths.has(entry.modulePath))
+    .map(entry => entry.modulePath);
 }
 
 /** The requested scope exists on disk but is not in the index coverage (a
@@ -299,10 +317,45 @@ function scopeOnDiskButUnindexed(repoRoot: string, modulePath: string, sourceSet
   return (sourceSet ? [sourceSet] : JAVA_LAYOUT_SOURCE_SETS).some(set => existsSync(path.join(moduleDir, "src", set, "java")));
 }
 
-function resolveDiscoveryScope(
+async function buildModuleDirectories(
+  args: StaticDiscoveryArgs,
+  known: readonly SourceRootRecord[]
+): Promise<ModuleDirectories> {
+  const layout = args.layout;
+  const javaKnown = known.filter(record => record.kind === "java");
+  const knownModulePaths = new Set(javaKnown.map(record => record.modulePath));
+  const cachedMaven = layout?.mavenArtifactDirectories;
+  let mavenAliases: ReadonlyMap<string, readonly string[]> | undefined;
+  if (
+    args.module !== undefined
+    && !layout?.gradleProjectDirectories
+    && layout?.layout !== "gradle-multi"
+    && cachedMaven === undefined
+    && javaKnown.length > 0
+  ) {
+    const normalizedModule = args.module.trim().replaceAll("\\", "/").replace(/\/+$/, "") || ".";
+    const matchesKnown = javaKnown.some(record => record.modulePath === normalizedModule || record.module === normalizedModule);
+    if (!matchesKnown) {
+      mavenAliases = await mavenArtifactAliases(args.repoRoot, javaKnown);
+    }
+  }
+  return (module, hasLayoutName) => {
+    const projects = layout?.gradleProjectDirectories;
+    if (projects) {
+      return projects.filter(({ projectPath }) => projectPath === module
+        || projectPath.slice(1) === module
+        || projectPath.split(":").at(-1) === module).map(project => project.modulePath);
+    }
+    if (hasLayoutName || layout?.layout === "gradle-multi") return [];
+    if (cachedMaven !== undefined) return cachedMavenArtifactPaths(cachedMaven, module, knownModulePaths);
+    return mavenAliases?.get(module) ?? [];
+  };
+}
+
+async function resolveDiscoveryScope(
   coverage: ReadonlyArray<{ root: string }> | undefined,
   args: StaticDiscoveryArgs
-): { resolved: ResolvedSearchScope; layoutCoverageGap: boolean } {
+): Promise<{ resolved: ResolvedSearchScope; layoutCoverageGap: boolean }> {
   const records = sourceRootRecords(coverage);
   const covered = new Set(records.filter(record => record.kind === "java").map(record => record.id));
   const layout = args.layout;
@@ -320,18 +373,7 @@ function resolveDiscoveryScope(
   // Resolve before intersecting with the snapshot. An unindexed module can
   // make a short name ambiguous, even when only one path could yield a hit.
   const known = [...records, ...missing];
-  let mavenAliases: ReadonlyMap<string, readonly string[]> | undefined;
-  const moduleDirectories: ModuleDirectories = (module, hasLayoutName) => {
-    const projects = layout?.gradleProjectDirectories;
-    if (projects) {
-      return projects.filter(({ projectPath }) => projectPath === module
-        || projectPath.slice(1) === module
-        || projectPath.split(":").at(-1) === module).map(project => project.modulePath);
-    }
-    if (hasLayoutName || layout?.layout === "gradle-multi") return [];
-    mavenAliases ??= mavenArtifactAliases(args.repoRoot, known);
-    return mavenAliases.get(module) ?? [];
-  };
+  const moduleDirectories = await buildModuleDirectories(args, known);
   const requested = resolveSearchScope(known, args, moduleDirectories);
   if (requested.state === "RESOLVED") {
     const indexed = requested.sourceRootIds.filter(id => covered.has(id));
@@ -702,7 +744,7 @@ export async function runStaticDiscovery(client: JavaIndexClientApi, args: Stati
   // built from, as an AND, BEFORE the query; the resolved roots are pushed
   // down into every SQL route ahead of postings budget, ranking and cap.
   const status = await traced(trace, "status", async () => ({ value: await client.status(), visited: 1 }));
-  const { resolved, layoutCoverageGap } = resolveDiscoveryScope(status.coverage, args);
+  const { resolved, layoutCoverageGap } = await resolveDiscoveryScope(status.coverage, args);
   if (resolved.state === "EMPTY") {
     const incomplete = status.state !== "READY" || layoutCoverageGap;
     return {

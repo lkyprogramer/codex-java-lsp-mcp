@@ -19,7 +19,7 @@ import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { javaEdgeId } from "../stable-id.js";
 import { BoundedCache } from "./bounded-cache.js";
 import { bindChunks, inClause, onRollback, prepareCached, runInWriteTx, toSafeInt, type IndexDatabase } from "./driver.js";
-import { FACT_MARKER_KIND, type FactMarkerKind } from "./schema.js";
+import { FACT_MARKER_KIND, RECEIVER_METHOD_REF_ARITY, type FactMarkerKind } from "./schema.js";
 import { internSym, internSymNullable, rememberSyms, symId } from "./sym.js";
 
 export type FileRow = {
@@ -358,7 +358,10 @@ export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: 
     const synced = existing && options.edges === "keep"
       ? undefined
       : syncStaticEdges(db, id, bundle.edges, existing !== undefined);
-    if (!options.deferDependencyFacts) syncBundleFactMarkers(db, id, bundle, existing !== undefined);
+    if (!options.deferDependencyFacts) {
+      syncBundleFactMarkers(db, id, bundle, existing !== undefined);
+      if (!(existing && options.edges === "keep")) syncReceiverCalls(db, id, bundle, existing !== undefined);
+    }
     if (memo) {
       const edges = synced ? memoEdges(db, id, row.path, bundle.edges, synced, previous) : previous?.edges;
       if (edges) setMemoBundle(memo, row.path, cachedBundleFrom(bundle, edges));
@@ -582,6 +585,7 @@ export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): bo
       count(updateMethod.run(blob, method.arity, method.startLine, method.startCol, internSym(db, method.methodId), blob, method.arity, method.startLine, method.startCol));
     }
     const markersChanged = syncBundleFactMarkers(db, id, bundle, true);
+    const receiverCallsChanged = syncReceiverCalls(db, id, bundle, true);
     if (memo) {
       if (previous) {
         setMemoBundle(memo, row.path, cachedBundleFrom(bundle, previous.edges));
@@ -590,7 +594,7 @@ export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): bo
         if (!hasEdges) setMemoBundle(memo, row.path, cachedBundleFrom(bundle, []));
       }
     }
-    return changes > 0 || markersChanged;
+    return changes > 0 || markersChanged || receiverCallsChanged;
   });
 }
 
@@ -632,7 +636,11 @@ function syncFileFactMarkers(
 
 /** Finish a deferred write when resolution did not require updateBundleFacts. */
 export function writeDependencyFacts(db: IndexDatabase, bundle: JavaFileBundle): void {
-  runInWriteTx(db, () => syncBundleFactMarkers(db, fileIdByPath(db, bundle.file.relativePath), bundle, true));
+  runInWriteTx(db, () => {
+    const id = fileIdByPath(db, bundle.file.relativePath);
+    syncBundleFactMarkers(db, id, bundle, true);
+    syncReceiverCalls(db, id, bundle, true);
+  });
 }
 
 function syncBundleFactMarkers(db: IndexDatabase, fileId: number, bundle: JavaFileBundle, existed: boolean): boolean {
@@ -642,6 +650,57 @@ function syncBundleFactMarkers(db: IndexDatabase, fileId: number, bundle: JavaFi
   const annotationsChanged = syncFileFactMarkers(db, fileId, FACT_MARKER_KIND.ANNOTATION, markers.annotations, existed);
   const qualifiedRefsChanged = syncFileFactMarkers(db, fileId, FACT_MARKER_KIND.QUALIFIED_REF, markers.qualifiedRefs, existed);
   return namesChanged || importsChanged || annotationsChanged || qualifiedRefsChanged;
+}
+
+function syncReceiverCalls(db: IndexDatabase, fileId: number, bundle: JavaFileBundle, existed: boolean): boolean {
+  let stored: Array<{ receiverSym: number; name: string; arity: number }> = [];
+  if (existed) {
+    const rows = prepareCached(
+      db,
+      "SELECT r.receiver_sym AS receiver_sym, r.name AS name, r.arity AS arity, s.text AS receiver_text FROM receiver_call r JOIN sym s ON s.id=r.receiver_sym WHERE r.file_id=?"
+    ).all(fileId) as Array<{ receiver_sym: number | bigint; name: string; arity: number | bigint; receiver_text: unknown }>;
+    rememberSyms(db, rows.map(row => ({ text: row.receiver_text, id: row.receiver_sym })));
+    stored = rows.map(row => ({
+      receiverSym: toSafeInt(row.receiver_sym),
+      name: row.name,
+      arity: toSafeInt(row.arity)
+    }));
+  }
+  const wanted = new Map<string, { receiverSym: number; name: string; arity: number }>();
+  for (const method of bundle.methods) {
+    for (const site of method.callSites) {
+      const resolution = site.receiverDeclaredType?.resolution;
+      if (resolution?.state !== "RESOLVED_REPO") continue;
+      if (site.kind !== "METHOD_INVOCATION" && site.kind !== "METHOD_REFERENCE") continue;
+      const receiverSym = internSym(db, resolution.typeId);
+      const arity = site.kind === "METHOD_REFERENCE" ? RECEIVER_METHOD_REF_ARITY : site.arity;
+      const key = `${receiverSym}\0${arity}\0${site.name}`;
+      if (!wanted.has(key)) wanted.set(key, { receiverSym, name: site.name, arity });
+    }
+  }
+  let changed = false;
+  if (stored.length > 0) {
+    const remove = prepareCached(
+      db,
+      "DELETE FROM receiver_call WHERE receiver_sym=? AND name=? AND arity=? AND file_id=?"
+    );
+    for (const row of stored) {
+      const key = `${row.receiverSym}\0${row.arity}\0${row.name}`;
+      if (!wanted.delete(key)) {
+        remove.run(row.receiverSym, row.name, row.arity, fileId);
+        changed = true;
+      }
+    }
+  }
+  if (wanted.size === 0) return changed;
+  const insert = prepareCached(
+    db,
+    "INSERT OR IGNORE INTO receiver_call(receiver_sym, name, arity, file_id) VALUES (?, ?, ?, ?)"
+  );
+  for (const entry of wanted.values()) {
+    if (Number(insert.run(entry.receiverSym, entry.name, entry.arity, fileId).changes) > 0) changed = true;
+  }
+  return changed;
 }
 
 /** Replaces one file's static edges by difference; true when any row changed. */

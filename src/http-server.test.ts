@@ -536,6 +536,88 @@ test("two HTTP clients share one static runtime per root and isolate linked work
   assert.equal(toolJson(status).started, false);
 });
 
+test("HTTP java_status, /healthz, and /readyz surface active projects.json reload errors without leaking aliases or paths", async t => {
+  const fixture = await createApplicationFixture(t);
+  const projectsConfigPath = path.join(fixture.root, "projects.json");
+  const secretAliasId = "secret-alias-name";
+  const secretRoot = path.join(fixture.root, "secret-repo");
+  await writeFile(projectsConfigPath, JSON.stringify({
+    aliases: [{ id: secretAliasId, root: secretRoot, lspEnabled: false }]
+  }));
+
+  const originalError = console.error;
+  const logged: string[] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  t.after(() => {
+    console.error = originalError;
+  });
+
+  const daemon = new JavaLspHttpServer({
+    application: fixture.application,
+    port: 0,
+    reportError: () => undefined
+  });
+  const address = await daemon.start();
+  const client = await connect(address, "reload-error-client");
+  t.after(async () => {
+    await client.close().catch(() => undefined);
+    await daemon.shutdown().catch(() => undefined);
+  });
+
+  // Healthy state omits reload error fields.
+  const healthyStatus = toolJson(await client.callTool({ name: "java_status", arguments: {} }));
+  assert.equal("registry" in healthyStatus, false);
+  for (const endpoint of ["/healthz", "/readyz"]) {
+    const response = await fetch(`${origin(address)}${endpoint}`);
+    assert.equal(response.status, 200);
+    const payload = await response.json() as Record<string, unknown>;
+    assert.equal("configReloadError" in payload, false);
+    assert.equal("lastReloadErrorAt" in payload, false);
+  }
+
+  // Trigger a post-startup schema error (Zod error message mentions "aliases" internally).
+  await writeFile(projectsConfigPath, JSON.stringify({
+    aliases: [{ id: secretAliasId, root: "relative/path", lspEnabled: false }]
+  }));
+  await fixture.application.registry.reloadIfChanged();
+  assert.ok(logged.some(line => line.includes("failed to reload")));
+
+  const degradedStatus = toolJson(await client.callTool({ name: "java_status", arguments: {} }));
+  const registry = degradedStatus.registry as { lastReloadError?: string; lastReloadErrorAt?: string } | undefined;
+  assert.ok(registry?.lastReloadError, "daemon java_status must report active lastReloadError");
+  assert.ok(registry?.lastReloadErrorAt, "daemon java_status must report lastReloadErrorAt");
+
+  for (const endpoint of ["/healthz", "/readyz"]) {
+    const response = await fetch(`${origin(address)}${endpoint}`);
+    assert.equal(response.status, 200, `${endpoint} must remain HTTP 200 while serving last-known-good`);
+    const payload = await response.json() as Record<string, unknown>;
+    const text = JSON.stringify(payload);
+    assert.equal(payload.configReloadError, true, `${endpoint} must report configReloadError`);
+    assert.equal(payload.lastReloadErrorAt, registry.lastReloadErrorAt, `${endpoint} must report lastReloadErrorAt`);
+    assert.equal(text.includes(fixture.root), false, `${endpoint} must not expose local filesystem paths`);
+    assert.equal(text.includes(secretAliasId), false, `${endpoint} must not expose raw alias names`);
+    assert.equal(text.includes("aliases"), false, `${endpoint} must not expose aliases field`);
+  }
+
+  // Recovering projects.json clears the error fields across all status endpoints.
+  await writeFile(projectsConfigPath, JSON.stringify({
+    aliases: [{ id: secretAliasId, root: secretRoot, lspEnabled: false }]
+  }));
+  await fixture.application.registry.reloadIfChanged();
+
+  const recoveredStatus = toolJson(await client.callTool({ name: "java_status", arguments: {} }));
+  assert.equal("registry" in recoveredStatus, false);
+  for (const endpoint of ["/healthz", "/readyz"]) {
+    const response = await fetch(`${origin(address)}${endpoint}`);
+    assert.equal(response.status, 200);
+    const payload = await response.json() as Record<string, unknown>;
+    assert.equal("configReloadError" in payload, false);
+    assert.equal("lastReloadErrorAt" in payload, false);
+  }
+});
+
 async function createApplicationFixture(t: test.TestContext): Promise<{
   root: string;
   application: JavaLspApplication;
