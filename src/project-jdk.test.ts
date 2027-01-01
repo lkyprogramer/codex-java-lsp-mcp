@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { detectBuildSystem, resetInstalledJdksCacheForTests, resolveProjectJdk, warmupInstalledJdks } from "./project-jdk.js";
+import { detectBuildSystem, invalidateInstalledJdksCache, resetInstalledJdksCacheForTests, resolveProjectJdk, warmupInstalledJdks } from "./project-jdk.js";
 
 test("detects Maven Java 8 requirement", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-maven-"));
@@ -133,5 +133,39 @@ test("listInstalledJdks survives a JAVA_HOME whose java -version has no stderr",
     resetInstalledJdksCacheForTests();
     if (previousHome === undefined) delete process.env.JAVA_HOME;
     else process.env.JAVA_HOME = previousHome;
+  }
+});
+
+test("invalidateInstalledJdksCache forces fresh JDK discovery under unchanged JAVA_HOME", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-invalidate-jdk-"));
+  await writeFile(path.join(root, "pom.xml"), `
+<project>
+  <properties>
+    <maven.compiler.source>99</maven.compiler.source>
+  </properties>
+</project>`);
+  const fakeHome = path.join(root, "Temurin.jdk", "Contents", "Home");
+  await mkdir(path.join(fakeHome, "bin"), { recursive: true });
+  await writeFile(path.join(fakeHome, "bin", "java"), "");
+  const previousHome = process.env.JAVA_HOME;
+  process.env.JAVA_HOME = fakeHome;
+  invalidateInstalledJdksCache();
+  try {
+    const missing = resolveProjectJdk(root);
+    assert.equal(missing.status, "missing");
+
+    await writeFile(path.join(fakeHome, "release"), 'JAVA_VERSION="99.0.1"\nOS_NAME="Darwin"\n');
+    assert.equal(resolveProjectJdk(root).status, "missing", "cached discovery stays stale until invalidated");
+
+    invalidateInstalledJdksCache();
+    const resolved = resolveProjectJdk(root);
+    assert.equal(resolved.status, "resolved");
+    assert.equal(resolved.resolvedHome, fakeHome);
+    assert.equal(resolved.candidates.includes(`99:${fakeHome}`), true);
+  } finally {
+    invalidateInstalledJdksCache();
+    if (previousHome === undefined) delete process.env.JAVA_HOME;
+    else process.env.JAVA_HOME = previousHome;
+    await rm(root, { recursive: true, force: true });
   }
 });

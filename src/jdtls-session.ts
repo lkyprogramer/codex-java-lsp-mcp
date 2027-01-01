@@ -25,7 +25,7 @@ import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
 import { jdtGradleHome, prepareIsolatedGradleHome, type GradleDomain } from "./mac-platform/gradle-domain.js";
 import { DocumentLru } from "./document-lru.js";
 import { detectGeneratedCode, type GeneratedCodeStatus } from "./generated-code.js";
-import { detectBuildSystem, resolveProjectJdk, type BuildSystem, type ProjectJdkStatus } from "./project-jdk.js";
+import { detectBuildSystem, invalidateInstalledJdksCache, resolveProjectJdk, type BuildSystem, type ProjectJdkStatus } from "./project-jdk.js";
 import { toFileUri } from "./repo-layout.js";
 import type { RepoOwnershipLease, RepoOwnerTransport } from "./repo-ownership-lease.js";
 import { processStartIdentityForPid } from "./repo-ownership-lease.js";
@@ -33,10 +33,7 @@ import { classifyWorkspaceCommand, killOwnedProcessTree, ownedPidStillAlive, pro
 import type { RepoChangeBatch } from "./repo-generation.js";
 import { touchRepoCache } from "./worktree-cache-cleanup.js";
 import type { WorktreeIdentity } from "./worktree-identity.js";
-import {
-  SemanticGateway,
-  type SemanticGatewayStatus
-} from "./semantic-gateway.js";
+import { SemanticGateway, type SemanticGatewayStatus } from "./semantic-gateway.js";
 import {
   JdtFirstTouchRecorder,
   type JdtFirstTouchExecution,
@@ -207,14 +204,8 @@ export class JdtlsSession extends JdtlsLspClient {
   private readonly lifecycleListeners = new Set<LifecycleListener>();
   private readonly restartBackoff: JdtRestartBackoff;
   private readyStableTimer?: NodeJS.Timeout;
-  private readonly readyStabilityMs = positiveInteger(
-    process.env.JDTLS_READY_STABILITY_MS,
-    30_000
-  );
-  private readonly startHardCapMs = positiveInteger(
-    process.env.JDTLS_START_TIMEOUT_MS,
-    120_000
-  );
+  private readonly readyStabilityMs = positiveInteger(process.env.JDTLS_READY_STABILITY_MS, 30_000);
+  private readonly startHardCapMs = positiveInteger(process.env.JDTLS_START_TIMEOUT_MS, 120_000);
   private readonly indexBarrierTimeoutMs = positiveInteger(process.env.JDTLS_INDEX_TIMEOUT_MS, 600_000);
   private indexBarrier?: JdtlsProgressStatus["indexBarrier"];
   private startedAt?: Date;
@@ -223,11 +214,12 @@ export class JdtlsSession extends JdtlsLspClient {
   private readonly dataDir: string;
   private readonly logDir: string;
   private readonly logFile: string;
-  private readonly jdtlsBin: string;
-  private readonly buildSystem: BuildSystem;
-  private readonly projectJdk: ProjectJdkStatus;
-  private readonly generatedCode: GeneratedCodeStatus;
-  private readonly jdtlsRuntimeJavaHome?: string;
+  private aliases: string[];
+  private jdtlsBin: string;
+  private buildSystem: BuildSystem;
+  private projectJdk: ProjectJdkStatus;
+  private generatedCode: GeneratedCodeStatus;
+  private jdtlsRuntimeJavaHome?: string;
   private readonly isolatedGradleJvmArgs: string[];
   private readonly cache = new Map<string, CacheEntry<unknown>>();
   private cacheHits = 0;
@@ -248,10 +240,7 @@ export class JdtlsSession extends JdtlsLspClient {
   private leaseHeartbeatPromise?: Promise<void>;
   private leaseHeartbeatError?: JavaIntelligenceError;
   private lastLeaseHeartbeatAt?: Date;
-  private readonly leaseHeartbeatMs = positiveInteger(
-    process.env.JAVA_LSP_JDT_LEASE_HEARTBEAT_MS,
-    30_000
-  );
+  private readonly leaseHeartbeatMs = positiveInteger(process.env.JAVA_LSP_JDT_LEASE_HEARTBEAT_MS, 30_000);
   private readonly firstTouchTraces = new Set<JdtFirstTouchRecorder>();
   private ownershipLifecycle?: JdtlsSessionOptions["ownershipLifecycle"];
   private ownershipJdtlsMarked = false;
@@ -297,11 +286,8 @@ export class JdtlsSession extends JdtlsLspClient {
       absoluteCapMs: DEFAULT_LSP_REQUEST_TIMEOUT_MS,
       lifecycleGate: () => lifecycleGateFromRestartBackoffStatus(this.restartBackoff.status())
     });
-    this.jdtlsBin = process.env.JDTLS_BIN || findExecutable("jdtls");
-    this.buildSystem = detectBuildSystem(repoRoot);
-    this.projectJdk = resolveProjectJdk(repoRoot, aliases);
-    this.generatedCode = detectGeneratedCode(repoRoot);
-    this.jdtlsRuntimeJavaHome = process.env.JDTLS_JAVA_HOME || process.env.JAVA_HOME;
+    this.aliases = [...aliases];
+    ({ jdtlsBin: this.jdtlsBin, buildSystem: this.buildSystem, projectJdk: this.projectJdk, generatedCode: this.generatedCode, jdtlsRuntimeJavaHome: this.jdtlsRuntimeJavaHome } = this.refreshPrerequisites());
     const proxyPort = process.env.JAVA_LSP_ISOLATED_VALIDATION === "1"
       ? process.env.JAVA_LSP_ISOLATED_GRADLE_PROXY_PORT
       : this.repoRoot === process.env.JAVA_LSP_PREPARED_GRADLE_REPO
@@ -313,6 +299,17 @@ export class JdtlsSession extends JdtlsLspClient {
       "-Djdk.tls.client.protocols=TLSv1.2", "-Dhttps.protocols=TLSv1.2",
       "-Dhttps.proxyHost=127.0.0.1", `-Dhttps.proxyPort=${proxyPort}`
     ];
+  }
+
+  setAliases(aliases: string[]): void { this.aliases = [...aliases]; }
+
+  private refreshPrerequisites() {
+    this.jdtlsBin = process.env.JDTLS_BIN || findExecutable("jdtls");
+    this.buildSystem = detectBuildSystem(this.repoRoot);
+    this.projectJdk = resolveProjectJdk(this.repoRoot, this.aliases);
+    this.generatedCode = detectGeneratedCode(this.repoRoot);
+    this.jdtlsRuntimeJavaHome = process.env.JDTLS_JAVA_HOME || process.env.JAVA_HOME;
+    return { jdtlsBin: this.jdtlsBin, buildSystem: this.buildSystem, projectJdk: this.projectJdk, generatedCode: this.generatedCode, jdtlsRuntimeJavaHome: this.jdtlsRuntimeJavaHome };
   }
 
   bindOwnershipLifecycle(ownership?: RepoOwnershipLease): void {
@@ -674,6 +671,8 @@ export class JdtlsSession extends JdtlsLspClient {
     if (clearCache && existsSync(this.dataDir)) {
       rmSync(this.dataDir, { force: true, recursive: true });
     }
+    invalidateInstalledJdksCache();
+    this.refreshPrerequisites();
     // An explicit restart is the operator saying "I changed something"; it is the
     // only thing that clears a configuration block.
     this.restartBackoff.reset();

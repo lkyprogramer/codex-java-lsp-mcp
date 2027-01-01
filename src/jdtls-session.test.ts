@@ -111,6 +111,8 @@ type Harness = {
   session: JdtlsSession;
   factory: FakeJdtlsTransportFactory;
   repoRoot: string;
+  jdtlsBin: string;
+  javaHome: string;
   advance(ms: number): void;
 };
 
@@ -152,7 +154,8 @@ function harness(
     startHardCap: process.env.JDTLS_START_TIMEOUT_MS,
     indexBarrierTimeout: process.env.JDTLS_INDEX_TIMEOUT_MS
   };
-  process.env.JDTLS_BIN = path.join(scratch, "fake-jdtls");
+  const jdtlsBin = path.join(scratch, "fake-jdtls");
+  process.env.JDTLS_BIN = jdtlsBin;
   process.env.JDTLS_DATA_DIR = path.join(scratch, "workspace");
   process.env.JDTLS_LOG_DIR = path.join(scratch, "logs");
   process.env.JAVA_LSP_PROJECT_JAVA_HOME = javaHome;
@@ -190,7 +193,7 @@ function harness(
     else process.env[key] = value;
   }
 
-  return { session, factory, repoRoot, advance: ms => { now += ms; } };
+  return { session, factory, repoRoot, jdtlsBin, javaHome, advance: ms => { now += ms; } };
 }
 
 async function waitForSpawn(factory: FakeJdtlsTransportFactory, count: number): Promise<void> {
@@ -850,7 +853,7 @@ test("failed initialize disposes the attempt and permits a clean retry", async (
     { initializeError: new Error("boom") },
     { initializeResult: { capabilities: {} } }
   ]);
-  const { session } = harness(factory);
+  const { session, jdtlsBin, javaHome } = harness(factory);
 
   await assert.rejects(() => session.ensureStarted(DeadlineBudget.fromTimeout(5000)), /boom/);
   assert.equal(session.status().state, "BROKEN");
@@ -866,10 +869,147 @@ test("failed initialize disposes the attempt and permits a clean retry", async (
   );
   assert.equal(factory.spawnCalls, 1);
 
-  await session.restart(false);
+  const previousBin = process.env.JDTLS_BIN;
+  const previousJavaHome = process.env.JAVA_LSP_PROJECT_JAVA_HOME;
+  process.env.JDTLS_BIN = jdtlsBin;
+  process.env.JAVA_LSP_PROJECT_JAVA_HOME = javaHome;
+  try {
+    await session.restart(false);
+  } finally {
+    if (previousBin === undefined) delete process.env.JDTLS_BIN;
+    else process.env.JDTLS_BIN = previousBin;
+    if (previousJavaHome === undefined) delete process.env.JAVA_LSP_PROJECT_JAVA_HOME;
+    else process.env.JAVA_LSP_PROJECT_JAVA_HOME = previousJavaHome;
+  }
   assert.equal(session.status().state, "READY");
   assert.equal(factory.spawnCalls, 2);
   await session.stop();
+});
+
+test("restart re-probes JDTLS_BIN and recovers from JDT_CONFIG_ERROR", async () => {
+  const scratch = mkdtempSync(path.join(tmpdir(), "jdtls-restart-bin-"));
+  const repoRoot = path.join(scratch, "repo");
+  const javaHome = path.join(scratch, "jdk-21");
+  const fakeBin = path.join(scratch, "fake-jdtls");
+  mkdirSync(repoRoot, { recursive: true });
+  mkdirSync(javaHome, { recursive: true });
+  const factory = fakeTransportFactory({ initializeResult: { capabilities: {} } });
+  const previous = {
+    bin: process.env.JDTLS_BIN,
+    dataDir: process.env.JDTLS_DATA_DIR,
+    logDir: process.env.JDTLS_LOG_DIR,
+    javaHome: process.env.JAVA_LSP_PROJECT_JAVA_HOME,
+    pathEnv: process.env.PATH
+  };
+  delete process.env.JDTLS_BIN;
+  process.env.PATH = "";
+  process.env.JDTLS_DATA_DIR = path.join(scratch, "workspace");
+  process.env.JDTLS_LOG_DIR = path.join(scratch, "logs");
+  process.env.JAVA_LSP_PROJECT_JAVA_HOME = javaHome;
+  const session = new JdtlsSession(repoRoot, [], factory);
+  try {
+    await assert.rejects(
+      () => session.ensureStarted(DeadlineBudget.fromTimeout(1000)),
+      (error: unknown) => error instanceof JavaIntelligenceError && error.code === "JDT_CONFIG_ERROR"
+    );
+    assert.equal(session.status().restartBackoff.blockedUntilExplicitReset, true);
+
+    // Restart while still misconfigured must re-arm blockedUntilExplicitReset.
+    await assert.rejects(
+      () => session.restart(false),
+      (error: unknown) => error instanceof JavaIntelligenceError && error.code === "JDT_CONFIG_ERROR"
+    );
+    assert.equal(session.status().restartBackoff.blockedUntilExplicitReset, true);
+    assert.equal(factory.spawnCalls, 0);
+
+    process.env.JDTLS_BIN = fakeBin;
+    const status = await session.restart(false);
+    assert.equal(status.state, "READY");
+    assert.equal(status.jdtlsBin, fakeBin);
+    assert.equal(status.restartBackoff.blockedUntilExplicitReset, false);
+    assert.equal(factory.spawnCalls, 1);
+  } finally {
+    await session.stop();
+    for (const [key, value] of Object.entries({
+      JDTLS_BIN: previous.bin,
+      JDTLS_DATA_DIR: previous.dataDir,
+      JDTLS_LOG_DIR: previous.logDir,
+      JAVA_LSP_PROJECT_JAVA_HOME: previous.javaHome,
+      PATH: previous.pathEnv
+    })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("restart invalidates JDK cache, applies updated aliases, and recovers from missing project JDK", async () => {
+  const scratch = mkdtempSync(path.join(tmpdir(), "jdtls-restart-jdk-"));
+  const repoRoot = path.join(scratch, "repo");
+  const fakeBin = path.join(scratch, "fake-jdtls");
+  const fakeJdkHome = path.join(scratch, "Temurin.jdk", "Contents", "Home");
+  const aliasJdkHome = path.join(scratch, "jdk-21");
+  mkdirSync(repoRoot, { recursive: true });
+  mkdirSync(path.join(fakeJdkHome, "bin"), { recursive: true });
+  mkdirSync(aliasJdkHome, { recursive: true });
+  writeFileSync(path.join(fakeJdkHome, "bin", "java"), "");
+  writeFileSync(
+    path.join(repoRoot, "pom.xml"),
+    "<project><properties><maven.compiler.source>99</maven.compiler.source></properties></project>"
+  );
+  const factory = fakeTransportFactory({ initializeResult: { capabilities: {} } });
+  const previous = {
+    bin: process.env.JDTLS_BIN,
+    dataDir: process.env.JDTLS_DATA_DIR,
+    logDir: process.env.JDTLS_LOG_DIR,
+    javaHome: process.env.JAVA_HOME,
+    projectJavaHome: process.env.JAVA_LSP_PROJECT_JAVA_HOME,
+    aliasJavaHome: process.env.JAVA_LSP_PROJECT_JAVA_HOME_DEMO_APP
+  };
+  process.env.JDTLS_BIN = fakeBin;
+  process.env.JDTLS_DATA_DIR = path.join(scratch, "workspace");
+  process.env.JDTLS_LOG_DIR = path.join(scratch, "logs");
+  process.env.JAVA_HOME = fakeJdkHome;
+  delete process.env.JAVA_LSP_PROJECT_JAVA_HOME;
+  delete process.env.JAVA_LSP_PROJECT_JAVA_HOME_DEMO_APP;
+  const session = new JdtlsSession(repoRoot, [], factory);
+  try {
+    await assert.rejects(
+      () => session.ensureStarted(DeadlineBudget.fromTimeout(1000)),
+      (error: unknown) => error instanceof JavaIntelligenceError && error.code === "JDT_CONFIG_ERROR"
+    );
+    assert.equal(session.status().projectJdk.status, "missing");
+
+    // Populate release file under unchanged JAVA_HOME; restart must invalidate JDK cache and recover.
+    writeFileSync(path.join(fakeJdkHome, "release"), 'JAVA_VERSION="99.0.1"\nOS_NAME="Darwin"\n');
+    const recovered = await session.restart(false);
+    assert.equal(recovered.state, "READY");
+    assert.equal(recovered.projectJdk.status, "resolved");
+    assert.equal(recovered.projectJdk.resolvedHome, fakeJdkHome);
+
+    // Updating aliases on a reused session takes effect on the next restart.
+    process.env.JAVA_LSP_PROJECT_JAVA_HOME_DEMO_APP = aliasJdkHome;
+    session.setAliases(["demo-app"]);
+    const withAlias = await session.restart(false);
+    assert.equal(withAlias.state, "READY");
+    assert.equal(withAlias.projectJdk.primarySource, "env-alias");
+    assert.equal(withAlias.projectJdk.resolvedHome, aliasJdkHome);
+  } finally {
+    await session.stop();
+    for (const [key, value] of Object.entries({
+      JDTLS_BIN: previous.bin,
+      JDTLS_DATA_DIR: previous.dataDir,
+      JDTLS_LOG_DIR: previous.logDir,
+      JAVA_HOME: previous.javaHome,
+      JAVA_LSP_PROJECT_JAVA_HOME: previous.projectJavaHome,
+      JAVA_LSP_PROJECT_JAVA_HOME_DEMO_APP: previous.aliasJavaHome
+    })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 test("a missing jdtls binary blocks restarts until an explicit reset", async () => {

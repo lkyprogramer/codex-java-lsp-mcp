@@ -774,12 +774,12 @@ export class RepoRuntimeManager {
     if (existing) {
       if (existing.retiring) {
         const pending = existing.retiring.catch(() => undefined);
-        if (budget) await budget.race("runtime.retire", pending);
-        else await pending;
+        await (budget ? budget.race("runtime.retire", pending) : pending);
         return this.getOrCreate(resolved, budget);
       }
       if (existing.stoppedAt === undefined) {
         existing.context.aliases = resolved.aliases;
+        existing.context.session.setAliases?.(resolved.aliases);
         existing.context.rootSource = resolved.rootSource;
         existing.context.layoutProfile = resolved.layoutProfile;
         existing.context.lsp = resolved.lsp;

@@ -194,21 +194,30 @@ function fromHome(home: string, source: ProjectJdkStatus["primarySource"], insta
 }
 
 let installedJdksCache: { key: string; value: InstalledJdk[] } | undefined;
+let installedJdksCacheEpoch = 0;
 
 export function warmupInstalledJdks(): Promise<InstalledJdk[]> {
   const key = installedJdksCacheKey();
   if (installedJdksCache?.key === key) {
     return Promise.resolve(installedJdksCache.value);
   }
+  const epoch = installedJdksCacheEpoch;
   return discoverInstalledJdksAsync().then(value => {
     if (installedJdksCache?.key === key) return installedJdksCache.value;
-    installedJdksCache = { key, value };
+    if (installedJdksCacheEpoch === epoch) {
+      installedJdksCache = { key, value };
+    }
     return value;
   });
 }
 
-export function resetInstalledJdksCacheForTests(): void {
+export function invalidateInstalledJdksCache(): void {
+  installedJdksCacheEpoch += 1;
   installedJdksCache = undefined;
+}
+
+export function resetInstalledJdksCacheForTests(): void {
+  invalidateInstalledJdksCache();
 }
 
 function listInstalledJdks(): InstalledJdk[] {
