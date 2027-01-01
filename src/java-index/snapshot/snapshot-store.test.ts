@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, existsSync, readFileSync, renameSync } from "node:fs";
-import { access, appendFile, chmod, copyFile, cp, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, copyFile, cp, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { AliasRegistry } from "../../alias-registry.js";
 import { runSqlColdBuild } from "../../index-builder/cold-build.js";
+import { deferred } from "../../test-support/deferred.test.js";
 import { close, openIndexDb } from "../sql/driver.js";
 import { ensureSchema } from "../sql/schema.js";
 import { logicalDigest } from "../sql/logical-export.js";
@@ -17,6 +18,7 @@ import { buildKeyOf, contentManifestId } from "../sql/snapshot-manifest.js";
 import { BINDING_FILE, readBinding, type RootIdentity } from "./binding.js";
 import { PUBLICATION_HISTORY_FILE, PUBLICATION_HISTORY_LIMIT, recordSnapshotPublication, type PublicationDetails, type SnapshotPublication } from "./publication-history.js";
 import { DB_FILE, MANIFEST_FILE, openSealedDatabase, readSealedManifest } from "./seal.js";
+import { SeedProbe } from "./seed-digest.js";
 import { BindRejected, SnapshotStore, type BindPlan, type BuildJob, type RejectReason } from "./snapshot-store.js";
 
 const dirname = import.meta.dirname;
@@ -386,6 +388,202 @@ test("zero-diff binds an existing snapshot to another workspace only after full 
   await assert.rejects(store.bindVerified(otherPlan(fixture.a, { workspaceId: third, trackerEpoch: "epoch-gamma" }),
     first.snapshotId, undefined, checked), /digest mismatch/);
   assert.equal(store.binding(third), undefined);
+});
+
+async function seedBindingPlan(store: SnapshotStore, index: number): Promise<BindPlan> {
+  const workspaceId = `ws-seed-digest-${index}`;
+  const directory = await mkdtemp(path.join(fixture.base, "seed-workspace-"));
+  const info = await stat(directory);
+  const root = { canonicalRoot: directory, dev: info.dev, ino: info.ino, volume: fixture.root.volume };
+  const next = plan(fixture.a, { workspaceId, root, captureId: `cap-seed-${index}` });
+  store.track(workspaceId, { root: next.root, workspaceGeneration: next.workspaceGeneration, trackerEpoch: next.trackerEpoch });
+  return next;
+}
+
+for (const workspaces of [2, 4]) {
+  test(`S5a shares one in-flight seed digest across ${workspaces} bindings and reads again after completion`, async t => {
+    const root = await cacheRoot();
+    const entered = deferred<string>();
+    const proceed = deferred<void>();
+    t.after(() => proceed.resolve());
+    const reads: string[] = [];
+    const { store } = await openStore(root, {
+      async onSeedDigest(file) {
+        reads.push(file);
+        entered.resolve(file);
+        await proceed.promise;
+      },
+    });
+    const first = await store.publish(plan(fixture.a), await jobFrom(store, fixture.a));
+    const file = store.snapshotPath(first.snapshotId);
+    const plans = await Promise.all(Array.from({ length: workspaces }, (_, index) => seedBindingPlan(store, index)));
+    const bindings = Promise.all(plans.map(next => store.bindVerified(next, first.snapshotId)));
+    try {
+      assert.equal(await Promise.race([entered.promise, bindings]), file);
+      assert.ok(store.leaseCount(first.snapshotId) > 0);
+      assert.deepEqual(await Promise.all(plans.map(next => readBinding(store.layout, next.workspaceId))), plans.map(() => undefined));
+    } finally { proceed.resolve(); }
+    const results = await bindings;
+    assert.deepEqual(reads, [file]);
+    assert.deepEqual(results.map(binding => [binding.workspaceId, binding.snapshotId, binding.bindingVersion]),
+      plans.map(next => [next.workspaceId, first.snapshotId, 1]));
+    assert.deepEqual(await Promise.all(plans.map(next => readBinding(store.layout, next.workspaceId))), results);
+    assert.equal(store.leaseCount(first.snapshotId), 0);
+
+    await store.bindVerified(await seedBindingPlan(store, workspaces), first.snapshotId);
+    assert.deepEqual(reads, [file, file], "a later bind re-reads the database");
+    const restarted = await openStore(root, { async onSeedDigest(file) { reads.push(file); } });
+    await restarted.store.bindVerified(await seedBindingPlan(restarted.store, workspaces + 1), first.snapshotId);
+    assert.deepEqual(reads, [file, file, file], "a reopened store re-reads the database");
+  });
+}
+
+test("S5a a cancelled seed digest subscriber leaves the other subscriber and its lease intact", async t => {
+  const root = await cacheRoot();
+  const entered = deferred<AbortSignal>();
+  const proceed = deferred<void>();
+  t.after(() => proceed.resolve());
+  const reads: string[] = [];
+  const { store } = await openStore(root, {
+    async onSeedDigest(file, signal) {
+      reads.push(file);
+      entered.resolve(signal);
+      await proceed.promise;
+    },
+  });
+  const first = await store.publish(plan(fixture.a), await jobFrom(store, fixture.a));
+  const controller = new AbortController();
+  const cancelled = store.prefetchSeed(first.snapshotId, controller.signal);
+  const surviving = store.prefetchSeed(first.snapshotId, new AbortController().signal);
+  const expected = new Error("first workspace moved on");
+  const rejection = assert.rejects(cancelled, error => error === expected);
+  const sharedSignal = await Promise.race([entered.promise, surviving]);
+  try {
+    assert.ok(sharedSignal instanceof AbortSignal);
+    controller.abort(expected);
+    await rejection;
+    assert.equal(sharedSignal.aborted, false);
+    assert.deepEqual(reads, [store.snapshotPath(first.snapshotId)]);
+    assert.ok(store.leaseCount(first.snapshotId) > 0);
+  } finally { proceed.resolve(); }
+  const digest = await surviving;
+  assert.equal(digest.sha256, sha(digest.file));
+  const next = await seedBindingPlan(store, 0);
+  assert.equal((await store.bindVerified(next, first.snapshotId, undefined, digest)).snapshotId, first.snapshotId);
+  assert.deepEqual(reads, [digest.file], "the surviving round passes its real digest through to binding");
+  assert.equal(store.leaseCount(first.snapshotId), 0);
+});
+
+test("S5a cancelling every seed digest subscriber protects the snapshot until the shared read exits", async t => {
+  const root = await cacheRoot();
+  const entered = deferred<AbortSignal>();
+  const proceed = deferred<void>();
+  t.after(() => proceed.resolve());
+  const { store } = await openStore(root, {
+    async onSeedDigest(_file, signal) {
+      entered.resolve(signal);
+      await proceed.promise;
+    },
+  });
+  const first = await store.publish(plan(fixture.a), await jobFrom(store, fixture.a));
+  await store.publish(plan(fixture.b, { bindingVersion: 1, coveredThroughSeq: 2, captureId: "cap-00000002" }), await jobFrom(store, fixture.b, "cap-00000002"));
+  const target = { snapshotId: first.snapshotId };
+  const controllers = [new AbortController(), new AbortController()];
+  const reason = new Error("both rounds superseded");
+  const cancelled = controllers.map(controller => assert.rejects(store.prefetchSeed(first.snapshotId, controller.signal), error => error === reason));
+  const sharedSignal = await Promise.race([entered.promise, Promise.all(cancelled)]);
+  try {
+    assert.ok(sharedSignal instanceof AbortSignal);
+    assert.deepEqual(await store.tryReclaim(target), { reclaimed: false, reason: "leased" });
+    for (const controller of controllers) controller.abort(reason);
+    assert.equal(sharedSignal.aborted, true);
+    assert.deepEqual(await store.tryReclaim(target), { reclaimed: false, reason: "leased" });
+  } finally {
+    for (const controller of controllers) controller.abort(reason);
+    proceed.resolve();
+  }
+  await Promise.all(cancelled);
+  assert.equal(store.leaseCount(first.snapshotId), 0);
+  assert.deepEqual(await store.tryReclaim(target), { reclaimed: true });
+  await assert.rejects(store.prefetchSeed(first.snapshotId, new AbortController().signal), /not sealed|not verified/);
+});
+
+test("S5a an in-flight seed digest cannot bind an equal-length replacement with restored mtime", async t => {
+  const root = await cacheRoot();
+  const entered = deferred<void>();
+  const proceed = deferred<void>();
+  t.after(() => proceed.resolve());
+  const { store } = await openStore(root, {
+    async onSeedDigest(_file, _signal, bytesRead) {
+      assert.equal(bytesRead, 1024 * 1024);
+      entered.resolve();
+      await proceed.promise;
+    },
+  });
+  // Ensure the first data event leaves unread bytes on the original file descriptor.
+  const job = await jobFrom(store, fixture.a);
+  const writer = new DatabaseSync(job.dbPath);
+  try { writer.exec("CREATE TABLE payload AS SELECT zeroblob(2097152) AS data"); }
+  finally { writer.close(); }
+  const first = await store.publish(plan(fixture.a), job);
+  const file = store.snapshotPath(first.snapshotId);
+  const dir = path.dirname(file);
+  const timestamp = new Date("2020-01-01T00:00:00Z");
+  await utimes(file, timestamp, timestamp);
+  const original = await stat(file, { bigint: true });
+  const replacement = path.join(root, "equal-length.sqlite");
+  const bytes = await readFile(file);
+  bytes.writeUInt8(bytes.readUInt8(bytes.length - 1) ^ 1, bytes.length - 1);
+  await writeFile(replacement, bytes, { mode: 0o444 });
+  await utimes(replacement, timestamp, timestamp);
+  const next = await seedBindingPlan(store, 0);
+  const rejected = assert.rejects(store.bindVerified(next, first.snapshotId), /changed|digest mismatch/);
+  try {
+    await Promise.race([entered.promise, rejected]);
+    await chmod(dir, 0o755);
+    try { await rename(replacement, file); } finally { await chmod(dir, 0o555); }
+    const replaced = await stat(file, { bigint: true });
+    assert.equal(replaced.size, original.size);
+    assert.equal(replaced.mtimeNs, original.mtimeNs);
+    assert.notEqual(replaced.ino, original.ino);
+  } finally { proceed.resolve(); }
+  await rejected;
+  assert.equal(store.leaseCount(first.snapshotId), 0);
+  assert.equal(store.binding(next.workspaceId), undefined);
+  assert.equal(await readBinding(store.layout, next.workspaceId), undefined);
+});
+
+test("S5a a FAILED verdict during the shared digest prevents binding after the WAL disappears", async t => {
+  const root = await cacheRoot();
+  const entered = deferred<void>();
+  const proceed = deferred<void>();
+  t.after(() => proceed.resolve());
+  const { store } = await openStore(root, {
+    async onSeedDigest() {
+      entered.resolve();
+      await proceed.promise;
+    },
+  });
+  const first = await store.publish(plan(fixture.a), await jobFrom(store, fixture.a));
+  const file = store.snapshotPath(first.snapshotId);
+  const dir = path.dirname(file);
+  const wal = `${file}-wal`;
+  const next = await seedBindingPlan(store, 0);
+  const rejected = assert.rejects(store.bindVerified(next, first.snapshotId), /not verified|fail|changed/i);
+  try {
+    await Promise.race([entered.promise, rejected]);
+    await chmod(dir, 0o755);
+    try { await writeFile(wal, "unexpected WAL"); } finally { await chmod(dir, 0o555); }
+    const verdict = await store.verifySnapshot(first.snapshotId);
+    assert.equal(verdict.result, "FAILED");
+    assert.match(verdict.error, /index\.sqlite-wal present/);
+    await chmod(dir, 0o755);
+    try { await rm(wal); } finally { await chmod(dir, 0o555); }
+  } finally { proceed.resolve(); }
+  await rejected;
+  assert.equal(store.leaseCount(first.snapshotId), 0);
+  assert.equal(store.binding(next.workspaceId), undefined);
+  assert.equal(await readBinding(store.layout, next.workspaceId), undefined);
 });
 
 test("a paused base survives other publishes and concurrent reclaim; release makes it really deletable", async () => {
@@ -996,4 +1194,102 @@ test("continuous replacements skip stale snapshots but keep the original verific
   } finally {
     await verifier.stop();
   }
+});
+
+test("S5a a single-use digest cannot be replayed across bindings, owners or a cancelled round", async () => {
+  const root = await cacheRoot();
+  let reads = 0;
+  const onSeedDigest = async () => { reads++; };
+  const { store } = await openStore(root, { onSeedDigest });
+  const { snapshotId } = await store.publish(plan(fixture.a), await jobFrom(store, fixture.a));
+  const controller = new AbortController();
+  const digest = await store.prefetchSeed(snapshotId, controller.signal);
+  await store.bindVerified(await seedBindingPlan(store, 0), snapshotId, undefined, digest);
+  assert.equal(reads, 1);
+  await store.bindVerified(await seedBindingPlan(store, 1), snapshotId, undefined, digest);
+  assert.equal(reads, 2);
+  const cancelled = await store.prefetchSeed(snapshotId, controller.signal);
+  controller.abort();
+  await assert.rejects(store.prefetchSeed(snapshotId, controller.signal), { name: "AbortError" });
+  await store.bindVerified(await seedBindingPlan(store, 2), snapshotId, undefined, cancelled);
+  assert.equal(reads, 4);
+  const previous = await store.prefetchSeed(snapshotId, new AbortController().signal);
+  const { store: reopened } = await openStore(root, { onSeedDigest });
+  await reopened.bindVerified(await seedBindingPlan(reopened, 3), snapshotId, undefined, previous);
+  assert.equal(reads, 6);
+  assert.equal(reopened.leaseCount(snapshotId), 0);
+});
+
+test("S5a a mutation after a digest hit but before binding rename prevents publication", async () => {
+  let file: string | undefined;
+  const { store } = await openStore(await cacheRoot(), {
+    async faultAt(step) {
+      if (step !== "binding-tmp-written" || !file) return;
+      await chmod(file, 0o644);
+      const db = await open(file, "r+");
+      try { await db.write(Buffer.from([0]), 0, 1, 0); }
+      finally { await db.close(); await chmod(file, 0o444); }
+    }
+  });
+  const { snapshotId } = await store.publish(plan(fixture.a), await jobFrom(store, fixture.a));
+  const next = await seedBindingPlan(store, 8);
+  const digest = await store.prefetchSeed(snapshotId, new AbortController().signal);
+  file = digest.file;
+  await assert.rejects(store.bindVerified(next, snapshotId, undefined, digest), /changed after digest/);
+  assert.equal(store.binding(next.workspaceId), undefined);
+  assert.equal(await readBinding(store.layout, next.workspaceId), undefined);
+  assert.equal(store.leaseCount(snapshotId), 0);
+});
+
+test("S5a a withdrawn VERIFIED verdict cannot use the unverified delta path while rechecking", async () => {
+  const { store } = await openStore(await cacheRoot());
+  const first = await store.publish(plan(fixture.a), await jobFrom(store, fixture.a));
+  const next = await seedBindingPlan(store, 9);
+  const probe = new SeedProbe(store);
+  probe.start(first.snapshotId);
+  try {
+    assert.equal(store.doubtVerified(first.snapshotId), true);
+    assert.equal(await probe.result(first.snapshotId), undefined);
+    await rejectedWith(store.bindVerified(next, first.snapshotId), "base-failed");
+    assert.equal(store.binding(next.workspaceId), undefined);
+    assert.equal(await readBinding(store.layout, next.workspaceId), undefined);
+  } finally { await probe.close(); }
+  assert.equal((await store.verifySnapshot(first.snapshotId)).result, "VERIFIED");
+  assert.equal((await store.bindVerified(next, first.snapshotId)).snapshotId, first.snapshotId);
+});
+
+test("S5a a target invalidated while writing its temporary binding cannot be published", async () => {
+  let invalidate: (() => void) | undefined;
+  const { store } = await openStore(await cacheRoot(), {
+    faultAt: step => { if (step === "binding-tmp-written") invalidate?.(); }
+  });
+  const { snapshotId } = await store.publish(plan(fixture.a), await jobFrom(store, fixture.a));
+  const next = await seedBindingPlan(store, 10);
+  invalidate = () => store.track(next.workspaceId, {
+    root: next.root, trackerEpoch: next.trackerEpoch, workspaceGeneration: next.workspaceGeneration + 1
+  });
+  await rejectedWith(store.bindVerified(next, snapshotId), "generation");
+  assert.equal(store.binding(next.workspaceId), undefined);
+  assert.equal(await readBinding(store.layout, next.workspaceId), undefined);
+  assert.equal(store.leaseCount(snapshotId), 0);
+});
+
+test("S5a a queued unverified binding rejects a verification granted and withdrawn while it waited", async () => {
+  let onOwner: (() => void) | undefined;
+  const { store } = await openStore(await cacheRoot(), { assertOwner: () => onOwner?.() });
+  const first = await store.publish(plan(fixture.a), await jobFrom(store, fixture.a));
+  const second = await store.publish(nextPlan(fixture.b, 1, 2), await deltaJob(store, first.snapshotId, fixture.b, "cap-00000002"));
+  const next = { ...await seedBindingPlan(store, 11), contentManifestId: fixture.b.contentManifestId };
+  let pending: Promise<void> | undefined;
+  onOwner = () => {
+    onOwner = undefined;
+    assert.equal(store.verification(second.snapshotId), undefined);
+    pending = rejectedWith(store.bindVerified(next, second.snapshotId), "base-failed");
+  };
+  assert.equal((await store.verifySnapshot(second.snapshotId)).result, "VERIFIED");
+  assert.ok(pending);
+  assert.equal(store.doubtVerified(second.snapshotId), true);
+  await pending;
+  assert.equal(await readBinding(store.layout, next.workspaceId), undefined);
+  assert.equal(store.leaseCount(second.snapshotId), 0);
 });

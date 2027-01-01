@@ -3,44 +3,113 @@
 // pos: Fail-open recorder; never throws into the tool path and never writes source text.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { appendFileSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { constants } from "node:os";
 import path from "node:path";
 import { isCompactImpact } from "../agent-router/output-compact.js";
 import { repoCacheBase } from "../repo-layout.js";
 import { repoHash } from "../path-utils.js";
 import type { DeadlineBudget } from "../runtime/deadline-budget.js";
+import { JAVA_INTELLIGENCE_ERROR_CODES } from "../runtime/intelligence-error.js";
 import type { ViewState } from "../java-index/snapshot/index-owner.js";
-import { IMPACT_RESULT_KINDS, symbolExactOutcome, type SymbolQueryTelemetry, type RequestDiagnostics, type RequestStage } from "./request-diagnostics.js";
+import {
+  IMPACT_RESULT_KINDS, REQUESTED_POLICIES, parseRequestDiagnostics, symbolExactOutcome,
+  type ImpactStage, type PrepareDiagnostics, type RetireStep, type SymbolQueryTelemetry, type RequestDiagnostics, type RequestStage
+} from "./request-diagnostics.js";
 
-type TelemetryRequestScope = Omit<RequestDiagnostics, "failureStage" | "resultKind"> & {
-  repoHash?: string;
-  hydratePhases?: Record<string, number>;
+type RequestFields = Omit<RequestDiagnostics, "failureStage" | "resultKind"> & {
   stage?: RequestStage;
   indexState?: ViewState;
 };
+type TelemetryRequestScope = {
+  fields: RequestFields;
+  repoHash?: string;
+  hydratePhases?: Record<string, number>;
+  now: () => number;
+  recorded?: boolean;
+  active?: { stage: ImpactStage; started: number };
+  retiring?: { started: number; step: () => RetireStep };
+  preparing?: { started: number; read: () => PrepareDiagnostics };
+};
 const requestScope = new AsyncLocalStorage<TelemetryRequestScope>();
 
-export function withTelemetryRequestScope<T>(fn: () => T): T {
-  return requestScope.run({}, fn);
+export function withTelemetryRequestScope<T>(fn: () => T, now = () => performance.now()): T {
+  return requestScope.run({ fields: {}, now }, fn);
 }
 
 export function noteTelemetryRepoHash(repoHashValue: string): void {
   const store = requestScope.getStore();
-  if (store && repoHashValue) store.repoHash = repoHashValue;
+  if (store && !store.recorded && /^[a-f0-9]{12}$/.test(repoHashValue)) store.repoHash = repoHashValue;
 }
 
-export function noteTelemetryRequest(fields: Omit<TelemetryRequestScope, "repoHash" | "hydratePhases">): void {
+export function noteTelemetryRequest(fields: RequestFields): void {
   const store = requestScope.getStore();
-  if (store) Object.assign(store, fields);
+  if (store && !store.recorded) Object.assign(store.fields, fields);
+}
+
+export function addImpactCount(key: "rgSectionsSkipped" | "rangeRequests", count: number): void {
+  const store = requestScope.getStore();
+  if (!store || store.recorded || !Number.isSafeInteger(count) || count < 0) return;
+  store.fields[key] = (store.fields[key] ?? 0) + count;
+}
+
+export function beginRetireWait(step: () => RetireStep): (succeeded: boolean) => void {
+  const store = requestScope.getStore();
+  if (!store || store.recorded) return () => {};
+  const prior = store.fields.stage;
+  store.fields.stage = "runtime.retire";
+  store.retiring = { started: store.now(), step };
+  return succeeded => {
+    if (store.recorded || !store.retiring) return;
+    const { retireWaitMs, retireStep } = retireSnapshot(store, store.now());
+    Object.assign(store.fields, { retireWaitMs, retireStep });
+    store.retiring = undefined;
+    if (succeeded) store.fields.stage = prior;
+  };
+}
+
+function retireSnapshot(store: TelemetryRequestScope, now: number): RequestFields {
+  if (!store.retiring) return {};
+  return { retireWaitMs: (store.fields.retireWaitMs ?? 0) + ms(now - store.retiring.started),
+    retireStep: store.retiring.step() };
+}
+
+/** A shared round may outlive this request. Capture only its progress as of this wait. */
+export function beginPrepareObservation(read: () => PrepareDiagnostics): () => void {
+  const store = requestScope.getStore();
+  if (!store || store.recorded) return () => {};
+  store.preparing = { started: store.now(), read };
+  return () => {
+    if (store.recorded) return;
+    Object.assign(store.fields, read());
+    store.preparing = undefined;
+  };
+}
+
+function impactDurations(store: TelemetryRequestScope, now: number) {
+  const durations = { ...store.fields.impactStageMs };
+  if (store.active) {
+    const { stage, started } = store.active;
+    durations[stage] = (durations[stage] ?? 0) + Math.max(0, now - started);
+  }
+  return durations;
 }
 
 /** Preserve the phase where the request budget ran out, even if a collector returns partial evidence. */
-export function noteImpactStage(stage: Extract<RequestStage, `impact.${string}`>, budget: DeadlineBudget): void {
-  if (!budget.expired()) noteTelemetryRequest({ stage });
+export function noteImpactStage(stage: ImpactStage, budget: DeadlineBudget): void {
+  const store = requestScope.getStore();
+  if (!store || store.recorded) return;
+  const remaining = budget.remainingMs();
+  if (remaining === 0) return;
+  const now = store.now();
+  store.fields.impactStageMs = impactDurations(store, now);
+  store.fields.stage = stage;
+  store.fields.stageEntryRemainingMs = remaining;
+  store.active = { stage, started: now };
 }
 
 export function noteTelemetryHydratePhases(phases: Record<string, number>): void {
   const store = requestScope.getStore();
-  if (!store || !phases) return;
+  if (!store || store.recorded || !phases) return;
   store.hydratePhases = { ...store.hydratePhases, ...phases };
 }
 
@@ -54,7 +123,7 @@ export type ToolCounterRecord = RequestDiagnostics & {
   operation?: string;
   /** indexView.state of the answer (FRESH|STALE|NOT_READY) when the tool reported one. */
   indexState?: string;
-  /** java_symbol backend the request needs: static index or live JDT (tools/symbol.ts symbolNeedsJdt). */
+  /** java_symbol requested backend. Legacy attempts remain visible as jdt. */
   backend?: "static" | "jdt";
 };
 export type ImpactDetailRecord = RequestDiagnostics & {
@@ -72,6 +141,7 @@ export type TelemetrySink = { record(row: Record<string, unknown>): void; flush(
 export type ImpactTelemetryOptions = {
   dir?: string; now?: () => Date; appendFile?: (file: string, data: string) => void;
   enabled?: boolean; maxBuffer?: number; flushEveryMs?: number; env?: NodeJS.ProcessEnv;
+  series?: "impact" | "worktree";
 };
 
 export function telemetryEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -126,7 +196,7 @@ function impactVerbosity({ detail, verbosity }: Record<string, unknown>): string
 }
 
 export function buildImpactDetail(input: {
-  args: unknown; value: unknown; elapsedMs: number; error: boolean; now?: Date; errorCode?: string;
+  args: unknown; value: unknown; elapsedMs: number; endedAt?: number; error: boolean; now?: Date; errorCode?: string;
 }): ImpactDetailRecord {
   const args = obj(input.args);
   const value = obj(input.value);
@@ -140,7 +210,7 @@ export function buildImpactDetail(input: {
     /hydrate|coldbuild|cold-build|cold_build|siblingcopy|reconcilewait/i.test(key)
   );
   const coldPathHeuristic = !phaseCold && elapsedMs > COLD_MS;
-  const request = requestDiagnosticFields(input.error);
+  const request = requestDiagnosticFields(input.error, input.endedAt);
   const indexState = indexStateOf(value) ?? request.indexState;
   const resultKind = input.error ? undefined : IMPACT_RESULT_KINDS.find(kind => kind === value.status)
     ?? (isCompactImpact(value) || value.version === 6 || value.version === 7 ? "PLAN" : undefined);
@@ -153,7 +223,7 @@ export function buildImpactDetail(input: {
     ...request,
     ...(resultKind ? { resultKind } : {}),
     repoHash: resolveRepoHash(args, value),
-    mode: str(args.mode),
+    mode: ["minimal", "balanced", "precision", "recall"].find(mode => mode === args.mode),
     verbosity: impactVerbosity(args),
     anchorsCount: targetCount(args),
     ...allowedPhaseCosts(phaseMs),
@@ -166,7 +236,7 @@ export function buildImpactDetail(input: {
     error: input.error,
     ...(input.errorCode ? { errorCode: input.errorCode } : {}),
     ...(indexState ? { indexState } : {}),
-    semanticPolicy: str(args.semanticPolicy) ?? "auto",
+    semanticPolicy: REQUESTED_POLICIES.find(policy => policy === args.semanticPolicy) ?? "auto",
     ...(typeof semanticUsed === "boolean" ? { semanticUsed } : {})
   };
 }
@@ -175,6 +245,7 @@ export function createImpactTelemetry(options: ImpactTelemetryOptions = {}): Tel
   const env = options.env ?? process.env;
   const enabled = options.enabled ?? telemetryEnabled(env);
   const dir = options.dir ?? telemetryDir(env);
+  const series = options.series ?? "impact";
   const now = options.now ?? (() => new Date());
   const append = options.appendFile ?? ((file, data) => {
     mkdirSync(path.dirname(file), { recursive: true });
@@ -182,21 +253,25 @@ export function createImpactTelemetry(options: ImpactTelemetryOptions = {}): Tel
   });
   const maxBuffer = options.maxBuffer ?? 50;
   const buffer: string[] = [];
-  if (enabled) gcOldFiles(dir, now());
+  let pendingFlush: NodeJS.Timeout | undefined;
+  if (enabled) gcOldFiles(dir, now(), series);
   const flush = (): void => {
+    if (pendingFlush) clearTimeout(pendingFlush);
+    pendingFlush = undefined;
     if (!enabled || buffer.length === 0) return;
     const stamp = now();
-    const file = path.join(dir, `impact-${stamp.getUTCFullYear()}${pad(stamp.getUTCMonth() + 1)}${pad(stamp.getUTCDate())}.jsonl`);
+    const file = path.join(dir, `${series}-${stamp.getUTCFullYear()}${pad(stamp.getUTCMonth() + 1)}${pad(stamp.getUTCDate())}.jsonl`);
     try { append(file, `${buffer.splice(0).join("\n")}\n`); } catch { /* drop */ }
   };
   const flushMs = options.flushEveryMs ?? 5000;
-  if (enabled && flushMs > 0) setInterval(flush, flushMs).unref();
+  if (enabled && flushMs > 0 && series === "impact") setInterval(flush, flushMs).unref();
   return {
     record(row: Record<string, unknown>): void {
       if (!enabled) return;
       try {
         buffer.push(JSON.stringify(row));
         if (buffer.length >= maxBuffer) flush();
+        else if (series === "worktree" && flushMs > 0 && !pendingFlush) pendingFlush = setTimeout(flush, flushMs).unref();
       } catch { /* drop */ }
     },
     flush
@@ -212,22 +287,24 @@ export function resetImpactTelemetryForTests(): void {
 }
 
 export function recordToolInvocation(input: {
-  tool: string; args: unknown; value: unknown; elapsedMs: number; error: boolean;
+  tool: string; args: unknown; value: unknown; elapsedMs: number; endedAt?: number; error: boolean;
   sink?: TelemetrySink; env?: NodeJS.ProcessEnv; now?: Date; failure?: unknown;
 }): void {
+  const store = requestScope.getStore();
+  if (store?.recorded) return;
+  if (store) store.recorded = true;
   try {
     const env = input.env ?? process.env;
     if (!telemetryEnabled(env)) return;
-    const sink = input.sink ?? defaultSinkFor(env);
     const errorCode = input.error ? toolErrorCode(input.failure, input.value) : undefined;
     const args = obj(input.args);
-    const operation = input.tool === "java_symbol" ? str(args.operation) ?? (args.query ? "query" : "position") : undefined;
+    const operation = input.tool === "java_symbol" ? symbolOperation(args) : undefined;
     const backend = input.tool === "java_symbol" ? symbolBackend(args) : undefined;
     const value = obj(input.value);
     const symbolQuery = !input.error && operation === "query" && backend === "static" ? summarizeSymbolQuery(value) : undefined;
-    sink.record(input.tool === "java_impact"
+    const row = input.tool === "java_impact"
       ? buildImpactDetail({ ...input, errorCode })
-      : { ...requestDiagnosticFields(input.error), ...buildToolCounter({
+      : { ...requestDiagnosticFields(input.error, input.endedAt), ...buildToolCounter({
         tool: input.tool,
         elapsedMs: input.elapsedMs,
         ok: !input.error,
@@ -238,8 +315,17 @@ export function recordToolInvocation(input: {
         backend,
         indexState: indexStateOf(value),
         errorCode
-      }), ...(symbolQuery !== undefined ? { symbolQuery } : {}) });
-  } catch { /* drop */ }
+      }), ...(symbolQuery !== undefined ? { symbolQuery } : {}) };
+    // First-use directory maintenance must not extend the last request stage.
+    (input.sink ?? defaultSinkFor(env)).record(row);
+  } catch { /* Telemetry failures must not affect the tool response. */ }
+  finally {
+    if (store) {
+      store.preparing = undefined;
+      store.retiring = undefined;
+      store.active = undefined;
+    }
+  }
 }
 
 function summarizeSymbolQuery(value: Record<string, unknown>): SymbolQueryTelemetry | undefined {
@@ -264,30 +350,38 @@ function defaultSinkFor(env: NodeJS.ProcessEnv): TelemetrySink {
   return defaultSink;
 }
 
-function gcOldFiles(dir: string, now: Date): void {
+function gcOldFiles(dir: string, now: Date, series: NonNullable<ImpactTelemetryOptions["series"]>): void {
   try {
     mkdirSync(dir, { recursive: true });
     const cutoff = now.getTime() - 30 * DAY_MS;
     for (const name of readdirSync(dir)) {
-      const match = name.match(/^impact-(\d{8})\.jsonl$/);
-      if (!match) continue;
-      const stamp = match[1]!;
+      const match = name.match(/^(impact|worktree)-(\d{8})\.jsonl$/);
+      if (match?.[1] !== series) continue;
+      const stamp = match[2];
       const fileTime = Date.UTC(Number(stamp.slice(0, 4)), Number(stamp.slice(4, 6)) - 1, Number(stamp.slice(6, 8)));
       if (fileTime < cutoff) unlinkSync(path.join(dir, name));
     }
   } catch { /* drop */ }
 }
 
-function requestDiagnosticFields(error: boolean): RequestDiagnostics & { indexState?: ViewState } {
-  const { repoHash: _repoHash, hydratePhases: _hydratePhases, stage, ...fields } = requestScope.getStore() ?? {};
-  return error && stage ? { ...fields, failureStage: stage } : fields;
+function requestDiagnosticFields(error: boolean, endedAt?: number): RequestDiagnostics & { indexState?: ViewState } {
+  const store = requestScope.getStore();
+  if (!store) return {};
+  const now = endedAt ?? store.now();
+  const fields = { ...store.fields, ...retireSnapshot(store, now) };
+  if (store.preparing) Object.assign(fields, store.preparing.read(), { prepareMs: ms(now - store.preparing.started) });
+  if (store.active) {
+    fields.impactStageMs = Object.fromEntries(Object.entries(impactDurations(store, now)).map(([stage, duration]) => [stage, ms(duration)]));
+  }
+  const diagnostics = parseRequestDiagnostics({ ...fields, failureStage: error ? fields.stage : undefined });
+  return fields.indexState ? { ...diagnostics, indexState: fields.indexState } : diagnostics;
 }
 
 function resolveRepoHash(args: Record<string, unknown>, value: Record<string, unknown>): string {
   const scope = requestScope.getStore();
   if (scope?.repoHash) return scope.repoHash;
-  if (scope?.scope === "repo") return "";
-  if (typeof value.repoHash === "string" && value.repoHash) return value.repoHash;
+  if (scope?.fields.scope === "repo") return "";
+  if (typeof value.repoHash === "string" && /^[a-f0-9]{12}$/.test(value.repoHash)) return value.repoHash;
   const repoRoot = typeof args.repoRoot === "string" ? args.repoRoot : "";
   return repoRoot ? repoHash(repoRoot) : "";
 }
@@ -306,7 +400,7 @@ function readPlanItemCount(value: Record<string, unknown>): number {
 }
 
 function toolErrorCode(failure: unknown, value: unknown): string | undefined {
-  if (failure && typeof failure === "object" && "code" in failure && typeof failure.code === "string" && failure.code) {
+  if (failure && typeof failure === "object" && "code" in failure && isErrorCode(failure.code)) {
     return failure.code;
   }
   const message = failure instanceof Error ? failure.message : typeof failure === "string" ? failure : "";
@@ -314,20 +408,32 @@ function toolErrorCode(failure: unknown, value: unknown): string | undefined {
   if (/deadline exceeded|timed out/i.test(message)) return "DEADLINE_EXCEEDED";
   if (/INDEX_PARTIAL|VACUUM INTO|Java index client is not open/i.test(message)) return "INDEX_PARTIAL";
   const record = obj(value);
-  if (typeof record.errorCode === "string" && record.errorCode) return record.errorCode;
+  if (isErrorCode(record.errorCode)) return record.errorCode;
   return message ? "QUERY_FAILED" : undefined;
 }
 
-/** Mirrors tools/symbol.ts symbolNeedsJdt (kept local so telemetry does not import the tool layer; a test pins them). */
+const RECORDED_ERROR_CODES = new Set<string>([
+  ...JAVA_INTELLIGENCE_ERROR_CODES, "STALE_SESSION", "QUERY_FAILED", ...Object.keys(constants.errno)
+]);
+
+function isErrorCode(value: unknown): value is string {
+  return typeof value === "string" && RECORDED_ERROR_CODES.has(value);
+}
+
+function symbolOperation(args: Record<string, unknown>): string | undefined {
+  if (args.operation === undefined) return args.query ? "query" : "position";
+  return ["query", "position", "references", "outline", "evidence"].find(name => name === args.operation);
+}
+
+/** Classify the requested route, including legacy requests that will be rejected. */
 export function symbolBackend(args: Record<string, unknown>): "static" | "jdt" {
-  const operation = str(args.operation) ?? (args.query ? "query" : "position");
-  if (operation === "evidence" || operation === "outline") return "static";
-  const backend = str(args.backend) ?? (operation === "query" ? "static" : "jdt");
-  return operation !== "query" || backend === "jdt" ? "jdt" : "static";
+  const operation = symbolOperation(args);
+  return args.backend === "jdt" || operation === "position" || operation === "references" ? "jdt" : "static";
 }
 
 function indexStateOf(value: Record<string, unknown>): string | undefined {
-  return str(obj(value.indexView).state);
+  const state = obj(value.indexView).state;
+  return state === "FRESH" || state === "STALE" || state === "NOT_READY" ? state : undefined;
 }
 
 function pad(value: number): string { return String(value).padStart(2, "0"); }

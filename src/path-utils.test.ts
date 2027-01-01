@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { canonicalPotentialPath, isPotentiallyWithin, isWithin } from "./path-utils.js";
@@ -72,4 +73,20 @@ test("canonicalPotentialPath resolves the deepest existing ancestor", () => {
   const resolved = canonicalPotentialPath(path.join(repo, "link", "Deep", "Missing.java"));
   assert.equal(resolved.startsWith(canonicalPotentialPath(outside)), true);
   assert.equal(path.basename(resolved), "Missing.java");
+});
+
+test("canonicalPotentialPath resolves an existing non-ASCII file without probing existence", t => {
+  const { repo } = scratch();
+  try {
+    const file = path.join(repo, "src", "例.java");
+    writeFileSync(file, "class 例 {}");
+    const exists = t.mock.method(fs, "existsSync");
+    syncBuiltinESMExports();
+    assert.equal(canonicalPotentialPath(file), file);
+    assert.equal(exists.mock.callCount(), 0);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(path.dirname(repo), { recursive: true, force: true });
+  }
 });

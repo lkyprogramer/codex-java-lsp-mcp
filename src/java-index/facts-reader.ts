@@ -19,6 +19,8 @@ export type FactsLookup<V> = {
   readonly size: number;
 };
 
+export type JavaReadRangeFacts = Pick<JavaFileBundle, "types" | "methods"> & { contentHash: string };
+
 export type FactsReader = {
   readonly typesById: FactsLookup<JavaTypeFacts>;
   readonly methodsById: FactsLookup<JavaMethodFacts>;
@@ -29,6 +31,7 @@ export type FactsReader = {
   readonly typeIdsBySimpleName: FactsLookup<ReadonlySet<string>>;
   readonly methodIdsByOwnerAndName: FactsLookup<ReadonlySet<string>>;
   files(paths: readonly string[]): JavaFileBundle[];
+  readRangeFacts?(path: string): JavaReadRangeFacts | undefined;
   file(path: string): JavaFileFacts | undefined;
   methodsOfOwner(typeId: string): JavaMethodFacts[];
   /** methodsOfOwner(typeId) named `name`, in order, when a reader can skip the rest. */

@@ -34,10 +34,10 @@ function context(): { policy: typeof genericFamilyRankPolicy } {
   return { policy: genericFamilyRankPolicy };
 }
 
-test("three duplicate lexical providers cannot outrank one exact semantic edge", () => {
+test("three duplicate lexical providers cannot outrank one strong static edge", () => {
   const exact = candidate("Exact.java", [
     signal({
-      family: "EXACT_SEMANTIC",
+      family: "STATIC_STRUCTURE",
       kind: "REFERENCE",
       weight: 100,
       confidence: 1
@@ -103,11 +103,6 @@ test("completeness discounts a signal's weighted contribution", () => {
     genericFamilyRankPolicy
   );
   assert.ok(partial < complete, "PARTIAL completeness must discount the contribution relative to COMPLETE");
-});
-
-test("confidenceLabel is high when exact semantic evidence clears its own threshold", () => {
-  const signals = [signal({ family: "EXACT_SEMANTIC" })];
-  assert.equal(confidenceLabel(signals, { EXACT_SEMANTIC: 80 }), "high");
 });
 
 test("confidenceLabel is high when complete static or framework evidence clears its threshold", () => {
@@ -228,25 +223,8 @@ test("rankCandidates does not apply the cross-module penalty when crossModulePol
   assert.ok(allowed.finalScore > penalized.finalScore);
 });
 
-test("rankCandidates tie-break level 1: higher exact-semantic contribution wins at an equal final score", () => {
-  // Both land on finalScore 59 (1 base + 58 familySum): A's 58 comes entirely
-  // from EXACT_SEMANTIC; B's 58 comes entirely from LEXICAL. Only the
-  // tie-break chain, not score order, can pick between them.
-  const exactCarriesTheScore = candidate("ExactCarries.java", [
-    signal({ family: "EXACT_SEMANTIC", weight: 50, confidence: 1, completeness: "COMPLETE" })
-  ]);
-  const lexicalCarriesTheScore = candidate("LexicalCarries.java", [
-    signal({ family: "LEXICAL", weight: 54, confidence: 1, completeness: "COMPLETE" })
-  ]);
-  const ranked = rankCandidates([lexicalCarriesTheScore, exactCarriesTheScore], context());
-  assert.equal(ranked[0].finalScore, ranked[1].finalScore, "test setup must produce an actual tie");
-  assert.equal(ranked[0].file, "ExactCarries.java");
-});
-
-test("rankCandidates tie-break level 2: higher static+framework contribution wins when exact-semantic is equal (both zero)", () => {
-  // Both land on finalScore 59: A's 58 comes from STATIC_STRUCTURE, B's 58
-  // from LEXICAL - neither has EXACT_SEMANTIC, so level 1 is a wash and level
-  // 2 must decide.
+test("rankCandidates breaks a final-score tie by static and framework contribution", () => {
+  // Both land on finalScore 59 with distinct evidence families.
   const structuralCarriesTheScore = candidate("StructuralCarries.java", [
     signal({ family: "STATIC_STRUCTURE", weight: 48, confidence: 1, completeness: "COMPLETE" })
   ]);

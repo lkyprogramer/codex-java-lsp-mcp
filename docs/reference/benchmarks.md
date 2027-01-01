@@ -6,9 +6,7 @@
 
 ```bash
 sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile targeted -- \
-  node scripts/run-isolated-jdt-benchmark.mjs \
-  --repo-root /source/java-repo --revision <exact-sha> -- \
-  node dist/benchmark-agent-impact.js --repo-root {repo} --project-id <id> \
+  node dist/benchmark-agent-impact.js --repo-root {candidate}/fixtures/generic-java --project-id generic-java \
   --warm-state cold-nolsp --strategy impact --runs 5 --verbosity diagnostic
 
 sh scripts/run-isolated-node.sh scripts/run-three-repo-cold-matrix.mjs \
@@ -22,16 +20,7 @@ sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile ta
 
 三仓矩阵的仓库参数名称与冻结 golden 场景配置见 [three-repo-cold-matrix-runbook](../three-repo-cold-matrix-runbook.md)；同预算检索评测方法见 [scripts/README.md](../../scripts/README.md#同预算比较-java-查询)。
 
-## 真实 JDT 基准的双层隔离
-
-`warm-auto`、`warm-required`、semantic first-touch 等会启动真实 JDT 的基准，必须把目标 Java 仓库和精确 revision 交给双层隔离 harness；不得把当前在线项目目录直接作为 JDT workspace：
-
-```bash
-sh scripts/run-isolated-node.sh scripts/run-isolated-validation.mjs --profile targeted -- \
-  node scripts/run-isolated-jdt-benchmark.mjs \
-  --repo-root /path/to/source-java-repo --revision <exact-sha> -- \
-  node dist/benchmark/semantic-first-touch.js --repo-root {repo} <other-args>
-```
+`cold-nolsp` 是静态影响基准的执行模式。固定 Java 输入的 commit、场景、请求预算和样本数，使用独立的 Java fixture 与运行根。保留历史 `warm-auto`、`warm-required` 和 semantic first-touch 报告供比较时辨认能力差异，其驱动已退役。
 
 ## Task36 机器可读产物入口
 

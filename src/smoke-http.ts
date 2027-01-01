@@ -1,6 +1,7 @@
 // input: One explicit loopback MCP URL and optional explicit repository root.
 // output: Machine-readable HTTP initialize/tools/status smoke result.
 // pos: Installer/doctor validation helper; never starts, stops, or registers a daemon.
+import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -10,6 +11,7 @@ type SmokeArguments = {
   projectId?: string;
   expectedBuildSha?: string;
   start: boolean;
+  query?: string;
 };
 
 const expectedTools = [
@@ -44,35 +46,30 @@ async function main(): Promise<void> {
     if (options.expectedBuildSha && payload.server?.buildSha !== options.expectedBuildSha) {
       throw new Error(`Unexpected daemon build SHA: ${payload.server?.buildSha ?? "missing"}`);
     }
-    if (options.repoRoot || options.projectId) {
+    const selector = options.repoRoot ? { repoRoot: options.repoRoot } :
+      options.projectId ? { projectId: options.projectId } : undefined;
+    if (selector) {
       const projectStatus = await client.callTool({
         name: "java_status",
-        arguments: options.repoRoot
-          ? { repoRoot: options.repoRoot, start: options.start }
-          : { projectId: options.projectId, start: options.start }
+        arguments: { ...selector, start: options.start }
       });
       if (projectStatus.isError) {
         throw new Error(`repo-scoped java_status failed: ${toolText(projectStatus)}`);
       }
-      const projectPayload = JSON.parse(toolText(projectStatus)) as { started?: unknown; pid?: unknown };
-      if (options.start && projectPayload.started !== true) {
-        throw new Error("JDT LS did not start for the requested HTTP smoke repository.");
+      const projectPayload = JSON.parse(toolText(projectStatus)) as { started?: unknown; note?: unknown };
+      if (projectPayload.started !== false || (options.start && !/permanently retired/.test(String(projectPayload.note)))) {
+        throw new Error("Expected repo-scoped java_status to report started=false.");
       }
-      if (options.start && (!Number.isInteger(projectPayload.pid) || (projectPayload.pid as number) <= 0)) {
-        throw new Error("JDT LS did not expose a PID for the requested HTTP smoke repository.");
-      }
-      const jdtlsPid = Number.isInteger(projectPayload.pid) ? projectPayload.pid as number : undefined;
-      process.stdout.write(`${JSON.stringify({
-        ok: true,
-        url: options.url.href,
-        tools,
-        buildSha: payload.server?.buildSha,
-        state: payload.server?.state,
-        repoScoped: true,
-        started: options.start,
-        ...(jdtlsPid ? { jdtlsPid } : {})
-      })}\n`);
-      return;
+    }
+    const retired = await client.callTool({
+      name: "java_runtime",
+      arguments: { ...(selector ?? { repoRoot: process.cwd() }), action: "shutdown" }
+    });
+    if (!retired.isError || retired._meta?.errorCode !== "JDT_REMOVED") {
+      throw new Error(`java_runtime retirement smoke failed: ${toolText(retired)}`);
+    }
+    if (options.query) {
+      await verifyStaticSmokeQuery(client, { ...selector, query: options.query });
     }
     process.stdout.write(`${JSON.stringify({
       ok: true,
@@ -80,12 +77,51 @@ async function main(): Promise<void> {
       tools,
       buildSha: payload.server?.buildSha,
       state: payload.server?.state,
-      repoScoped: Boolean(options.repoRoot || options.projectId),
-      started: options.start
+      repoScoped: Boolean(selector),
+      started: false,
+      retired: retired._meta.errorCode,
+      ...(options.query ? { staticQuery: options.query } : {})
     })}\n`);
   } finally {
     await client.close().catch(() => undefined);
   }
+}
+
+const STATIC_QUERY_TIMEOUT_MS = 30_000;
+
+/** A new smoke workspace can need more than one foreground preparation window. */
+export async function verifyStaticSmokeQuery(client: Client, args: { repoRoot?: string; projectId?: string; query: string }): Promise<unknown> {
+  const deadline = performance.now() + STATIC_QUERY_TIMEOUT_MS;
+  const request = { name: "java_symbol", arguments: { ...args, searchMode: "exact" } };
+  for (;;) {
+    const timeout = Math.max(1, Math.ceil(deadline - performance.now()));
+    const result = await client.callTool(request, undefined, { timeout });
+    const text = toolText(result);
+    if (!result.isError && (JSON.parse(text) as { exact?: unknown }).exact === "match") {
+      return result.content;
+    }
+    const retryMs = result.isError ? staticSmokeRetryDelay(result._meta?.errorCode, text) : undefined;
+    if (retryMs === undefined || retryMs >= deadline - performance.now()) {
+      throw new Error(`Static query smoke failed: ${text}`);
+    }
+    await delay(retryMs);
+    if (performance.now() >= deadline) throw new Error(`Static query smoke timed out: ${text}`);
+  }
+}
+
+export function staticSmokeRetryDelay(code: unknown, text: string): number | undefined {
+  if (code !== "INDEX_PARTIAL" && code !== "INDEX_NOT_READY") return undefined;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    // A malformed response has no safe retry advice.
+    return undefined;
+  }
+  if (!value || typeof value !== "object" || !("retryable" in value) || value.retryable !== true
+    || !("retryAfterMs" in value) || typeof value.retryAfterMs !== "number"
+    || !Number.isSafeInteger(value.retryAfterMs) || value.retryAfterMs <= 0) return undefined;
+  return value.retryAfterMs;
 }
 
 export function parseSmokeArguments(args: string[]): SmokeArguments {
@@ -94,18 +130,21 @@ export function parseSmokeArguments(args: string[]): SmokeArguments {
   let projectId: string | undefined;
   let expectedBuildSha: string | undefined;
   let start = false;
+  let query: string | undefined;
   for (let index = 0; index < args.length; index += 1) {
     const value = args[index];
     if (value === "--url") urlValue = requiredValue(args, ++index, value);
     else if (value === "--repo-root") repoRoot = requiredValue(args, ++index, value);
     else if (value === "--project-id") projectId = requiredValue(args, ++index, value);
     else if (value === "--expect-build") expectedBuildSha = requiredValue(args, ++index, value);
+    else if (value === "--query") query = requiredValue(args, ++index, value);
     else if (value === "--start") start = true;
     else throw new Error(`Unknown argument: ${value}`);
   }
   if (!urlValue) throw new Error("--url is required.");
   if (repoRoot && projectId) throw new Error("--repo-root and --project-id are mutually exclusive.");
-  return { url: new URL(urlValue), repoRoot, projectId, expectedBuildSha, start };
+  if ((start || query) && !repoRoot && !projectId) throw new Error("--start and --query require a repository selector.");
+  return { url: new URL(urlValue), repoRoot, projectId, expectedBuildSha, start, query };
 }
 
 function requiredValue(args: string[], index: number, option: string): string {

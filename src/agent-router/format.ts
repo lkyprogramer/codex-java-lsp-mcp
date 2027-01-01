@@ -7,11 +7,9 @@ import type {
   ReadPlanItem,
   ResolvedAnchor
 } from "../agent-types.js";
-import type { Completion } from "../runtime/completion.js";
 import { unique } from "./candidate-helpers.js";
 import type { ImportGraphMetrics } from "./candidate-collectors.js";
 import { EVIDENCE_GAP_DEFINITIONS, shortEvidenceGap } from "./evidence-gaps.js";
-import type { SemanticMetrics } from "./impact-metrics.js";
 import { toCompactImpact, type CompactImpact } from "./output-compact.js";
 import { buildImpactFileV6, buildImpactTargetV6, withConvergedCostV6 } from "./output-v6.js";
 import type { RgExecutionResult } from "./rg-execution.js";
@@ -29,14 +27,9 @@ type BuildImpactResultInput = {
   readonly evidenceGaps: string[];
   readonly compactPositionGaps: ReadonlyMap<string, string | null>;
   readonly freshness: ImpactFreshnessV6;
-  readonly semanticCompletion: Completion;
-  readonly semanticReadiness?: string;
   readonly metrics: {
-    readonly semantic: SemanticMetrics;
     readonly typeReference: TypeReferenceMetrics;
     readonly importGraph: ImportGraphMetrics;
-    readonly persistedSemantic: Record<string, unknown>;
-    readonly cache: Record<string, unknown>;
     readonly rgCache: Record<string, unknown>;
     readonly sourceFacts: Record<string, unknown>;
     readonly javaIndex: Record<string, unknown>;
@@ -65,9 +58,9 @@ export function buildImpactResult(input: BuildImpactResultInput): ImpactResult |
     freshness: input.freshness,
     semantic: {
       policy: input.options.semanticPolicy,
-      used: input.metrics.semantic.used,
-      completion: input.semanticCompletion,
-      readiness: input.semanticReadiness
+      used: false,
+      completion: "COMPLETE",
+      readiness: "DISABLED"
     },
     files: formattedFiles,
     readPlan,
@@ -83,11 +76,9 @@ export function buildImpactResult(input: BuildImpactResultInput): ImpactResult |
       elapsedMs: Date.now() - input.startedAt,
       generatedSemantics,
       phaseMs: input.phaseMs,
-      semantic: input.metrics.semantic,
+      semantic: { used: false, skipped: true, policy: input.options.semanticPolicy },
       typeReference: input.metrics.typeReference,
       importGraph: input.metrics.importGraph,
-      persistedSemantic: input.metrics.persistedSemantic,
-      cache: input.metrics.cache,
       rgCache: input.metrics.rgCache,
       sourceFacts: input.metrics.sourceFacts,
       javaIndex: input.metrics.javaIndex,

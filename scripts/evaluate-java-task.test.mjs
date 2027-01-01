@@ -7,7 +7,8 @@
 //         that a live run will consume.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { existsSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -40,6 +41,22 @@ import {
   scoreRunOutcome
 } from "./evaluate-java-task.mjs";
 import { serializeModelToolResult } from "./eval-tool-wire.mjs";
+
+test("evaluation CLIs execute through checkout aliases containing URL delimiters", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "eval-cli-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const alias = path.join(root, "评测 #100%");
+  await symlink(import.meta.dirname, alias, "dir");
+  for (const [script, status, message] of [
+    ["evaluate-java-task.mjs", 2, /usage: evaluate-java-task/],
+    ["eval-frozen-adapter.mjs", 1, /missing undefined/]
+  ]) {
+    const result = spawnSync(process.execPath, [path.join(alias, script)], { encoding: "utf8" });
+    assert.ifError(result.error);
+    assert.equal(result.status, status, script);
+    assert.match(result.stderr, message);
+  }
+});
 
 test("anchor paths become file locators and both arms receive generic answer conventions", () => {
   assert.equal(EVAL_PROTOCOL_VERSION, "eval-protocol/v1.7");

@@ -1,7 +1,7 @@
+import { dependencyFacts } from "./dependency-facts.js";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import type { SQLOutputValue } from "node:sqlite";
 import type {
-  JavaAnnotationFact,
   JavaFieldFacts,
   JavaFileBundle,
   JavaFileFacts,
@@ -14,10 +14,11 @@ import type {
   StaticEdgeResolutionKind,
   TypeResolutionStrategy
 } from "../index-types.js";
+import type { JavaReadRangeFacts } from "../facts-reader.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { javaEdgeId } from "../stable-id.js";
 import { BoundedCache } from "./bounded-cache.js";
-import { onRollback, prepareCached, runInWriteTx, toSafeInt, type IndexDatabase } from "./driver.js";
+import { bindChunks, inClause, onRollback, prepareCached, runInWriteTx, toSafeInt, type IndexDatabase } from "./driver.js";
 import { FACT_MARKER_KIND, type FactMarkerKind } from "./schema.js";
 import { internSym, internSymNullable, rememberSyms, symId } from "./sym.js";
 
@@ -40,6 +41,8 @@ export type TypeRow = {
   simpleName: string;
   kind: string;
   ownerTypeId: string | null;
+  startLine: number;
+  startCol: number;
   facts: JavaTypeFacts;
 };
 
@@ -56,6 +59,8 @@ export type MethodRow = {
   name: string;
   isCtor: number;
   arity: number;
+  startLine: number;
+  startCol: number;
   facts: JavaMethodFacts;
 };
 
@@ -202,6 +207,8 @@ export function typeRows(bundle: JavaFileBundle): TypeRow[] {
     simpleName: type.simpleName,
     kind: type.kind,
     ownerTypeId: type.enclosingTypeId ?? null,
+    startLine: type.range.start.line,
+    startCol: type.range.start.column,
     facts: type
   }));
 }
@@ -222,6 +229,8 @@ export function methodRows(bundle: JavaFileBundle): MethodRow[] {
     name: method.name,
     isCtor: method.constructor ? 1 : 0,
     arity: method.parameters.length,
+    startLine: method.range.start.line,
+    startCol: method.range.start.column,
     facts: method
   }));
 }
@@ -240,6 +249,9 @@ export type WriteBundleOptions = {
    *  replaces them in the same transaction (replaceBundleEdges); the parser
    *  emits none, so writing the bundle's edges would delete and re-add them. */
   edges?: "replace" | "keep";
+  /** Incremental declaration pass only. Changed files are excluded from name
+   * lookup until their resolved postings are published in the next stage. */
+  deferDependencyFacts?: boolean;
 };
 
 /**
@@ -298,16 +310,21 @@ export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: 
     }
     const insertType = prepareCached(
       db,
-      `INSERT INTO type(sym, file_id, fqn, simple_name, kind, owner_sym, facts)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO type(sym, file_id, fqn, simple_name, kind, owner_sym, start_line, start_col, facts)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(sym) DO UPDATE SET
          file_id=excluded.file_id, fqn=excluded.fqn, simple_name=excluded.simple_name,
-         kind=excluded.kind, owner_sym=excluded.owner_sym, facts=excluded.facts
+         kind=excluded.kind, owner_sym=excluded.owner_sym, start_line=excluded.start_line,
+         start_col=excluded.start_col, facts=excluded.facts
        WHERE type.file_id IS NOT excluded.file_id OR type.fqn IS NOT excluded.fqn OR type.simple_name IS NOT excluded.simple_name
-         OR type.kind IS NOT excluded.kind OR type.owner_sym IS NOT excluded.owner_sym OR type.facts IS NOT excluded.facts`
+         OR type.kind IS NOT excluded.kind OR type.owner_sym IS NOT excluded.owner_sym
+         OR type.start_line IS NOT excluded.start_line OR type.start_col IS NOT excluded.start_col OR type.facts IS NOT excluded.facts`
     );
     for (const type of types) {
-      insertType.run(type.sym, id, type.fqn, type.simpleName, type.kind, internSymNullable(db, type.ownerTypeId), encodeFacts(type.facts));
+      insertType.run(
+        type.sym, id, type.fqn, type.simpleName, type.kind,
+        internSymNullable(db, type.ownerTypeId), type.startLine, type.startCol, encodeFacts(type.facts)
+      );
     }
     const insertField = prepareCached(
       db,
@@ -322,30 +339,26 @@ export function writeBundle(db: IndexDatabase, bundle: JavaFileBundle, options: 
     }
     const insertMethod = prepareCached(
       db,
-      `INSERT INTO method(sym, owner_sym, file_id, name, is_ctor, arity, facts)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO method(sym, owner_sym, file_id, name, is_ctor, arity, start_line, start_col, facts)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(sym) DO UPDATE SET
          owner_sym=excluded.owner_sym, file_id=excluded.file_id, name=excluded.name,
-         is_ctor=excluded.is_ctor, arity=excluded.arity, facts=excluded.facts
+         is_ctor=excluded.is_ctor, arity=excluded.arity, start_line=excluded.start_line,
+         start_col=excluded.start_col, facts=excluded.facts
        WHERE method.owner_sym IS NOT excluded.owner_sym OR method.file_id IS NOT excluded.file_id OR method.name IS NOT excluded.name
-         OR method.is_ctor IS NOT excluded.is_ctor OR method.arity IS NOT excluded.arity OR method.facts IS NOT excluded.facts`
+         OR method.is_ctor IS NOT excluded.is_ctor OR method.arity IS NOT excluded.arity
+         OR method.start_line IS NOT excluded.start_line OR method.start_col IS NOT excluded.start_col OR method.facts IS NOT excluded.facts`
     );
     for (const method of methods) {
-      insertMethod.run(method.sym, internSym(db, method.ownerTypeId), id, method.name, method.isCtor, method.arity, encodeFacts(method.facts));
+      insertMethod.run(
+        method.sym, internSym(db, method.ownerTypeId), id, method.name,
+        method.isCtor, method.arity, method.startLine, method.startCol, encodeFacts(method.facts)
+      );
     }
     const synced = existing && options.edges === "keep"
       ? undefined
       : syncStaticEdges(db, id, bundle.edges, existing !== undefined);
-    const names = new Set(typeReferenceNames(bundle).map(name => internSym(db, name)));
-    if (existing) {
-      const deleteRefName = prepareCached(db, "DELETE FROM type_ref_name WHERE name_sym=? AND file_id=?");
-      for (const stored of prepareCached(db, "SELECT name_sym AS sym FROM type_ref_name WHERE file_id=?").all(id) as Array<{ sym: number }>) {
-        if (!names.delete(Number(stored.sym))) deleteRefName.run(stored.sym, id);
-      }
-    }
-    const insertRefName = prepareCached(db, "INSERT OR IGNORE INTO type_ref_name(name_sym, file_id) VALUES (?, ?)");
-    for (const name of names) insertRefName.run(name, id);
-    syncBundleFactMarkers(db, id, bundle, existing !== undefined);
+    if (!options.deferDependencyFacts) syncBundleFactMarkers(db, id, bundle, existing !== undefined);
     if (memo) {
       const edges = synced ? memoEdges(db, id, row.path, bundle.edges, synced, previous) : previous?.edges;
       if (edges) setMemoBundle(memo, row.path, cachedBundleFrom(bundle, edges));
@@ -471,46 +484,50 @@ export function deleteResourceScan(db: IndexDatabase, relativePath: string): voi
   prepareCached(db, "DELETE FROM resource_scan WHERE path=?").run(relativePath);
 }
 
-const REF_IDENTIFIER = /[A-Za-z_$][A-Za-z0-9_$]*/g;
-
-/**
- * Identifiers a file uses where a type name can appear: every
- * type reference (text, simple and qualified name, type arguments), import,
- * call receiver text and annotation name. Over-approximate on purpose: the
- * set only decides which files an incremental refresh re-resolves.
- */
-export function typeReferenceNames(bundle: JavaFileBundle): string[] {
-  const names = new Set<string>();
-  const addText = (text: unknown) => {
-    if (typeof text !== "string") return;
-    // Case-sensitive, as Java names are: a `scope` receiver is not type `Scope`.
-    for (const match of text.matchAll(REF_IDENTIFIER)) names.add(match[0]);
-  };
-  const visit = (value: unknown, parentKey: string | undefined): void => {
-    if (Array.isArray(value)) {
-      for (const item of value) visit(item, parentKey);
-      return;
+function syncTypeRefNames(
+  db: IndexDatabase,
+  fileId: number,
+  entries: ReturnType<typeof dependencyFacts>["entries"],
+  existed: boolean
+): boolean {
+  let changed = false;
+  const wanted = new Map<number, { repoWide: number; ctor: number }>();
+  for (const [name, flags] of entries) {
+    wanted.set(internSym(db, name), { repoWide: flags.repoWide ? 1 : 0, ctor: flags.ctor ? 1 : 0 });
+  }
+  if (existed) {
+    const deleteRefName = prepareCached(db, "DELETE FROM type_ref_name WHERE name_sym=? AND file_id=?");
+    const updateRefName = prepareCached(db, "UPDATE type_ref_name SET repo_wide=?, ctor=? WHERE name_sym=? AND file_id=?");
+    const stored = prepareCached(
+      db,
+      "SELECT name_sym AS sym, repo_wide AS repoWide, ctor AS ctor FROM type_ref_name WHERE file_id=?"
+    ).all(fileId) as Array<{ sym: SQLOutputValue; repoWide: SQLOutputValue; ctor: SQLOutputValue }>;
+    for (const row of stored) {
+      const sym = toSafeInt(row.sym);
+      const next = wanted.get(sym);
+      if (!next) {
+        deleteRefName.run(sym, fileId);
+        changed = true;
+        continue;
+      }
+      wanted.delete(sym);
+      if (toSafeInt(row.repoWide) !== next.repoWide || toSafeInt(row.ctor) !== next.ctor) {
+        updateRefName.run(next.repoWide, next.ctor, sym, fileId);
+        changed = true;
+      }
     }
-    if (!value || typeof value !== "object") return;
-    const record = value as Record<string, unknown>;
-    if ("resolution" in record && typeof record.simpleName === "string") {
-      addText(record.text);
-      addText(record.simpleName);
-      addText(record.qualifiedName);
-    }
-    if (parentKey === "annotations") addText(record.name);
-    // `new N()` binds N from its text when edges are built.
-    if (record.kind === "CONSTRUCTOR_INVOCATION") addText(record.name);
-    addText(record.receiverText);
-    for (const [key, child] of Object.entries(record)) {
-      if (child && typeof child === "object") visit(child, key);
-    }
-  };
-  for (const entry of bundle.file.imports) addText(entry.qualifiedName);
-  visit(bundle.types, "types");
-  visit(bundle.fields, "fields");
-  visit(bundle.methods, "methods");
-  return [...names].sort();
+  }
+  if (wanted.size === 0) return changed;
+  const insertRefName = prepareCached(
+    db,
+    `INSERT INTO type_ref_name(name_sym, file_id, repo_wide, ctor) VALUES (?, ?, ?, ?)
+     ON CONFLICT(name_sym, file_id) DO UPDATE SET repo_wide=excluded.repo_wide, ctor=excluded.ctor
+     WHERE type_ref_name.repo_wide<>excluded.repo_wide OR type_ref_name.ctor<>excluded.ctor`
+  );
+  for (const [sym, flags] of wanted) {
+    if (Number(insertRefName.run(sym, fileId, flags.repoWide, flags.ctor).changes) > 0) changed = true;
+  }
+  return changed;
 }
 
 function fileIdByPath(db: IndexDatabase, path: string): number {
@@ -543,20 +560,26 @@ export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): bo
       row.sourceSet,
       row.parseState
     ));
-    const updateType = prepareCached(db, "UPDATE type SET facts=?, fqn=? WHERE sym=? AND (facts IS NOT ? OR fqn IS NOT ?)");
+    const updateType = prepareCached(
+      db,
+      "UPDATE type SET facts=?, fqn=?, start_line=?, start_col=? WHERE sym=? AND (facts IS NOT ? OR fqn IS NOT ? OR start_line IS NOT ? OR start_col IS NOT ?)"
+    );
     for (const type of typeRows(bundle)) {
       const blob = encodeFacts(type.facts);
-      count(updateType.run(blob, type.fqn, internSym(db, type.typeId), blob, type.fqn));
+      count(updateType.run(blob, type.fqn, type.startLine, type.startCol, internSym(db, type.typeId), blob, type.fqn, type.startLine, type.startCol));
     }
     const updateField = prepareCached(db, "UPDATE field SET facts=? WHERE sym=? AND facts IS NOT ?");
     for (const field of fieldRows(bundle)) {
       const blob = encodeFacts(field.facts);
       count(updateField.run(blob, internSym(db, field.fieldId), blob));
     }
-    const updateMethod = prepareCached(db, "UPDATE method SET facts=?, arity=? WHERE sym=? AND (facts IS NOT ? OR arity IS NOT ?)");
+    const updateMethod = prepareCached(
+      db,
+      "UPDATE method SET facts=?, arity=?, start_line=?, start_col=? WHERE sym=? AND (facts IS NOT ? OR arity IS NOT ? OR start_line IS NOT ? OR start_col IS NOT ?)"
+    );
     for (const method of methodRows(bundle)) {
       const blob = encodeFacts(method.facts);
-      count(updateMethod.run(blob, method.arity, internSym(db, method.methodId), blob, method.arity));
+      count(updateMethod.run(blob, method.arity, method.startLine, method.startCol, internSym(db, method.methodId), blob, method.arity, method.startLine, method.startCol));
     }
     const markersChanged = syncBundleFactMarkers(db, id, bundle, true);
     if (memo) {
@@ -569,28 +592,6 @@ export function updateBundleFacts(db: IndexDatabase, bundle: JavaFileBundle): bo
     }
     return changes > 0 || markersChanged;
   });
-}
-
-function addAnnotationMarkers(target: Set<string>, annotations: readonly JavaAnnotationFact[] | undefined): void {
-  if (!annotations) return;
-  for (const item of annotations) {
-    if (typeof item.qualifiedName === "string") target.add(item.qualifiedName);
-  }
-}
-
-function collectBundleFactMarkers(bundle: JavaFileBundle): { imports: Set<string>; annotations: Set<string> } {
-  const imports = new Set<string>();
-  for (const item of bundle.file.imports) {
-    if (typeof item.qualifiedName === "string") imports.add(item.qualifiedName);
-  }
-  const annotations = new Set<string>();
-  for (const type of bundle.types) addAnnotationMarkers(annotations, type.annotations);
-  for (const field of bundle.fields) addAnnotationMarkers(annotations, field.annotations);
-  for (const method of bundle.methods) {
-    addAnnotationMarkers(annotations, method.annotations);
-    for (const parameter of method.parameters) addAnnotationMarkers(annotations, parameter.annotations);
-  }
-  return { imports, annotations };
 }
 
 function collectEdgeAnnotationMarkers(edges: readonly StaticEdge[]): Set<string> {
@@ -629,11 +630,18 @@ function syncFileFactMarkers(
   return changed;
 }
 
+/** Finish a deferred write when resolution did not require updateBundleFacts. */
+export function writeDependencyFacts(db: IndexDatabase, bundle: JavaFileBundle): void {
+  runInWriteTx(db, () => syncBundleFactMarkers(db, fileIdByPath(db, bundle.file.relativePath), bundle, true));
+}
+
 function syncBundleFactMarkers(db: IndexDatabase, fileId: number, bundle: JavaFileBundle, existed: boolean): boolean {
-  const markers = collectBundleFactMarkers(bundle);
+  const markers = dependencyFacts(bundle);
+  const namesChanged = syncTypeRefNames(db, fileId, markers.entries, existed);
   const importsChanged = syncFileFactMarkers(db, fileId, FACT_MARKER_KIND.IMPORT, markers.imports, existed);
   const annotationsChanged = syncFileFactMarkers(db, fileId, FACT_MARKER_KIND.ANNOTATION, markers.annotations, existed);
-  return importsChanged || annotationsChanged;
+  const qualifiedRefsChanged = syncFileFactMarkers(db, fileId, FACT_MARKER_KIND.QUALIFIED_REF, markers.qualifiedRefs, existed);
+  return namesChanged || importsChanged || annotationsChanged || qualifiedRefsChanged;
 }
 
 /** Replaces one file's static edges by difference; true when any row changed. */
@@ -806,7 +814,18 @@ export function readBundle(db: IndexDatabase, path: string): JavaFileBundle | un
   return bundle;
 }
 
-function readBundleRows(db: IndexDatabase, path: string, onForeign: () => void): JavaFileBundle | undefined {
+export function readRangeFacts(db: IndexDatabase, path: string): JavaReadRangeFacts | undefined {
+  const cached = memos.get(db)?.bundles.get(path);
+  const bundle = cached === undefined ? readBundleRows(db, path, undefined, false) : cached;
+  return bundle ? { contentHash: bundle.file.contentHash, types: bundle.types, methods: bundle.methods } : undefined;
+}
+
+function readBundleRows(
+  db: IndexDatabase,
+  path: string,
+  onForeign: (() => void) | undefined,
+  includeFieldsAndEdges = true
+): JavaFileBundle | undefined {
   const file = prepareCached(db, "SELECT id, facts FROM file WHERE path=?").get(path);
   if (!file) return undefined;
   const fileId = asRowId(file.id as number | bigint);
@@ -816,20 +835,25 @@ function readBundleRows(db: IndexDatabase, path: string, onForeign: () => void):
   const owned = (table: "type" | "field" | "method") => new Map((prepareCached(db,
     `SELECT s.text AS id, m.facts AS facts FROM ${table} m JOIN sym s ON s.id=m.sym WHERE m.file_id=?`).all(fileId) as Array<{ id: string; facts: SQLOutputValue }>)
     .map(row => [row.id, row.facts] as const));
-  const rows = { type: owned("type"), field: owned("field"), method: owned("method") };
-  const member = <T>(table: "type" | "field" | "method", id: string): T | undefined =>
-    rows[table].has(id) ? decodeFacts<T>(rows[table].get(id)!) : (onForeign(), lookupMemberFacts<T>(db, table, id));
+  // Range planning still follows allTypeIds and methodIds from file/type facts.
+  const rows = { type: owned("type"), field: includeFieldsAndEdges ? owned("field") : undefined, method: owned("method") };
+  const member = <T>(table: "type" | "field" | "method", id: string): T | undefined => {
+    const facts = rows[table]?.get(id);
+    if (facts !== undefined) return decodeFacts<T>(facts);
+    onForeign?.();
+    return lookupMemberFacts<T>(db, table, id);
+  };
   return assembleBundle(fileFacts,
     id => member<JavaTypeFacts>("type", id),
-    id => member<JavaFieldFacts>("field", id),
+    includeFieldsAndEdges ? id => member<JavaFieldFacts>("field", id) : undefined,
     id => member<JavaMethodFacts>("method", id),
-    readStoredEdges(db, fileId));
+    includeFieldsAndEdges ? readStoredEdges(db, fileId) : []);
 }
 
 function assembleBundle(
   fileFacts: JavaFileFacts,
   typeById: (id: string) => JavaTypeFacts | undefined,
-  fieldById: (id: string) => JavaFieldFacts | undefined,
+  fieldById: ((id: string) => JavaFieldFacts | undefined) | undefined,
   methodById: (id: string) => JavaMethodFacts | undefined,
   edges: StaticEdge[]
 ): JavaFileBundle {
@@ -842,9 +866,9 @@ function assembleBundle(
     const type = typeById(typeId);
     if (!type) continue;
     types.push(type);
-    for (const fieldId of type.fieldIds) {
+    for (const fieldId of fieldById ? type.fieldIds : []) {
       if (seenField.has(fieldId)) continue;
-      const field = fieldById(fieldId);
+      const field = fieldById?.(fieldId);
       if (field) {
         seenField.add(fieldId);
         fields.push(field);
@@ -886,4 +910,30 @@ export function readMyBatisResource(db: IndexDatabase, path: string): MyBatisMap
   const row = prepareCached(db, "SELECT facts FROM mybatis_resource WHERE path=?").get(path);
   if (!row) return undefined;
   return decodeFacts<MyBatisMapperResourceFacts>(row.facts);
+}
+
+export function readMyBatisResourcesByNamespace(
+  db: IndexDatabase,
+  namespaces?: ReadonlySet<string>
+): Map<string, MyBatisMapperResourceFacts[]> {
+  const byNamespace = new Map<string, MyBatisMapperResourceFacts[]>();
+  const collect = (rows: Iterable<Record<string, SQLOutputValue>>) => {
+    for (const row of rows) {
+      const resource = decodeFacts<MyBatisMapperResourceFacts>(row.facts);
+      const bucket = byNamespace.get(resource.namespace);
+      if (bucket) bucket.push(resource);
+      else byNamespace.set(resource.namespace, [resource]);
+    }
+  };
+  if (!namespaces) {
+    collect(prepareCached(db, "SELECT facts FROM mybatis_resource WHERE namespace IS NOT NULL ORDER BY path").iterate());
+  } else {
+    for (const chunk of bindChunks([...namespaces], 0)) {
+      const statement = chunk.length === 1
+        ? prepareCached(db, "SELECT facts FROM mybatis_resource WHERE namespace=? ORDER BY path")
+        : db.prepare(`SELECT facts FROM mybatis_resource WHERE namespace IN ${inClause(chunk.length)} ORDER BY path`);
+      collect(statement.iterate(...chunk));
+    }
+  }
+  return byNamespace;
 }

@@ -1,4 +1,4 @@
-import type { ImpactOptions, ResolvedAnchor } from "../agent-types.js";
+import type { ResolvedAnchor } from "../agent-types.js";
 export { idlePrewarmTracker, IdlePrewarmTracker, type IdlePrewarmSnapshot } from "./prewarm-metrics.js";
 import type {
   JavaIndexRpcOperation,
@@ -8,36 +8,6 @@ import type {
 } from "../java-index/java-index-client-api.js";
 import type { ImportGraphMetrics } from "./candidate-collectors.js";
 import type { TypeReferenceMetrics } from "./type-reference.js";
-
-export type SemanticMetrics = {
-  used: boolean;
-  skipped: boolean;
-  timeout: boolean;
-  verifyUsed: boolean;
-  verifySkipped: boolean;
-  policy: ImpactOptions["semanticPolicy"];
-  timeoutMs: number;
-  /** JDT hits dropped because they resolve outside this repository. */
-  externalLocationsSuppressed: number;
-  /** Classification of the last semantic failure, if any. */
-  errorCode?: string;
-  /** Task 26: raw repo-contained reference locations processed, capped at maxRawLocations. */
-  referenceRawLocations: number;
-  /** Distinct files those locations collapsed into, before value-ranking truncation. */
-  referenceCollapsedFiles: number;
-  /** Files actually turned into candidates after rankReferenceFiles's limitFiles truncation. */
-  referenceReturnedFiles: number;
-  /** True when raw JDT reference locations exceeded maxRawLocations=5000 for any anchor this request. */
-  referenceTruncatedByLimit: boolean;
-  /** Time spent collapsing and value-ranking reference locations, across all anchors. */
-  referenceRankingMs: number;
-};
-
-export type PersistedSemanticMetrics = {
-  edgesSeen: number;
-  addedCandidates: number;
-  elapsedMs: number;
-};
 
 export type JavaIndexRpcDurationAggregate = {
   measuredCount: number;
@@ -215,13 +185,6 @@ function nonNegative(value: number): number {
   return Number.isFinite(value) ? Math.max(0, value) : 0;
 }
 
-type SessionCacheSnapshot = {
-  entries: number;
-  hits: number;
-  misses: number;
-  invalidations: number;
-};
-
 type RgCacheSnapshot = {
   entries: number;
   hits: number;
@@ -238,24 +201,6 @@ type SourceStatusSnapshot = {
   openSource?: string;
   coverage?: string;
 };
-
-export function createSemanticMetrics(options: ImpactOptions): SemanticMetrics {
-  return {
-    used: false,
-    skipped: false,
-    timeout: false,
-    verifyUsed: false,
-    verifySkipped: false,
-    policy: options.semanticPolicy,
-    timeoutMs: options.semanticTimeoutMs,
-    externalLocationsSuppressed: 0,
-    referenceRawLocations: 0,
-    referenceCollapsedFiles: 0,
-    referenceReturnedFiles: 0,
-    referenceTruncatedByLimit: false,
-    referenceRankingMs: 0
-  };
-}
 
 export function createTypeReferenceMetrics(): TypeReferenceMetrics {
   return {
@@ -280,23 +225,13 @@ export function createImportGraphMetrics(): ImportGraphMetrics {
   };
 }
 
-export function createPersistedSemanticMetrics(): PersistedSemanticMetrics {
-  return {
-    edgesSeen: 0,
-    addedCandidates: 0,
-    elapsedMs: 0
-  };
-}
-
 export function updateCollectorElapsed(
   phaseMs: Record<string, number>,
   typeReference: TypeReferenceMetrics,
-  importGraph: ImportGraphMetrics,
-  persistedSemantic: PersistedSemanticMetrics
+  importGraph: ImportGraphMetrics
 ): void {
   typeReference.elapsedMs = phaseMs.typeReference || 0;
   importGraph.elapsedMs = phaseMs.importGraph || 0;
-  persistedSemantic.elapsedMs = phaseMs.persistedSemantic || 0;
 }
 
 export function updateTypeReferenceCacheMetrics(
@@ -309,15 +244,6 @@ export function updateTypeReferenceCacheMetrics(
   metrics.cacheMissElapsedMs = 0;
   metrics.indexHits = after.typeLookupIndexHits - before.typeLookupIndexHits;
   metrics.indexMisses = after.typeLookupIndexMisses - before.typeLookupIndexMisses;
-}
-
-export function sessionCacheDelta(before: SessionCacheSnapshot, after: SessionCacheSnapshot): Record<string, unknown> {
-  return {
-    entries: after.entries,
-    hitsDelta: after.hits - before.hits,
-    missesDelta: after.misses - before.misses,
-    invalidationsDelta: after.invalidations - before.invalidations
-  };
 }
 
 export function rgCacheDelta(before: RgCacheSnapshot, after: RgCacheSnapshot): Record<string, unknown> {

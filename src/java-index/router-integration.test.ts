@@ -28,7 +28,6 @@ function options<const T extends Partial<ImpactOptions>>(overrides: T): ImpactOp
     mode: "balanced",
     profile: "auto",
     semanticPolicy: "fast",
-    semanticTimeoutMs: 200,
     testReadMode: "defer",
     focusModules: [],
     excludeModules: [],
@@ -78,28 +77,6 @@ class RecordingJavaIndexClient extends SqlJavaIndexClient {
   override async refresh(generation: number, changed: string[], deleted: string[]) {
     this.refreshCalls += 1;
     return super.refresh(generation, changed, deleted);
-  }
-}
-
-class NoLspSession {
-  cacheStatus(): { invalidations: number; entries: number; hits: number; misses: number } {
-    return { invalidations: 0, entries: 0, hits: 0, misses: 0 };
-  }
-
-  status(): { started: boolean; progress: { active: number } } {
-    return { started: false, progress: { active: 0 } };
-  }
-
-  async semanticLocations(): Promise<{ definitions: []; implementations: [] }> {
-    return { definitions: [], implementations: [] };
-  }
-
-  async references(): Promise<{ items: []; totalReferences: number; truncated: boolean }> {
-    return { items: [], totalReferences: 0, truncated: false };
-  }
-
-  async typeHierarchy(): Promise<{ roots: []; edges: []; truncated: boolean }> {
-    return { roots: [], edges: [], truncated: false };
   }
 }
 
@@ -272,7 +249,7 @@ test("complete JavaIndex resolves implementation relations even when naming reca
     assert.equal((await index.routerStatus()).coverage, "complete");
 
     const rg = new EmptyRgRunner();
-    const router = new AgentRouter(root, new NoLspSession() as never, index, undefined, undefined, rg);
+    const router = new AgentRouter(root, index, undefined, undefined, rg);
     const impact = asImpactResult(await router.impact(options({
       anchors: [{ file: gateway, line: 4, column: 18 }],
       profile: "port",
@@ -355,7 +332,6 @@ test("production ranking observer sees the exact in-request family rank and sele
 
     const router = new AgentRouter(
       root,
-      new NoLspSession() as never,
       index,
       undefined,
       undefined,
@@ -433,7 +409,6 @@ test("V2 type-reference evidence upgrades a candidate that naming recall found f
 
     const router = new AgentRouter(
       root,
-      new NoLspSession() as never,
       index,
       undefined,
       undefined,

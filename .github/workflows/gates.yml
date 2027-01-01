@@ -2,8 +2,8 @@ name: gates
 
 # gate:pr (hygiene, lint, isolated compile, dist unit tests) on a GitHub-hosted macOS runner for pull requests
 # to main and pushes to main, plus manual dispatch; work-branch pushes alone do not run it. It is
-# free for public repositories. gate:release stays on the owner's Mac: its script suite needs the frozen
-# JDT/Gradle/JDK toolchain INPUT and the private launchd work root under ~/Developer/ilv2-work, which a hosted
+# free for public repositories. gate:release stays on the owner's Mac: its script suite needs the frozen Node runtime
+# and the private launchd work root under ~/Developer/ilv2-work, which a hosted
 # runner does not have. Production install, the launchd canary, TCC and private-corpus evaluation stay there too.
 on:
   push:
@@ -38,6 +38,19 @@ jobs:
 
       - name: Install ripgrep
         run: brew install ripgrep
+
+      - name: Build the paired Git Twig provider
+        env:
+          TWIG_TREE: 9f6ef6227ad4e3fb9694cbb019af1180d94c89d1
+        run: |
+          git clone --no-checkout --single-branch --branch main https://github.com/lkyprogramer/git-twig.git "$RUNNER_TEMP/twig"
+          cd "$RUNNER_TEMP/twig"
+          revision=$(git log --format='%T %H' | awk -v tree="$TWIG_TREE" '$1 == tree && !found {print $2; found=1}')
+          test -n "$revision"
+          git checkout --detach "$revision"
+          test "$(git rev-parse HEAD^{tree})" = "$TWIG_TREE"
+          cargo build --locked --release -p git-twig
+          echo "TEST_TWIG=$PWD/target/release/git-twig" >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: npm ci

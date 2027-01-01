@@ -8,6 +8,7 @@
 // pos:    R02 的桥接层。kit 的 score 命令对 corpus 指纹/dataset hash 做校验，
 //         所以 pack 必须携带与本次运行一致的 run_profile；本 adapter 只负责
 //         形状映射与计划完整性（缺行补 MISSING、重复行直接报错），不打分。
+import { isMain } from "./ilv2-mac-contracts.mjs";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -295,7 +296,7 @@ async function main(argv = process.argv.slice(2)) {
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+if (isMain(import.meta.url)) {
   main().then(code => process.exit(code)).catch(error => {
     console.error(String(error?.stack ?? error));
     process.exit(1);

@@ -4,7 +4,7 @@
 
 - 当前状态只看 HANDOFF.md 开头的两节"当前…"；`docs/phase-*`、`docs/deep` 下带日期的计划和报告是历史，不作为实现依据。例外：`docs/deep/ilv2-mac-manual/` 是现行执行合同。
 - 生产可达性以 `scripts/ilv2-mac-removed-paths.mjs` 为准；test-only 文件的问题不按生产缺陷处理。
-- 公共工具面固定 5 个（`java_status`、`java_symbol`、`java_impact`、`java_diagnostics`、`java_runtime`）；不修改目标 Java repo；JDT 是可选增强，静态路径正确性优先。
+- 公共工具面固定 5 个（`java_status`、`java_symbol`、`java_impact`、`java_diagnostics`、`java_runtime`）；不修改目标 Java repo；JDT 已退役，静态查询不得宣称具备精确语义。
 
 ## 实现规则
 

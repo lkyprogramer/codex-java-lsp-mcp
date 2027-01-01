@@ -10,6 +10,7 @@ import { Session } from "node:inspector/promises";
 import path from "node:path";
 import { monitorEventLoopDelay, PerformanceObserver, constants } from "node:perf_hooks";
 import type { BuilderHeartbeat } from "../../index-builder/build-process.js";
+import type { WorktreePrewarmEvent } from "../../worktree-prewarm-telemetry.js";
 import type { PrepareOutcome } from "../../telemetry/request-diagnostics.js";
 import type { FullBuildReason } from "./publication-history.js";
 import type { SealTimings } from "./seal.js";
@@ -36,7 +37,25 @@ export type RoundDetail = {
   timings?: { verifyMs?: number; seedMs?: number; cloneMs?: number; buildMs?: number; publishMs?: number; seal?: SealTimings };
 };
 
+type WorktreeCapture = {
+  workspaceId: string;
+  trackerEpoch: string;
+  captureId: string;
+};
+
+export type WorktreeIndexEvent =
+  | { type: "worktree-handoff"; workspaceId: string; trackerEpoch: string; captureId?: string; outcome: "adopted"; adoptedAt: number; reusedBytes?: never }
+  | (WorktreeCapture & (
+  | { type: "worktree-capture"; source: "prewarm" | "demand"; outcome: "verified" | "no-candidate" | "failed";
+      dispatchMs: number; verifyMs: number; countsComplete?: boolean; members?: number; hashed?: number; directories?: number; sourceBytes?: number }
+  | { type: "worktree-handoff"; outcome: "deferred" | "reused" | "discarded"; adoptedAt?: never; reusedBytes?: number }
+  | { type: "worktree-round"; outcome: "noop" | "published" | "failed" | "unbound";
+      actualBuildMode?: RoundDetail["actualBuildMode"]; kind?: RoundDetail["kind"]; boundAt?: number; elapsedMs: number }
+));
+
 export type OwnerEvent =
+  | WorktreePrewarmEvent
+  | WorktreeIndexEvent
   | ({ type: "round"; workspaceId: string; mode: string; outcome: "noop" | "published" | "failed"; elapsedMs: number; error?: string } & RoundDetail)
   /** One request's freshness prepare: `none` when nothing was owed at entry; `covered` once the entry-time hints are committed. */
   | { type: "prepare"; workspaceId: string; waitedMs: number; outcome: PrepareOutcome }

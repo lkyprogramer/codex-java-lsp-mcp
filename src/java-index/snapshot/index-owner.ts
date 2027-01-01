@@ -9,26 +9,32 @@ import type { PrepareOutcome } from "../../telemetry/request-diagnostics.js";
 import type { ChildProcess } from "node:child_process";
 import { stat, statfs } from "node:fs/promises";
 import path from "node:path";
-import { builderJobFor, startBuildProcess, type BuilderHeartbeat } from "../../index-builder/build-process.js";
-import { BuildScheduler, DELTA_INPUT_LIMIT, type BuildAttempt, type BuildGrant, type BuildHint, type BuildSelection } from "../../index-builder/build-scheduler.js";
-import type { BuilderJob } from "../../index-builder/incremental.js";
+import { builderJobFor, DeltaBuilder, type BuildStart } from "../../index-builder/build-process.js";
+import { BuildScheduler, DELTA_INPUT_LIMIT, eligibleJavaBatch, type BuildAttempt, type BuildHint, type BuildSelection } from "../../index-builder/build-scheduler.js";
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { JavaIntelligenceError, rethrowIfTerminal } from "../../runtime/intelligence-error.js";
+import { beginPrepareObservation } from "../../telemetry/impact-telemetry.js";
+import { WorktreeIdle } from "./worktree-idle.js";
 import { isLinkedWorktreeRoot } from "../../worktree-identity.js";
 import { computeExtractorVersion } from "../build-fingerprint.js";
 import type { ContentEntry } from "../sql/snapshot-manifest.js";
+import { MemberManifest } from "./member-manifest.js";
 import type { WorkspaceBinding } from "./binding.js";
 import { builderFullReason, type FullBuildReason } from "./publication-history.js";
 import type { QueryOpName, QueryOps, QueryRequest, SnapshotIndexStatus } from "./query-ops.js";
 import { QueryPool, type QueryCompletion } from "./query-pool.js";
 import { queryOpTask, spawnQueryWorker } from "./query-process.js";
-import { waitForRequestFence } from "./request-fence.js";
-import { hashSeedFile, type FaultHook, type SeedDigest } from "./seal.js";
+import { PreparationWait, RoundPreparation, waitForRequestFence } from "./request-fence.js";
+import type { FaultHook } from "./seal.js";
+import { InitialCapture, WorkspaceRounds } from "./workspace-rounds.js";
+import { SnapshotContents, type SnapshotContent } from "./seed-content.js";
+export { MAX_SEED_CANDIDATES } from "./seed-content.js";
+import { SeedProbe } from "./seed-digest.js";
 import { SnapshotStore, type BuildJob, type LeasePurpose, type SnapshotLease, type SweepReport } from "./snapshot-store.js";
 import type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
 export type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
 import { SnapshotVerifier } from "./snapshot-verifier.js";
-import { nativeTrackerSource, rebase, WorkspaceTracker, type TrackerSourceFactory, type TrackerStatus, type TrackerVerification } from "./workspace-tracker.js";
+import { matchesCapture, nativeTrackerSource, rebase, TrackerRootInvalid, WorkspaceTracker, type InheritCheckout, type TrackerSourceFactory, type TrackerStatus, type TrackerVerification } from "./workspace-tracker.js";
 
 /** The freshness label a request view freezes at its one acquire. */
 export type ViewState = "FRESH" | "STALE" | "NOT_READY";
@@ -94,17 +100,15 @@ export type IndexOwnerOptions = {
     isUnpinned: (canonicalRoot: string) => boolean;
     /** Test seam for the idle clock, not the request budget. */
     now?: () => number;
+    wallNow?: () => number;
   };
 };
-
-type BuildStart = { repoRoot: string; dbPath: string; job: BuilderJob; grant: BuildGrant; onHeartbeat?: (beat: BuilderHeartbeat) => void };
 
 /** A builder phase without real progress this long is reported for diagnosis (contract §2.6). */
 export const STALL_DIAGNOSIS_MS = 30_000;
 /** Ordinary freshness prepare cap (contract §2.6). */
 export const PREPARE_CAP_MS = 1_000;
 const FIRST_SEED_PREPARE_CAP_MS = 4_000;
-const ROUND_DELAY_MS = 25;
 /** The first retry after a failed round; each further failure without new owed work doubles it. */
 export const ROUND_RETRY_MS = 1_000;
 /** The retry backoff never grows past this: a persistent failure costs one round per five minutes. */
@@ -136,9 +140,7 @@ function maxDeltaLineage(): number {
  * UUIDs in the workspace identity would remove the need (deferred).
  */
 export const RENUMBERED_GRACE_MS = 10 * 60_000;
-export const WORKTREE_IDLE_MS = 48 * 60 * 60 * 1000;
 const WORKTREE_GC_BATCH = 8;
-type IdleObservation = { idleSince: number; observedAt?: number; lastAccessAt?: number; dirty: boolean };
 
 export function idleWorktreeBatch<T>(candidates: readonly T[], cursor: number): { batch: T[]; cursor: number } {
   if (candidates.length === 0) return { batch: [], cursor: 0 };
@@ -155,10 +157,6 @@ export function idleWorktreeBatch<T>(candidates: readonly T[], cursor: number): 
 const START_STOP_GRACE_MS = 6_000;
 /** Internal reads (the verification base) are bounded too. */
 const INTERNAL_QUERY_MS = 60_000;
-/** A workspace without a compatible binding judges at most this many sibling snapshots. */
-export const MAX_SEED_CANDIDATES = 16;
-
-type SnapshotContent = { entries: Map<string, ContentEntry>; status: SnapshotIndexStatus };
 /** A leased sibling snapshot used as a candidate base; the caller releases the lease. */
 type SeedBase = { snapshotId: string; status: SnapshotIndexStatus; lease: SnapshotLease; verification: TrackerVerification };
 
@@ -173,8 +171,8 @@ async function freeBytes(directory: string): Promise<number | undefined> {
 /** Query errors only a damaged database file explains (SQLITE_CORRUPT, SQLITE_NOTADB and their messages). */
 const SQLITE_DAMAGE = /SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database/i;
 
-function queryError(completion: Exclude<QueryCompletion<unknown>, { status: "ok" }>, op: string): JavaIntelligenceError {
-  if (completion.status === "deadline") return new JavaIntelligenceError("DEADLINE_EXCEEDED", `Deadline exceeded during ${op}`);
+function queryError(completion: Exclude<QueryCompletion<unknown>, { status: "ok" }>, op: string, budget: DeadlineBudget): JavaIntelligenceError {
+  if (completion.status === "deadline") return budget.deadlineError(`Deadline exceeded during ${op}`);
   if (completion.status === "cancelled") return new JavaIntelligenceError("CANCELLED", `Cancelled during ${op}`);
   return new JavaIntelligenceError("INDEX_PARTIAL", `${op} ${completion.status}${completion.error ? `: ${completion.error}` : ""}`);
 }
@@ -188,15 +186,12 @@ export class IndexOwner {
   private readonly starting = new Map<string, Promise<WorkspaceIndex>>();
   private readonly retiring = new Map<string, Promise<void>>();
   private readonly requests = new Map<string, number>();
-  // A throttled write cannot prove that the previous process recorded its last read.
-  // Start a fresh monotonic grace period on first confirmation after each owner open.
-  private readonly idleObservations = new Map<string, IdleObservation>();
+  private idle?: WorktreeIdle;
   private idleCursor = 0;
   private idleResults: Array<{ workspaceId: string; outcome: string }> = [];
   private readonly byId = new Map<string, WorkspaceIndex>();
   private readonly superseded = new Set<string>();
-  /** Sealed snapshots never change: their content is read once (bounded, oldest first out). */
-  private readonly contents = new Map<string, Promise<SnapshotContent>>();
+  private readonly contents = new SnapshotContents();
   private readonly publishListeners = new Set<(event: PublishEvent) => void>();
   private sweepTimer?: NodeJS.Timeout;
   private sweeping?: Promise<SweepReport | undefined>;
@@ -204,8 +199,9 @@ export class IndexOwner {
 
   private constructor(store: SnapshotStore, readonly options: IndexOwnerOptions) {
     this.store = store;
+    this.startBuild = options.startBuild ?? this.deltaBuilder.start.bind(this.deltaBuilder);
     this.scheduler = new BuildScheduler({
-      admitted: options.admitted,
+      admitted: () => !this.deltaBuilder.draining && (options.admitted?.() ?? true),
       select: hint => this.selectBuild(hint),
       onEvent: event => options.onEvent?.({ type: "scheduler", event })
     });
@@ -229,8 +225,10 @@ export class IndexOwner {
   static async open(options: IndexOwnerOptions): Promise<IndexOwner> {
     const { store } = await SnapshotStore.open(options.cacheRoot, { assertOwner: options.assertOwner, faultAt: options.faultAt,
       renumberedGraceMs: options.renumberedGraceMs ?? RENUMBERED_GRACE_MS });
+    const idle = options.gc === false ? undefined : await WorktreeIdle.open(store, options.worktreeIdle, options.assertOwner);
     options.restored?.();
     const owner = new IndexOwner(store, options);
+    owner.idle = idle;
     // Recovery: what a dead incarnation left (jobs, unbound snapshots, tmp) goes in the first cycle.
     if (options.gc !== false) void owner.sweep();
     // Served but never fully verified (a delta publish before a restart): checked in the background.
@@ -271,6 +269,14 @@ export class IndexOwner {
       ?? Promise.resolve();
   }
 
+  /** Automatic retirement must not turn a shared index round into a foreground wait.
+   * Claim on the current root mapping before yielding. The stop microtask runs before any pending kick timer. */
+  tryRetireIdle(canonicalRoot: string): Promise<void> | undefined {
+    const workspace = this.workspaces.get(canonicalRoot);
+    if (this.stopped || workspace?.roundInFlight || (workspace && this.byId.get(workspace.workspaceId) !== workspace)) return;
+    return this.claimRetirement(canonicalRoot, () => this.stopWorkspace(canonicalRoot));
+  }
+
   /** Reserves admission synchronously, or returns a wait without reserving anything. */
   admitRequest(canonicalRoot: string): (() => void) | Promise<void> {
     const retiring = this.retiring.get(canonicalRoot);
@@ -302,15 +308,20 @@ export class IndexOwner {
   }
 
   /** The workspace index for this root, starting its tracker (and so its first round) once. */
-  workspace(canonicalRoot: string): Promise<WorkspaceIndex> {
+  workspace(canonicalRoot: string, expectedWorkspaceId?: string, inherit?: InheritCheckout): Promise<WorkspaceIndex> {
     if (this.stopped) return Promise.reject(new JavaIntelligenceError("INDEX_PARTIAL", "index owner stopped"));
     const retiring = this.retiring.get(canonicalRoot);
-    if (retiring) return retiring.then(() => this.workspace(canonicalRoot));
-    const running = this.workspaces.get(canonicalRoot);
-    if (running) return Promise.resolve(running);
+    if (retiring) return retiring.then(() => this.workspace(canonicalRoot, expectedWorkspaceId));
     const pending = this.starting.get(canonicalRoot);
-    if (pending) return pending;
-    const started = WorkspaceIndex.start(this, canonicalRoot).then(async workspace => {
+    if (pending) return pending.then(() => this.workspace(canonicalRoot, expectedWorkspaceId), error => {
+      if (!expectedWorkspaceId && error instanceof TrackerRootInvalid) return this.workspace(canonicalRoot);
+      throw error;
+    });
+    const running = this.workspaces.get(canonicalRoot);
+    if (running && running.reusable()) return running.join(expectedWorkspaceId);
+    // Serialize a same-path replacement with all other calls, including a duplicate notification.
+    const released = running ? this.stopWorkspace(canonicalRoot) : Promise.resolve();
+    const started = released.then(() => WorkspaceIndex.start(this, canonicalRoot, expectedWorkspaceId, inherit)).then(async workspace => {
       // A start that outlived stop() is not adopted: its tracker is stopped here instead.
       if (this.stopped) {
         await workspace.stop();
@@ -325,27 +336,13 @@ export class IndexOwner {
   }
 
   noteStaticRead(workspaceId: string): void {
-    if (!this.options.worktreeIdle || !this.store.binding(workspaceId)) return;
-    const previous = this.idleObservations.get(workspaceId);
-    this.idleObservations.set(workspaceId, { observedAt: previous?.observedAt,
-      idleSince: this.idleNow(), lastAccessAt: Date.now(), dirty: true });
-  }
-
-  private idleNow(): number {
-    return this.options.worktreeIdle?.now?.() ?? performance.now();
+    if (!this.stopped && this.idle && this.store.binding(workspaceId)) this.idle.noteRead(workspaceId);
   }
 
   private async sweepIdleWorktrees(): Promise<string[]> {
-    const policy = this.options.worktreeIdle;
-    if (!policy) return [];
-    const bindings = this.store.boundWorkspaces();
-    for (const id of this.idleObservations.keys()) {
-      if (!this.store.binding(id)) this.idleObservations.delete(id);
-    }
-    const candidates = bindings.filter(binding => {
-      const seen = this.idleObservations.get(binding.workspaceId);
-      return seen?.observedAt === undefined || seen.dirty || this.idleNow() - seen.idleSince >= WORKTREE_IDLE_MS;
-    });
+    const policy = this.options.worktreeIdle, idle = this.idle;
+    if (!policy || !idle) return [];
+    const candidates = idle.candidates();
     const results: typeof this.idleResults = [];
     const removed: string[] = [];
     this.idleResults = results;
@@ -355,26 +352,15 @@ export class IndexOwner {
       if (this.stopped) break;
       const { workspaceId, root: { canonicalRoot } } = binding;
       if (!policy.isUnpinned(canonicalRoot) || !await isLinkedWorktreeRoot(canonicalRoot)) continue;
-      // A query can complete during Git I/O. Use its current observation after the await.
-      let seen = this.idleObservations.get(workspaceId);
-      if (seen?.observedAt === undefined) {
-        seen = { idleSince: this.idleNow(), observedAt: Date.now(), lastAccessAt: seen?.lastAccessAt, dirty: true };
-        this.idleObservations.set(workspaceId, seen);
+      try {
+        await idle.observe(workspaceId);
+      } catch (error) {
+        rethrowIfTerminal(error);
+        // An observation write failure must defer reclaim until a successful sweep.
+        results.push({ workspaceId, outcome: "observation-write-failed" });
+        continue;
       }
-      if (seen.dirty) {
-        try {
-          await this.store.writeIdleObservation(workspaceId, { observedAt: seen.observedAt!, lastAccessAt: seen.lastAccessAt });
-          seen.dirty = false;
-        } catch {
-          results.push({ workspaceId, outcome: "observation-write-failed" });
-          continue;
-        }
-      }
-      const eligible = () => {
-        const current = this.idleObservations.get(workspaceId);
-        return !this.stopped && current?.observedAt !== undefined && !current.dirty
-          && this.idleNow() - current.idleSince >= WORKTREE_IDLE_MS && policy.isUnpinned(canonicalRoot);
-      };
+      const eligible = () => !this.stopped && idle.expired(workspaceId) && policy.isUnpinned(canonicalRoot);
       if (!eligible()) continue;
       if (policy.mode === "observe") {
         results.push({ workspaceId, outcome: "eligible" });
@@ -394,7 +380,7 @@ export class IndexOwner {
         results.push({ workspaceId, outcome: result.reclaimed ? "unbound" : result.reason });
         if (result.reclaimed) {
           removed.push(workspaceId);
-          this.idleObservations.delete(workspaceId);
+          idle.forget(workspaceId);
         }
       });
       if (!retired) results.push({ workspaceId, outcome: "active" });
@@ -419,7 +405,7 @@ export class IndexOwner {
       if (completion.status === "error" && SQLITE_DAMAGE.test(completion.error ?? "") && this.store.doubtVerified(snapshotId)) {
         this.verifier.enqueue(snapshotId);
       }
-      throw queryError(completion, request.op);
+      throw queryError(completion, request.op, budget);
     }
     return completion.value;
   }
@@ -429,18 +415,15 @@ export class IndexOwner {
   }
 
   /** A sealed snapshot's captured content and status, read once through the pool. The caller holds a lease on it. */
-  content(snapshotId: string): Promise<SnapshotContent> {
-    const cached = this.contents.get(snapshotId);
-    if (cached) return cached;
-    const budget = DeadlineBudget.fromTimeout(INTERNAL_QUERY_MS);
-    const read = Promise.all([
-      this.query(snapshotId, { op: "contentEntries", args: {} }, budget),
-      this.query(snapshotId, { op: "status", args: {} }, budget)
-    ]).then(([rows, status]) => ({ entries: new Map(rows.map(row => [row.path, row])), status }));
-    this.contents.set(snapshotId, read);
-    read.catch(() => { if (this.contents.get(snapshotId) === read) this.contents.delete(snapshotId); });
-    while (this.contents.size > MAX_SEED_CANDIDATES) this.contents.delete(this.contents.keys().next().value!);
-    return read;
+  content(snapshotId: string, published?: ReadonlyMap<string, ContentEntry>): Promise<SnapshotContent> {
+    return this.contents.read(snapshotId, async () => {
+      const budget = DeadlineBudget.fromTimeout(INTERNAL_QUERY_MS);
+      const [entries, status] = await Promise.all([
+        published ?? this.query(snapshotId, { op: "contentEntries", args: {} }, budget).then(MemberManifest.from),
+        this.query(snapshotId, { op: "status", args: {} }, budget)
+      ]);
+      return { entries, status };
+    });
   }
 
   /**
@@ -448,15 +431,21 @@ export class IndexOwner {
    * same buildKey whose content differs least from this capture, judged by hash. It is returned under a
    * candidate-scan lease, so no publish or GC can reclaim it before it is bound or cloned.
    */
-  async seedFor(workspaceId: string, verification: TrackerVerification, maxDiffExclusive = Infinity): Promise<SeedBase | undefined> {
+  async seedFor(workspaceId: string, verification: TrackerVerification, maxDiffExclusive = Infinity, observeCandidates?: (count: number) => void, probe?: SeedProbe): Promise<SeedBase | undefined> {
     const buildKey = verification.round.buildKey;
+    const candidates = this.store.seedCandidates(workspaceId, buildKey, verification.round.root, verification.contentManifestId,
+      (first, count) => { if (count === 1 || !this.contents.has(first)) probe?.start(first); }, verification.inheritedSnapshot);
+    probe?.select(candidates[0]);
+    observeCandidates?.(candidates.length);
     let best: (SeedBase & { size: number }) | undefined;
-    for (const snapshotId of this.store.seedCandidates(workspaceId, buildKey, verification.round.root, verification.contentManifestId).slice(0, MAX_SEED_CANDIDATES)) {
+    for (const snapshotId of this.contents.scanWindow(candidates)) {
+      probe?.select(snapshotId);
       let lease: SnapshotLease | undefined;
       try { lease = this.store.acquire(snapshotId, "candidate-scan"); } catch { continue; } // being reclaimed: not a base
       try {
         const content = await this.content(snapshotId);
-        const judged = rebase(verification, { entries: content.entries, buildKey });
+        const judged = verification.inheritedSnapshot === snapshotId && content.entries === verification.entries
+          ? { ...verification, noop: true } : rebase(verification, { entries: content.entries, buildKey });
         const size = judged.changed.length + judged.deleted.length;
         if (size < maxDiffExclusive && (!best || size < best.size)) {
           best?.lease.release();
@@ -466,6 +455,7 @@ export class IndexOwner {
       } catch { /* unreadable: not a base */ } finally { lease?.release(); }
       if (best?.size === 0) break;
     }
+    probe?.select(best?.verification.noop ? best.snapshotId : undefined);
     return best;
   }
 
@@ -511,6 +501,7 @@ export class IndexOwner {
       // A retained seed leaves this set; if it is displaced later, supersede() or the sweep takes it.
       if (result.reclaimed || result.reason === "missing" || result.reason === "bound" || result.reason === "retained") {
         this.superseded.delete(snapshotId);
+        if (result.reclaimed || result.reason === "missing") this.contents.forget(snapshotId);
         if (result.reclaimed) this.options.onEvent?.({ type: "reclaimed", snapshotId });
       }
     }
@@ -532,7 +523,10 @@ export class IndexOwner {
         const expired = await this.sweepIdleWorktrees();
         const report = await this.store.sweep();
         report.workspaces.unshift(...expired);
-        for (const snapshotId of report.snapshots) this.superseded.delete(snapshotId);
+        for (const snapshotId of report.snapshots) {
+          this.superseded.delete(snapshotId);
+          this.contents.forget(snapshotId);
+        }
         this.options.onEvent?.({ type: "sweep", report, elapsedMs: performance.now() - started });
         return report;
       } catch (error) {
@@ -555,9 +549,8 @@ export class IndexOwner {
     return workspace.selection(hint);
   }
 
-  startBuild(input: BuildStart): BuildAttempt {
-    return (this.options.startBuild ?? startBuildProcess)(input);
-  }
+  private readonly deltaBuilder = new DeltaBuilder(() => this.scheduler.wake());
+  readonly startBuild: (input: BuildStart) => BuildAttempt;
 
   status() {
     return { workspaces: this.list().map(workspace => workspace.status()), scheduler: this.scheduler.status(), pool: this.pool.status(), poolCounters: this.pool.counters(),
@@ -575,27 +568,36 @@ export class IndexOwner {
     const grace = new Promise<void>(resolve => { graceTimer = setTimeout(resolve, this.options.startStopGraceMs ?? START_STOP_GRACE_MS); });
     // Together: a round waiting on a builder or a query ends when the scheduler and pool stop.
     await Promise.all([...this.list().filter(workspace => !this.retiring.has(workspace.canonicalRoot)).map(workspace => workspace.stop()),
-      this.scheduler.stop(), this.pool.stop(), this.verifier.stop(),
+      this.scheduler.stop(), this.deltaBuilder.stop(), this.pool.stop(), this.verifier.stop(),
       Promise.race([Promise.all(starts), grace]).finally(() => clearTimeout(graceTimer)), this.sweeping, ...this.retiring.values()]);
+    if (this.idle) {
+      this.options.assertOwner?.();
+      try {
+        await this.idle.close();
+      } catch (error) {
+        rethrowIfTerminal(error);
+        // No clean checkpoint: recovery grants a full grace period. Still release shutdown leases.
+        console.error("[codex-java-lsp] unable to checkpoint worktree idle time", error);
+      }
+    }
   }
 }
 
 /** `buildKey`: what the round captured; the builder refuses to spend a build on other inputs. */
 /** The bound snapshot as a round reads it: its census, status and recorded build inputs. */
-type BaseView = { snapshotId: string; entries: Map<string, ContentEntry>; status: SnapshotIndexStatus; inputs: QueryOps["buildInputs"]["result"] };
+type BaseView = SnapshotContent & { snapshotId: string; inputs: QueryOps["buildInputs"]["result"] };
 
 type PreparedJob = { job: BuildJob; baseId?: string; buildKey: string; buildInputsMoved?: boolean };
 
 export class WorkspaceIndex {
   readonly workspaceId: string;
-  private round?: Promise<void>;
+  private readonly schedule: WorkspaceRounds;
   /** The first round can still bind a compatible seed without a builder. */
   private firstBindingCanReuse = false;
+  private readonly initial: InitialCapture;
+  /** Shared progress follows the scheduled round from first wait through settlement. */
+  private roundPreparation = new RoundPreparation();
   private publishing = false;
-  private timer?: NodeJS.Timeout;
-  /** Fires when the periodic full hash falls due; re-armed after every round. */
-  private hashTimer?: NodeJS.Timeout;
-  private stopped = false;
   private prepared?: PreparedJob;
   private base?: BaseView;
   /** The census of the snapshot this workspace last published, when it equals the verified one (F11). */
@@ -611,21 +613,29 @@ export class WorkspaceIndex {
   private setbacks = 0;
   /** The tracker's workMark the current setback already saw: only work owed after it cuts a backoff short. */
   private setbackWorkMark = 0;
-  /** When the armed round timer fires (performance.now()). */
-  private timerDueAt = 0;
 
-  private constructor(private readonly owner: IndexOwner, readonly canonicalRoot: string, readonly tracker: WorkspaceTracker) {
+  private constructor(private readonly owner: IndexOwner, readonly canonicalRoot: string, readonly tracker: WorkspaceTracker, speculative: boolean) {
     this.workspaceId = tracker.workspaceId;
+    this.initial = new InitialCapture(tracker, owner.store, owner.options.onEvent);
+    this.schedule = new WorkspaceRounds(tracker, speculative, () => this.runRound(), () => {
+      this.firstBindingCanReuse = false;
+      this.publishing = false;
+      this.roundPreparation = new RoundPreparation();
+      this.wakePrepareWaiters();
+      if (this.lastError || this.tracker.hasWork()) this.kick(this.retryDelay());
+    });
   }
 
   get trackerEpoch(): string { return this.tracker.trackedState().trackerEpoch; }
-  get roundInFlight(): boolean { return this.round !== undefined; }
+  get roundInFlight(): boolean { return this.schedule.running; }
+  get waitingForDemand(): boolean { return this.schedule.waitingForDemand; }
 
-  static async start(owner: IndexOwner, canonicalRoot: string): Promise<WorkspaceIndex> {
+  static async start(owner: IndexOwner, canonicalRoot: string, expectedWorkspaceId?: string, inherit?: InheritCheckout): Promise<WorkspaceIndex> {
     let index: WorkspaceIndex | undefined;
-    const source = (owner.options.trackerSource ?? nativeTrackerSource)(canonicalRoot);
+    const source = owner.options.trackerSource?.(canonicalRoot) ?? nativeTrackerSource(canonicalRoot, Boolean(inherit));
     const tracker = await WorkspaceTracker.start({
       canonicalRoot,
+      expectedWorkspaceId, inherit,
       // A signal is only a hint: it schedules the next round.
       source: (onSignal, onResume) => source((flags, file) => { onSignal(flags, file); index?.signalled(); }, () => { onResume(); index?.signalled(); }),
       onInvalidRoot: () => { if (index) owner.store.track(index.workspaceId, tracker.trackedState()); },
@@ -634,12 +644,27 @@ export class WorkspaceIndex {
       workspaceGeneration: workspaceId => owner.store.binding(workspaceId)?.workspaceGeneration,
       ...(owner.options.fullHashIntervalMs ? { fullHashIntervalMs: owner.options.fullHashIntervalMs } : {})
     });
-    index = new WorkspaceIndex(owner, canonicalRoot, tracker);
+    index = new WorkspaceIndex(owner, canonicalRoot, tracker, expectedWorkspaceId !== undefined);
     owner.store.track(index.workspaceId, tracker.trackedState());
     index.kick(0);
-    index.armFullHash();
     return index;
   }
+
+  reusable(): boolean {
+    if (this.schedule.speculative) this.tracker.recheckRootSync();
+    return this.tracker.status() !== "INVALID_ROOT";
+  }
+
+  async join(expectedWorkspaceId?: string): Promise<WorkspaceIndex> {
+    if (expectedWorkspaceId && this.workspaceId !== expectedWorkspaceId) throw new Error("worktree workspace identity changed");
+    if (!expectedWorkspaceId && this.schedule.speculative) {
+      this.schedule.adopt();
+      this.initial.adopted();
+    }
+    return this;
+  }
+
+  firstRoundSettled(): Promise<void> { return this.schedule.firstRoundSettled(); }
 
   onPublished(listener: (event: PublishEvent) => void): () => void {
     this.listeners.add(listener);
@@ -653,7 +678,7 @@ export class WorkspaceIndex {
   /** The label a view acquired now would freeze: no verified binding is NOT_READY, never a sibling. */
   viewState(binding: WorkspaceBinding | undefined): ViewState {
     if (!binding) return "NOT_READY";
-    return this.tracker.status() === "FRESH" && !this.round ? "FRESH" : "STALE";
+    return this.tracker.status() === "FRESH" && !this.schedule.running ? "FRESH" : "STALE";
   }
 
   private preparationPhase(): PreparationPhase {
@@ -670,8 +695,8 @@ export class WorkspaceIndex {
     return { workspaceId: this.workspaceId, canonicalRoot: this.canonicalRoot, tracker: this.tracker.status(), view: this.viewState(binding),
       snapshotId: binding?.snapshotId, bindingVersion: binding?.bindingVersion, coveredThroughSeq: binding?.coveredThroughSeq,
       ...(binding ? { verified: this.owner.store.isVerified(binding.snapshotId) } : {}),
-      roundInFlight: Boolean(this.round), ...(this.round ? { phase: this.preparationPhase() } : {}), rounds: this.rounds, lastRound: this.lastRound, ...(this.lastError ? { lastError: this.lastError } : {}),
-      ...(this.setbacks ? { setbacks: this.setbacks, retryInMs: this.timer ? Math.max(0, Math.round(this.timerDueAt - performance.now())) : undefined } : {}) };
+      roundInFlight: this.schedule.running, ...(this.schedule.running ? { phase: this.preparationPhase() } : {}), rounds: this.rounds, lastRound: this.lastRound, ...(this.lastError ? { lastError: this.lastError } : {}),
+      ...(this.setbacks ? { setbacks: this.setbacks, retryInMs: this.schedule.retryInMs } : {}) };
   }
 
   /** Before the one acquire, wait for hints known at entry without cancelling the shared round. */
@@ -682,48 +707,52 @@ export class WorkspaceIndex {
     let cap = budget.forStage(capMs);
     const seedCapMs = Math.min(FIRST_SEED_PREPARE_CAP_MS, halfBudgetMs);
     const seedCap = budget.forStage(seedCapMs);
-    // A save just before this request may still sit in FSEvents' latency window: flushed first, so a
-    // FRESH label is never frozen over a change the stream already holds. Bounded by the same cap.
-    if (this.tracker.status() === "FRESH" && !this.round) await waitForRequestFence(() => this.tracker.flush(), cap, signal);
-    // Only the hints known at entry: one that lands while this request waits never extends its wait.
-    // A due periodic full hash is owed like a resume (requireDueFullHash advances the seq), so a request
-    // arriving while it is owed waits for it like any hint, within the same cap.
-    const epoch = this.tracker.trackerEpoch;
-    const known = this.tracker.currentSeq;
-    const owedAtEntry = this.tracker.status() === "STALE";
-    const owed = () => this.tracker.status() === "STALE" && !this.tracker.confirmedThrough(epoch, known);
-    let outcome: PrepareOutcome = owedAtEntry ? await this.waitFor(owed, cap, signal) : "none";
-    // A first binding can be served without another request when the current round can reuse a sealed seed.
-    // The extended cap is measured from prepare entry and still reserves half the original remaining budget.
-    if (outcome === "capped" && this.firstBindingCanReuse && seedCapMs > capMs && !seedCap.expired()) {
-      capMs = seedCapMs;
-      cap = seedCap;
-      outcome = await this.waitFor(owed, cap, signal, () => this.firstBindingCanReuse);
-    }
-    // The round that covered the entry hints fenced at its dispatch; a save after that fence and before
-    // this request may still be in the latency window. A signal it delivers makes the view STALE.
-    if (outcome === "covered" && this.tracker.status() === "FRESH" && !this.round) await waitForRequestFence(() => this.tracker.flush(), cap, signal);
-    this.owner.options.onEvent?.({ type: "prepare", workspaceId: this.workspaceId, waitedMs: performance.now() - started, outcome });
-    return { outcome, capMs };
-  }
-
-  private async waitFor(owed: () => boolean, cap: DeadlineBudget, signal?: AbortSignal, canWait?: () => boolean): Promise<Exclude<PrepareOutcome, "none">> {
-    for (;;) {
-      if (this.stopped) return "stopped";
-      if (signal?.aborted) return "aborted";
-      if (!owed()) return "covered";
-      if (cap.expired() || canWait?.() === false) return "capped";
-      if (!this.round) {
-        // A failed or diverging round's retry backoff stands: answer from the binding instead of forcing or awaiting the retry.
-        if (this.retryDelay() !== undefined && this.timer) return "backoff";
+    const wait = new PreparationWait({
+      hadBinding: this.owner.store.binding(this.workspaceId) !== undefined,
+      stopped: () => this.schedule.stopped,
+      current: () => this.roundPreparation,
+      running: () => this.schedule.running,
+      identity: () => {
+        const binding = this.owner.store.binding(this.workspaceId);
+        if (!binding || budget.expired()) return;
+        return { snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion,
+          workMark: this.tracker.workMark, epoch: this.tracker.trackerEpoch };
+      },
+      schedule: () => {
+        if (this.schedule.running) return true;
+        // A request must not force a retry while a failed or diverging round backs off.
+        if (this.retryDelay() !== undefined && this.schedule.retryInMs !== undefined) return false;
         this.kick(0);
+        return true;
+      },
+      settled: this.settled, signal
+    });
+    const finishObservation = beginPrepareObservation(() => wait.diagnostics());
+    try {
+      // Flush changes in the FSEvents latency window before freezing a FRESH label.
+      if (this.tracker.status() === "FRESH" && !this.schedule.running) await waitForRequestFence(() => this.tracker.flush(), cap, signal);
+      // Only the hints known at entry: one that lands while this request waits never extends its wait.
+      // A due periodic full hash advances the seq and is owed like any other hint.
+      const epoch = this.tracker.trackerEpoch;
+      const known = this.tracker.currentSeq;
+      const workMark = this.tracker.workMark;
+      const owedAtEntry = this.tracker.status() === "STALE";
+      const owed = () => this.tracker.status() === "STALE" && !this.tracker.confirmedThrough(epoch, known);
+      let outcome: PrepareOutcome = owedAtEntry ? await wait.ordinary(owed, cap, workMark, capMs === PREPARE_CAP_MS) : "none";
+      if (outcome === "repeat_capped") capMs = 0;
+      // Seed reuse extends the cap from prepare entry, still reserving half the request budget.
+      if (outcome === "capped" && this.firstBindingCanReuse && seedCapMs > capMs && !seedCap.expired()) {
+        capMs = seedCapMs;
+        cap = seedCap;
+        outcome = await wait.untilCovered(owed, cap, workMark, () => this.firstBindingCanReuse);
       }
-      await new Promise<void>(resolve => {
-        const done = () => { clearTimeout(timer); this.settled.delete(done); signal?.removeEventListener("abort", done); resolve(); };
-        const timer = setTimeout(done, cap.remainingMs());
-        this.settled.add(done);
-        signal?.addEventListener("abort", done, { once: true });
-      });
+      // The round that covered the entry hints fenced at its dispatch; a save after that fence and before
+      // this request may still be in the latency window. A signal it delivers makes the view STALE.
+      if (outcome === "covered" && this.tracker.status() === "FRESH" && !this.schedule.running) await waitForRequestFence(() => this.tracker.flush(), cap, signal);
+      this.owner.options.onEvent?.({ type: "prepare", workspaceId: this.workspaceId, waitedMs: performance.now() - started, outcome });
+      return { outcome, capMs };
+    } finally {
+      finishObservation();
     }
   }
 
@@ -746,51 +775,13 @@ export class WorkspaceIndex {
    * does not track (target/, IDE files) cannot drive a failing workspace into a retry loop.
    */
   signalled(): void {
-    if (this.retryDelay() === undefined) { this.kick(); return; }
+    if (this.retryDelay() === undefined) return this.schedule.signal(this.owner.options.roundDelayMs);
     if (this.tracker.workMark <= this.setbackWorkMark) return;
-    this.kick(Math.max(ROUND_RETRY_MS, this.owner.options.roundDelayMs ?? ROUND_DELAY_MS));
+    this.kick(Math.max(ROUND_RETRY_MS, this.owner.options.roundDelayMs ?? this.schedule.delayMs));
   }
 
-  /** The periodic full hash: owed when due, so the next round hashes every file and the view is STALE meanwhile. */
-  private armFullHash(): void {
-    if (this.hashTimer) clearTimeout(this.hashTimer);
-    this.hashTimer = undefined;
-    if (this.stopped) return;
-    const dueAt = this.tracker.fullHashDueAt();
-    // Until the startup hash confirms there is no due time: the round after it re-arms this.
-    if (!Number.isFinite(dueAt)) return;
-    this.hashTimer = setTimeout(() => {
-      this.hashTimer = undefined;
-      if (this.tracker.requireDueFullHash()) this.kick(0);
-      // Already owed (or the root is invalid): the round that settles it re-arms this; only an early fire waits again.
-      else if (Date.now() < this.tracker.fullHashDueAt()) this.armFullHash();
-    }, Math.max(0, dueAt - Date.now()));
-    this.hashTimer.unref?.();
-  }
-
-  /** Schedule a round soon; rounds never overlap. The earliest due time wins over a timer already armed. */
-  kick(delayMs = this.owner.options.roundDelayMs ?? ROUND_DELAY_MS): void {
-    if (this.stopped || this.round) return;
-    const dueAt = performance.now() + delayMs;
-    if (this.timer) {
-      if (dueAt >= this.timerDueAt) return;
-      clearTimeout(this.timer);
-    }
-    this.timerDueAt = dueAt;
-    this.timer = setTimeout(() => {
-      this.timer = undefined;
-      if (this.stopped || this.round || !this.tracker.hasWork()) return;
-      this.round = this.runRound().finally(() => {
-        this.firstBindingCanReuse = false;
-        this.publishing = false;
-        this.round = undefined;
-        this.wakePrepareWaiters();
-        if (this.stopped) return;
-        this.armFullHash();
-        if (this.lastError || this.tracker.hasWork()) this.kick(this.retryDelay());
-      });
-    }, delayMs);
-    this.timer.unref?.();
+  kick(delayMs = this.owner.options.roundDelayMs ?? this.schedule.delayMs): void {
+    this.schedule.kick(delayMs);
   }
 
   private wakePrepareWaiters(): void {
@@ -808,8 +799,10 @@ export class WorkspaceIndex {
     const store = this.owner.store;
     let mode = "dispatch";
     let round;
+    let resumed: TrackerVerification | undefined;
     try {
-      round = await this.tracker.dispatch({ bindingVersion: store.bindingVersionOf(this.workspaceId) });
+      if (this.tracker.deferredRound) resumed = await this.initial.takeDeferred();
+      round = resumed?.round ?? await this.tracker.dispatch({ bindingVersion: store.bindingVersionOf(this.workspaceId) });
     } catch (error) {
       store.track(this.workspaceId, this.tracker.trackedState());
       if (error instanceof Error && /event stream lost/.test(error.message)) await this.tracker.restartStream().catch(e => console.error("[codex-java-lsp] tracker stream restart failed", e));
@@ -819,8 +812,7 @@ export class WorkspaceIndex {
     mode = round.mode;
     store.track(this.workspaceId, this.tracker.trackedState());
     let seed: SeedBase | undefined;
-    const digestAbort = new AbortController();
-    let digest: Promise<SeedDigest | undefined> | undefined;
+    const probe = new SeedProbe(store);
     let hint: BuildHint | undefined;
     const detail: RoundDetail = {};
     const timings: NonNullable<RoundDetail["timings"]> = {};
@@ -828,44 +820,44 @@ export class WorkspaceIndex {
       const at = performance.now();
       try { return await work(); } finally { timings[name] = performance.now() - at; detail.timings = timings; }
     };
+    const bound = store.binding(this.workspaceId);
     try {
-      const bound = store.binding(this.workspaceId);
-      const candidates = bound ? [] : store.seedCandidates(this.workspaceId, round.buildKey, round.root);
-      this.firstBindingCanReuse = candidates.length > 0;
-      const only = candidates.length === 1 ? candidates[0] : undefined;
-      if (only && store.isVerified(only)) {
-        digest = hashSeedFile(store.snapshotPath(only), digestAbort.signal).catch(error => {
-          // The normal bind path verifies the entire file if the speculative read did not finish.
-          if (!digestAbort.signal.aborted) rethrowIfTerminal(error);
-          return undefined;
-        });
-      }
+      this.roundPreparation.dispatched = true;
+      if (!bound) this.firstBindingCanReuse = this.initial.probe(round, probe, this.roundPreparation, Boolean(resumed));
       // Fault seam: a dispatched round of a known mode, not yet confirmed (the workspace is not FRESH).
       await this.owner.options.faultAt?.(`round-${mode}`);
       const own = bound ? await this.baseOf(bound.snapshotId) : undefined;
-      const againstOwn = await timed("verifyMs", () => this.tracker.verify(round, own && { entries: own.entries, buildKey: bound!.buildKey }));
-      const keyChanged = Boolean(bound) && bound!.buildKey !== round.buildKey;
+      const againstOwn = resumed ?? await timed("verifyMs", () => own && bound
+        ? this.tracker.verify(round, { entries: own.entries, buildKey: bound.buildKey, contentManifestId: bound.contentManifestId }) : this.initial.verify(round, started, this.schedule.speculative, this.roundPreparation));
+      if (!againstOwn) return;
+      const keyChanged = bound !== undefined && bound.buildKey !== round.buildKey;
       const ownDiff = againstOwn.changed.length + againstOwn.deleted.length;
       // A difference the own base cannot take as a delta (a branch switch) may be small against a
       // sibling's or a retained snapshot: judged by hash like any seed, used only if it is smaller.
+      const wide = !keyChanged && round.mode === "paths" && againstOwn.hashed >= ownDiff
+        && eligibleJavaBatch(againstOwn.changed, againstOwn.deleted, againstOwn.sourceBytes);
       const tooFar = Boolean(bound) && !keyChanged && !this.fullNext && ownDiff > DELTA_INPUT_LIMIT;
       // A switch of that size (a checkout, whose branches often differ in build files too): the snapshot
       // left behind is retained as a seed under its own buildKey, so switching back binds or deltas from
       // it. An ordinary edit's superseded snapshot is deleted as before.
       const switched = Boolean(bound) && ownDiff > DELTA_INPUT_LIMIT;
-      if (!bound || keyChanged || tooFar) seed = await timed("seedMs", () => this.owner.seedFor(this.workspaceId, againstOwn, tooFar ? ownDiff : Infinity));
+      if (!bound || keyChanged || tooFar) seed = await timed("seedMs", () => this.owner.seedFor(this.workspaceId, againstOwn, tooFar ? (wide ? DELTA_INPUT_LIMIT + 1 : ownDiff) : Infinity,
+        count => this.roundPreparation.noteCandidates(count), probe));
       const verification = seed?.verification ?? againstOwn;
-      Object.assign(detail, { changed: verification.changed.length, deleted: verification.deleted.length, hashed: verification.hashed,
-        statted: verification.statted, ...(seed ? { seedFrom: seed.snapshotId } : {}) });
+      Object.assign(detail, { changed: verification.changed.length, deleted: verification.deleted.length, hashed: resumed ? 0 : verification.hashed,
+        statted: resumed ? 0 : verification.statted, ...(seed ? { seedFrom: seed.snapshotId } : {}) });
       if (verification.noop) {
+        this.roundPreparation.seedState = seed ? "binding" : undefined;
         // Zero diff: the own binding only moves its watermark; a seed binds the sibling's snapshot after a full manifest/file check.
         detail.actualBuildMode = "none";
-        const plan = this.tracker.planFor(verification);
-        const binding = seed ? await timed("publishMs", async () => store.bindVerified(plan, seed!.snapshotId, {
-          indexedGeneration: seed!.status.indexedGeneration, plannedMode: "seed-bind",
-          actualBuildMode: "none", comparisonBaseSnapshotId: seed!.snapshotId
-        }, await digest)) : await store.confirmNoop(plan);
-        this.tracker.complete(round, binding);
+        const plan = this.tracker.planFor(verification, verification.contentManifestId, this.schedule.speculative);
+        const selected = seed;
+        const binding = selected ? await timed("publishMs", async () => store.bindVerified(plan, selected.snapshotId, {
+          indexedGeneration: selected.status.indexedGeneration, plannedMode: "seed-bind",
+          actualBuildMode: "none", comparisonBaseSnapshotId: selected.snapshotId
+        }, await probe.result(selected.snapshotId))) : await store.confirmNoop(plan);
+        this.tracker.completeNoop(verification, binding);
+        this.publishedEntries = { snapshotId: binding.snapshotId, entries: verification.entries };
         Object.assign(detail, { kind: seed ? "seed-bind" : "noop", snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion, boundAt: Date.now() });
         this.finish("noop", mode, started, undefined, detail);
         if (seed) {
@@ -877,7 +869,14 @@ export class WorkspaceIndex {
         }
         return;
       }
-      digestAbort.abort();
+      // A full job monopolizes the full slot, and a delta can escalate to full. An unused
+      // checkout never competes for either. All hints remain owed for the first real query.
+      if (this.schedule.speculative) {
+        this.initial.pause(againstOwn, !bound && Boolean(seed));
+        return;
+      }
+      this.roundPreparation.seedState = "building";
+      probe.cancel();
       this.endFirstBindingReuse();
       const baseId = seed?.snapshotId ?? bound?.snapshotId;
       // Census members only (Java sources, resource XML): a path delta reads exactly these; anything else rescans.
@@ -907,7 +906,7 @@ export class WorkspaceIndex {
       const lineageCapped = !seed && Boolean(own) && maxDeltaLineage() > 0 && own!.inputs.deltaDepth >= maxDeltaLineage()
         && await this.owner.hasDiskHeadroom(2 * baseBytes);
       const fullReason: FullBuildReason | undefined = this.fullNext ?? (!baseId ? "no-base"
-        : files > DELTA_INPUT_LIMIT ? "input-limit" : inputsRebuilt ? "build-key-changed" : lineageCapped ? "lineage-limit" : undefined);
+        : files > DELTA_INPUT_LIMIT && (seed || !wide) ? "input-limit" : inputsRebuilt ? "build-key-changed" : lineageCapped ? "lineage-limit" : undefined);
       const chosen: BuildHint = fullReason ? { workspaceId: this.workspaceId, kind: "full", generation }
         : (seed || round.mode === "paths") && pathsOnly
           ? { workspaceId: this.workspaceId, kind: "delta", generation, changed: verification.changed, deleted: verification.deleted }
@@ -935,7 +934,7 @@ export class WorkspaceIndex {
         const completion = await timed("buildMs", () => this.owner.scheduler.submit(chosen));
         const built = completion.result?.contentManifestId;
         if (!completion.ok || !built) throw new Error(completion.error ?? "builder reported no content identity");
-        if (built !== verification.contentManifestId) detail.censusDiverged = true;
+        if (!matchesCapture(verification, built, completion.result?.merkleRoot)) detail.censusDiverged = true;
         this.publishing = true;
         detail.actualBuildMode = completion.result?.stages?.mode ?? completion.buildKind ?? chosen.kind;
         detail.fullReason = completion.escalationReason === undefined ? fullReason : builderFullReason(completion.escalationReason);
@@ -961,6 +960,7 @@ export class WorkspaceIndex {
         this.base = undefined;
         // The census the builder published is the one this round verified (same content identity):
         // the next round's base takes it from here instead of reading every row back through the pool.
+        this.schedule.published();
         this.publishedEntries = detail.censusDiverged ? undefined : { snapshotId: binding.snapshotId, entries: verification.entries };
         Object.assign(detail, { snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion, boundAt: Date.now() });
         this.finish("published", mode, started, undefined, detail, seenThrough);
@@ -983,9 +983,9 @@ export class WorkspaceIndex {
       store.track(this.workspaceId, this.tracker.trackedState());
       this.finish("failed", mode, started, error, detail, round.workMark);
     } finally {
-      digestAbort.abort();
       seed?.lease.release();
-      await digest;
+      await probe.close();
+      if (!bound) this.initial.settled(round, started, detail, this.lastError !== undefined);
     }
   }
 
@@ -1016,13 +1016,11 @@ export class WorkspaceIndex {
     if (this.base?.snapshotId === snapshotId) return this.base;
     const budget = DeadlineBudget.fromTimeout(INTERNAL_QUERY_MS);
     const published = this.publishedEntries?.snapshotId === snapshotId ? this.publishedEntries.entries : undefined;
-    const [entries, status, inputs] = await Promise.all([
-      published ? Promise.resolve(new Map(published))
-        : this.owner.query(snapshotId, { op: "contentEntries", args: {} }, budget).then(rows => new Map(rows.map(row => [row.path, row]))),
-      this.owner.query(snapshotId, { op: "status", args: {} }, budget),
+    const [content, inputs] = await Promise.all([
+      this.owner.content(snapshotId, published),
       this.owner.query(snapshotId, { op: "buildInputs", args: {} }, budget)
     ]);
-    this.base = { snapshotId, entries, status, inputs };
+    this.base = { snapshotId, ...content, inputs };
     return this.base;
   }
 
@@ -1074,11 +1072,9 @@ export class WorkspaceIndex {
   }
 
   async stop(): Promise<void> {
-    this.stopped = true;
-    if (this.timer) clearTimeout(this.timer);
-    if (this.hashTimer) clearTimeout(this.hashTimer);
+    const stopping = this.schedule.stop();
     this.wakePrepareWaiters();
-    await this.round?.catch(() => undefined);
+    await stopping;
     await this.tracker.stop(5000).catch(e => console.error("[codex-java-lsp] index tracker stop failed during shutdown", e));
   }
 }
