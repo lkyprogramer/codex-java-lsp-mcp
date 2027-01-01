@@ -4,6 +4,7 @@
 // pos: Closes the V3.2 Sprint0 failure mode where artifacts/v3-baseline/ was all empty files.
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { isWithin, sha256 } from "./isolation-utils.mjs";
 export const V4_SPRINT0_SCHEMA_VERSION = "v4-sprint0-baseline/v1";
 export const V4_SPRINT0_IDENTITY_COMMIT = "4323b3cfead3a368b5a81c880176841d162ceced";
@@ -167,22 +168,22 @@ function printUsage() {
 }
 
 function parseCli(args) {
-  const options = new Map();
-  const flags = new Set();
-  for (let index = 0; index < args.length; index += 1) {
-    const key = args[index];
-    if (key === "--help" || key === "--require-raw") {
-      flags.add(key);
-      continue;
-    }
-    if (!key.startsWith("--") || index + 1 >= args.length) throw new Error(`invalid argument: ${key}`);
-    options.set(key, args[++index]);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        help: { type: "boolean", default: false },
+        "require-raw": { type: "boolean", default: false },
+        manifest: { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new Error(`invalid argument: ${error.message}`, { cause: error });
   }
-  return {
-    help: flags.has("--help"),
-    requireRaw: flags.has("--require-raw"),
-    manifest: options.get("--manifest")
-  };
+  return { help: values.help, requireRaw: values["require-raw"], manifest: values.manifest };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {

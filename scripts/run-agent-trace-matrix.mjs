@@ -4,6 +4,7 @@
 // pos: V4-10 harness. External model calls stay off until the user supplies a key and --authorize-external.
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { loadTraceTasks } from "./record-mcp-trace-matrix.mjs";
 import { applyLiveModelProfile, resolveLiveModelProfile } from "./live-model-profiles.mjs";
 import {
@@ -36,33 +37,41 @@ export function hasExternalAgentCredentials(env = process.env) {
 }
 
 export function parseAgentTraceCli(args, env = process.env) {
-  const options = new Map();
-  const flags = new Set();
-  for (let index = 0; index < args.length; index += 1) {
-    const key = args[index];
-    if (key === "--help" || key === "--authorize-external" || key === "--dry-run" || key === "--execute-live") {
-      flags.add(key);
-      continue;
-    }
-    if (!key.startsWith("--") || index + 1 >= args.length) throw new Error(`invalid argument: ${key}`);
-    options.set(key, args[++index]);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        help: { type: "boolean", default: false }, "authorize-external": { type: "boolean", default: false },
+        "dry-run": { type: "boolean", default: false }, "execute-live": { type: "boolean", default: false },
+        "sprint0-manifest": { type: "string" }, "output-dir": { type: "string" },
+        "old-side": { type: "string" }, "new-side": { type: "string" },
+        "max-tasks": { type: "string" }, "live-offset": { type: "string" },
+        "model-profile": { type: "string" }, lishuedu: { type: "string" },
+        cipherlink: { type: "string" }, "exam-parent-v3": { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new Error(`invalid argument: ${error.message}`, { cause: error });
   }
   const parsed = {
-    help: flags.has("--help"),
-    dryRun: flags.has("--dry-run"),
-    authorizeExternal: flags.has("--authorize-external"),
-    executeLive: flags.has("--execute-live"),
-    sprint0Manifest: options.get("--sprint0-manifest"),
-    outputDir: options.get("--output-dir"),
-    oldSide: options.get("--old-side") ?? V4_SPRINT0_IDENTITY_COMMIT,
-    newSide: options.get("--new-side"),
-    maxTasks: options.get("--max-tasks") ? Number(options.get("--max-tasks")) : 3,
-    liveOffset: options.get("--live-offset") ? Number(options.get("--live-offset")) : 0,
-    modelProfileName: options.get("--model-profile") || env.JAVA_LSP_MODEL_PROFILE || "local-qwen",
+    help: values.help,
+    dryRun: values["dry-run"],
+    authorizeExternal: values["authorize-external"],
+    executeLive: values["execute-live"],
+    sprint0Manifest: values["sprint0-manifest"],
+    outputDir: values["output-dir"],
+    oldSide: values["old-side"] ?? V4_SPRINT0_IDENTITY_COMMIT,
+    newSide: values["new-side"],
+    maxTasks: values["max-tasks"] ? Number(values["max-tasks"]) : 3,
+    liveOffset: values["live-offset"] ? Number(values["live-offset"]) : 0,
+    modelProfileName: values["model-profile"] || env.JAVA_LSP_MODEL_PROFILE || "local-qwen",
     repositories: {
-      lishuedu: options.get("--lishuedu") || env.LISHUEDU_ROOT,
-      cipherlink: options.get("--cipherlink") || env.CIPHERLINK_ROOT,
-      "exam-parent-v3": options.get("--exam-parent-v3") || env.EXAM_PARENT_V3_ROOT
+      lishuedu: values.lishuedu || env.LISHUEDU_ROOT,
+      cipherlink: values.cipherlink || env.CIPHERLINK_ROOT,
+      "exam-parent-v3": values["exam-parent-v3"] || env.EXAM_PARENT_V3_ROOT
     },
     env
   };

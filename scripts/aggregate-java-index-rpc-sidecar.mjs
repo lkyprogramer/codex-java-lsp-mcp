@@ -4,6 +4,7 @@
 // pos: Sprint 2 diagnostic-only evidence extractor; never changes public ImpactResultV6 or standard matrix accounting.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { isWithin, sha256 } from "./isolation-utils.mjs";
 import { stableJson } from "./harness-utils.mjs";
 import {
@@ -801,18 +802,29 @@ function sha256Value(value) {
 
 export function parseCli(args) {
   if (args.length === 1 && args[0] === "--help") return { help: true };
-  const allowed = new Set(["--manifest", "--diagnostic-dir", "--output"]);
   if (args.length === 0 || args.length % 2 !== 0) {
     throw new Error("JavaIndex RPC sidecar options must be provided as flag/value pairs");
   }
+  let tokens;
+  try {
+    ({ tokens } = parseArgs({
+      args,
+      options: { manifest: { type: "string" }, "diagnostic-dir": { type: "string" }, output: { type: "string" } },
+      strict: true,
+      allowPositionals: false,
+      tokens: true
+    }));
+  } catch (error) {
+    if (error.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION") throw new Error(`unknown JavaIndex RPC sidecar option: ${error.message}`, { cause: error });
+    if (error.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") throw new Error(`${error.message} (requires a value)`, { cause: error });
+    throw new Error("JavaIndex RPC sidecar options must be provided as flag/value pairs", { cause: error });
+  }
   const options = new Map();
-  for (let index = 0; index < args.length; index += 2) {
-    const name = args[index];
-    const value = args[index + 1];
-    if (!allowed.has(name)) throw new Error(`unknown JavaIndex RPC sidecar option: ${name}`);
-    if (options.has(name)) throw new Error(`duplicate JavaIndex RPC sidecar option: ${name}`);
-    if (!value || value.startsWith("--")) throw new Error(`${name} requires a value`);
-    options.set(name, value);
+  for (const token of tokens) {
+    if (token.kind !== "option") throw new Error("JavaIndex RPC sidecar options must be provided as flag/value pairs");
+    if (options.has(token.rawName)) throw new Error(`duplicate JavaIndex RPC sidecar option: ${token.rawName}`);
+    if (!token.value || token.value.startsWith("--")) throw new Error(`${token.rawName} requires a value`);
+    options.set(token.rawName, token.value);
   }
   const required = name => {
     const value = options.get(name);

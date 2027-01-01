@@ -6,23 +6,34 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { parseArgs } from "node:util";
 import { sha256 } from "./isolation-utils.mjs";
 
 export function parseProgressiveCli(args) {
-  const result = { generation: 1, pollMs: 50, timeoutMs: 180_000 };
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--help" || arg === "-h") return { help: true };
-    if (arg === "--repo-root") result.repoRoot = args[++index];
-    else if (arg === "--project-id") result.projectId = args[++index];
-    else if (arg === "--scenario-lock") result.scenarioLock = args[++index];
-    else if (arg === "--index-cache-dir") result.indexCacheDir = args[++index];
-    else if (arg === "--output") result.output = args[++index];
-    else if (arg === "--generation") result.generation = positiveInteger(args[++index], arg);
-    else if (arg === "--poll-ms") result.pollMs = positiveInteger(args[++index], arg);
-    else if (arg === "--timeout-ms") result.timeoutMs = positiveInteger(args[++index], arg);
-    else throw new Error(`unknown argument: ${arg}`);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        help: { type: "boolean", short: "h", default: false }, "repo-root": { type: "string" },
+        "project-id": { type: "string" }, "scenario-lock": { type: "string" },
+        "index-cache-dir": { type: "string" }, output: { type: "string" },
+        generation: { type: "string" }, "poll-ms": { type: "string" }, "timeout-ms": { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new Error(`unknown argument: ${error.message}`, { cause: error });
   }
+  if (values.help) return { help: true };
+  const result = {
+    repoRoot: values["repo-root"], projectId: values["project-id"], scenarioLock: values["scenario-lock"],
+    indexCacheDir: values["index-cache-dir"], output: values.output,
+    generation: values.generation !== undefined ? positiveInteger(values.generation, "--generation") : 1,
+    pollMs: values["poll-ms"] !== undefined ? positiveInteger(values["poll-ms"], "--poll-ms") : 50,
+    timeoutMs: values["timeout-ms"] !== undefined ? positiveInteger(values["timeout-ms"], "--timeout-ms") : 180_000
+  };
   for (const required of ["repoRoot", "projectId", "scenarioLock", "indexCacheDir", "output"]) {
     if (!result[required]) throw new Error(`--${required.replace(/[A-Z]/g, match => `-${match.toLowerCase()}`)} is required`);
   }

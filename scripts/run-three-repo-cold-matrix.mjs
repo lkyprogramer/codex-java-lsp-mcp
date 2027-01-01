@@ -6,6 +6,7 @@ import { createWriteStream, existsSync } from "node:fs";
 import { access, chmod, copyFile, mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { parseArgs } from "node:util";
 import { createRegisteredBrokerRoot, verifyRuntime } from "./ilv2-mac-contracts.mjs";
 import {
   aggregateJavaIndexRpcSidecar,
@@ -882,36 +883,34 @@ function streamFinished(stream) {
 }
 
 export function parseCli(args) {
-  const options = new Map();
-  const flags = new Set();
-  const candidateEnvPairs = [];
-  const baselineEnvPairs = [];
-  for (let index = 0; index < args.length; index += 1) {
-    const key = args[index];
-    if (key === "--help" || key === "--keep-worktrees" || key === "--diagnostic-rpc-sidecar") {
-      flags.add(key);
-      continue;
-    }
-    if (!key.startsWith("--") || index + 1 >= args.length) throw new Error(`invalid argument: ${key}`);
-    const value = args[index + 1];
-    index += 1;
-    if (key === "--candidate-env") {
-      candidateEnvPairs.push(parseEnvAssignment(value, key));
-      continue;
-    }
-    if (key === "--baseline-env") {
-      baselineEnvPairs.push(parseEnvAssignment(value, key));
-      continue;
-    }
-    options.set(key, value);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        help: { type: "boolean", default: false }, "keep-worktrees": { type: "boolean", default: false },
+        "diagnostic-rpc-sidecar": { type: "boolean", default: false },
+        "candidate-env": { type: "string", multiple: true }, "baseline-env": { type: "string", multiple: true },
+        "candidate-root": { type: "string" }, "comparison-policy": { type: "string" },
+        "candidate-continue": { type: "string" }, "p95-limit": { type: "string" },
+        baseline: { type: "string" }, "output-dir": { type: "string" }, runs: { type: "string" },
+        lishuedu: { type: "string" }, cipherlink: { type: "string" }, "exam-parent-v3": { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new Error(`invalid argument: ${error.message}`, { cause: error });
   }
-  if (flags.has("--help")) return { help: true };
-  const candidateRoot = options.get("--candidate-root") || scriptRoot;
-  const comparisonPolicy = options.get("--comparison-policy") || COMPARISON_POLICY_EXECUTABLE;
+  if (values.help) return { help: true };
+  const candidateEnvPairs = (values["candidate-env"] ?? []).map(value => parseEnvAssignment(value, "--candidate-env"));
+  const baselineEnvPairs = (values["baseline-env"] ?? []).map(value => parseEnvAssignment(value, "--baseline-env"));
+  const candidateRoot = values["candidate-root"] || scriptRoot;
+  const comparisonPolicy = values["comparison-policy"] || COMPARISON_POLICY_EXECUTABLE;
   if (comparisonPolicy !== COMPARISON_POLICY_EXECUTABLE && comparisonPolicy !== COMPARISON_POLICY_ENV_LOCKED) {
     throw new Error("--comparison-policy must be executable-code-baseline or env-locked-same-tree");
   }
-  if (options.get("--candidate-continue")) {
+  if (values["candidate-continue"]) {
     throw new Error("retrieval continuation was removed in JIN N0");
   }
   const oldTreatment = {
@@ -932,25 +931,25 @@ export function parseCli(args) {
     && fingerprintTreatment(oldTreatment) === fingerprintTreatment(newTreatment)) {
     throw new Error("env-locked-same-tree requires different old/new treatments");
   }
-  const p95Limit = numberOption(options.get("--p95-limit"), P95_STRICT_RATIO, "--p95-limit");
+  const p95Limit = numberOption(values["p95-limit"], P95_STRICT_RATIO, "--p95-limit");
   // The strict p95 contract fixes the ratio: a looser --p95-limit cannot be run under it.
-  if (!flags.has("--help") && p95Limit !== P95_STRICT_RATIO) throw new Error(`--p95-limit must be ${P95_STRICT_RATIO} under ${P95_CONTRACT_STRICT}`);
+  if (!values.help && p95Limit !== P95_STRICT_RATIO) throw new Error(`--p95-limit must be ${P95_STRICT_RATIO} under ${P95_CONTRACT_STRICT}`);
   return {
-    help: flags.has("--help"),
-    keepWorktrees: flags.has("--keep-worktrees"),
-    diagnosticRpcSidecar: flags.has("--diagnostic-rpc-sidecar"),
+    help: values.help,
+    keepWorktrees: values["keep-worktrees"],
+    diagnosticRpcSidecar: values["diagnostic-rpc-sidecar"],
     candidateRoot,
-    baseline: required(options.get("--baseline") || process.env.THREE_REPO_BASELINE_SHA, "--baseline"),
-    outputDir: required(options.get("--output-dir"), "--output-dir"),
-    runs: numberOption(options.get("--runs"), 5, "--runs"),
+    baseline: required(values.baseline || process.env.THREE_REPO_BASELINE_SHA, "--baseline"),
+    outputDir: required(values["output-dir"], "--output-dir"),
+    runs: numberOption(values.runs, 5, "--runs"),
     p95Limit,
     comparisonPolicy,
     oldTreatment,
     newTreatment,
     repositories: {
-      lishuedu: required(options.get("--lishuedu") || process.env.LISHUEDU_ROOT, "--lishuedu or LISHUEDU_ROOT"),
-      cipherlink: required(options.get("--cipherlink") || process.env.CIPHERLINK_ROOT, "--cipherlink or CIPHERLINK_ROOT"),
-      "exam-parent-v3": required(options.get("--exam-parent-v3") || process.env.EXAM_PARENT_V3_ROOT, "--exam-parent-v3 or EXAM_PARENT_V3_ROOT")
+      lishuedu: required(values.lishuedu || process.env.LISHUEDU_ROOT, "--lishuedu or LISHUEDU_ROOT"),
+      cipherlink: required(values.cipherlink || process.env.CIPHERLINK_ROOT, "--cipherlink or CIPHERLINK_ROOT"),
+      "exam-parent-v3": required(values["exam-parent-v3"] || process.env.EXAM_PARENT_V3_ROOT, "--exam-parent-v3 or EXAM_PARENT_V3_ROOT")
     }
   };
 }

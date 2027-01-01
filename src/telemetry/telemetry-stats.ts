@@ -5,6 +5,7 @@
 // pos: Read-only owner diagnostics behind `daemonctl.sh stats`. Never touches the daemon or the index.
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { parseRequestDiagnostics, parseSymbolQueryTelemetry, type RequestDiagnostics, type SymbolQueryTelemetry } from "./request-diagnostics.js";
 
 const DAY_MS = 86400000;
@@ -289,20 +290,35 @@ function pairs(counts: Record<string, number>): string {
 }
 
 export function parseStatsArgs(argv: readonly string[]): { dir: string; sinceDays: number; json: boolean } {
-  let dir: string | undefined;
-  let sinceDays = 7;
-  let json = false;
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === "--json") json = true;
-    else if (arg === "--dir") dir = argv[++index];
-    else if (arg === "--since") {
-      const match = /^(\d{1,3})d$/.exec(argv[++index] ?? "");
-      const days = match ? Number(match[1]) : 0;
-      if (days < 1 || days > 365) throw new Error("--since must be 1d..365d");
-      sinceDays = days;
-    } else throw new Error(`unknown argument: ${arg ?? ""}`);
+  let values: { dir?: string; since?: string; json: boolean };
+  try {
+    ({ values } = parseArgs({
+      args: [...argv],
+      options: {
+        dir: { type: "string" },
+        since: { type: "string" },
+        json: { type: "boolean", default: false }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    const message = error instanceof Error ? error.message : String(error);
+    if (code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") {
+      if (message.includes("--since")) throw new Error("--since must be 1d..365d", { cause: error });
+      if (message.includes("--dir")) throw new Error("--dir <absolute telemetry directory> is required", { cause: error });
+    }
+    throw new Error(`unknown argument: ${message}`, { cause: error });
   }
+  let sinceDays = 7;
+  if (values.since !== undefined) {
+    const match = /^(\d{1,3})d$/.exec(values.since);
+    const days = match ? Number(match[1]) : 0;
+    if (days < 1 || days > 365) throw new Error("--since must be 1d..365d");
+    sinceDays = days;
+  }
+  const { dir, json } = values;
   if (!dir || !path.isAbsolute(dir)) throw new Error("--dir <absolute telemetry directory> is required");
   return { dir, sinceDays, json };
 }

@@ -12,6 +12,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { execFileSync } from "node:child_process";
 import { writeFileAtomic } from "../atomic-file.js";
 import {
@@ -102,30 +103,36 @@ const PREPARE_MODES: readonly PrepareMode[] = ["none", "progress-idle", "documen
 const OPERATIONS: readonly FirstTouchOperation[] = ["definition", "implementation", "references", "type-hierarchy"];
 
 export function parseCli(args: string[]): SemanticFirstTouchCli {
-  const values = new Map<string, string>();
-  for (let index = 0; index < args.length; index += 1) {
-    const key = args[index];
-    if (key.startsWith("--")) {
-      const value = args[index + 1];
-      if (value === undefined || value.startsWith("--")) {
-        throw new Error(`${key} requires a value`);
-      }
-      values.set(key, value);
-      index += 1;
-    }
-  }
+  const { values } = parseArgs({
+    args,
+    options: {
+      "repo-root": { type: "string" }, "project-id": { type: "string" }, "workspace-state": { type: "string" },
+      prepare: { type: "string" }, operation: { type: "string" }, runs: { type: "string" },
+      "timeout-ms": { type: "string" }, output: { type: "string" },
+      "anchor-file": { type: "string" }, "anchor-line": { type: "string" }, "anchor-column": { type: "string" }
+    },
+    strict: false, allowPositionals: true
+  });
+  const option = (name: keyof typeof values): string | undefined => {
+    const value = values[name];
+    if (value === undefined) return undefined;
+    if (typeof value !== "string" || value.startsWith("--")) throw new Error(`--${name} requires a value`);
+    return value;
+  };
+  const anchorLine = option("anchor-line");
+  const anchorColumn = option("anchor-column");
   return {
-    repoRoot: required(values.get("--repo-root"), "--repo-root"),
-    projectId: required(values.get("--project-id"), "--project-id"),
-    workspaceState: enumArg(required(values.get("--workspace-state"), "--workspace-state"), WORKSPACE_STATES, "--workspace-state"),
-    prepare: enumArg(values.get("--prepare") ?? "none", PREPARE_MODES, "--prepare"),
-    operation: enumArg(required(values.get("--operation"), "--operation"), OPERATIONS, "--operation"),
-    runs: positiveInt(values.get("--runs") ?? "10", "--runs"),
-    timeoutMs: positiveInt(values.get("--timeout-ms") ?? "60000", "--timeout-ms"),
-    output: values.get("--output"),
-    anchorFile: values.get("--anchor-file"),
-    anchorLine: values.get("--anchor-line") ? positiveInt(values.get("--anchor-line")!, "--anchor-line") : undefined,
-    anchorColumn: values.get("--anchor-column") ? positiveInt(values.get("--anchor-column")!, "--anchor-column") : undefined
+    repoRoot: required(option("repo-root"), "--repo-root"),
+    projectId: required(option("project-id"), "--project-id"),
+    workspaceState: enumArg(required(option("workspace-state"), "--workspace-state"), WORKSPACE_STATES, "--workspace-state"),
+    prepare: enumArg(option("prepare") ?? "none", PREPARE_MODES, "--prepare"),
+    operation: enumArg(required(option("operation"), "--operation"), OPERATIONS, "--operation"),
+    runs: positiveInt(option("runs") ?? "10", "--runs"),
+    timeoutMs: positiveInt(option("timeout-ms") ?? "60000", "--timeout-ms"),
+    output: option("output"),
+    anchorFile: option("anchor-file"),
+    anchorLine: anchorLine ? positiveInt(anchorLine, "--anchor-line") : undefined,
+    anchorColumn: anchorColumn ? positiveInt(anchorColumn, "--anchor-column") : undefined
   };
 }
 

@@ -7,6 +7,7 @@ import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "nod
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { parseArgs } from "node:util";
 import {
   createDetachedLocalClone,
   dependencyTreeInventory,
@@ -37,30 +38,41 @@ const SOURCE_LOCK_FILES = [
 ];
 
 export function parseProgressiveMatrixCli(args) {
-  const options = new Map();
-  for (let index = 0; index < args.length; index += 1) {
-    const key = args[index];
-    if (key === "--help" || key === "-h") return { help: true };
-    if (!key.startsWith("--") || index + 1 >= args.length) throw new Error(`invalid argument: ${key}`);
-    options.set(key, args[++index]);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        help: { type: "boolean", short: "h", default: false }, "candidate-root": { type: "string" },
+        "output-dir": { type: "string" }, "scenario-lock": { type: "string" },
+        runs: { type: "string" }, generation: { type: "string" }, "poll-ms": { type: "string" },
+        "timeout-ms": { type: "string" }, lishuedu: { type: "string" },
+        cipherlink: { type: "string" }, "exam-parent-v3": { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new Error(`invalid argument: ${error.message}`, { cause: error });
   }
-  const runs = Number(options.get("--runs") ?? PROGRESSIVE_RUNS);
-  const generation = positiveInteger(options.get("--generation") ?? "1", "--generation");
-  const pollMs = positiveInteger(options.get("--poll-ms") ?? "50", "--poll-ms");
-  const timeoutMs = positiveInteger(options.get("--timeout-ms") ?? "180000", "--timeout-ms");
+  if (values.help) return { help: true };
+  const runs = Number(values.runs ?? PROGRESSIVE_RUNS);
+  const generation = positiveInteger(values.generation ?? "1", "--generation");
+  const pollMs = positiveInteger(values["poll-ms"] ?? "50", "--poll-ms");
+  const timeoutMs = positiveInteger(values["timeout-ms"] ?? "180000", "--timeout-ms");
   if (runs !== PROGRESSIVE_RUNS) throw new Error(`formal progressive gate requires --runs ${PROGRESSIVE_RUNS}`);
   return {
-    candidateRoot: options.get("--candidate-root") ?? scriptRoot,
-    outputDir: required(options.get("--output-dir"), "--output-dir"),
-    scenarioLock: options.get("--scenario-lock") ?? "golden/progressive-index-v1.json",
+    candidateRoot: values["candidate-root"] ?? scriptRoot,
+    outputDir: required(values["output-dir"], "--output-dir"),
+    scenarioLock: values["scenario-lock"] ?? "golden/progressive-index-v1.json",
     runs,
     generation,
     pollMs,
     timeoutMs,
     repositories: {
-      lishuedu: required(options.get("--lishuedu"), "--lishuedu"),
-      cipherlink: required(options.get("--cipherlink"), "--cipherlink"),
-      "exam-parent-v3": required(options.get("--exam-parent-v3"), "--exam-parent-v3")
+      lishuedu: required(values.lishuedu, "--lishuedu"),
+      cipherlink: required(values.cipherlink, "--cipherlink"),
+      "exam-parent-v3": required(values["exam-parent-v3"], "--exam-parent-v3")
     }
   };
 }

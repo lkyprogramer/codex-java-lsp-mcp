@@ -7,7 +7,7 @@ import { execFile as execFileCb } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { promisify } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import Parser from "tree-sitter";
 
 const execFile = promisify(execFileCb);
@@ -22,21 +22,30 @@ const DEFAULT_MIN_TASKS = 30;
 const FALLBACK_MIN_TASKS = 20;
 
 function parseCli(args) {
-  const options = new Map();
-  for (let index = 0; index < args.length; index += 1) {
-    const key = args[index];
-    if (key === "--help" || key === "-h") return { help: true };
-    if (!key.startsWith("--") || index + 1 >= args.length) throw new Error(`invalid argument: ${key}`);
-    options.set(key, args[++index]);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        help: { type: "boolean", short: "h", default: false }, repo: { type: "string" },
+        project: { type: "string" }, output: { type: "string" },
+        "min-tasks": { type: "string" }, "holdout-ratio": { type: "string" }, "max-commits": { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new Error(`invalid argument: ${error.message}`, { cause: error });
   }
+  if (values.help) return { help: true };
   return {
     help: false,
-    repo: options.get("--repo"),
-    project: options.get("--project"),
-    output: options.get("--output"),
-    minTasks: Number(options.get("--min-tasks") || DEFAULT_MIN_TASKS),
-    holdoutRatio: Number(options.get("--holdout-ratio") || 0.3),
-    maxCommits: options.get("--max-commits") ? Number(options.get("--max-commits")) : undefined
+    repo: values.repo,
+    project: values.project,
+    output: values.output,
+    minTasks: Number(values["min-tasks"] || DEFAULT_MIN_TASKS),
+    holdoutRatio: Number(values["holdout-ratio"] || 0.3),
+    maxCommits: values["max-commits"] ? Number(values["max-commits"]) : undefined
   };
 }
 

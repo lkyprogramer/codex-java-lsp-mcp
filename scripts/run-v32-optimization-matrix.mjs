@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { parseArgs } from "node:util";
 import { countProductionTs } from "./count-production-ts.mjs";
 import {
   JAVA_INDEX_RPC_SIDECAR_ROLE,
@@ -792,36 +793,43 @@ function runColdMatrix(cli) {
 }
 
 function parseCli(args) {
-  const options = new Map();
-  const flags = new Set();
-  for (let index = 0; index < args.length; index += 1) {
-    const key = args[index];
-    if (key === "--help" || key === "--allow-gate-failure" || key === "--diagnostic-rpc-sidecar") {
-      flags.add(key);
-      continue;
-    }
-    if (!key.startsWith("--") || index + 1 >= args.length) throw new Error(`invalid argument: ${key}`);
-    options.set(key, args[++index]);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        help: { type: "boolean", default: false }, "allow-gate-failure": { type: "boolean", default: false },
+        "diagnostic-rpc-sidecar": { type: "boolean", default: false }, "candidate-root": { type: "string" },
+        verify: { type: "string" }, "optimization-baseline": { type: "string" },
+        baseline: { type: "string" }, "output-dir": { type: "string" },
+        "p95-limit": { type: "string" }, "task-ledger": { type: "string" },
+        lishuedu: { type: "string" }, cipherlink: { type: "string" }, "exam-parent-v3": { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new Error(`invalid argument: ${error.message}`, { cause: error });
   }
-  if (flags.has("--help")) return { help: true };
-  const candidateRoot = path.resolve(options.get("--candidate-root") || scriptRoot);
-  if (options.has("--verify")) {
-    return { candidateRoot, verify: options.get("--verify") };
+  if (values.help) return { help: true };
+  const candidateRoot = path.resolve(values["candidate-root"] || scriptRoot);
+  if (values.verify !== undefined) {
+    return { candidateRoot, verify: values.verify };
   }
   return {
     candidateRoot,
-    optimizationBaseline: frozenOptimizationBaseline(options.get("--optimization-baseline")),
-    baseline: required(options.get("--baseline"), "--baseline"),
-    outputDir: required(options.get("--output-dir"), "--output-dir"),
-    p95Limit: numeric(options.get("--p95-limit"), 1.25, "--p95-limit"),
-    allowColdGateFailure: flags.has("--allow-gate-failure"),
-    diagnosticRpcSidecar: flags.has("--diagnostic-rpc-sidecar"),
-    taskLedgerFile: options.get("--task-ledger"),
-    verify: options.get("--verify"),
+    optimizationBaseline: frozenOptimizationBaseline(values["optimization-baseline"]),
+    baseline: required(values.baseline, "--baseline"),
+    outputDir: required(values["output-dir"], "--output-dir"),
+    p95Limit: numeric(values["p95-limit"], 1.25, "--p95-limit"),
+    allowColdGateFailure: values["allow-gate-failure"],
+    diagnosticRpcSidecar: values["diagnostic-rpc-sidecar"],
+    taskLedgerFile: values["task-ledger"],
+    verify: values.verify,
     repositories: {
-      lishuedu: required(options.get("--lishuedu"), "--lishuedu"),
-      cipherlink: required(options.get("--cipherlink"), "--cipherlink"),
-      "exam-parent-v3": required(options.get("--exam-parent-v3"), "--exam-parent-v3")
+      lishuedu: required(values.lishuedu, "--lishuedu"),
+      cipherlink: required(values.cipherlink, "--cipherlink"),
+      "exam-parent-v3": required(values["exam-parent-v3"], "--exam-parent-v3")
     }
   };
 }

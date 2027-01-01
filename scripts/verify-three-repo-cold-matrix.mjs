@@ -4,6 +4,7 @@
 // pos: Shared verifier for Task 30 and later ranking/framework changes.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { sha256 } from "./isolation-utils.mjs";
 
 export const MATRIX_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
@@ -885,23 +886,30 @@ export class MatrixValidationError extends Error {
 }
 
 function parseCli(args) {
-  const options = new Map();
-  for (let index = 0; index < args.length; index += 1) {
-    const key = args[index];
-    if (key === "--help") return { help: true };
-    if (!key.startsWith("--") || index + 1 >= args.length) {
-      throw new MatrixValidationError(`invalid argument: ${key}`);
-    }
-    options.set(key, args[index + 1]);
-    index += 1;
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        help: { type: "boolean", default: false }, "matrix-dir": { type: "string" },
+        "expected-runs": { type: "string" }, "p95-limit": { type: "string" },
+        manifest: { type: "string" }, "summary-file": { type: "string" },
+        "require-p95-contract": { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new MatrixValidationError(`invalid argument: ${error.message}`);
   }
+  if (values.help) return { help: true };
   return {
-    matrixDir: options.get("--matrix-dir"),
-    expectedRuns: numberOption(options.get("--expected-runs"), 5, "--expected-runs"),
-    p95Limit: numberOption(options.get("--p95-limit"), 1.25, "--p95-limit"),
-    manifestFile: options.get("--manifest"),
-    summaryFile: options.get("--summary-file"),
-    requireP95Contract: options.get("--require-p95-contract")
+    matrixDir: values["matrix-dir"],
+    expectedRuns: numberOption(values["expected-runs"], 5, "--expected-runs"),
+    p95Limit: numberOption(values["p95-limit"], 1.25, "--p95-limit"),
+    manifestFile: values.manifest,
+    summaryFile: values["summary-file"],
+    requireP95Contract: values["require-p95-contract"]
   };
 }
 

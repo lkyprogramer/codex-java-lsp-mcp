@@ -9,6 +9,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { parseArgs } from "node:util";
 import { z } from "zod";
 import {
   createDetachedLocalClone,
@@ -505,26 +506,30 @@ function applyIsolatedEnv(root) {
 }
 
 function parseCli(args) {
-  const options = new Map();
-  const flags = new Set();
-  for (let index = 0; index < args.length; index += 1) {
-    const key = args[index];
-    if (key === "--help") {
-      flags.add(key);
-      continue;
-    }
-    if (!key.startsWith("--") || index + 1 >= args.length) throw new Error(`invalid argument: ${key}`);
-    options.set(key, args[++index]);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        help: { type: "boolean", default: false }, "candidate-root": { type: "string" },
+        "output-dir": { type: "string" }, iterations: { type: "string" },
+        lishuedu: { type: "string" }, cipherlink: { type: "string" }, "exam-parent-v3": { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new Error(`invalid argument: ${error.message}`, { cause: error });
   }
-  if (flags.has("--help")) return { help: true };
+  if (values.help) return { help: true };
   return {
-    candidateRoot: options.get("--candidate-root") || scriptRoot,
-    outputDir: required(options.get("--output-dir"), "--output-dir"),
-    iterations: positiveInteger(options.get("--iterations") || "10", "--iterations"),
+    candidateRoot: values["candidate-root"] || scriptRoot,
+    outputDir: required(values["output-dir"], "--output-dir"),
+    iterations: positiveInteger(values.iterations || "10", "--iterations"),
     repositories: {
-      lishuedu: required(options.get("--lishuedu"), "--lishuedu"),
-      cipherlink: required(options.get("--cipherlink"), "--cipherlink"),
-      "exam-parent-v3": required(options.get("--exam-parent-v3"), "--exam-parent-v3")
+      lishuedu: required(values.lishuedu, "--lishuedu"),
+      cipherlink: required(values.cipherlink, "--cipherlink"),
+      "exam-parent-v3": required(values["exam-parent-v3"], "--exam-parent-v3")
     }
   };
 }

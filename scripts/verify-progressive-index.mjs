@@ -4,6 +4,7 @@
 // pos: V3.2-16/17/18 verifier; deliberately separate from the cold Token gate.
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { isWithin, sha256 } from "./isolation-utils.mjs";
 
 export const PROGRESSIVE_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
@@ -350,17 +351,26 @@ function stableJson(value) {
 }
 
 function parseCli(args) {
-  const options = new Map();
-  for (let index = 0; index < args.length; index += 2) {
-    const key = args[index];
-    if (key === "--help" || key === "-h") return { help: true };
-    if (!key?.startsWith("--") || index + 1 >= args.length) throw new Error(`invalid argument: ${key}`);
-    options.set(key, args[index + 1]);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        help: { type: "boolean", short: "h", default: false },
+        "baseline-manifest": { type: "string" }, "candidate-manifest": { type: "string" },
+        "summary-file": { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new Error(`invalid argument: ${error.message}`, { cause: error });
   }
+  if (values.help) return { help: true };
   return {
-    baselineManifest: options.get("--baseline-manifest"),
-    candidateManifest: options.get("--candidate-manifest"),
-    summaryFile: options.get("--summary-file")
+    baselineManifest: values["baseline-manifest"],
+    candidateManifest: values["candidate-manifest"],
+    summaryFile: values["summary-file"]
   };
 }
 

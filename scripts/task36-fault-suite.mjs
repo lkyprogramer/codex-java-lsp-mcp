@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { parseArgs } from "node:util";
 import { sha256 } from "./isolation-utils.mjs";
 import { selectedSubtests } from "./task36-tap-evidence.mjs";
 
@@ -216,27 +217,37 @@ async function writeJsonAtomically(file, value) {
 }
 
 function parseCli(argv) {
-  let output;
-  let caseTimeoutMs = DEFAULT_CASE_TIMEOUT_MS;
-  for (let index = 0; index < argv.length; index += 1) {
-    const argument = argv[index];
-    if (argument === "--help") return { help: true };
-    if (argument === "--output") {
-      output = argv[++index];
-      if (!output || output.startsWith("--")) throw new Error("--output requires a file path");
-      continue;
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      options: {
+        help: { type: "boolean", default: false },
+        output: { type: "string" },
+        "case-timeout-ms": { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    if (error.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") {
+      if (error.message.includes("--output")) throw new Error("--output requires a file path", { cause: error });
+      if (error.message.includes("--case-timeout-ms")) throw new Error("--case-timeout-ms requires a positive integer", { cause: error });
     }
-    if (argument === "--case-timeout-ms") {
-      const raw = argv[++index];
-      caseTimeoutMs = Number(raw);
-      if (!Number.isInteger(caseTimeoutMs) || caseTimeoutMs <= 0) {
-        throw new Error("--case-timeout-ms requires a positive integer");
-      }
-      continue;
-    }
-    throw new Error(`unknown argument: ${argument}`);
+    throw new Error(`unknown argument: ${error.message}`, { cause: error });
   }
-  return { help: false, output, caseTimeoutMs };
+  if (values.help) return { help: true };
+  if (values.output !== undefined && (!values.output || values.output.startsWith("--"))) {
+    throw new Error("--output requires a file path");
+  }
+  let caseTimeoutMs = DEFAULT_CASE_TIMEOUT_MS;
+  if (values["case-timeout-ms"] !== undefined) {
+    caseTimeoutMs = Number(values["case-timeout-ms"]);
+    if (!Number.isInteger(caseTimeoutMs) || caseTimeoutMs <= 0) {
+      throw new Error("--case-timeout-ms requires a positive integer");
+    }
+  }
+  return { help: false, output: values.output, caseTimeoutMs };
 }
 
 function printUsage() {

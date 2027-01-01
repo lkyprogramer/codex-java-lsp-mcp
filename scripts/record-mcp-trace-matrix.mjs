@@ -6,7 +6,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import { sha256 } from "./isolation-utils.mjs";
 
 const exec = promisify(execFile);
@@ -499,30 +499,43 @@ async function writeExclusive(file, value) {
 }
 
 function parseCli(args) {
-  const mode = args.shift();
-  const options = new Map();
-  for (let index = 0; index < args.length; index += 1) {
-    const key = args[index];
-    if (key === "--help" || key === "-h") return { help: true };
-    if (!key.startsWith("--") || index + 1 >= args.length) throw new TraceValidationError(`invalid argument: ${key}`);
-    options.set(key, args[++index]);
+  let values;
+  let positionals;
+  try {
+    ({ values, positionals } = parseArgs({
+      args,
+      options: {
+        help: { type: "boolean", short: "h", default: false }, events: { type: "string" },
+        "tool-schema": { type: "string" }, "golden-dir": { type: "string" },
+        "artifact-root": { type: "string" }, lishuedu: { type: "string" },
+        cipherlink: { type: "string" }, "exam-parent-v3": { type: "string" },
+        output: { type: "string" }, trace: { type: "string" }
+      },
+      strict: true,
+      allowPositionals: true
+    }));
+  } catch (error) {
+    throw new TraceValidationError(`invalid argument: ${error.message}`);
   }
+  if (values.help) return { help: true };
+  if (positionals.length > 1) throw new TraceValidationError(`invalid argument: ${positionals[1]}`);
+  const mode = positionals[0];
   if (mode !== "record" && mode !== "replay") throw new TraceValidationError("mode must be record or replay");
-  const events = required(options.get("--events"), "--events");
-  const toolSchema = required(options.get("--tool-schema"), "--tool-schema");
+  const events = required(values.events, "--events");
+  const toolSchema = required(values["tool-schema"], "--tool-schema");
   return {
     mode,
     events,
     toolSchema,
-    goldenDir: options.get("--golden-dir") ?? path.join(scriptRoot, "golden"),
-    artifactRoot: options.get("--artifact-root") ?? path.dirname(path.resolve(events)),
+    goldenDir: values["golden-dir"] ?? path.join(scriptRoot, "golden"),
+    artifactRoot: values["artifact-root"] ?? path.dirname(path.resolve(events)),
     repositories: {
-      lishuedu: required(options.get("--lishuedu"), "--lishuedu"),
-      cipherlink: required(options.get("--cipherlink"), "--cipherlink"),
-      "exam-parent-v3": required(options.get("--exam-parent-v3"), "--exam-parent-v3")
+      lishuedu: required(values.lishuedu, "--lishuedu"),
+      cipherlink: required(values.cipherlink, "--cipherlink"),
+      "exam-parent-v3": required(values["exam-parent-v3"], "--exam-parent-v3")
     },
-    output: mode === "record" ? required(options.get("--output"), "--output") : options.get("--output"),
-    trace: mode === "replay" ? required(options.get("--trace"), "--trace") : undefined
+    output: mode === "record" ? required(values.output, "--output") : values.output,
+    trace: mode === "replay" ? required(values.trace, "--trace") : undefined
   };
 }
 

@@ -367,7 +367,7 @@
   },
   "src/benchmark/measure-query-load.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 6
+      "count": 1
     },
     "complexity": {
       "count": 1
@@ -419,7 +419,7 @@
   },
   "src/benchmark/semantic-first-touch.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 6
+      "count": 4
     }
   },
   "src/benchmark/task36-mutation-matrix.ts": {

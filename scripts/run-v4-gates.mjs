@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { verifyRuntime } from "./ilv2-mac-contracts.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -60,15 +61,19 @@ export const GATE_PROFILES = {
 };
 
 function parseCli(args) {
-  let profile = "pr";
-  let output;
-  for (let index = 0; index < args.length; index += 1) {
-    if (args[index] === "--profile") profile = args[++index];
-    else if (args[index] === "--output") output = args[++index];
-    else throw new Error(`unknown argument: ${args[index]}`);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: { profile: { type: "string", default: "pr" }, output: { type: "string" } },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new Error(`unknown argument: ${error.message}`, { cause: error });
   }
-  if (!GATE_PROFILES[profile]) throw new Error(`--profile must be ${Object.keys(GATE_PROFILES).join("|")}`);
-  return { profile, output };
+  if (!GATE_PROFILES[values.profile]) throw new Error(`--profile must be ${Object.keys(GATE_PROFILES).join("|")}`);
+  return { profile: values.profile, output: values.output };
 }
 
 async function runStep(args) {

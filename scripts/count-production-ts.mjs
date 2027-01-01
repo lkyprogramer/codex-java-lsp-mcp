@@ -6,7 +6,7 @@ import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import { sha256 } from "./isolation-utils.mjs";
 import { stableJson } from "./harness-utils.mjs";
 
@@ -121,17 +121,22 @@ function execFileBuffer(command, args) {
 }
 
 function parseCli(args) {
-  const cli = { root: scriptRoot };
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--root") cli.root = args[++index];
-    else if (arg === "--revision") cli.revision = args[++index];
-    else if (arg === "--output") cli.output = args[++index];
-    else if (arg === "--verify") cli.verify = args[++index];
-    else if (arg === "--help" || arg === "-h") cli.help = true;
-    else throw new Error(`unknown argument: ${arg}`);
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: {
+        root: { type: "string", default: scriptRoot }, revision: { type: "string" },
+        output: { type: "string" }, verify: { type: "string" },
+        help: { type: "boolean", short: "h", default: false }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    throw new Error(`unknown argument: ${error.message}`, { cause: error });
   }
-  return cli;
+  return { root: values.root, revision: values.revision, output: values.output, verify: values.verify, help: values.help };
 }
 
 async function main() {

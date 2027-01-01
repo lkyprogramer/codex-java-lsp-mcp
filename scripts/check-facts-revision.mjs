@@ -9,6 +9,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 
 /**
  * Directories whose code can decide fact rows (extraction, resolution, edges, graph, search documents,
@@ -29,16 +30,22 @@ const VERSIONS = [
   { file: "src/java-index/stable-id.ts", name: "STABLE_ID_VERSION" }
 ];
 
-const args = process.argv.slice(2);
-let baseRef = "origin/main";
-let ack;
 const usage = message => { console.error(message); process.exit(2); };
-for (let index = 0; index < args.length; index += 1) {
-  const value = () => args[index + 1] && !args[index + 1].startsWith("--") ? args[++index] : usage(`${args[index]} needs a value`);
-  if (args[index] === "--base") baseRef = value();
-  else if (args[index] === "--ack") ack = value();
-  else usage(`unknown argument ${args[index]}`);
+let parsed;
+try {
+  ({ values: parsed } = parseArgs({
+    args: process.argv.slice(2),
+    options: { base: { type: "string", default: "origin/main" }, ack: { type: "string" } },
+    strict: true,
+    allowPositionals: false
+  }));
+} catch (error) {
+  usage(error.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" ? error.message : `unknown argument ${error.message}`);
 }
+if (parsed.base.startsWith("--")) usage("--base needs a value");
+if (parsed.ack?.startsWith("--")) usage("--ack needs a value");
+const baseRef = parsed.base;
+const ack = parsed.ack;
 
 // Exit 2, not 1, when git itself fails: a tool error is not a gate failure.
 const git = (...argv) => {

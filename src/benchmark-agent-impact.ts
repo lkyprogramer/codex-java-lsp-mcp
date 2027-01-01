@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { parseArgs } from "node:util";
 import { AgentRouter, type ImpactInternalObserver } from "./agent-router/index.js";
 import {
   asImpactResult,
@@ -228,22 +229,21 @@ function parseCli(args: string[], root: string): Cli {
   if (args.includes("--retrieval-enabled") || args.includes("--continue-policy")) {
     throw new Error("retrieval continuation was removed in JIN N0");
   }
-  const values = new Map<string, string | true>();
-  for (let index = 0; index < args.length; index += 1) {
-    const item = args[index];
-    if (item === "--list-scenarios" || item === "--payload-projections") {
-      values.set(item, true);
-      continue;
-    }
-    if (item.startsWith("--")) {
-      values.set(item, args[index + 1]);
-      index += 1;
-    }
-  }
-  const projectId = stringArg(values, "--project-id", "lishuedu");
-  const warmState = stringArg(values, "--warm-state", "cold-nolsp") as WarmState;
-  const mode = stringArg(values, "--mode", "balanced") as ImpactOptions["mode"];
-  const semanticPolicy = stringArg(values, "--semantic-policy", "auto") as ImpactOptions["semanticPolicy"];
+  const stringOptions = Object.fromEntries([
+    "project-id", "warm-state", "mode", "semantic-policy", "repo-root", "index-cache-dir",
+    "scenarios", "layout-profile", "verbosity", "runs", "read-plan-max-items", "read-plan-max-bytes",
+    "strategy", "exclude-framework-adapter", "deadline-ms", "index-prepare-timeout-ms"
+  ].map(name => [name, { type: "string" as const }]));
+  const { values } = parseArgs({
+    args,
+    options: { "list-scenarios": { type: "boolean", default: false }, "payload-projections": { type: "boolean", default: false }, ...stringOptions },
+    strict: false,
+    allowPositionals: true
+  });
+  const projectId = stringArg(values, "project-id", "lishuedu");
+  const warmState = stringArg(values, "warm-state", "cold-nolsp") as WarmState;
+  const mode = stringArg(values, "mode", "balanced") as ImpactOptions["mode"];
+  const semanticPolicy = stringArg(values, "semantic-policy", "auto") as ImpactOptions["semanticPolicy"];
   // Match the policy java_impact will actually run under for this warm state,
   // so the derived deadline equals what a real caller gets. Using the raw
   // --semantic-policy default (auto) would budget 3000ms while a cold-nolsp
@@ -252,35 +252,35 @@ function parseCli(args: string[], root: string): Cli {
     warmState === "cold-nolsp" ? "fast" : warmState === "warm-required" ? "required" : semanticPolicy;
   const repoRoot = stringArg(
     values,
-    "--repo-root",
+    "repo-root",
     process.env.LISHUEDU_ROOT || path.resolve(root, "..", "..")
   );
   return {
     repoRoot,
     indexCacheDir: path.resolve(stringArg(
       values,
-      "--index-cache-dir",
+      "index-cache-dir",
       repoCacheRoot(repoRoot)
     )),
-    scenarioFile: stringArg(values, "--scenarios", path.join(root, "golden", `${projectId}.scenarios.jsonl`)),
+    scenarioFile: stringArg(values, "scenarios", path.join(root, "golden", `${projectId}.scenarios.jsonl`)),
     projectId,
-    layoutProfile: stringArg(values, "--layout-profile", projectId === "exam-parent-v3" ? "maven-reactor" : projectId === "generic-java" || projectId === "java-index-v2" ? "generic-java" : "ddd-gradle"),
+    layoutProfile: stringArg(values, "layout-profile", projectId === "exam-parent-v3" ? "maven-reactor" : projectId === "generic-java" || projectId === "java-index-v2" ? "generic-java" : "ddd-gradle"),
     warmState,
     mode,
     semanticPolicy,
-    verbosity: stringArg(values, "--verbosity", "standard") as NonNullable<ImpactOptions["verbosity"]>,
-    payloadProjections: values.get("--payload-projections") === true,
-    runs: Number(stringArg(values, "--runs", "1")),
-    readPlanMaxItems: optionalPositiveIntegerArg(values, "--read-plan-max-items"),
-    readPlanMaxBytes: optionalPositiveIntegerArg(values, "--read-plan-max-bytes"),
-    listScenarios: values.get("--list-scenarios") === true,
-    strategy: stringArg(values, "--strategy", "impact") as BenchmarkStrategy,
-    excludeFrameworkAdapter: stringArg(values, "--exclude-framework-adapter", ""),
+    verbosity: stringArg(values, "verbosity", "standard") as NonNullable<ImpactOptions["verbosity"]>,
+    payloadProjections: values["payload-projections"] === true,
+    runs: Number(stringArg(values, "runs", "1")),
+    readPlanMaxItems: optionalPositiveIntegerArg(values, "read-plan-max-items"),
+    readPlanMaxBytes: optionalPositiveIntegerArg(values, "read-plan-max-bytes"),
+    listScenarios: values["list-scenarios"] === true,
+    strategy: stringArg(values, "strategy", "impact") as BenchmarkStrategy,
+    excludeFrameworkAdapter: stringArg(values, "exclude-framework-adapter", ""),
     // The same absolute deadline java_impact gives a real caller in this warm
     // state, so the benchmark measures what users actually get.
     deadlineMs: Math.min(
       MAX_REQUEST_DEADLINE_MS,
-      optionalPositiveIntegerArg(values, "--deadline-ms")
+      optionalPositiveIntegerArg(values, "deadline-ms")
         ?? defaultDeadlineMs(mode, effectivePolicy)
     ),
     // This is startup-only work and is deliberately excluded from steady P95.
@@ -289,7 +289,7 @@ function parseCli(args: string[], root: string): Cli {
     // diagnostic run without changing the benchmark's request budget.
     indexPrepareTimeoutMs: optionalPositiveIntegerArg(
       values,
-      "--index-prepare-timeout-ms"
+      "index-prepare-timeout-ms"
     ) ?? DEFAULT_INDEX_PREPARE_TIMEOUT_MS
   };
 }
@@ -595,20 +595,20 @@ function attemptPayload(
   };
 }
 
-function stringArg(values: Map<string, string | true>, name: string, fallback: string): string {
-  const value = values.get(name);
+function stringArg(values: Record<string, string | boolean | undefined>, name: string, fallback: string): string {
+  const value = values[name];
   return typeof value === "string" && value.length > 0 ? value : fallback;
 }
 
-function optionalPositiveIntegerArg(values: Map<string, string | true>, name: string, fallback?: string): number | undefined {
-  const raw = values.get(name);
+function optionalPositiveIntegerArg(values: Record<string, string | boolean | undefined>, name: string, fallback?: string): number | undefined {
+  const raw = values[name];
   const value = typeof raw === "string" && raw.length > 0 ? raw : fallback;
   if (!value) {
     return undefined;
   }
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new Error(`${name} must be a positive integer`);
+    throw new Error(`--${name} must be a positive integer`);
   }
   return parsed;
 }

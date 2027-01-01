@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { parseArgs } from "node:util";
 
 /** docs/03: 子进程总输出上限 128KiB；超过即杀进程树并记 OUTPUT_LIMIT。 */
 export const MAX_OUTPUT_BYTES = 128 * 1024;
@@ -415,29 +416,39 @@ const USAGE = `Usage: node scripts/eval-repair-adapter.mjs --kit-root DIR --task
 All roots are explicit: this tool has no personal absolute-path defaults.
 Exit codes: 0 validated success, 1 judged failure, 2 blocked/error.`;
 
-function parseArgs(argv) {
-  const options = { mode: "candidate" };
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    const value = argv[i + 1];
-    if (arg === "--help") return { help: true };
-    if (!value) throw new Error(`${arg} requires a value`);
-    if (arg === "--kit-root") options.kitRoot = value;
-    else if (arg === "--task") options.taskId = value;
-    else if (arg === "--mode") options.mode = value;
-    else if (arg === "--candidate") options.candidateRoot = value;
-    else if (arg === "--output") options.outputRoot = value;
-    else if (arg === "--timeout-ms") options.timeoutMs = Number(value);
-    else if (arg === "--python") options.python = value;
-    else if (arg === "--java-home") options.javaHome = value;
-    else throw new Error(`unknown argument ${arg}`);
-    i += 1;
+function parseCliArgs(argv) {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      options: {
+        help: { type: "boolean", default: false }, "kit-root": { type: "string" },
+        task: { type: "string" }, mode: { type: "string", default: "candidate" },
+        candidate: { type: "string" }, output: { type: "string" },
+        "timeout-ms": { type: "string" }, python: { type: "string" }, "java-home": { type: "string" }
+      },
+      strict: true,
+      allowPositionals: false
+    }));
+  } catch (error) {
+    if (error.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") throw new Error(`${error.message} (requires a value)`, { cause: error });
+    throw new Error(`unknown argument ${error.message}`, { cause: error });
   }
-  return options;
+  if (values.help) return { help: true };
+  return {
+    mode: values.mode,
+    ...(values["kit-root"] !== undefined ? { kitRoot: values["kit-root"] } : {}),
+    ...(values.task !== undefined ? { taskId: values.task } : {}),
+    ...(values.candidate !== undefined ? { candidateRoot: values.candidate } : {}),
+    ...(values.output !== undefined ? { outputRoot: values.output } : {}),
+    ...(values["timeout-ms"] !== undefined ? { timeoutMs: Number(values["timeout-ms"]) } : {}),
+    ...(values.python !== undefined ? { python: values.python } : {}),
+    ...(values["java-home"] !== undefined ? { javaHome: values["java-home"] } : {})
+  };
 }
 
 export async function main(argv = process.argv.slice(2)) {
-  const options = parseArgs(argv);
+  const options = parseCliArgs(argv);
   if (options.help) {
     process.stdout.write(`${USAGE}\n`);
     return 0;

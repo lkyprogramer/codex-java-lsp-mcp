@@ -12,6 +12,7 @@ import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import os from "node:os";
 import path from "node:path";
+import { parseArgs as parseNodeArgs } from "node:util";
 import { openIndexDb, close, type IndexDatabase } from "../java-index/sql/driver.js";
 import { ensureSchema } from "../java-index/sql/schema.js";
 import { runSqlColdBuild } from "../index-builder/cold-build.js";
@@ -41,32 +42,32 @@ interface LoadArgs {
 }
 
 export function parseArgs(argv: string[]): LoadArgs {
-  let files = 1000;
-  let workerCount: number = 1;
-  let output: string | undefined;
-  let repo: string | undefined;
-  let db: string | undefined;
-  let deadlineMs = 1000;
-  let samples = 100;
-  let writerIntervalMs = 100;
-  let steps = [1, 5, 10, 20];
-  let queries: LoadQuery[] | undefined;
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--files" && argv[i + 1]) files = Number(argv[i + 1]);
-    else if (argv[i] === "--worker-count") workerCount = Number(argv[++i]);
-    else if (argv[i] === "--output" && argv[i + 1]) output = argv[i + 1];
-    else if (argv[i] === "--repo" && argv[i + 1]) repo = path.resolve(argv[i + 1]!);
-    else if (argv[i] === "--db" && argv[i + 1]) db = path.resolve(argv[i + 1]!);
-    else if (argv[i] === "--deadline-ms" && argv[i + 1]) deadlineMs = Number(argv[i + 1]);
-    else if (argv[i] === "--samples" && argv[i + 1]) samples = Number(argv[i + 1]);
-    else if (argv[i] === "--writer-interval-ms" && argv[i + 1]) writerIntervalMs = Number(argv[i + 1]);
-    else if (argv[i] === "--steps" && argv[i + 1]) steps = argv[i + 1]!.split(",").map(Number);
-    // kind:mode:text, repeatable (e.g. --query broad:text:order)
-    else if (argv[i] === "--query" && argv[i + 1]) {
-      const [kind, mode, ...text] = argv[i + 1]!.split(":");
-      (queries ??= []).push({ kind: kind!, mode: mode as LoadQuery["mode"], query: text.join(":") });
-    }
-  }
+  const { values } = parseNodeArgs({
+    args: argv,
+    options: {
+      files: { type: "string" }, "worker-count": { type: "string" }, output: { type: "string" },
+      repo: { type: "string" }, db: { type: "string" }, "deadline-ms": { type: "string" },
+      samples: { type: "string" }, "writer-interval-ms": { type: "string" },
+      steps: { type: "string" }, query: { type: "string", multiple: true }
+    },
+    strict: false, allowPositionals: true
+  });
+  const str = (v: string | boolean | undefined): string | undefined => typeof v === "string" && v.length > 0 ? v : undefined;
+  const files = str(values.files) ? Number(values.files) : 1000;
+  const workerCount = values["worker-count"] === undefined ? 1 : typeof values["worker-count"] === "string" ? Number(values["worker-count"]) : Number.NaN;
+  const output = str(values.output);
+  const repo = str(values.repo) ? path.resolve(String(values.repo)) : undefined;
+  const db = str(values.db) ? path.resolve(String(values.db)) : undefined;
+  const deadlineMs = str(values["deadline-ms"]) ? Number(values["deadline-ms"]) : 1000;
+  const samples = str(values.samples) ? Number(values.samples) : 100;
+  const writerIntervalMs = str(values["writer-interval-ms"]) ? Number(values["writer-interval-ms"]) : 100;
+  const steps = str(values.steps) ? String(values.steps).split(",").map(Number) : [1, 5, 10, 20];
+  // kind:mode:text, repeatable (e.g. --query broad:text:order)
+  const rawQueries = (values.query ?? []).filter((item): item is string => typeof item === "string" && item.length > 0);
+  const queries = rawQueries.length > 0 ? rawQueries.map(item => {
+    const [kind = "", mode = "", ...text] = item.split(":");
+    return { kind, mode: mode as LoadQuery["mode"], query: text.join(":") };
+  }) : undefined;
   if (!Number.isInteger(files) || files < 1) throw new Error("--files must be a positive integer");
   if (workerCount !== 1 && workerCount !== 2) throw new Error("--worker-count must be 1 or 2");
   if (!output) throw new Error("--output is required");

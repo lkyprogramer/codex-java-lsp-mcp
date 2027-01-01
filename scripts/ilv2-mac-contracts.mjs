@@ -1,7 +1,7 @@
 // Shared boundary checks for the Mac lifecycle acceptance runners.
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import { realpathSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -39,11 +39,14 @@ export function isMain(meta) {
   }
 }
 export function cliOptions(args, names) {
+  const spec = Object.fromEntries(names.map(name => [name.slice(2), { type: "string" }]));
+  let tokens;
+  try { ({ tokens } = parseArgs({ args, options: spec, strict: true, allowPositionals: false, tokens: true })); }
+  catch (error) { throw new Error(`invalid option: ${error.message}`, { cause: error }); }
   const options = {};
-  for (let index = 0; index < args.length; index += 2) {
-    const name = args[index];
-    requireValue(names.includes(name) && !Object.hasOwn(options, name.slice(2)) && args[index + 1] !== undefined, `invalid option: ${name}`);
-    options[name.slice(2)] = args[index + 1];
+  for (const token of tokens) {
+    requireValue(token.kind === "option" && !Object.hasOwn(options, token.name), `invalid option: ${token.rawName}`);
+    options[token.name] = token.value;
   }
   return options;
 }

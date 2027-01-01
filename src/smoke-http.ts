@@ -1,6 +1,7 @@
 // input: One explicit loopback MCP URL and optional explicit repository root.
 // output: Machine-readable HTTP initialize/tools/status smoke result.
 // pos: Installer/doctor validation helper; never starts, stops, or registers a daemon.
+import { parseArgs } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -89,29 +90,27 @@ async function main(): Promise<void> {
 }
 
 export function parseSmokeArguments(args: string[]): SmokeArguments {
-  let urlValue: string | undefined;
-  let repoRoot: string | undefined;
-  let projectId: string | undefined;
-  let expectedBuildSha: string | undefined;
-  let start = false;
-  for (let index = 0; index < args.length; index += 1) {
-    const value = args[index];
-    if (value === "--url") urlValue = requiredValue(args, ++index, value);
-    else if (value === "--repo-root") repoRoot = requiredValue(args, ++index, value);
-    else if (value === "--project-id") projectId = requiredValue(args, ++index, value);
-    else if (value === "--expect-build") expectedBuildSha = requiredValue(args, ++index, value);
-    else if (value === "--start") start = true;
-    else throw new Error(`Unknown argument: ${value}`);
+  const options = {
+    url: { type: "string" }, "repo-root": { type: "string" }, "project-id": { type: "string" },
+    "expect-build": { type: "string" }, start: { type: "boolean", default: false }
+  } as const;
+  let values: ReturnType<typeof parseArgs<{ options: typeof options }>>["values"];
+  try { ({ values } = parseArgs({ args, options, strict: true, allowPositionals: false })); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    const message = error instanceof Error ? error.message : String(error);
+    if (code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") throw new Error(`${message} (requires a value).`, { cause: error });
+    throw new Error(`Unknown argument: ${message}`, { cause: error });
   }
-  if (!urlValue) throw new Error("--url is required.");
-  if (repoRoot && projectId) throw new Error("--repo-root and --project-id are mutually exclusive.");
-  return { url: new URL(urlValue), repoRoot, projectId, expectedBuildSha, start };
-}
-
-function requiredValue(args: string[], index: number, option: string): string {
-  const value = args[index];
-  if (!value) throw new Error(`${option} requires a value.`);
-  return value;
+  if (!values.url) throw new Error("--url is required.");
+  if (values["repo-root"] && values["project-id"]) throw new Error("--repo-root and --project-id are mutually exclusive.");
+  return {
+    url: new URL(values.url),
+    repoRoot: values["repo-root"],
+    projectId: values["project-id"],
+    expectedBuildSha: values["expect-build"],
+    start: values.start
+  };
 }
 
 function assertLoopbackUrl(url: URL): void {

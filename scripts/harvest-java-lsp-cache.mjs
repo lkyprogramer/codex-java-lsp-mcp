@@ -6,38 +6,43 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
 
 const projectRoot = path.resolve(import.meta.dirname, "..");
 
 export function parseHarvestArgs(argv) {
+  let tokens;
+  try {
+    ({ tokens } = parseArgs({
+      args: argv,
+      options: {
+        "dry-run": { type: "boolean" }, apply: { type: "boolean" },
+        "cache-base": { type: "string" }, "projects-json": { type: "string" },
+        help: { type: "boolean", short: "h" }
+      },
+      strict: true,
+      allowPositionals: false,
+      tokens: true
+    }));
+  } catch (error) {
+    if (error.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") throw new Error(`${error.message} (requires a value).`, { cause: error });
+    throw new Error(`Unknown argument: ${error.message}`, { cause: error });
+  }
   let dryRun = true;
   let cacheBase;
   let projectsJson;
-  for (let index = 0; index < argv.length; index += 1) {
-    const value = argv[index];
-    if (value === "--dry-run") {
-      dryRun = true;
-    } else if (value === "--apply") {
-      dryRun = false;
-    } else if (value === "--cache-base") {
-      cacheBase = requiredValue(argv, ++index, value);
-    } else if (value === "--projects-json") {
-      projectsJson = requiredValue(argv, ++index, value);
-    } else if (value === "--help" || value === "-h") {
-      return { help: true, dryRun: true };
-    } else {
-      throw new Error(`Unknown argument: ${value}`);
+  for (const token of tokens) {
+    if (token.kind !== "option") throw new Error(`Unknown argument: ${token.value ?? "--"}`);
+    if (token.name === "help") return { help: true, dryRun: true };
+    if (token.name === "dry-run") dryRun = true;
+    else if (token.name === "apply") dryRun = false;
+    else {
+      if (!token.value || token.value.startsWith("--")) throw new Error(`${token.rawName} requires a value.`);
+      if (token.name === "cache-base") cacheBase = token.value;
+      else if (token.name === "projects-json") projectsJson = token.value;
     }
   }
   return { dryRun, cacheBase, projectsJson, help: false };
-}
-
-function requiredValue(argv, index, option) {
-  const value = argv[index];
-  if (!value || value.startsWith("--")) {
-    throw new Error(`${option} requires a value.`);
-  }
-  return value;
 }
 
 export async function loadPinRoots(projectsJson, distRoot = path.join(projectRoot, "dist")) {
