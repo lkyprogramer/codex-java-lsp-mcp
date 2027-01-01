@@ -58,6 +58,7 @@ import type { SourceRange } from "./runtime/source-range.js";
 import { JdtlsSession } from "./jdtls-session.js";
 import { DEFAULT_TOKEN_BUDGET } from "./context-engine/context-planner.js";
 import { toCompactFromContract } from "./context-engine/compact-bridge.js";
+import { percentile } from "./telemetry/telemetry-stats.js";
 
 type BenchmarkStrategy = "impact" | "no-lsp";
 
@@ -1031,11 +1032,6 @@ function unique(values: string[]): string[] {
 
 function compactRecord(value: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
-}
-
-function percentile(sortedValues: number[], percentileValue: number): number {
-  const index = Math.min(sortedValues.length - 1, Math.max(0, Math.ceil(sortedValues.length * percentileValue) - 1));
-  return sortedValues[index];
 }
 
 function git(cwd: string, args: string[]): string | undefined {

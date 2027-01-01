@@ -4,7 +4,6 @@
 //      (real builder and query processes, sealed snapshots), tracker signals injected per mutation
 //      (native FSEvents delivery is G03B's evidence), and every observation made through one request
 //      view. Schema 2 replaces the fs.watch coordinator matrix (schema 1), whose runtime was deleted.
-import { randomBytes } from "node:crypto";
 import { chmod, mkdtemp, mkdir, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -16,7 +15,7 @@ import { RouterJavaIndex } from "../agent-router/java-index-router.js";
 import { fqnOfTypeId } from "../agent-router/framework-index-view.js";
 import { IndexOwner, type PublishEvent, type WorkspaceIndex } from "../java-index/snapshot/index-owner.js";
 import { snapshotIndexStatus, SnapshotJavaIndexClient, withRequestDefaults, withRequestView, type RequestView, type ViewLabels } from "../java-index/snapshot/request-view.js";
-import { FSEVENT_FLAGS, type TrackerSourceFactory } from "../java-index/snapshot/workspace-tracker.js";
+import { injectedSource } from "./benchmark-helpers.js";
 import { probeLayout } from "../layout-probe.js";
 import { createRequestContext } from "../runtime/request-context.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
@@ -26,7 +25,6 @@ import { resolveWorktreeIdentity } from "../worktree-identity.js";
 
 const SETTLE_TIMEOUT_MS = 120_000;
 const REQUEST_MS = 30_000;
-const FILE_MODIFIED = 0x1000 | FSEVENT_FLAGS.ItemIsFile;
 
 const CASE_IDS = [
   "method-body",
@@ -104,21 +102,6 @@ class EmptyRgRunner extends RgRunner {
   override async run(_query: RgQuery, _budget: DeadlineBudget): Promise<SearchResult> {
     return { files: [], completion: "COMPLETE", rawBytes: 0, totalMatches: 0, elapsedMs: 0 };
   }
-}
-
-/** A change source whose signals this driver emits itself, one per mutated path. */
-function injectedSource(): { factory: TrackerSourceFactory; emit(file: string): void } {
-  let onSignal: ((flags: number, file: string) => void) | undefined;
-  return {
-    factory: async listener => {
-      onSignal = listener;
-      return { epoch: randomBytes(16).toString("hex"), fence: async () => {}, stop: async () => {}, closed: new Promise<void>(() => {}) };
-    },
-    emit: file => {
-      if (!onSignal) throw new Error("tracker source not started");
-      onSignal(FILE_MODIFIED, file);
-    }
-  };
 }
 
 export async function runTask36MutationMatrix(): Promise<Task36MutationMatrix> {

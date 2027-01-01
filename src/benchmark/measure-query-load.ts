@@ -21,6 +21,9 @@ import { runStaticDiscovery, type DiscoveryResult } from "../discovery/query.js"
 import { configureSharedQueryWorker, sharedQueryWorker, type QueryWorkerStats, type QueryWorkerTiming } from "../discovery/query-worker.js";
 import { classifyQuery } from "../discovery/query-intent.js";
 import { repoCacheBase } from "../repo-layout.js";
+import { isMainModule, percentile, round3, SYNTHETIC_QUERIES, type LoadQuery } from "./benchmark-helpers.js";
+
+export type { LoadQuery } from "./benchmark-helpers.js";
 
 function isInside(file: string, dir: string): boolean {
   const relative = path.relative(path.resolve(dir), path.resolve(file));
@@ -130,16 +133,6 @@ function explainPlans(db: IndexDatabase, sampleFqn: string, sampleSimple: string
   }
   return out;
 }
-
-function percentile(values: number[], p: number): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-  return sorted[index];
-}
-
-
-export type LoadQuery = { kind: string; mode: "auto" | "exact" | "text"; query: string };
 
 export type StepLoadReport = {
   workerCount: 1 | 2;
@@ -323,13 +316,6 @@ function discover(client: SqlJavaIndexClient, repoRoot: string, query: LoadQuery
   });
 }
 
-const SYNTHETIC_QUERIES: LoadQuery[] = [
-  { kind: "rare-fqn", mode: "exact", query: "com.synth.p00000.Service00000" },
-  { kind: "common-word", mode: "text", query: "order" },
-  { kind: "broad", mode: "text", query: "order refund ledger payment" },
-  { kind: "fuzzy", mode: "auto", query: "refundOrder" }
-];
-
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   mkdirSync(args.output, { recursive: true });
@@ -444,20 +430,7 @@ function existsSyncSafe(file: string): boolean {
   }
 }
 
-function round3(value: number): number {
-  return Math.round(value * 1000) / 1000;
-}
-
-function isMainModule(): boolean {
-  if (!process.argv[1]) return false;
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(import.meta.filename);
-  } catch {
-    return false;
-  }
-}
-
-if (isMainModule()) {
+if (isMainModule(import.meta.filename)) {
   main().catch(error => {
     process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`);
     process.exit(1);

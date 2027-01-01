@@ -9,8 +9,7 @@
 //      over IPC -> head previews. It replaces the R09 driver (measure-query-load.ts), whose SQL ran on an
 //      in-process worker thread and never passed the request view or the query pool.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -23,11 +22,10 @@ import { createMcpServer } from "../mcp-server-factory.js";
 import { RepoResolver } from "../repo-resolver.js";
 import { RepoRuntimeManager } from "../repo-runtime-manager.js";
 import { IndexOwner, type PublishEvent } from "../java-index/snapshot/index-owner.js";
-import { FSEVENT_FLAGS, type TrackerSourceFactory } from "../java-index/snapshot/workspace-tracker.js";
-import { generateRepo, type LoadQuery } from "./measure-query-load.js";
+import { injectedSource, isMainModule, percentile, round3, SYNTHETIC_QUERIES, type LoadQuery } from "./benchmark-helpers.js";
+import { generateRepo } from "./measure-query-load.js";
 
 export const REQUEST_LOAD_PROTOCOL = "k29-request-path-v2";
-const FILE_MODIFIED = 0x1000 | FSEVENT_FLAGS.ItemIsFile;
 
 type RequestLoadArgs = { files: number; samples: number; steps: number[]; updateIntervalMs: number; output: string; readyTimeoutMs: number };
 
@@ -45,21 +43,6 @@ export function parseRequestLoadArgs(argv: string[]): RequestLoadArgs {
     throw new Error("invalid --files/--samples/--steps/--update-interval-ms/--ready-timeout-ms");
   }
   return { files, samples, steps, updateIntervalMs, output: path.resolve(output), readyTimeoutMs };
-}
-
-/** Signals are injected: the corpus is generated here, and edits are made and announced by the driver. */
-function injectedSource(): { factory: TrackerSourceFactory; emit(file: string): void } {
-  let onSignal: ((flags: number, file: string) => void) | undefined;
-  return {
-    factory: async listener => {
-      onSignal = listener;
-      return { epoch: randomBytes(16).toString("hex"), fence: async () => {}, stop: async () => {}, closed: new Promise<void>(() => {}) };
-    },
-    emit: file => {
-      if (!onSignal) throw new Error("tracker source not started");
-      onSignal(FILE_MODIFIED, file);
-    }
-  };
 }
 
 /** The prepare events of one public call: the owner emits them inside that call's async context. */
@@ -99,19 +82,6 @@ export type RequestStepReport = {
   wallMs: number;
 };
 
-const QUERIES: LoadQuery[] = [
-  { kind: "rare-fqn", mode: "exact", query: "com.synth.p00000.Service00000" },
-  { kind: "common-word", mode: "text", query: "order" },
-  { kind: "broad", mode: "text", query: "order refund ledger payment" },
-  { kind: "fuzzy", mode: "auto", query: "refundOrder" }
-];
-
-function percentile(values: number[], p: number): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))]!;
-}
-const round3 = (value: number) => Math.round(value * 1000) / 1000;
 const summary = (values: number[]) => ({ p50: round3(percentile(values, 50)), p95: round3(percentile(values, 95)), p99: round3(percentile(values, 99)), max: round3(Math.max(0, ...values)) });
 
 type Harness = {
@@ -175,7 +145,7 @@ export async function runRequestStep(harness: Harness, input: { concurrency: num
     for (let round = 0; round < input.rounds; round += 1) {
       await Promise.all(Array.from({ length: input.concurrency }, async (_, slot) => {
         const sample = round * input.concurrency + slot;
-        const query = QUERIES[sample % QUERIES.length]!;
+        const query = SYNTHETIC_QUERIES[sample % SYNTHETIC_QUERIES.length]!;
         const outcome = await callSymbol(harness, query);
         latencies.push({ sample, round, slot, kind: query.kind, ...outcome });
       }));
@@ -279,7 +249,7 @@ export async function startRequestHarness(scratch: string, files: number, readyT
   await client.connect(clientTransport);
   const started = performance.now();
   // The first indexed call starts the workspace (full build); status then reads its labels from memory.
-  await client.callTool({ name: "java_symbol", arguments: { repoRoot, operation: "query", query: QUERIES[0]!.query, searchMode: "exact", preview: "none" } }, undefined, { timeout: readyTimeoutMs });
+  await client.callTool({ name: "java_symbol", arguments: { repoRoot, operation: "query", query: SYNTHETIC_QUERIES[0]!.query, searchMode: "exact", preview: "none" } }, undefined, { timeout: readyTimeoutMs });
   for (;;) {
     const status = await client.callTool({ name: "java_status", arguments: { repoRoot } });
     const text = (status.content as Array<{ text?: string }>)[0]?.text ?? "{}";
@@ -300,7 +270,7 @@ export async function runRequestLoad(args: RequestLoadArgs): Promise<Record<stri
     const harness = await startRequestHarness(scratch, args.files, args.readyTimeoutMs);
     try {
       // Warm-up: every query once through the same path (workers spawned, connections open).
-      for (const query of QUERIES) {
+      for (const query of SYNTHETIC_QUERIES) {
         const warm = await callSymbol(harness, query);
         if (warm.error) throw new Error(`warm query ${query.kind} failed: ${warm.error}`);
       }
@@ -316,7 +286,7 @@ export async function runRequestLoad(args: RequestLoadArgs): Promise<Record<stri
         files: args.files,
         readySeconds: round3(harness.readyMs / 1000),
         host: { platform: process.platform, arch: process.arch, cpus: os.cpus().length, node: process.version, loadavg: os.loadavg() },
-        queries: QUERIES,
+        queries: SYNTHETIC_QUERIES,
         steps,
         withUpdates,
         gates: { warmStaticP95LimitMs: 150, withUpdatesServiceP95LimitMs: 150, withUpdatesPrepareP95LimitMs: 1000, eventLoopP95LimitMs: 20,
@@ -342,12 +312,7 @@ function removeScratch(dir: string): void {
   rmSync(dir, { recursive: true, force: true });
 }
 
-function isMainModule(): boolean {
-  if (!process.argv[1]) return false;
-  try { return realpathSync(process.argv[1]) === realpathSync(import.meta.filename); } catch { return false; }
-}
-
-if (isMainModule()) {
+if (isMainModule(import.meta.filename)) {
   runRequestLoad(parseRequestLoadArgs(process.argv.slice(2))).then(report => {
     const steps = [...(report.steps as RequestStepReport[]), report.withUpdates as RequestStepReport];
     process.stdout.write(`${JSON.stringify({ ok: true, protocol: report.protocol, steps: steps.map(step => ({ c: step.concurrency, p95: step.latencyMs.p95, serviceP95: step.serviceMs.p95, prepareP95: step.prepareMs.p95, loopP95: step.eventLoopDelayMs.p95, queuePeak: step.worker.queuePeak, errors: step.errors, publishes: step.publishes })) })}\n`);
