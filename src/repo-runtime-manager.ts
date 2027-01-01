@@ -1030,12 +1030,6 @@ export class RepoRuntimeManager {
       .sort((left, right) => left.lastUsedAt - right.lastUsedAt)[0];
   }
 
-  private oldestIdleEntry(exempt?: RuntimeEntry): RuntimeEntry | undefined {
-    return [...this.runtimes.values()]
-      .filter(entry => entry !== exempt && entry.refCount === 0 && entry.stoppedAt === undefined && !entry.retiring)
-      .sort((left, right) => left.lastUsedAt - right.lastUsedAt)[0];
-  }
-
   private clearIdleTimers(entry: RuntimeEntry): void {
     if (entry.idleTimer) {
       clearTimeout(entry.idleTimer);

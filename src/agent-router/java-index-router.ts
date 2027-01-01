@@ -708,19 +708,6 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     };
   }
 
-  private itemFromCachedBundle(
-    absolutePath: string,
-    generation: number,
-    parseState: JavaFileBundle["file"]["parseState"]
-  ): FactsForFileItem {
-    const cached = this.factsByPath.get(absolutePath);
-    if (cached?.generation === generation && parseState === "COMPLETE") {
-      this.currentRequestOptions().onStaticRead?.();
-      return { inputFile: absolutePath, absolutePath, state: "FOUND", facts: cached.facts };
-    }
-    return incompleteItem(absolutePath);
-  }
-
   private async hydrateFactsForPaths(
     paths: readonly string[],
     generation: number

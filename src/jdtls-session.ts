@@ -1081,10 +1081,6 @@ export class JdtlsSession extends JdtlsLspClient {
     this.readyStableTimer.unref?.();
   }
 
-  private async disposeAttempt(attempt: JdtlsTransportAttempt): Promise<void> {
-    await this.finishChild(attempt);
-  }
-
   private async trackSpawnedChild(attempt: JdtlsTransportAttempt): Promise<void> {
     this.liveAttempts.add(attempt);
     const pid = attempt.child.pid;
