@@ -2,7 +2,7 @@
 // output: Canonical identity — repoHash for facts, familyHash for family-scoped
 //         leases and seeding.
 // pos: The single owner of Git common-dir discovery. repoHash is the correctness
-//      identity for caches/JDT; familyHash is ONLY for lease/seed/sweep scoping.
+//      identity for static caches; familyHash is ONLY for lease/seed/sweep scoping.
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -172,10 +172,7 @@ export async function isLinkedWorktreeRoot(canonicalRoot: string): Promise<boole
 }
 
 /**
- * The scoping key for cross-process JDT/sweep leases: linked worktrees of the
- * same Git repo share one family and so must not run a second JDT for "the
- * same" checkout under a different path. Never use this for cache/JavaIndex
- * identity — that stays repoHash (Task 9).
+ * Linked worktrees share sweep capacity. Cache and JavaIndex identity stays repoHash.
  */
 export function leaseFamilyKey(identity: WorktreeIdentity): string {
   return identity.familyHash ?? identity.repoHash;
@@ -201,4 +198,15 @@ export class WorktreeIdentityCache {
     if (inputRoot) this.entries.delete(canonicalPath(inputRoot));
     else this.entries.clear();
   }
+}
+
+/** Only a materialized, tracked Java file qualifies, including sparse checkouts. */
+export async function hasCheckedOutJava(root: string): Promise<boolean> {
+  const { stdout } = await run("git", ["-C", root, "ls-files", "-z", "--", "*.java"],
+    { env: scrubbedGitEnv(), timeout: GIT_COMMAND_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
+  return stdout.split("\0").some(file => {
+    if (!file) return false;
+    const full = path.join(root, file);
+    return lstatSync(full, { throwIfNoEntry: false })?.isFile() && isWithin(root, full);
+  });
 }

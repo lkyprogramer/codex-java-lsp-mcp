@@ -1,6 +1,6 @@
 // input: the compiled product and tiny temporary Java repositories.
 // output: public MCP/watcher acceptance; no fake index, watcher or transport.
-// pos: R12 K03/K05/K06/K11/K12/K15/K17/K19/K25/K27. MAC-08B: stdio only relays, so each contract runs
+// pos: R12 K03/K05/K06/K11/K12/K15/K17/K19/K25/K26/K27. MAC-08B: stdio only relays, so each contract runs
 //      the stdio entry against one isolated owner daemon (real FSEvents tracker, sealed snapshots).
 //      MAC-14: watcher contracts wait for the correct answer at the new hash and name the workspace and
 //      capture (snapshot, content manifest) they observed.
@@ -96,7 +96,7 @@ async function owned(t, name, { roots, linked = false }, body) {
       }
       return ids.map(id => dirs[id]);
     },
-    projects: list => ({ aliases: list.map((root, i) => ({ id: ids[i], root, lspEnabled: false })), defaults: {} })
+    projects: list => ({ aliases: list.map((root, i) => ({ id: ids[i], root, pinned: false })), defaults: {} })
   });
   return withDaemonLog(owner, async () => {
     const byRoot = {};
@@ -414,5 +414,88 @@ test("K11: a real refresh keeps the call fact and moves the helper's evidence to
     const [now, ...extra] = callFact(moved.indexView);
     assert.deepEqual([now?.line, now?.helper, extra.length], [4, old.helper, 0], "the explicit call fact stays and moves with its caller");
     observedCapture("K11", first, moved);
+  });
+});
+
+test("K26: retired requests leave two linked worktrees cold and static queries keep their identities isolated", { timeout: 90000 }, async t => {
+  const relative = "src/main/java/demo/Shared.java";
+  const caller = {
+    a: { path: "src/main/java/demo/CallerA.java", line: 3,
+      text: "package demo;\nclass CallerA {\n  void invoke(Shared service) { service.target(); }\n}\n" },
+    b: { path: "src/main/java/demo/CallerB.java", line: 5,
+      text: "package demo;\nclass CallerB {\n  void invoke(Shared service) {\n    int attempt = 1;\n    service.target();\n  }\n}\n" }
+  };
+  const content = {
+    a: "package demo;\nclass Shared {\n\n  void target() {}\n}\n",
+    b: "package demo;\nclass Shared {\n  void target() {}\n\n}\n"
+  };
+  await owned(t, "k26", {
+    linked: true,
+    roots: { a: { "pom.xml": pom("k26"), [relative]: content.a }, b: { [relative]: content.b } }
+  }, async ({ owner, roots }) => {
+    const query = { query: "demo.Shared#target", searchMode: "exact", preview: "none" };
+    const ids = ["a", "b"];
+    await Promise.all(ids.map(id => writeFile(path.join(roots[id].root, caller[id].path), caller[id].text)));
+    await Promise.all(ids.map(async id => {
+      const root = roots[id];
+      for (const [name, args] of [
+        ["java_symbol", { file: relative, line: 4, column: 8 }],
+        ["java_symbol", { operation: "references", file: relative, line: 4, column: 8 }],
+        ["java_symbol", { operation: "query", backend: "jdt", query: "Shared" }],
+        ["java_impact", { symbol: "demo.Shared#target", semanticPolicy: "required" }],
+        ["java_diagnostics", { files: [relative] }],
+        ["java_runtime", { action: "restart", clearCache: true }]
+      ]) {
+        const result = await root.raw(name, args);
+        assert.equal(result.isError, true, JSON.stringify(result));
+        assert.equal(result._meta?.errorCode, "JDT_REMOVED", JSON.stringify(result));
+      }
+      const status = await root.call("java_status", { start: true, detail: "diagnostic" });
+      assert.equal(status.started, false);
+      assert.equal(status.runtime, "NONE");
+      assert.equal(status.lsp?.reason, "JDT_REMOVED");
+      assert.equal(status.indexView?.state, "NOT_READY");
+    }));
+    const read = id => roots[id].wait(async () => {
+      const result = await roots[id].raw("java_symbol", query);
+      if (result.isError) {
+        assertColdRecovery(result, roots[id].root);
+        return undefined;
+      }
+      return JSON.parse(result.content[0].text);
+    }, value => value?.indexView?.state === "FRESH" && value.scopeState === "READY", `${id} fresh`);
+    const initial = await Promise.all(ids.map(read));
+    assert.notEqual(initial[0].indexView.workspaceId, initial[1].indexView.workspaceId);
+    assert.notEqual(initial[0].indexView.contentManifestId, initial[1].indexView.contentManifestId);
+    for (let round = 0; round < 12; round += 1) {
+      const order = round % 2 === 0 ? ids : [...ids].reverse();
+      await Promise.all(order.map(async id => {
+        const answer = await roots[id].query(query);
+        const index = ids.indexOf(id);
+        assert.equal(answer.exact, "match");
+        assert.equal(answer.indexView.workspaceId, initial[index].indexView.workspaceId);
+        assert.equal(answer.indexView.contentManifestId, initial[index].indexView.contentManifestId);
+        assert.deepEqual(answer.candidates.map(({ declaration }) => [
+          declaration.relativePath, declaration.contentHash, declaration.selection.line
+        ]), [[relative, digest(content[id]), id === "a" ? 4 : 3]]);
+        const db = snapshotDbOf(owner, answer.indexView);
+        try {
+          const facts = db.prepare("SELECT f.name AS caller, e.sl AS line FROM edge e JOIN method f ON e.from_sym=f.sym JOIN method g ON e.to_sym=g.sym JOIN sym k ON k.id=e.kind_sym WHERE g.name='target' AND k.text='CALLS'").all();
+          assert.deepEqual(facts.map(row => [row.caller, row.line]), [["invoke", caller[id].line]]);
+        } finally { db.close(); }
+        const selection = answer.candidates[0].declaration.selection;
+        const impact = await roots[id].call("java_impact", {
+          file: relative, line: selection.line, column: selection.column,
+          semanticPolicy: "fast", taskKeywords: ["调用方"]
+        });
+        const own = impact.contexts.find(context => context.path === caller[id].path);
+        const sibling = id === "a" ? "b" : "a";
+        assert.equal(impact.semantic.used, false);
+        assert.equal(impact.contexts.some(context => context.path === caller[sibling].path), false, JSON.stringify(impact.contexts));
+        assert.ok(own, JSON.stringify(impact.contexts));
+        assert.ok(own.spans.some(({ s, e }) => s <= caller[id].line && e >= caller[id].line), JSON.stringify(own));
+      }));
+    }
+    console.log(JSON.stringify({ contract: "K26", rounds: 12, views: initial.map(value => value.indexView) }));
   });
 });

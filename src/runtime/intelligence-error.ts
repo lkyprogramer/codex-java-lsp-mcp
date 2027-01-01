@@ -1,24 +1,11 @@
-// input: Failures raised by JDT LS, ripgrep, the index and request budgets.
+// input: Failures raised by tools, ripgrep, the index and request budgets.
 // output: One classified error type shared by every provider boundary.
 // pos: Error taxonomy; callers branch on `code`, never on message text.
-export type JavaIntelligenceErrorCode =
-  | "DEADLINE_EXCEEDED"
-  | "CANCELLED"
-  | "JDT_NOT_READY"
-  | "JDT_BROKEN"
-  | "JDT_BACKOFF"
-  | "JDT_BUSY_OTHER_SESSION"
-  | "JDT_ORPHANED"
-  | "JDT_CONFIG_ERROR"
-  | "LEASE_CONFIG_ERROR"
-  | "JDT_SERVER_ERROR"
-  | "SEARCH_TIMEOUT"
-  | "SEARCH_FAILED"
-  | "INDEX_PARTIAL"
-  | "INDEX_CORRUPT"
-  | "OUTSIDE_REPO"
-  | "INVALID_INPUT"
-  | "DISCOVERY_UNSUPPORTED";
+export const JAVA_INTELLIGENCE_ERROR_CODES = [
+  "DEADLINE_EXCEEDED", "CANCELLED", "JDT_REMOVED", "SEARCH_TIMEOUT", "SEARCH_FAILED",
+  "INDEX_PARTIAL", "INDEX_CORRUPT", "OUTSIDE_REPO", "INVALID_INPUT", "DISCOVERY_UNSUPPORTED"
+] as const;
+export type JavaIntelligenceErrorCode = typeof JAVA_INTELLIGENCE_ERROR_CODES[number];
 
 type JavaIntelligenceErrorRecovery = {
   readonly retryable: boolean;
@@ -29,43 +16,15 @@ type JavaIntelligenceErrorRecovery = {
 export const JAVA_INTELLIGENCE_ERROR_RECOVERY: Readonly<Record<JavaIntelligenceErrorCode, JavaIntelligenceErrorRecovery>> = {
   DEADLINE_EXCEEDED: {
     retryable: true,
-    hint: "Retry with a larger deadlineMs, narrower scope, or static queries (semanticPolicy=fast)."
+    hint: "Retry with a larger deadlineMs or narrower scope."
   },
   CANCELLED: {
     retryable: true,
     hint: "The request was cancelled; retry if the result is still needed."
   },
-  JDT_NOT_READY: {
-    retryable: true,
-    hint: "Wait briefly or check java_status, then retry; or use static queries (semanticPolicy=fast)."
-  },
-  JDT_BROKEN: {
-    retryable: true,
-    hint: "Restart JDT LS with java_runtime(action=restart) or fall back to static queries."
-  },
-  JDT_BACKOFF: {
-    retryable: true,
-    hint: "JDT LS is in backoff; retry shortly, use static queries, or run java_runtime(action=restart)."
-  },
-  JDT_BUSY_OTHER_SESSION: {
-    retryable: true,
-    hint: "Another session holds the JDT LS lease; retry shortly or use static queries (semanticPolicy=fast)."
-  },
-  JDT_ORPHANED: {
-    retryable: true,
-    hint: "Restart JDT LS with java_runtime(action=restart) to recover the orphaned session, or use static queries."
-  },
-  JDT_CONFIG_ERROR: {
+  JDT_REMOVED: {
     retryable: false,
-    hint: "Enable LSP for this repo or fix JDT LS configuration, or use static queries (semanticPolicy=fast)."
-  },
-  LEASE_CONFIG_ERROR: {
-    retryable: false,
-    hint: "Fix the cross-process lease configuration before retrying semantic tools."
-  },
-  JDT_SERVER_ERROR: {
-    retryable: true,
-    hint: "Retry the request, restart JDT LS with java_runtime(action=restart), or fall back to static queries."
+    hint: "JDT is permanently retired; use static queries (java_symbol query, java_impact semanticPolicy=fast) or your project build."
   },
   SEARCH_TIMEOUT: {
     retryable: true,
@@ -119,45 +78,4 @@ export function terminalErrorCode(error: unknown): TerminalErrorCode | undefined
 /** Call first in a catch that degrades: deadline and cancellation must reach the request boundary. */
 export function rethrowIfTerminal(error: unknown): void {
   if (terminalErrorCode(error)) throw error;
-}
-
-/**
- * Classifies a semantic failure. Every caught error used to be reported as a
- * timeout, which hid genuine JDT faults and made backoff decisions wrong.
- */
-export function classifySemanticError(error: unknown): JavaIntelligenceError {
-  if (error instanceof JavaIntelligenceError) return error;
-  const record = error && typeof error === "object"
-    ? error as { name?: unknown; code?: unknown; message?: unknown }
-    : undefined;
-  const name = typeof record?.name === "string" ? record.name : "";
-  const code = typeof record?.code === "string" ? record.code : "";
-  const message = error instanceof Error
-    ? error.message
-    : typeof record?.message === "string"
-      ? record.message
-      : String(error);
-
-  if (name === "AbortError" || code === "ABORT_ERR" || code === "ERR_CANCELED") {
-    return new JavaIntelligenceError("CANCELLED", message, error);
-  }
-  if (code === "ETIMEDOUT" || /timed out|deadline exceeded/i.test(message)) {
-    return new JavaIntelligenceError("DEADLINE_EXCEEDED", message, error);
-  }
-  if (/not started|not ready/i.test(message)) {
-    return new JavaIntelligenceError("JDT_NOT_READY", message, error);
-  }
-  if (/connection.*closed|process.*exit|broken pipe|EPIPE/i.test(message)) {
-    return new JavaIntelligenceError("JDT_BROKEN", message, error);
-  }
-  return new JavaIntelligenceError("JDT_SERVER_ERROR", message, error);
-}
-
-/** True when the failure says nothing about JDT health. */
-export function isExpectedSemanticOutcome(code: JavaIntelligenceErrorCode): boolean {
-  return code === "DEADLINE_EXCEEDED"
-    || code === "CANCELLED"
-    || code === "JDT_BACKOFF"
-    || code === "JDT_NOT_READY"
-    || code === "JDT_CONFIG_ERROR";
 }

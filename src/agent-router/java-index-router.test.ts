@@ -216,3 +216,100 @@ test("retryColdImplementers rethrows terminal errors from refresh and retry quer
     rmSync(repoRoot, { recursive: true, force: true });
   }
 });
+
+test("S4 cold implementer discovery observes cancellation before its fallback scan", async () => {
+  const repoRoot = mkdtempSync(path.join(tmpdir(), "router-cold-impl-cancel-"));
+  try {
+    const port = "src/main/java/demo/ColdPort.java";
+    writeJava(repoRoot, port, "package demo; public interface ColdPort {}\n");
+    writeJava(repoRoot, "src/main/java/demo/ColdImpl.java", "package demo; class ColdImpl implements ColdPort {}\n");
+    const controller = new AbortController();
+    let queries = 0;
+    const router = new RouterJavaIndex(repoRoot, createColdClient({
+      queryImplementers: async () => {
+        if (++queries === 1) controller.abort();
+        return [];
+      }
+    }));
+
+    await assert.rejects(
+      router.withRequestOptions({ signal: controller.signal }, () =>
+        router.findImplementers("demo.ColdPort", 10, undefined, { typeId: makeTypeFacts("ColdPort", port).typeId })),
+      { code: "CANCELLED" }
+    );
+    assert.equal(queries, 1);
+  } finally {
+    rmSync(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("S4 a match-capped cold implementer scan is retried in the same generation", async () => {
+  const repoRoot = mkdtempSync(path.join(tmpdir(), "router-cold-impl-cap-"));
+  try {
+    const port = "src/main/java/demo/ColdPort.java";
+    writeJava(repoRoot, port, "package demo; public interface ColdPort {}\n");
+    for (let index = 0; index < 65; index += 1) {
+      writeJava(repoRoot, `src/main/java/demo/ColdImpl${index}.java`,
+        `package demo; class ColdImpl${index} implements ColdPort {}\n`);
+    }
+    let queries = 0;
+    const router = new RouterJavaIndex(repoRoot, createColdClient({
+      queryImplementers: async () => {
+        queries += 1;
+        return [];
+      }
+    }));
+    const lookup = () => router.findImplementers(
+      "demo.ColdPort", 10, undefined, { typeId: makeTypeFacts("ColdPort", port).typeId }
+    );
+
+    await lookup();
+    assert.equal(queries, 2, "partial matches should still drive a foreground retry");
+    await lookup();
+    assert.equal(queries, 4, "partial coverage should leave the scan eligible within the same generation");
+  } finally {
+    rmSync(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("S4 cancelled framework hydration leaves the generation eligible for retry", async () => {
+  const repoRoot = mkdtempSync(path.join(tmpdir(), "router-framework-cancel-"));
+  try {
+    const file = "src/main/java/demo/A.java";
+    writeJava(repoRoot, file, "package demo; class A {}\n");
+    const controller = new AbortController();
+    let queries = 0;
+    const router = new RouterJavaIndex(repoRoot, createColdClient({
+      queryFiles: async () => {
+        if (++queries === 1) {
+          controller.abort();
+          throw new JavaIntelligenceError("CANCELLED", "cancel while querying framework files");
+        }
+        return [];
+      }
+    }));
+
+    await assert.rejects(router.withRequestOptions({ signal: controller.signal }, () =>
+      router.frameworkFactsForFiles([file], 1)), { code: "CANCELLED" });
+    await router.frameworkFactsForFiles([file], 1);
+    assert.equal(queries, 2);
+  } finally {
+    rmSync(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("S4 cancelled repository marker request does not populate the marker cache", async () => {
+  const repoRoot = mkdtempSync(path.join(tmpdir(), "router-repository-markers-cancel-"));
+  try {
+    const marker = path.join(repoRoot, "pom.xml");
+    writeFileSync(marker, "first");
+    const router = new RouterJavaIndex(repoRoot, createColdClient({}));
+    await assert.rejects(router.withRequestOptions({ signal: AbortSignal.abort() }, () =>
+      router.repositoryMarkers(["pom.xml"])), { code: "CANCELLED" });
+
+    writeFileSync(marker, "second");
+    assert.deepEqual(await router.repositoryMarkers(["pom.xml"]), new Map([["pom.xml", "second"]]));
+  } finally {
+    rmSync(repoRoot, { recursive: true, force: true });
+  }
+});

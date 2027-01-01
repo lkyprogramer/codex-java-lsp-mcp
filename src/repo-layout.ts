@@ -1,11 +1,9 @@
 // input: Repository paths and LSP file locations.
 // output: Normalized repo metadata, DDD layer classification, and source previews.
-// pos: Shared path helper for the lishuedu JDT LS MCP bridge.
+// pos: Shared path helper for the Java MCP server.
 import { existsSync, readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { canonicalPath, canonicalPotentialPath, isWithin, repoHash } from "./path-utils.js";
 import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
 
@@ -16,12 +14,6 @@ export type PathContext = {
   projectPath?: string;
   layer?: string;
   sourceSet?: string;
-};
-
-export type SourcePreview = {
-  startLine: number;
-  endLine: number;
-  text: string;
 };
 
 export function findRepoRoot(explicitRoot?: string): string {
@@ -94,17 +86,6 @@ export function resolveConfiguredBase(value: string, variableName: string, env: 
   return path.normalize(value);
 }
 
-export function toFileUri(filePath: string): string {
-  return pathToFileURL(filePath).toString();
-}
-
-export function fromFileUri(uri: string): string | undefined {
-  if (!uri.startsWith("file://")) {
-    return undefined;
-  }
-  return fileURLToPath(uri);
-}
-
 export function normalizeRepoFile(repoRoot: string, inputFile: string): string {
   const absolutePath = path.isAbsolute(inputFile)
     ? path.normalize(inputFile)
@@ -174,27 +155,4 @@ function isMavenAggregator(dir: string): boolean {
   } catch {
     return false;
   }
-}
-
-export async function sourcePreview(filePath: string, line: number, radius = 2): Promise<SourcePreview | undefined> {
-  if (!existsSync(filePath)) {
-    return undefined;
-  }
-  const content = await readFile(filePath, "utf8");
-  const lines = content.split(/\r?\n/);
-  const targetLine = Math.max(1, line);
-  const startLine = Math.max(1, targetLine - radius);
-  const endLine = Math.min(lines.length, targetLine + radius);
-  const text = lines
-    .slice(startLine - 1, endLine)
-    .map((value, index) => `${String(startLine + index).padStart(5, " ")} | ${value}`)
-    .join("\n");
-  return { startLine, endLine, text };
-}
-
-export function clampLimit(limit: number | undefined, defaultLimit = 80, maxLimit = 300): number {
-  if (limit === undefined || Number.isNaN(limit)) {
-    return defaultLimit;
-  }
-  return Math.max(1, Math.min(maxLimit, Math.floor(limit)));
 }

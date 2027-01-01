@@ -10,7 +10,7 @@ import { mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { buildSubmitAnswerTool, validateSubmission } from "./eval-answer-contract.mjs";
 import { serializeModelToolResult, MODEL_TOOL_MESSAGE_MAX_BYTES } from "./eval-tool-wire.mjs";
-import { startOwnerDaemon } from "./owner-daemon.mjs";
+import { pinnedCorpus, startOwnerDaemon } from "./owner-daemon.mjs";
 import {
   DEFAULT_CONTEXT_WINDOW_TOKENS,
   DEFAULT_MAX_COMPLETION_TOKENS,
@@ -1112,17 +1112,16 @@ function runtimeFailure(task, message) {
   };
 }
 
-export async function openImpactSession({ repoRoot, serverJs, cacheRoot, env }) {
+export async function openImpactSession({ repoRoot, serverJs, cacheRoot, env, prewarm = false }) {
   const serverEntry = path.resolve(serverJs);
   const childEnv = { ...env };
   for (const name of ["OPENAI_API_KEY", "JAVA_LSP_AGENT_API_KEY", "ANTHROPIC_API_KEY"]) {
     delete childEnv[name];
   }
   // stdio only relays (MAC-08B): the session runs its own isolated owner for this cache.
-  const owner = await startOwnerDaemon({ serverJs: serverEntry, cacheRoot, ephemeralCache: true, env: {
+  const owner = await startOwnerDaemon({ serverJs: serverEntry, cacheRoot, ephemeralCache: true, projects: prewarm ? pinnedCorpus(repoRoot) : undefined, env: {
     ...childEnv,
     PATH: withHomebrewPathFirst(childEnv.PATH),
-    JDTLS_BIN: env.JDTLS_BIN || "/usr/bin/false",
     // Eval arms reach outline/evidence through their own model-facing tools (productTools), so the
     // owner registers them for every arm; the model never sees the server's tools/list.
     JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS: "1"
@@ -1216,12 +1215,9 @@ export function impactSessionFromClient({ repoRoot, client }) {
       return callNamed("java_symbol", { repoRoot, operation: "outline", file: args.file,
         ...(args.nearLine !== undefined ? { nearLine: args.nearLine } : {}), ...(args.limit !== undefined ? { limit: args.limit } : {}) });
     },
-    // Q10: start the repository and poll java_status until its index view is FRESH (as the MAC-10 retrieval
-    // driver does), so a measured attempt never starts on a cold index. Returns the wait in ms.
+    // Only warm evaluations pin the corpus at owner startup. Status is read-only.
     async waitIndexFresh({ timeoutMs = 900_000, pollMs = 1000 } = {}) {
       const started = performance.now();
-      const first = await callNamed("java_status", { repoRoot, start: true });
-      if (first?.error) throw new Error(`java_status failed: ${String(first.error).slice(0, 300)}`);
       for (;;) {
         const status = await callNamed("java_status", { repoRoot });
         if (status?.error) throw new Error(`java_status failed: ${String(status.error).slice(0, 300)}`);

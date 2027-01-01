@@ -1,14 +1,12 @@
-// G06C owner entry: a real BuildScheduler and QueryPool behind OwnerAdmission,
+// G06C owner entry: a real BuildScheduler and QueryPool behind an explicit static-admission gate,
 // with real builder and query processes. Not the formal binding/transport.
-import { appendFileSync, closeSync, fstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import { assertOwnerLock } from "../dist/mac-platform/owner-lock.js";
-import { GradleDomain } from "../dist/mac-platform/gradle-domain.js";
 import { BuildScheduler } from "../dist/index-builder/build-scheduler.js";
 import { builderJobFor, startBuildProcess } from "../dist/index-builder/build-process.js";
-import { OwnerAdmission } from "../dist/index-builder/owner-admission.js";
 import { QueryPool } from "../dist/java-index/snapshot/query-pool.js";
 import { queryOpTask, spawnQueryWorker } from "../dist/java-index/snapshot/query-process.js";
 import { DeadlineBudget } from "../dist/runtime/deadline-budget.js";
@@ -22,21 +20,14 @@ assertOwnerLock();
 const lock = fstatSync(4);
 record({ type: "ready", execPath: process.execPath, lock: { dev: lock.dev, ino: lock.ino } });
 
-// The fixture's Gradle domain has no daemons; its cleanup runs only when the
-// test reports the external cleanup done (recover-semantic).
-const gradleHome = path.join(realpathSync(root), "gradle-home");
-mkdirSync(gradleHome, { recursive: true });
-const domain = new GradleDomain(gradleHome, [{ version: "9.3.1", launcher: "/ilv2-fixture/gradle", launcherSha256: "0".repeat(64), javaHome: "/ilv2-fixture/jdk" }], {
-  async execute(_distribution, args) { return args[0] === "--status" ? "No Gradle daemons are running.\n" : "Stopping Daemon(s)\n"; },
-  alive: () => false
-});
-const admission = new OwnerAdmission(() => assertOwnerLock(), domain);
+let staticAdmission = "CLOSED";
+const admitted = () => staticAdmission === "OPEN";
 const roots = new Map(settings.roots.map(item => [item.id, item]));
-const status = () => ({ scheduler: scheduler.status(), pool: pool.status(), admission: admission.status() });
+const status = () => ({ scheduler: scheduler.status(), pool: pool.status(), admission: { staticAdmission } });
 const heldBuilders = new Set();
 const snapshot = reason => record({ type: "status", reason, ...status() });
 const scheduler = new BuildScheduler({
-  admitted: admission.admitted,
+  admitted,
   onEvent: event => { record({ type: "scheduler-event", event }); snapshot("scheduler-event"); },
   select(hint) {
     const target = roots.get(hint.workspaceId);
@@ -62,7 +53,7 @@ const scheduler = new BuildScheduler({
 });
 // Persistent query workers: each fork/close is recorded with the query it was running (by lease key).
 const runningOn = new Map();
-const pool = new QueryPool({ admitted: admission.admitted, onEvent: event => { record({ type: "pool-event", event }); snapshot("pool-event"); },
+const pool = new QueryPool({ admitted, onEvent: event => { record({ type: "pool-event", event }); snapshot("pool-event"); },
   // The fixture leases are per query: no connection outlives its query.
   retain: () => false,
   spawn() {
@@ -84,7 +75,6 @@ const pool = new QueryPool({ admitted: admission.admitted, onEvent: event => { r
     queueMicrotask(() => snapshot("query-fork"));
     return child;
   } });
-admission.onOpen(() => { scheduler.wake(); pool.wake(); });
 let leaseCounter = 0;
 const held = new Set();
 const keyNames = new Map();
@@ -135,16 +125,13 @@ async function run(command) {
   // Only this process's reference: its workers keep theirs (fd4), so the group still holds the lock.
   if (command.type === "close-lock") { closeSync(4); record({ type: "lock-closed" }); }
   if (command.type === "open-static") {
-    try { admission.openStatic(); record({ type: "static-open", ...status() }); }
-    catch (error) { record({ type: "static-open-failed", error: error.message }); }
-  }
-  if (command.type === "check-semantic") {
-    try { admission.assertSemanticAdmission(); record({ type: "semantic-admitted", admission: admission.status() }); }
-    catch (error) { record({ type: "semantic-blocked", code: error.code, admission: admission.status() }); }
-  }
-  if (command.type === "recover-semantic") {
-    await domain.recover(async () => {});
-    record({ type: "semantic-recovered", admission: admission.status() });
+    try {
+      assertOwnerLock();
+      staticAdmission = "OPEN";
+      scheduler.wake();
+      pool.wake();
+      record({ type: "static-open", ...status() });
+    } catch (error) { record({ type: "static-open-failed", error: error.message }); }
   }
   if (command.type === "stop") {
     await Promise.all([scheduler.stop(), pool.stop()]);

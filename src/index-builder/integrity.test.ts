@@ -47,6 +47,18 @@ test("repeat cold build survives close/reopen/serve schema check and partial ref
   } finally { close(db); await rm(f.repo, { recursive: true, force: true }); }
 });
 
+test("cold resolution invalidates cached facts only for files whose bindings changed", async t => {
+  const f = await fixture();
+  try {
+    const dependent = "src/main/java/C.java";
+    await writeFile(path.join(f.repo, dependent), "class C { A field; }");
+    const forget = t.mock.method(SqlFactsStore.prototype, "forgetFile");
+    await runSqlColdBuild({ repoRoot: f.repo, db: f.db });
+    assert.deepEqual(forget.mock.calls.map(call => call.arguments[0].file.relativePath), [dependent]);
+    assert.equal(readBundle(f.db, dependent)?.fields[0]?.type.resolution.state, "RESOLVED_REPO");
+  } finally { close(f.db); await rm(f.repo, { recursive: true, force: true }); }
+});
+
 for (const state of ["BUILDING", "DEGRADED"]) {
   test(`unattested ${state} base explicitly falls back to full before promotion`, async () => {
     const f = await fixture();

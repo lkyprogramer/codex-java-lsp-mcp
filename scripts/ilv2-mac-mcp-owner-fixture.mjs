@@ -59,8 +59,8 @@ export async function startOwner(t, name, { repos = 1, prepare, projects = { ali
   const port = await freePort();
   const env = { PATH: process.env.PATH, HOME: path.join(root, "home"), TMPDIR: path.join(root, "tmp"),
     JAVA_LSP_CACHE_ROOT: cache, JAVA_LSP_OWNERSHIP_BASE: path.join(root, "owner"), JAVA_LSP_PROJECTS_JSON: path.join(root, "projects.json"),
-    JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state"), GRADLE_USER_HOME: path.join(root, "service-state", "gradle-home"),
-    JDTLS_BIN: "/usr/bin/false", JAVA_LSP_ISOLATED_VALIDATION: "1", JAVA_LSP_HTTP_PORT: String(port),
+    JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state"),
+    JAVA_LSP_ISOLATED_VALIDATION: "1", JAVA_LSP_HTTP_PORT: String(port),
     ILV2_RUNTIME_MANIFEST: process.env.ILV2_RUNTIME_MANIFEST, ...(typeof extra === "function" ? extra(root) : extra) };
   let entry = path.join(sourceRoot, "dist/http-server.js");
   if (preload) {

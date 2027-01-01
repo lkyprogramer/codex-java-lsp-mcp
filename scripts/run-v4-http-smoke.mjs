@@ -2,7 +2,7 @@
 // An owned ephemeral HTTP fixture. Binding and both clients run in its group.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -18,6 +18,19 @@ function runClient(args) {
   });
 }
 
+async function restoreCacheDirectoryWriteAccess(directory) {
+  const entries = await readdir(directory, { withFileTypes: true }).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (entries === null) return;
+  // Snapshots seal their directories read-only after publication. The fixture group has exited.
+  await chmod(directory, 0o700);
+  for (const entry of entries) {
+    if (entry.isDirectory()) await restoreCacheDirectoryWriteAccess(path.join(directory, entry.name));
+  }
+}
+
 async function serve(port, instanceId) {
   const runtime = await verifyRuntime();
   const { JavaLspHttpServer, installDaemonSignalHandling } = await import("../dist/http-server.js");
@@ -28,8 +41,10 @@ async function serve(port, instanceId) {
   try {
     const response = await fetch(`http://127.0.0.1:${address.port}/healthz`, { redirect: "error" });
     if (!response.ok || (await response.json()).instanceId !== instanceId) throw new Error("owned HTTP instance mismatch");
-    await runClient(["dist/smoke-http.js", "--url", address.url]);
-    await runClient(["dist/smoke-http.js", "--url", address.url]);
+    const repoRoot = path.join(process.cwd(), "repo");
+    const args = ["dist/smoke-http.js", "--url", address.url, "--repo-root", repoRoot, "--query", "StaticSmoke"];
+    await runClient([...args, "--start"]);
+    await runClient(args);
   } finally { await server.shutdown(); }
 }
 
@@ -47,12 +62,15 @@ export async function runOwnedHttpSmoke({ port = 0, timeoutMs = 60000, signal } 
   let identity;
   const clientRuntimes = [];
   try {
-    for (const name of ["home", "tmp", "cache", "owner", "gradle-home"]) await mkdir(path.join(directory, name));
+    for (const name of ["home", "tmp", "cache", "owner"]) await mkdir(path.join(directory, name));
+    const sourceDir = path.join(directory, "repo/src/main/java");
+    await mkdir(sourceDir, { recursive: true });
+    await writeFile(path.join(sourceDir, "StaticSmoke.java"), "class StaticSmoke {}\n");
     await writeFile(path.join(directory, "projects.json"), '{"aliases":[],"defaults":{}}\n');
     for (const name of ["ilv2-mac-fixture-launch.mjs", "ilv2-mac-contracts.mjs"]) await copyFile(path.join(root, "scripts", name), path.join(directory, name));
     const env = { PATH: process.env.PATH, HOME: path.join(directory, "home"), TMPDIR: path.join(directory, "tmp"),
       JAVA_LSP_CACHE_ROOT: path.join(directory, "cache"), JAVA_LSP_OWNERSHIP_BASE: path.join(directory, "owner"), JAVA_LSP_PROJECTS_JSON: path.join(directory, "projects.json"),
-      GRADLE_USER_HOME: path.join(directory, "service-state", "jdt-gradle-home"), JAVA_LSP_SERVICE_STATE_ROOT: path.join(directory, "service-state"), JDTLS_BIN: "/usr/bin/false", JAVA_LSP_ISOLATED_VALIDATION: "1",
+      JAVA_LSP_SERVICE_STATE_ROOT: path.join(directory, "service-state"), JAVA_LSP_ISOLATED_VALIDATION: "1",
       ILV2_NODE_BIN: process.execPath, ILV2_RUNTIME_MANIFEST: process.env.ILV2_RUNTIME_MANIFEST };
     lease = await acquireFixtureSlot(MAC_WORK_ROOT, { signal });
     signal?.throwIfAborted();
@@ -81,7 +99,7 @@ export async function runOwnedHttpSmoke({ port = 0, timeoutMs = 60000, signal } 
         } catch { /* Client prose is not a readiness record. */ }
       }
     });
-    supervisor.send({ type: "start", argv: [process.execPath, path.join(root, "scripts/run-v4-http-smoke.mjs"), "--serve", String(port), instanceId], env });
+    supervisor.send({ type: "start", argv: [process.execPath, path.join(root, "scripts/run-v4-http-smoke.mjs"), "--launch", String(port), instanceId], env });
     let timer;
     let cancel;
     let result;
@@ -108,13 +126,21 @@ export async function runOwnedHttpSmoke({ port = 0, timeoutMs = 60000, signal } 
       await closed;
     }
     if (lease) await lease.release();
+    await restoreCacheDirectoryWriteAccess(path.join(directory, "cache"));
     await rm(directory, { recursive: true, force: true });
     if (completed) console.error(JSON.stringify({ ownedHttpReaped: true, pgid: supervisor.pid }));
   }
 }
 
 if (isMain(import.meta.url)) runCli(async ({ signal }) => {
-  if (process.argv[2] === "--serve") {
+  if (process.argv[2] === "--launch") {
+    if (process.argv.length !== 5 || process.env.JAVA_LSP_ISOLATED_VALIDATION !== "1") throw new Error("invalid HTTP fixture launch");
+    // Keep the supervisor's registered PID and group. Only the native owner
+    // can supply the fd4 binding required by a real static query and watcher.
+    await verifyRuntime();
+    const binary = path.join(root, "dist/native/ilv2-mac");
+    process.execve(binary, [binary, "owner", path.join(process.cwd(), "cache"), import.meta.filename, "--serve", ...process.argv.slice(3)], process.env);
+  } else if (process.argv[2] === "--serve") {
     if (process.argv.length !== 5) throw new Error("invalid serve arguments");
     await serve(Number(process.argv[3]), process.argv[4]);
   } else {

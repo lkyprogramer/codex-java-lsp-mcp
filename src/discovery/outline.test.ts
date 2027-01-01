@@ -10,7 +10,8 @@ import path from "node:path";
 import type { JavaFileBundle, JavaIndexStatus } from "../java-index/index-types.js";
 import type { JavaIndexClientApi } from "../java-index/java-index-client-api.js";
 import type { DeadlineBudget } from "../runtime/deadline-budget.js";
-import { symbolNeedsJdt } from "../tools/symbol.js";
+import { z } from "zod";
+import { prepareJavaSymbol, symbolSchema } from "../tools/symbol.js";
 import { fitOutlineWire, runOutline, selectOutlineEntries, type PublicOutlineEntry } from "./outline.js";
 
 test("nearLine picks the containing overload, not the first same-name method", () => {
@@ -22,7 +23,7 @@ test("nearLine picks the containing overload, not the first same-name method", (
   assert.equal(picked.entries[0]!.declarationKey, "m:b");
   assert.equal(picked.entries[0]!.containsNearLine, true);
   assert.equal(picked.omittedSymbols, 1);
-  assert.equal(symbolNeedsJdt({ operation: "outline" }), false);
+  assert.doesNotThrow(() => prepareJavaSymbol(z.object(symbolSchema).parse({ operation: "outline", file: "C.java" })));
 });
 
 test("a nearLine at the end of a large file keeps its neighbours, not the file head", () => {

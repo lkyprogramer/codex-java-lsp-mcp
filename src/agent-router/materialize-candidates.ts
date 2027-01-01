@@ -41,7 +41,6 @@ const KIND_TO_LEGACY_ID: Partial<Record<string, { id: string; reason: string }>>
  * known gap for item 4/5, not solved here.
  */
 const FAMILY_TO_CATEGORY: Partial<Record<EvidenceFamily, string>> = {
-  EXACT_SEMANTIC: "semantic",
   STATIC_STRUCTURE: "semantic",
   TASK_CONTEXT: "task-context",
   // Generic adapter vocabulary (Task 27 Slice C) - not "spring", since

@@ -65,11 +65,16 @@ export async function readBinding(layout: Mac1Layout, workspaceId: string): Prom
 }
 
 /** tmp write + sync, atomic rename, then sync the workspace directory. */
-export async function writeBinding(layout: Mac1Layout, binding: WorkspaceBinding, faultAt?: FaultHook): Promise<void> {
+export async function writeBinding(layout: Mac1Layout, binding: WorkspaceBinding, faultAt?: FaultHook, beforeRename?: () => Promise<unknown>): Promise<void> {
   parseBinding(JSON.parse(JSON.stringify(binding)), binding.workspaceId);
   const file = path.join(workspaceDir(layout, binding.workspaceId), BINDING_FILE);
-  await writeFileAtomic(file, `${JSON.stringify(binding, null, 2)}\n`, 0o644, faultAt ? {
-    afterTmp: () => faultAt("binding-tmp-written"), afterRename: () => faultAt("binding-renamed") } : undefined);
+  await writeFileAtomic(file, `${JSON.stringify(binding, null, 2)}\n`, 0o644, {
+    afterTmp: async () => {
+      await faultAt?.("binding-tmp-written");
+      await beforeRename?.();
+    },
+    afterRename: () => faultAt?.("binding-renamed")
+  });
   await faultAt?.("workspace-synced");
 }
 
