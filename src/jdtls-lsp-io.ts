@@ -30,7 +30,7 @@ import { repoHash } from "./path-utils.js";
 import type { RepoChange } from "./repo-generation.js";
 import { fromFileUri, repoCacheBase, repoCacheRoot, resolveConfiguredBase, toFileUri } from "./repo-layout.js";
 import type { RepoOwnerTransport } from "./repo-ownership-lease.js";
-import { resourceDefaults } from "./resource-defaults.js";
+import { positiveInteger, resourceDefaults } from "./resource-defaults.js";
 import { DeadlineBudget } from "./runtime/deadline-budget.js";
 import {
   classifySemanticError,
@@ -821,13 +821,7 @@ export function splitArgs(value: string | undefined): string[] {
   return value.split(/\s+/).filter(Boolean);
 }
 
-export function positiveInteger(value: string | undefined, fallback: number): number {
-  if (!value) {
-    return fallback;
-  }
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
+export { positiveInteger };
 
 function fileFingerprint(filePath: string): string {
   try {

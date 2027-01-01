@@ -14,7 +14,7 @@ import { createJavaParserBackend } from "../java-parser-backend.js";
 import { myBatisQualifiedId, type MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import { extractMyBatisMapperFacts } from "../mybatis-xml-extractor.js";
 import { buildTypeRegistryView, JavaNameResolver } from "../name-resolver.js";
-import { javaFileId } from "../stable-id.js";
+import { javaFileId, relativePathOfFileId } from "../stable-id.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../builder/parse-cache.js";
 import { close, openIndexDb, statementCacheSizeForTesting, type IndexDatabase } from "./driver.js";
 import { dependentPaths, dispatchDependents, resolveHierarchyDependencies } from "../../index-builder/incremental-dependencies.js";
@@ -220,10 +220,6 @@ test("SqlFactsStore point lookups, files, mybatis, and iterators match JavaIndex
     close(db);
   }
 });
-
-function relativePathOfFileId(fileId: string): string {
-  return fileId.startsWith("file:") ? fileId.slice("file:".length) : fileId;
-}
 
 function resolvedRepoTypeIds(ref: JavaTypeRef | undefined): string[] {
   if (!ref) return [];

@@ -10,6 +10,7 @@ import type {
   JavaTypeFacts,
   JavaTypeRef
 } from "../java-index/index-types.js";
+import { unique } from "./candidate-helpers.js";
 
 export type MethodRelationKind = "parameter" | "return" | "local-receiver" | "field-receiver";
 
@@ -419,8 +420,4 @@ function isNoiseType(name: string): boolean {
     "BigDecimal", "BigInteger", "List", "Map", "Set", "Collection", "Optional", "Date",
     "LocalDate", "LocalDateTime", "Page", "Pageable", "Object", "void", "Void"
   ]).has(name);
-}
-
-function unique(values: string[]): string[] {
-  return [...new Set(values.filter(Boolean))];
 }

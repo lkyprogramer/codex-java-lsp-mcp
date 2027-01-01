@@ -4,6 +4,7 @@
 //      in the router query facade.
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { unique } from "./candidate-helpers.js";
 
 export const MAX_COLD_DECLARATION_FQN_RETRIES = 16;
 export const MAX_COLD_DECLARATION_PATH_CHECKS = 512;
@@ -37,8 +38,4 @@ export function conventionalDeclarationCandidates(
 export function isExactFqn(value: string): boolean {
   const segments = (value.split("$")[0] ?? "").split(".");
   return segments.length > 1 && segments.every(segment => /^[A-Za-z_$][\w$]*$/.test(segment));
-}
-
-function unique(values: string[]): string[] {
-  return [...new Set(values.filter(Boolean))];
 }

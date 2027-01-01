@@ -7,10 +7,4 @@ export async function timed<T>(phases: Record<string, number>, name: string, act
   }
 }
 
-export function positiveInteger(value: string | undefined, fallback: number): number {
-  if (!value) {
-    return fallback;
-  }
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
+export { positiveInteger } from "../resource-defaults.js";

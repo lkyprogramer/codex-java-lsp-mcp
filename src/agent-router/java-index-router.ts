@@ -55,6 +55,8 @@ import {
   type JavaIndexOpenSource,
   type JavaIndexView
 } from "../java-index/java-index-view.js";
+import { relativePathOfFileId } from "../java-index/stable-id.js";
+import { unique } from "./candidate-helpers.js";
 import {
   anchorToSourceFacts,
   bundleToSourceFacts,
@@ -1475,20 +1477,12 @@ function incompleteItem(absolutePath: string): FactsForFileItem {
   };
 }
 
-function relativePathOfFileId(fileId: string): string {
-  return fileId.startsWith("file:") ? fileId.slice("file:".length) : fileId;
-}
-
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function mergeTypes(left: readonly JavaTypeFacts[], right: readonly JavaTypeFacts[]): JavaTypeFacts[] {
   return [...new Map([...left, ...right].map(item => [item.typeId, item])).values()];
-}
-
-function unique(values: string[]): string[] {
-  return [...new Set(values.filter(Boolean))];
 }
 
 function addType(type: JavaTypeFacts, found: JavaTypeFacts[], foundFiles: Set<string>): void {

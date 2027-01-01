@@ -3,6 +3,7 @@
 // pos: N1/N2a builder. Reuses ast-extractor facts; does not re-parse.
 import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts } from "../java-index/index-types.js";
 import type { FactsIter, FactsReader } from "../java-index/facts-reader.js";
+import { relativePathOfFileId } from "../java-index/stable-id.js";
 import { addCallEdges } from "./call-resolver.js";
 import { isStructuralEdgeKind } from "./edge-kinds.js";
 import { addFrameworkEdges } from "./framework-edge-builder.js";
@@ -19,10 +20,6 @@ import {
 import { createGraphEdge, GraphFragment } from "./graph-fragment.js";
 import type { KnowledgeGraphStore } from "./graph-reader.js";
 import type { GraphNode, NodeKind } from "./schema.js";
-
-function relativePathOfFileId(fileId: string): string {
-  return fileId.startsWith("file:") ? fileId.slice("file:".length) : fileId;
-}
 
 export function knowledgeIdForMethod(method: JavaMethodFacts, owner: JavaTypeFacts | undefined): string {
   const typeId = owner

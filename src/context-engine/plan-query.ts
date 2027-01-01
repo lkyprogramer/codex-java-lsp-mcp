@@ -13,6 +13,7 @@ import type { GraphSearchResult } from "./graph-search.js";
 import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts, JavaTypeRef } from "../java-index/index-types.js";
 import { splitIdentifier } from "../java-index/entity-search.js";
 import { locationOfFile, selectVisibleDeclaration, type DeclarationLocation } from "../java-index/name-resolver.js";
+import { relativePathOfFileId } from "../java-index/stable-id.js";
 
 export type PlanQueryInput = {
   graph: GraphReader;
@@ -42,10 +43,6 @@ function neighborhoodCallName(name: string, receiverText?: string): boolean {
   if (/^(findById|save|insert|update|delete|count|exists)$|^(findBy|listBy|countBy|existsBy|deleteBy)[A-Z]/.test(name)) return false;
   if (receiverText && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(receiverText)) return false;
   return true;
-}
-
-function relativePathOfFileId(fileId: string): string {
-  return fileId.startsWith("file:") ? fileId.slice("file:".length) : fileId;
 }
 
 function methodEndLine(method: JavaMethodFacts): number {
