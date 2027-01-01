@@ -11,13 +11,14 @@ import {
   type JavaSourceFacts
 } from "../router-facts.js";
 import type { EvidenceFamily, EvidenceProvenance, EvidenceSignal, ProviderInput, ProviderOutcome } from "../evidence.js";
-import { JavaIntelligenceError, rethrowIfTerminal, terminalErrorCode } from "../../runtime/intelligence-error.js";
+import { JavaIntelligenceError, rethrowIfTerminal, terminalErrorCode, type TerminalErrorCode } from "../../runtime/intelligence-error.js";
 import { normalizeRepoFile } from "../../repo-layout.js";
 import { candidateFromFacts } from "../candidate-helpers.js";
 import {
   methodRelationDelta,
   structuralDeltas
 } from "../relationship-deltas.js";
+import { providerBudgetExpired, rethrowProviderBatchTerminal, rethrowProviderRequestFailure, throwIfProviderRequestStopped } from "../provider-budget.js";
 import { nextSignalId } from "./shared.js";
 
 export const RELATIONSHIP_PROVIDER_ID = "relationship";
@@ -113,7 +114,7 @@ type RelationshipFactsBatch = {
 
 export async function collectRelationshipEvidence(input: RelationshipProviderInput): Promise<ProviderOutcome> {
   const startedAt = Date.now();
-  if (input.budget?.expired()) {
+  if (providerBudgetExpired(input, "relationship lookup")) {
     return {
       providerId: RELATIONSHIP_PROVIDER_ID,
       providerVersion: RELATIONSHIP_PROVIDER_VERSION,
@@ -125,30 +126,33 @@ export async function collectRelationshipEvidence(input: RelationshipProviderInp
   }
   const evidence: EvidenceSignal[] = [];
   const failedAnchors: string[] = [];
-  let legacyTerminal: "DEADLINE_EXCEEDED" | "CANCELLED" | undefined;
+  let legacyTerminal: TerminalErrorCode | undefined;
   const batch = await preloadRelationshipFacts(input);
-  // A request deadline/cancellation is terminal for foreground JavaIndex work.
-  // Keep any evidence already materialized by earlier stages, but do not issue
-  // framework/definition/facts calls after the batch reports a terminal state.
+  // A local cutoff or legacy terminal outcome stops further JavaIndex work.
   if (!batch?.deadlineExceeded && !batch?.cancelled) {
     for (const anchor of input.anchors) {
-      if (input.budget?.expired()) {
+      if (providerBudgetExpired(input, "relationship lookup")) {
         legacyTerminal = "DEADLINE_EXCEEDED";
         break;
       }
+      const anchorEvidence: EvidenceSignal[] = [];
+      const callCandidates = new Map<string, DirectCallCandidate>();
       try {
-        evidence.push(...await collectRelationshipEvidenceForAnchor(
-          input,
-          anchor,
-          batch?.cache
-        ));
-        if (input.budget?.expired()) {
+        await collectRelationshipEvidenceForAnchor(input, anchor, anchorEvidence, callCandidates, batch?.cache);
+        evidence.push(...anchorEvidence);
+        if (providerBudgetExpired(input, "relationship lookup")) {
           legacyTerminal = "DEADLINE_EXCEEDED";
           break;
         }
       } catch (error) {
+        rethrowProviderRequestFailure(input, error, "relationship lookup");
         const terminal = terminalErrorCode(error);
         if (terminal) {
+          // With a parent budget, only a stage-owned cutoff reaches this branch.
+          if (input.parentBudget) {
+            appendPendingCalls(input, anchor.id, anchorEvidence, callCandidates);
+            evidence.push(...anchorEvidence);
+          }
           legacyTerminal = terminal;
           break;
         }
@@ -156,17 +160,7 @@ export async function collectRelationshipEvidence(input: RelationshipProviderInp
       }
     }
   }
-  const cancelled = batch?.cancelled || legacyTerminal === "CANCELLED";
-  const deadlineExceeded = batch?.deadlineExceeded || legacyTerminal === "DEADLINE_EXCEEDED";
-  const completion = failedAnchors.length > 0
-    ? "FAILED"
-    : cancelled
-      ? "CANCELLED"
-      : deadlineExceeded
-        ? "PARTIAL_TIMEOUT"
-        : batch?.partial
-          ? "PARTIAL_LIMIT"
-          : "COMPLETE";
+  throwIfProviderRequestStopped(input, "relationship lookup");
   const degradation = [
     ...(failedAnchors.length === 0 ? [] : [`relationship failed for anchors: ${failedAnchors.join(", ")}`]),
     ...(batch?.degradedReasons ?? []),
@@ -176,14 +170,25 @@ export async function collectRelationshipEvidence(input: RelationshipProviderInp
     providerId: RELATIONSHIP_PROVIDER_ID,
     providerVersion: RELATIONSHIP_PROVIDER_VERSION,
     evidence,
-    completion,
+    completion: relationshipCompletion(failedAnchors.length, legacyTerminal, batch),
     elapsedMs: Date.now() - startedAt,
     ...(degradation ? { degradation } : {})
   };
 }
 
+function relationshipCompletion(
+  failedAnchors: number,
+  terminal: TerminalErrorCode | undefined,
+  batch: RelationshipFactsBatch | undefined
+): ProviderOutcome["completion"] {
+  if (failedAnchors > 0) return "FAILED";
+  if (batch?.cancelled || terminal === "CANCELLED") return "CANCELLED";
+  if (batch?.deadlineExceeded || terminal === "DEADLINE_EXCEEDED") return "PARTIAL_TIMEOUT";
+  return batch?.partial ? "PARTIAL_LIMIT" : "COMPLETE";
+}
+
 async function preloadRelationshipFacts(input: RelationshipProviderInput): Promise<RelationshipFactsBatch | undefined> {
-  if (input.budget?.expired()) {
+  if (providerBudgetExpired(input, "relationship lookup")) {
     return {
       cache: new Map(),
       degradedReasons: ["relationship facts DEADLINE_EXCEEDED"],
@@ -192,10 +197,6 @@ async function preloadRelationshipFacts(input: RelationshipProviderInput): Promi
       partial: true
     };
   }
-  return preloadRelationshipFactsLegacy(input);
-}
-
-async function preloadRelationshipFactsLegacy(input: RelationshipProviderInput): Promise<RelationshipFactsBatch | undefined> {
   if (!input.javaIndex.factsForFiles) {
     return undefined;
   }
@@ -225,6 +226,7 @@ async function preloadRelationshipFactsLegacy(input: RelationshipProviderInput):
       }
       cache.set(absolutePath, undefined);
       const reason = item?.state === "DEGRADED" ? item.reason : (item?.state === "MISSING" ? item.reason : "INDEX_INCOMPLETE");
+      rethrowProviderBatchTerminal(input, item, "relationship facts");
       if (reason === "DEADLINE_EXCEEDED") deadlineExceeded = true;
       else if (reason === "CANCELLED") cancelled = true;
       degradedReasons.push(`relationship facts ${reason}`);
@@ -237,6 +239,7 @@ async function preloadRelationshipFactsLegacy(input: RelationshipProviderInput):
       partial: allPaths.length > MAX_FACTS_FOR_FILES || result.completion !== "COMPLETE" || result.truncated
     };
   } catch (error) {
+    rethrowProviderRequestFailure(input, error, "relationship lookup");
     return factsBatchFromQueryFailure(selectedPaths, error, degradedReasons);
   }
 }
@@ -259,16 +262,21 @@ function factsBatchFromQueryFailure(
 }
 
 function throwIfRelationshipBudgetExpired(input: RelationshipProviderInput): void {
-  if (input.budget?.expired()) {
-    throw new JavaIntelligenceError("DEADLINE_EXCEEDED", "relationship provider request budget exhausted");
+  if (providerBudgetExpired(input, "relationship lookup")) {
+    const message = "relationship provider request budget exhausted";
+    throw input.parentBudget
+      ? input.budget.deadlineError(message)
+      : new JavaIntelligenceError("DEADLINE_EXCEEDED", message);
   }
 }
 
 async function collectRelationshipEvidenceForAnchor(
   input: RelationshipProviderInput,
   anchor: ResolvedAnchor,
+  evidence: EvidenceSignal[],
+  callCandidates: Map<string, DirectCallCandidate>,
   preloadedFacts?: Map<string, JavaSourceFacts | undefined>
-): Promise<EvidenceSignal[]> {
+): Promise<void> {
   let anchorFacts: JavaSourceFacts | undefined;
   if (preloadedFacts?.has(anchor.absolutePath)) {
     anchorFacts = preloadedFacts.get(anchor.absolutePath);
@@ -287,7 +295,6 @@ async function collectRelationshipEvidenceForAnchor(
     factsCache.set(anchor.absolutePath, anchorFacts);
   }
 
-  const evidence: EvidenceSignal[] = [];
   const legacyAnchorFallbackAllowed = preloadedFacts === undefined;
   const anchoredFrameworkMethod = await loadAnchoredFrameworkMethod(input, anchor);
   throwIfRelationshipBudgetExpired(input);
@@ -300,17 +307,12 @@ async function collectRelationshipEvidenceForAnchor(
   for (const [absolutePath, positions] of indexedCalls) {
     pushIfPositive(evidence, input, anchor.id, { absolutePath, positions }, "CALLS", 120, 0, "anchor");
   }
-  const directCallCandidates = await resolvedDirectCallCandidates(input, anchoredFrameworkMethod);
+  mergeCallCandidates(callCandidates, await resolvedDirectCallCandidates(input, anchoredFrameworkMethod));
   throwIfRelationshipBudgetExpired(input);
-  const implementationCallCandidates = await resolvedImplementationCallCandidates(input, anchoredFrameworkMethod);
+  mergeCallCandidates(callCandidates, await resolvedImplementationCallCandidates(input, anchoredFrameworkMethod));
   throwIfRelationshipBudgetExpired(input);
-  const helperCallCandidates = await resolvedSameOwnerHelperCallCandidates(input, anchoredFrameworkMethod);
+  mergeCallCandidates(callCandidates, await resolvedSameOwnerHelperCallCandidates(input, anchoredFrameworkMethod));
   throwIfRelationshipBudgetExpired(input);
-  const callCandidates = mergeCallCandidates(
-    directCallCandidates,
-    implementationCallCandidates,
-    helperCallCandidates
-  );
   const signatureCandidates = await resolvedSignatureCandidates(input, anchoredFrameworkMethod);
   throwIfRelationshipBudgetExpired(input);
   const candidates = new Map(input.staticVerifiedCandidates.map(candidate => [candidate.absolutePath, candidate]));
@@ -373,8 +375,6 @@ async function collectRelationshipEvidenceForAnchor(
     pushIfPositive(evidence, input, anchor.id, candidate, "TYPE_SYMMETRIC", structural.typeSymmetric);
     pushIfPositive(evidence, input, anchor.id, candidate, "KIND_PAIRING", structural.kind);
   }
-
-  return evidence;
 }
 
 /**
@@ -391,12 +391,12 @@ async function loadAnchoredFrameworkMethod(
   input: RelationshipProviderInput,
   anchor: ResolvedAnchor
 ): Promise<AnchoredFrameworkMethod | undefined> {
-  if (anchor.kind.toLowerCase() !== "method" || input.budget?.expired()) {
+  if (anchor.kind.toLowerCase() !== "method" || providerBudgetExpired(input, "relationship lookup")) {
     return undefined;
   }
   try {
     const facts = await input.frameworkIndex.frameworkFactsFor(anchor.absolutePath, input.generation);
-    if (input.budget?.expired()) return undefined;
+    if (providerBudgetExpired(input, "relationship lookup")) return undefined;
     const method = anchoredMethod(facts, anchor);
     return method ? { facts, method } : undefined;
   } catch (error) {
@@ -415,7 +415,7 @@ async function resolvedSignatureCandidates(
   input: RelationshipProviderInput,
   anchored: AnchoredFrameworkMethod | undefined
 ): Promise<SignatureCandidates> {
-  if (!anchored || input.budget?.expired()) {
+  if (!anchored || providerBudgetExpired(input, "relationship lookup")) {
     return { candidates: new Map(), available: false };
   }
   const typeFqns = signatureTypeFqns(anchored.method);
@@ -424,7 +424,7 @@ async function resolvedSignatureCandidates(
   }
   try {
     const definitions = await input.javaIndex.findTypeDefinitions(typeFqns, MAX_DIRECT_CALL_TARGETS, false);
-    if (input.budget?.expired()) return { candidates: new Map(), available: true };
+    if (providerBudgetExpired(input, "relationship lookup")) return { candidates: new Map(), available: true };
     return {
       candidates: new Map(definitions.map(definition => [
         definition.absolutePath,
@@ -470,7 +470,7 @@ async function resolvedDirectCallCandidates(
   input: RelationshipProviderInput,
   anchored: AnchoredFrameworkMethod | undefined
 ): Promise<Map<string, DirectCallCandidate>> {
-  if (!anchored || input.budget?.expired()) {
+  if (!anchored || providerBudgetExpired(input, "relationship lookup")) {
     return new Map();
   }
   const anchorMethod = anchored.method;
@@ -492,7 +492,7 @@ async function resolvedDirectCallCandidates(
     rethrowIfTerminal(error);
     return new Map();
   }
-  if (input.budget?.expired() || definitions.length === 0) return new Map();
+  if (providerBudgetExpired(input, "relationship lookup") || definitions.length === 0) return new Map();
 
   let factsByPath: FrameworkFileFacts[];
   try {
@@ -504,7 +504,7 @@ async function resolvedDirectCallCandidates(
     rethrowIfTerminal(error);
     return new Map();
   }
-  if (input.budget?.expired()) return new Map();
+  if (providerBudgetExpired(input, "relationship lookup")) return new Map();
 
   const frameworkFactsByPath = new Map(factsByPath.map(facts => [facts.relativePath, facts]));
   const frameworkFactsByFqn = new Map<string, FrameworkFileFacts>();
@@ -550,7 +550,7 @@ async function resolvedImplementationCallCandidates(
   input: RelationshipProviderInput,
   anchored: AnchoredFrameworkMethod | undefined
 ): Promise<Map<string, DirectCallCandidate>> {
-  if (!anchored || input.budget?.expired()) return new Map();
+  if (!anchored || providerBudgetExpired(input, "relationship lookup")) return new Map();
   const anchorType = anchored.facts.types.find(type => type.typeId === anchored.method.ownerTypeId);
   if (!anchorType?.fqn || anchorType.kind !== "interface") return new Map();
 
@@ -571,7 +571,7 @@ async function resolvedImplementationCallCandidates(
     rethrowIfTerminal(error);
     return new Map();
   }
-  if (input.budget?.expired()) return new Map();
+  if (providerBudgetExpired(input, "relationship lookup")) return new Map();
 
   const continuationSpecs: DirectCallSpec[] = [];
   for (const facts of implementationFacts) {
@@ -603,7 +603,7 @@ async function resolvedSameOwnerHelperCallCandidates(
   input: RelationshipProviderInput,
   anchored: AnchoredFrameworkMethod | undefined
 ): Promise<Map<string, DirectCallCandidate>> {
-  if (!anchored || input.budget?.expired()) return new Map();
+  if (!anchored || providerBudgetExpired(input, "relationship lookup")) return new Map();
   const fieldNames = declaredFieldReceiverNames(anchored);
   const continuationSpecs: DirectCallSpec[] = [];
   for (const helper of sameOwnerHelperMethods(anchored)) {
@@ -625,7 +625,7 @@ async function resolveContinuationCallCandidates(
   limit: number
 ): Promise<Map<string, DirectCallCandidate>> {
   const boundedSpecs = dedupeCallSpecs(continuationSpecs).slice(0, limit);
-  if (boundedSpecs.length === 0 || input.budget?.expired()) return new Map();
+  if (boundedSpecs.length === 0 || providerBudgetExpired(input, "relationship lookup")) return new Map();
 
   let definitions: JavaSourceFacts[];
   try {
@@ -638,7 +638,7 @@ async function resolveContinuationCallCandidates(
     rethrowIfTerminal(error);
     return new Map();
   }
-  if (definitions.length === 0 || input.budget?.expired()) return new Map();
+  if (definitions.length === 0 || providerBudgetExpired(input, "relationship lookup")) return new Map();
 
   let targetFacts: FrameworkFileFacts[];
   try {
@@ -650,7 +650,7 @@ async function resolveContinuationCallCandidates(
     rethrowIfTerminal(error);
     return new Map();
   }
-  if (input.budget?.expired()) return new Map();
+  if (providerBudgetExpired(input, "relationship lookup")) return new Map();
   const targetFactsByPath = new Map(targetFacts.map(facts => [facts.relativePath, facts]));
   const candidates = new Map<string, DirectCallCandidate>();
   for (const definition of definitions) {
@@ -764,20 +764,26 @@ function dedupeCallSpecs(specs: readonly DirectCallSpec[]): DirectCallSpec[] {
   return [...unique.values()];
 }
 
-function mergeCallCandidates(
-  ...sources: readonly Map<string, DirectCallCandidate>[]
-): Map<string, DirectCallCandidate> {
-  const merged = new Map<string, DirectCallCandidate>();
-  for (const source of sources) {
-    for (const [path, candidate] of source) {
-      const current = merged.get(path);
-      if (!current || candidate.callDepth < current.callDepth
-        || (candidate.callDepth === current.callDepth && candidate.callOrigin === "anchor" && current.callOrigin !== "anchor")) {
-        merged.set(path, candidate);
-      }
+function mergeCallCandidates(merged: Map<string, DirectCallCandidate>, source: Map<string, DirectCallCandidate>): void {
+  for (const [path, candidate] of source) {
+    const current = merged.get(path);
+    if (!current || candidate.callDepth < current.callDepth
+      || (candidate.callDepth === current.callDepth && candidate.callOrigin === "anchor" && current.callOrigin !== "anchor")) {
+      merged.set(path, candidate);
     }
   }
-  return merged;
+}
+
+function appendPendingCalls(
+  input: RelationshipProviderInput,
+  anchorId: string,
+  evidence: EvidenceSignal[],
+  calls: ReadonlyMap<string, DirectCallCandidate>
+): void {
+  const emittedPaths = new Set(evidence.filter(signal => signal.kind === "CALLS").map(signal => signal.candidateFile));
+  for (const [path, { candidate, callDepth, callOrigin }] of calls) {
+    if (!emittedPaths.has(path)) pushIfPositive(evidence, input, anchorId, candidate, "CALLS", 120, callDepth, callOrigin);
+  }
 }
 
 function anchoredMethod(facts: FrameworkFileFacts, anchor: ResolvedAnchor): FrameworkMethodDeclaration | undefined {
@@ -1033,7 +1039,7 @@ async function resolvedAnchorCallTargets(
   methodCache: Map<string, JavaMethodFact | undefined>,
   methodId: string | undefined
 ): Promise<ReadonlySet<string>> {
-  if (!input.javaIndex.resolvedCallees || input.budget?.expired()) return new Set();
+  if (!input.javaIndex.resolvedCallees || providerBudgetExpired(input, "relationship lookup")) return new Set();
   try {
     if (!methodId) {
       const key = `${anchor.absolutePath}:${anchor.line}`;
@@ -1041,9 +1047,9 @@ async function resolvedAnchorCallTargets(
       methodCache.set(key, method);
       methodId = method?.methodId;
     }
-    if (!methodId || input.budget?.expired()) return new Set();
+    if (!methodId || providerBudgetExpired(input, "relationship lookup")) return new Set();
     const result = await input.javaIndex.resolvedCallees(methodId, 16);
-    if (result.truncated || input.budget?.expired()) return new Set();
+    if (result.truncated || providerBudgetExpired(input, "relationship lookup")) return new Set();
     return new Set(result.callees
       .filter(edge => edge.kind === "CALLS" && edge.sourceId === methodId)
       .map(edge => edge.targetId));

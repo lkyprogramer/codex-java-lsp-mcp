@@ -23,3 +23,15 @@ test("native timeout and byte overflow kill and reap the actual child", async t 
     assert.ok(performance.now() - started < 1500);
   }
 });
+
+test("template deadline also terminates the Git writer in the provider group", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "template-deadline-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const script = path.join(root, "provider");
+  const pidFile = path.join(root, "pid");
+  await writeFile(script, '#!/bin/sh\n/usr/bin/tail -f /dev/null >/dev/null 2>&1 &\necho $! > "$2"\nwait\n', { mode: 0o700 });
+  await assert.rejects(executeMacNativeProcess(script, ["template-v1", pidFile], { timeout: 500 }), /deadline exceeded/);
+  const pid = Number(await readFile(pidFile, "utf8"));
+  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});

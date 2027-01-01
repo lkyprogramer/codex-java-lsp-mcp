@@ -10,7 +10,7 @@ set -a
 source "$RUNTIME_DIR/state/daemon.env"
 set +a
 export JAVA_LSP_HTTP_PORT JAVA_LSP_HTTP_INSTANCE_ID
-export JAVA_LSP_CACHE_BASE JAVA_LSP_CACHE_ROOT JAVA_LSP_SERVICE_STATE_ROOT GRADLE_USER_HOME
+export JAVA_LSP_CACHE_BASE JAVA_LSP_CACHE_ROOT JAVA_LSP_SERVICE_STATE_ROOT
 RELEASE_DIR="$(cd "$CURRENT_DIR" && pwd -P)"
 if [[ ! -f "$RELEASE_DIR/dist/http-server.js" || -z "${JAVA_LSP_HTTP_PORT:-}" ]]; then
   echo "Managed release or HTTP port is missing." >&2

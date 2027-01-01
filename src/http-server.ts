@@ -2,6 +2,9 @@
 // output: Stateless Streamable HTTP MCP service backed by one shared JavaLspApplication.
 // pos: Production HTTP daemon entrypoint; never changes Codex MCP registration itself.
 import type { AddressInfo } from "node:net";
+import { randomBytes } from "node:crypto";
+import { checkoutRequest } from "./worktree-inheritance.js";
+import { worktreeNoticeSchema } from "./worktree-prewarm.js";
 import type { Server } from "node:http";
 import express, { type ErrorRequestHandler, type RequestHandler, type Response } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -66,6 +69,7 @@ export class JavaLspHttpServer {
   private startPromise?: Promise<JavaLspHttpServerAddress>;
   private shutdownPromise?: Promise<void>;
   private withdrawEndpoint?: () => Promise<void>;
+  private readonly worktreeToken = randomBytes(32).toString("hex");
 
   constructor(options: JavaLspHttpServerOptions = {}) {
     this.configuredPort = normalizePort(options.port ?? httpPortFromEnvironment(), options.port !== undefined);
@@ -130,7 +134,7 @@ export class JavaLspHttpServer {
       const port = (address as AddressInfo).port;
       const url = `http://${HTTP_LOOPBACK_HOST}:${port}/mcp`;
       // stdio entries find this owner here; they forward only (contract §1).
-      this.withdrawEndpoint = await advertiseOwnerEndpoint(url).catch(error => {
+      this.withdrawEndpoint = await advertiseOwnerEndpoint(url, process.env, this.worktreeToken).catch(error => {
         this.reportError("[codex-java-lsp] owner endpoint advertisement failed", error);
         return undefined;
       });
@@ -160,6 +164,7 @@ export class JavaLspHttpServer {
     outer.use(hostHeaderValidation(["127.0.0.1", "localhost", "[::1]"]));
     outer.use(originValidation(this.allowedOrigins));
     outer.use(contentLengthValidation);
+    this.installWorktreeRoute(outer);
     outer.use(express.json({ limit: HTTP_BODY_LIMIT_BYTES, strict: true }));
     outer.use(exactRouteValidation);
 
@@ -174,6 +179,34 @@ export class JavaLspHttpServer {
     return outer;
   }
 
+  private installWorktreeRoute(app: express.Express): void {
+    const route = "/internal/worktree-ready";
+    const managed = "/internal/worktree-checkout";
+    app.post([route, managed], (request, response, next) => {
+      if (request.originalUrl !== route && request.originalUrl !== managed) return response.sendStatus(404);
+      if (request.get("origin") !== undefined || request.get("authorization") !== "Bearer " + this.worktreeToken) {
+        return response.sendStatus(403);
+      }
+      next();
+    }, express.json({ limit: 2048, inflate: false }), async (request, response) => {
+      const leave = this.lifecycle.enterRequest();
+      if (!leave) return response.sendStatus(503);
+      try {
+        if (request.originalUrl === managed) {
+          const input = checkoutRequest.safeParse(request.body);
+          if (!input.success) return response.sendStatus(400);
+          return response.json(await this.application.checkouts.handle(input.data));
+        }
+        const notice = worktreeNoticeSchema.safeParse(request.body);
+        if (!notice.success) return response.sendStatus(400);
+        const accepted = await this.application.prewarmWorktree(notice.data);
+        response.status(accepted ? 202 : 204).end();
+      } finally {
+        leave();
+      }
+    });
+  }
+
   private async handleMcpPost(request: express.Request, response: express.Response): Promise<void> {
     const leaveRequest = this.lifecycle.enterRequest();
     if (!leaveRequest) {
@@ -182,6 +215,7 @@ export class JavaLspHttpServer {
     }
 
     let active: ActiveProtocol | undefined;
+    let onClose: (() => void) | undefined;
     try {
       const protocol = this.protocolFactory(this.application);
       const transport = new StreamableHTTPServerTransport({
@@ -190,19 +224,22 @@ export class JavaLspHttpServer {
       });
       active = { protocol, transport };
       this.activeProtocols.add(active);
-      // A client that disconnects cancels its request: closing the protocol aborts the handler's signal.
-      const cancelled = active;
-      response.once("close", () => {
-        if (!response.writableFinished) void cancelled.protocol.close().catch(() => undefined);
-      });
       await protocol.connect(transport);
-      await transport.handleRequest(request, response, request.body);
+      if (response.destroyed) return;
+      // The SDK drops the pending JSON reply on disconnect without settling handleRequest.
+      // Enter finally to abort this protocol. The application still owns the tool operation.
+      const disconnected = new Promise<void>(resolve => {
+        onClose = () => { if (!response.writableFinished) resolve(); };
+        response.once("close", onClose);
+      });
+      await Promise.race([transport.handleRequest(request, response, request.body), disconnected]);
     } catch (error) {
       this.reportError("[codex-java-lsp] HTTP MCP request failed", error);
-      if (!response.headersSent) {
+      if (!response.destroyed && !response.headersSent) {
         jsonRpcError(response, 500, -32603, "Internal server error.");
       }
     } finally {
+      if (onClose) response.off("close", onClose);
       if (active) {
         this.activeProtocols.delete(active);
         await active.protocol.close().catch(error => {
@@ -242,17 +279,21 @@ export class JavaLspHttpServer {
       return;
     }
 
-    // One absolute deadline for the whole shutdown: the application's drain and JDT close get what the
+    // One absolute deadline for the whole shutdown: the application's drain and index-owner close get what the
     // request drain left, so the signal handler's forced exit (grace + 1 s) does not cut them short.
     const startedAt = performance.now();
     const remaining = () => Math.max(1, Math.floor(deadlineMs - (performance.now() - startedAt)));
     await this.withdrawEndpoint?.().catch(error => this.reportError("[codex-java-lsp] owner endpoint withdrawal failed", error));
     const drain = this.lifecycle.drain(remaining());
-    const serverClosed = closeServer(server);
+    const serverClosed = closeServer(server).catch(error => {
+      this.reportError("[codex-java-lsp] HTTP listener close failed", error);
+    });
     server.closeIdleConnections?.();
     let forced = false;
     try {
       await drain;
+      // A disconnected client can leave an operation unwinding after its HTTP request is gone.
+      await this.application.drain(remaining());
     } catch (error) {
       forced = true;
       this.reportError("[codex-java-lsp] HTTP drain deadline exceeded; aborting request transports", error);
@@ -266,16 +307,20 @@ export class JavaLspHttpServer {
         // Not what is left (about nothing here): the forced exit timer (grace + 1 s) leaves room for this.
         await this.application.forceClose(Math.min(1000, deadlineMs));
       } else {
-        await this.application.shutdown(remaining());
+        await this.application.close({ releaseOwnership: true });
       }
     } catch (error) {
       applicationFailure = error;
     }
 
-    if (forced) server.closeAllConnections?.();
-    await serverClosed.catch(error => {
-      this.reportError("[codex-java-lsp] HTTP listener close failed", error);
-    });
+    // A client may preconnect a replacement socket after aborting its POST.
+    // No request was parsed on it, so closeIdleConnections can leave it open.
+    const closeDeadline = setTimeout(() => server.closeAllConnections(), remaining());
+    try {
+      await serverClosed;
+    } finally {
+      clearTimeout(closeDeadline);
+    }
     this.lifecycle.close();
     this.nodeServer = undefined;
     if (applicationFailure !== undefined) throw applicationFailure;
@@ -451,13 +496,13 @@ export function installDaemonSignalHandling(
     void daemon.shutdown(shutdownGraceMs).then(() => {
       clearTimeout(failSafe);
       // Requests may have ignored protocol cancellation and still hold Node handles.
-      // The daemon has already completed its bounded JDT shutdown, so exit now to
+      // The daemon has already completed its bounded owner shutdown, so exit now to
       // release the cross-process lease and let launchd perform a clean restart.
       exit(0);
     }, error => {
       reportError("[codex-java-lsp] HTTP daemon shutdown failed", error);
       process.exitCode = 1;
-      // Keep the hard-exit timer armed: an uncertain JDT child or non-cooperative request
+      // Keep the hard-exit timer armed: an uncertain index child or non-cooperative request
       // must not leave a failed daemon resident forever and prevent launchd recovery.
     });
   };

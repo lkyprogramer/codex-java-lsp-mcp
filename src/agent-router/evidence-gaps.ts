@@ -18,21 +18,6 @@ export const EVIDENCE_GAP_DEFINITIONS = {
     full: "Framework wiring (e.g. Spring injection/call paths) is covered by JavaIndex facts where resolvable; use rg/runtime evidence for SQL/XML/YAML, logs, external config, and DB state.",
     short: "Check rg/runtime evidence for wiring and DB/config."
   },
-  SEMANTIC_JDT_NOT_READY: {
-    id: "SEMANTIC_JDT_NOT_READY",
-    full: "LSP semantic enrichment is not available (JDT_NOT_READY; java_status reports semantic admission); results are JavaIndex plus rg evidence only.",
-    short: "Semantic unavailable (JDT_NOT_READY); JavaIndex plus rg only."
-  },
-  SEMANTIC_SKIPPED: {
-    id: "SEMANTIC_SKIPPED",
-    full: "LSP semantic enrichment was skipped by policy; raise semanticPolicy or mode if exact symbol binding is required.",
-    short: "Semantic skipped; raise semanticPolicy for exact binding."
-  },
-  SEMANTIC_TIMEOUT: {
-    id: "SEMANTIC_TIMEOUT",
-    full: "LSP semantic enrichment hit the configured timeout and fell back to JavaIndex plus rg evidence.",
-    short: "Semantic timed out; using JavaIndex plus rg."
-  },
   SOURCE_FACTS_FALLBACK: {
     id: "SOURCE_FACTS_FALLBACK",
     full: "Some source facts used the degraded fallback because JavaIndex facts were unavailable.",
@@ -50,8 +35,8 @@ export const EVIDENCE_GAP_DEFINITIONS = {
   },
   LOMBOK_INCOMPLETE: {
     id: "LOMBOK_INCOMPLETE",
-    full: "Lombok is detected but the JDT javaagent is missing/disabled; generated members (getters/setters/builders) on types in scope may not resolve - verify with a full compile before assuming a member is absent.",
-    short: "Lombok agent missing; generated members may not resolve.",
+    full: "Static analysis may miss Lombok-generated members on types in scope. Verify with a build before assuming a member is absent.",
+    short: "Static analysis may miss Lombok-generated members.",
     preserveInCompact: true
   }
 } as const satisfies Record<string, EvidenceGapDefinition>;
@@ -64,28 +49,12 @@ export function shortEvidenceGap(gap: string): string {
   return SHORT_GAP_BY_FULL.get(gap) ?? gap;
 }
 
-type EvidenceGapState = {
-  readonly skipped: boolean;
-  readonly timeout: boolean;
-  readonly lombokIncomplete?: boolean;
-  readonly errorCode?: string;
-};
-
-export function evidenceGaps(anchors: readonly ResolvedAnchor[], options: ImpactOptions, semantic: EvidenceGapState): string[] {
+export function evidenceGaps(anchors: readonly ResolvedAnchor[], options: ImpactOptions, lombokIncomplete: boolean): string[] {
   const includeAdvice = options.verbosity !== "compact";
   const gaps: string[] = includeAdvice ? [
     EVIDENCE_GAP_DEFINITIONS.COMPILE_TEST.full,
     EVIDENCE_GAP_DEFINITIONS.FRAMEWORK_WIRING.full
   ] : [];
-  if (semantic.errorCode === "JDT_NOT_READY") {
-    gaps.push(EVIDENCE_GAP_DEFINITIONS.SEMANTIC_JDT_NOT_READY.full);
-  }
-  if (semantic.skipped) {
-    gaps.push(EVIDENCE_GAP_DEFINITIONS.SEMANTIC_SKIPPED.full);
-  }
-  if (semantic.timeout) {
-    gaps.push(EVIDENCE_GAP_DEFINITIONS.SEMANTIC_TIMEOUT.full);
-  }
   if (anchors.some(anchor => anchor.factSource === "fallback")) {
     gaps.push(EVIDENCE_GAP_DEFINITIONS.SOURCE_FACTS_FALLBACK.full);
   }
@@ -95,7 +64,7 @@ export function evidenceGaps(anchors: readonly ResolvedAnchor[], options: Impact
   if (includeAdvice && options.testReadMode === "defer") {
     gaps.push(EVIDENCE_GAP_DEFINITIONS.TESTS_DEFERRED.full);
   }
-  if (semantic.lombokIncomplete) {
+  if (lombokIncomplete) {
     gaps.push(EVIDENCE_GAP_DEFINITIONS.LOMBOK_INCOMPLETE.full);
   }
   return gaps;

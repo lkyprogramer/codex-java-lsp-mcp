@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// input: compiled isolated candidate, frozen K01-K32 matrix and optional real JDT evidence.
+// input: compiled isolated candidate and frozen K01-K32 matrix with current static oracles.
 // output: complete contract inventory with raw relative paths, hashes and exact execution levels.
 // pos: R12 authority wrapper; missing/skip/wrong-candidate evidence never becomes PASS.
 import { createHash } from "node:crypto";
@@ -8,15 +8,13 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { selectedSubtests } from "./task36-tap-evidence.mjs";
 import { verifyRuntime } from "./ilv2-mac-contracts.mjs";
-import { assertInterleavedIsolation, assertIsolationOracle, assertReferenceOracle, assertSharedOracle, fixtureDigest } from "./release-jdt-contracts.mjs";
-
 const root = path.resolve(import.meta.dirname, "..");
 const sha = value => createHash("sha256").update(value).digest("hex");
 const MATRIX_PATH = "docs/java-specialist-release-audit-v1.1/contracts/runtime-matrix.json";
 const CURRENT_PATH = "scripts/release-k-contract-matrix.json";
 const matrixBytes = readFileSync(path.join(root, MATRIX_PATH));
 const matrix = JSON.parse(matrixBytes.toString("utf8"));
-// The frozen v1.1 matrix keeps K01–K32; the current overlay names the contract version (MAC-14).
+// The frozen v1.1 matrix keeps K01–K32; the versioned overlay names the current static contract.
 const currentBytes = readFileSync(path.join(root, CURRENT_PATH));
 const current = JSON.parse(currentBytes.toString("utf8"));
 if (current.baseMatrix?.path !== MATRIX_PATH || current.baseMatrix.sha256 !== sha(matrixBytes)) throw new Error("current K contract matrix is not based on the frozen runtime matrix");
@@ -28,7 +26,7 @@ const seed = "dist/java-index/snapshot/owner-seed.test.js";
 const gc = "dist/java-index/snapshot/owner-gc.test.js";
 const pool = "dist/java-index/snapshot/query-pool.test.js";
 const exact = name => "^" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$";
-/** Contract version of the K setup/oracles (MAC-14, verification §6.2); recorded in every result. */
+/** Contract version of the K setup and oracles, recorded in every result. */
 export const K_CONTRACT_VERSION = current.contractVersion;
 /**
  * Each contract runs one or more [test file, name pattern] entries and passes only when every entry
@@ -55,7 +53,8 @@ export const CONTRACT_TESTS = Object.freeze({
   K21: [[seed, "^K21:"]],
   K22: [[source, "^K22:"]], K23: [[source, "^K23:"]],
   K24: [["dist/index-builder/integrity.test.js", "^K24:"], [view, "^K24:"]],
-  K25: [[mcp, "^K25:"]], K27: [[mcp, "^K27:"]],
+  K25: [[mcp, "^K25:"]], K26: [[mcp, "^K26:"]], K27: [[mcp, "^K27:"]],
+  K28: [[pool, exact("caller-timeout-preserves-shared-build")]],
   K30: [[store, exact("a snapshot with a WAL, SHM or journal sidecar is not a sealed snapshot")],
     [store, exact("a sealed candidate is in flight until finished, and a reader lease keeps its view across publishes")],
     [store, exact("no lease of any purpose loses its snapshot to a sweep; the last release makes it reclaimable")],
@@ -132,42 +131,9 @@ export function contractOutcome(rows, selected, candidateDrift = false) {
   };
 }
 
-export const JDT_EVIDENCE_SCHEMA = "release-real-jdt-evidence/v2";
-
-/**
- * MAC-14: real JDT evidence is accepted only from the owner path (schema v2) for this exact candidate,
- * native binary and fixture; the oracles are the ones the producer asserted, re-checked here.
- */
-export function acceptJdtEvidence(payload, identity, id, native = nativeIdentity()) {
-  if (payload?.schema !== JDT_EVIDENCE_SCHEMA) return { status: "FAIL", reason: "real JDT evidence is not owner-path " + JDT_EVIDENCE_SCHEMA };
-  if (payload.candidateIdentity?.sourceDigest !== identity.sourceDigest) return { status: "FAIL", reason: "real JDT evidence candidate mismatch" };
-  if (payload.nativeBinarySha256 !== native.binarySha256 || payload.nativeSourceDigest !== native.sourceDigest) return { status: "FAIL", reason: "real JDT evidence native mismatch" };
-  if (payload.fixtureDigest !== fixtureDigest) return { status: "FAIL", reason: "real JDT evidence fixture mismatch" };
-  const row = payload[id];
-  if (row?.status !== "PASS" || !row.evidence) return { status: "FAIL", reason: "missing real JDT result" };
-  const e = row.evidence;
-  try {
-    if (id === "K26") {
-      const summary = e.enabled?.locator?.summary;
-      if (!(e.disabled?.isError === true && /--enable-lsp/.test(e.disabled.message ?? "") && e.disabled.status?.lsp?.enabled === false && e.disabled.status?.started === false &&
-        summary?.candidates > 0 && summary.errors === 0 && summary.selectionResolvesDeclaration === summary.candidates)) throw new Error("enablement or locator oracle missing");
-      assertReferenceOracle(e.enabled.references);
-      const isolation = e.enabled.isolation;
-      assertIsolationOracle({ a: isolation?.a ?? {}, b: isolation?.b ?? {} });
-      assertReferenceOracle(isolation.references?.a ?? {}); assertReferenceOracle(isolation.references?.b ?? {});
-      if (!isolation.sessions?.a?.repoHash || isolation.sessions.a.repoHash === isolation.sessions.b?.repoHash) throw new Error("worktrees share a JDT session");
-      assertInterleavedIsolation(isolation.interleaved);
-    }
-    if (id === "K28") assertSharedOracle(e);
-  } catch (error) {
-    return { status: "FAIL", reason: (id === "K26" ? "real definition/reference, enablement or isolation oracle: " : "shared real JDT waiter oracle: ") + error.message };
-  }
-  return { status: "PASS", observed: row.evidence };
-}
-
-/** Digest of every driver this runner executes: itself, each contract test file, the JDT and load drivers. */
+/** Digest of the runner and every contract test and load driver it executes. */
 export function driverDigests(cwd = root) {
-  const files = [...new Set(["scripts/run-release-contracts.mjs", "scripts/release-jdt-contracts.mjs", "scripts/run-isolated-jdt-benchmark.mjs", "dist/benchmark/measure-request-load.js",
+  const files = [...new Set(["scripts/run-release-contracts.mjs", "dist/benchmark/measure-request-load.js",
     ...Object.values(CONTRACT_TESTS).flatMap(entries => entries.map(([file]) => file))])].sort();
   return Object.fromEntries(files.map(file => [file, existsSync(path.join(cwd, file)) ? sha(readFileSync(path.join(cwd, file))) : "MISSING"]));
 }
@@ -209,7 +175,8 @@ async function main(argv) {
   const evidence = (rel, bytes) => { writeFileSync(path.join(output, rel), bytes); return { path: rel, sha256: sha(bytes) }; };
   const rows = [];
   for (const contract of matrix.contracts) {
-    const row = { id: contract.id, level: contract.requiredLevel, expected: contract.oracle, status: "NOT_RUN", evidence: [] };
+    const oracle = contract.id === "K26" || contract.id === "K28" ? current.changes[contract.id].oracle : contract.oracle;
+    const row = { id: contract.id, level: current.changes[contract.id]?.requiredLevel ?? contract.requiredLevel, expected: oracle, status: "NOT_RUN", evidence: [] };
     if (!selected.includes(contract.id)) { rows.push(row); continue; }
     if (CONTRACT_TESTS[contract.id]) {
       const parts = [];
@@ -235,15 +202,6 @@ async function main(argv) {
       }
       row.command = [process.execPath, ...args];
       row.scope = "fixed generated 1000-file corpus through the public request path; measured here, not an all-repository capacity claim";
-    } else if (contract.id === "K26" || contract.id === "K28") {
-      const input = value("--jdt-evidence");
-      if (!input) { row.status = "BLOCKED_ENV"; row.reason = "real JDT evidence not provided"; }
-      else if (!existsSync(input)) { row.status = "BLOCKED_ENV"; row.reason = "real JDT evidence file missing: " + input; }
-      else {
-        const raw = readFileSync(input);
-        Object.assign(row, acceptJdtEvidence(JSON.parse(raw), before, contract.id));
-        row.evidence.push(evidence(`raw/${row.id}.real-jdt.json`, raw));
-      }
     }
     rows.push(row);
     console.log(JSON.stringify({ id: row.id, status: row.status, level: row.level }));

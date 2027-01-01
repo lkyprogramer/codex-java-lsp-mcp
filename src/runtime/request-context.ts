@@ -9,6 +9,7 @@ import { noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
 import { DeadlineBudget } from "./deadline-budget.js";
 
 export type RequestMode = "minimal" | "balanced" | "precision" | "recall";
+// The legacy selector still determines the request budget before static routing.
 export type SemanticPolicy = "fast" | "auto" | "required";
 
 export type RequestOptionsInput = {
@@ -40,6 +41,7 @@ export type RequestContext = {
   indexOpenSource?: IndexOpenSource;
   mode: RequestMode;
   budget: DeadlineBudget;
+  signal?: AbortSignal;
   startedAtMs: number;
 };
 
@@ -81,6 +83,7 @@ export function createRequestContext(input: {
   semanticPolicy: SemanticPolicy;
   deadlineMs?: number;
   budget?: DeadlineBudget;
+  signal?: AbortSignal;
 }): RequestContext {
   const deadlineMs = Math.min(
     MAX_REQUEST_DEADLINE_MS,
@@ -99,6 +102,7 @@ export function createRequestContext(input: {
     indexOpenSource: input.indexOpenSource,
     mode: input.mode,
     budget: input.budget ?? DeadlineBudget.fromTimeout(deadlineMs),
+    ...(input.signal ? { signal: input.signal } : {}),
     startedAtMs: performance.now()
   };
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { request as httpRequest } from "node:http";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -19,6 +19,7 @@ import {
   listenLoopback,
   type JavaLspHttpServerAddress
 } from "./http-server.js";
+import { deferred } from "./test-support/deferred.test.js";
 
 const EXPECTED_TOOLS = [
   "java_diagnostics",
@@ -153,6 +154,95 @@ test("HTTP drain returns 503 for new MCP calls and lets entered calls finish", a
   assert.equal(daemon.state().state, "closed");
 });
 
+test("a disconnected HTTP POST leaves the transport drain while its tool unwinds", { timeout: 2000 }, t =>
+  exerciseDisconnectedRequest(t, "graceful"));
+
+test("forced shutdown preserves runtime leases while a disconnected HTTP tool remains active", { timeout: 2000 }, t =>
+  exerciseDisconnectedRequest(t, "forced"));
+
+async function exerciseDisconnectedRequest(t: test.TestContext, shutdownMode: "graceful" | "forced"): Promise<void> {
+  const { application } = await createApplicationFixture(t);
+  const stopIndexOwner = t.mock.method(application.runtimes, "stopIndexOwner");
+  const shutdownAll = t.mock.method(application.runtimes, "shutdownAll");
+  const entered = deferred<void>();
+  const cancelled = deferred<void>();
+  const release = deferred<void>();
+  const exited = deferred<void>();
+  const disconnected = new AbortController();
+  const errors: string[] = [];
+  const daemon = new JavaLspHttpServer({
+    application,
+    port: 0,
+    shutdownGraceMs: 500,
+    reportError: message => { errors.push(message); },
+    protocolFactory: () => {
+      const protocol = new McpServer({ name: "disconnect-test", version: "0.1.0" });
+      protocol.registerTool("hold", { description: "Hold one request", inputSchema: {} }, async (_args, { signal }) => {
+        const result = await application.runRequest(async () => {
+          entered.resolve();
+          await once(signal, "abort", { signal: t.signal });
+          cancelled.resolve();
+          await release.promise;
+          return { content: [{ type: "text" as const, text: "released" }] };
+        });
+        exited.resolve();
+        return result;
+      });
+      return protocol;
+    }
+  });
+  const address = await daemon.start();
+  t.after(async () => {
+    disconnected.abort();
+    release.resolve();
+    await daemon.shutdown().catch(() => undefined);
+  });
+
+  const call = fetch(address.url, {
+    method: "POST",
+    headers: {
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "hold", arguments: {} } }),
+    signal: AbortSignal.any([disconnected.signal, t.signal])
+  });
+  await Promise.race([
+    entered.promise,
+    call.then(response => { throw new Error(`MCP POST returned ${response.status} before the tool entered`); })
+  ]);
+  assert.equal(daemon.state().activeRequests, 1);
+  assert.equal(application.state().activeRequests, 1);
+
+  disconnected.abort();
+  await assert.rejects(call, { name: "AbortError" });
+  await cancelled.promise;
+  const ready = await fetch(`${origin(address)}/readyz`, { signal: t.signal });
+  assert.equal(ready.status, 200);
+  assert.equal((await ready.json() as { activeRequests?: number }).activeRequests, 0);
+  assert.equal(application.state().activeRequests, 1);
+
+  if (shutdownMode === "forced") {
+    const startedAt = performance.now();
+    await daemon.shutdown(20);
+    assert.ok(performance.now() - startedAt < 1000, "forced daemon shutdown must not await a non-cooperative tool");
+    assert.equal(application.state().activeRequests, 1);
+    assert.equal(stopIndexOwner.mock.callCount(), 1);
+    assert.equal(shutdownAll.mock.callCount(), 0, "forced shutdown must keep the tool's runtime leases");
+    assert.deepEqual(errors, ["[codex-java-lsp] HTTP drain deadline exceeded; aborting request transports"]);
+  }
+
+  release.resolve();
+  await exited.promise;
+  assert.equal(application.state().activeRequests, 0);
+  if (shutdownMode === "graceful") {
+    await daemon.shutdown();
+    assert.deepEqual(errors, []);
+  }
+  assert.equal(daemon.state().state, "closed");
+  assert.equal(application.state().state, "closed");
+}
+
 test("a startup failure after listen closes the listener so the failed daemon can exit (L13)", async t => {
   const root = await mkdtemp(path.join(tmpdir(), "java-lsp-http-start-fail-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -166,7 +256,7 @@ test("a startup failure after listen closes the listener so the failed daemon ca
     runtimes: {
       initialize: async () => undefined,
       shutdownAll: async () => undefined,
-      forceTerminateOwnedJdtls: async () => undefined,
+      stopIndexOwner: async () => undefined,
       prewarmRepo: async () => undefined
     } as never
   });
@@ -206,7 +296,7 @@ test("HTTP readyz does not wait for pinned repo prewarm", async t => {
     runtimes: {
       initialize: async () => undefined,
       shutdownAll: async () => undefined,
-      forceTerminateOwnedJdtls: async () => undefined,
+      stopIndexOwner: async () => undefined,
       prewarmRepo: async () => hang
     } as never
   });
@@ -288,7 +378,7 @@ test("forced HTTP shutdown is bounded when a tool ignores request cancellation",
   release();
 });
 
-test("HTTP daemon signal boundary exits nonzero after a forced JDT shutdown failure", { timeout: 5000 }, async () => {
+test("HTTP daemon signal boundary exits nonzero after a forced index-owner shutdown failure", { timeout: 5000 }, async () => {
   const moduleUrl = new URL("./http-server.js", import.meta.url).href;
   const script = `
     import { installDaemonSignalHandling } from ${JSON.stringify(moduleUrl)};
@@ -357,15 +447,13 @@ test("shutdown racing startup cannot leave a listening daemon", async t => {
   await assert.rejects(() => fetch(`${origin(address)}/healthz`));
 });
 
-test("two HTTP clients reuse one live LSP root and isolate linked worktree LSP runtimes", async t => {
+test("two HTTP clients share one static runtime per root and isolate linked worktrees", async t => {
   const fixtureBase = await mkdtemp(path.join(tmpdir(), "java-lsp-http-worktrees-"));
   const source = path.join(fixtureBase, "source");
   const firstRoot = path.join(fixtureBase, "worktree-one");
   const secondRoot = path.join(fixtureBase, "worktree-two");
   const cacheBase = path.join(fixtureBase, "cache");
   const ownershipBase = path.join(fixtureBase, "ownership");
-  const fakeJdtls = path.join(fixtureBase, "fake-jdtls.mjs");
-  const fakeJdk = path.join(fixtureBase, "fake-jdk");
   await mkdir(source, { recursive: true });
   git(source, "init", "-q");
   await mkdir(path.join(source, "src", "main", "java", "demo"), { recursive: true });
@@ -377,50 +465,21 @@ test("two HTTP clients reuse one live LSP root and isolate linked worktree LSP r
   git(source, "worktree", "add", "-q", "-b", "http-worktree-two", secondRoot);
   const previousCache = process.env.JAVA_LSP_CACHE_BASE;
   const previousOwnership = process.env.JAVA_LSP_OWNERSHIP_BASE;
-  const previousJdtlsBin = process.env.JDTLS_BIN;
-  const projectJavaHomes = [
-    "JAVA_LSP_PROJECT_JAVA_HOME_HTTP_WORKTREE_ONE",
-    "JAVA_LSP_PROJECT_JAVA_HOME_HTTP_WORKTREE_TWO"
-  ];
-  const previousProjectJavaHomes = projectJavaHomes.map(key => process.env[key]);
-  const previousMaxActiveRepos = process.env.JAVA_LSP_MAX_ACTIVE_REPOS;
-  const previousIdleTtl = process.env.JAVA_LSP_IDLE_TTL_MS;
-  await mkdir(path.join(fakeJdk, "bin"), { recursive: true });
-  await writeFile(path.join(fakeJdk, "bin", "java"), "#!/bin/sh\necho 'openjdk version \"17.0.0\"' >&2\n", { mode: 0o755 });
-  await chmod(path.join(fakeJdk, "bin", "java"), 0o755);
-  await writeFile(fakeJdtls, fakeJdtlsProgram(), { mode: 0o755 });
-  await chmod(fakeJdtls, 0o755);
   process.env.JAVA_LSP_CACHE_BASE = cacheBase;
   process.env.JAVA_LSP_OWNERSHIP_BASE = ownershipBase;
-  process.env.JDTLS_BIN = fakeJdtls;
-  // Each Maven fixture declares Java 17 and needs an explicit project JDK in isolated validation.
-  for (const key of projectJavaHomes) process.env[key] = fakeJdk;
-  process.env.JAVA_LSP_MAX_ACTIVE_REPOS = "2";
-  process.env.JAVA_LSP_IDLE_TTL_MS = "60000";
   const restoreFixtureEnvironment = async (): Promise<void> => {
     if (previousCache === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
     else process.env.JAVA_LSP_CACHE_BASE = previousCache;
     if (previousOwnership === undefined) delete process.env.JAVA_LSP_OWNERSHIP_BASE;
     else process.env.JAVA_LSP_OWNERSHIP_BASE = previousOwnership;
-    if (previousJdtlsBin === undefined) delete process.env.JDTLS_BIN;
-    else process.env.JDTLS_BIN = previousJdtlsBin;
-    for (const [index, key] of projectJavaHomes.entries()) {
-      const previous = previousProjectJavaHomes[index];
-      if (previous === undefined) delete process.env[key];
-      else process.env[key] = previous;
-    }
-    if (previousMaxActiveRepos === undefined) delete process.env.JAVA_LSP_MAX_ACTIVE_REPOS;
-    else process.env.JAVA_LSP_MAX_ACTIVE_REPOS = previousMaxActiveRepos;
-    if (previousIdleTtl === undefined) delete process.env.JAVA_LSP_IDLE_TTL_MS;
-    else process.env.JAVA_LSP_IDLE_TTL_MS = previousIdleTtl;
     await rm(fixtureBase, { recursive: true, force: true });
   };
 
   const projectsConfigPath = path.join(fixtureBase, "projects.json");
   await writeFile(projectsConfigPath, JSON.stringify({
     aliases: [
-      { id: "http-worktree-one", root: firstRoot, lspEnabled: true, layoutProfile: "maven-reactor" },
-      { id: "http-worktree-two", root: secondRoot, lspEnabled: true, layoutProfile: "maven-reactor" }
+      { id: "http-worktree-one", root: firstRoot, layoutProfile: "maven-reactor" },
+      { id: "http-worktree-two", root: secondRoot, layoutProfile: "maven-reactor" }
     ]
   }));
   const application = new JavaLspApplication({
@@ -428,7 +487,7 @@ test("two HTTP clients reuse one live LSP root and isolate linked worktree LSP r
     projectsConfigPath,
     resolverOptions: { cwdFallback: "reject" },
     cacheJanitorIntervalMs: 0,
-    // JDT runtime sharing only: no FSEvents owner binding outside the owner launcher.
+    // Use the NOT_READY static path to observe runtime creation without starting owner workers.
     index: false,
     cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] })
   });
@@ -442,55 +501,39 @@ test("two HTTP clients reuse one live LSP root and isolate linked worktree LSP r
     await restoreFixtureEnvironment();
   });
 
-  const [sameRootFirst, sameRootSecond] = await Promise.all([
-    firstClient.callTool({ name: "java_status", arguments: { repoRoot: firstRoot, start: true, detail: "diagnostic" } }),
-    secondClient.callTool({ name: "java_status", arguments: { repoRoot: firstRoot, start: true, detail: "diagnostic" } })
-  ]);
-  assert.equal(sameRootFirst.isError, undefined, JSON.stringify(sameRootFirst.content));
-  assert.equal(sameRootSecond.isError, undefined);
-  const firstStatus = toolJson(sameRootFirst);
-  const secondStatus = toolJson(sameRootSecond);
-  assert.equal(firstStatus.started, true);
-  assert.equal(secondStatus.started, true);
-  assert.equal(typeof firstStatus.pid, "number");
-  assert.equal(firstStatus.pid, secondStatus.pid, "same root must reuse one JDT LS child");
-  assert.equal(application.runtimes.activeRepos().filter(repo => repo.started).length, 1);
-
-  const otherRoot = await secondClient.callTool({
-    name: "java_status",
-    arguments: { repoRoot: secondRoot, start: true, detail: "diagnostic" }
+  const retired = await firstClient.callTool({
+    name: "java_symbol", arguments: { repoRoot: firstRoot, operation: "references", file: "src/main/java/demo/Demo.java", line: 1, column: 20 }
   });
-  assert.equal(otherRoot.isError, undefined);
-  const otherStatus = toolJson(otherRoot);
-  assert.equal(otherStatus.started, true);
-  assert.equal(typeof otherStatus.pid, "number");
-  assert.notEqual(otherStatus.pid, firstStatus.pid, "linked worktrees must own distinct JDT LS children");
-  assert.notEqual(firstStatus.dataDir, otherStatus.dataDir, "linked worktrees must use distinct JDT workspace paths");
+  assert.equal(retired.isError, true);
+  assert.equal(retired._meta?.errorCode, "JDT_REMOVED");
+  assert.equal(application.runtimes.activeRepos().length, 0);
 
-  const semantic = await firstClient.callTool({
-    name: "java_symbol",
-    arguments: { repoRoot: firstRoot, query: "Demo", backend: "jdt" }
+  const staticQuery = (client: Client, repoRoot: string) => client.callTool({
+    name: "java_symbol", arguments: { repoRoot, query: "Demo" }
   });
-  assert.equal(semantic.isError, undefined);
-  assert.deepEqual(toolJson(semantic).items, [], "workspace/symbol must travel through the started LSP connection");
+  const sameRoot = await Promise.all([staticQuery(firstClient, firstRoot), staticQuery(secondClient, firstRoot)]);
+  for (const result of sameRoot) assert.equal(result._meta?.errorCode, "INDEX_PARTIAL");
+  assert.equal(application.runtimes.activeRepos().length, 1);
+  const otherRoot = await staticQuery(secondClient, secondRoot);
+  assert.equal(otherRoot._meta?.errorCode, "INDEX_PARTIAL");
 
   const active = application.runtimes.activeRepos();
   assert.equal(active.length, 2);
   assert.notEqual(active[0]?.repoHash, active[1]?.repoHash);
   assert.notEqual(active[0]?.repoRoot, active[1]?.repoRoot);
 
-  const shutdownOne = await firstClient.callTool({
-    name: "java_runtime",
-    arguments: { action: "shutdown", repoRoot: firstRoot }
+  const control = await firstClient.callTool({
+    name: "java_runtime", arguments: { action: "shutdown", repoRoot: firstRoot }
   });
-  assert.equal(shutdownOne.isError, undefined);
+  assert.equal(control._meta?.errorCode, "JDT_REMOVED");
   assert.equal(daemon.state().state, "ready");
-  const stillAvailable = await secondClient.callTool({
-    name: "java_status",
-    arguments: { repoRoot: secondRoot, start: true }
+  assert.equal(application.runtimes.activeRepos().length, 2);
+
+  const status = await secondClient.callTool({
+    name: "java_status", arguments: { repoRoot: secondRoot, start: true }
   });
-  assert.equal(stillAvailable.isError, undefined);
-  assert.equal(toolJson(stillAvailable).started, true);
+  assert.equal(status.isError, undefined);
+  assert.equal(toolJson(status).started, false);
 });
 
 test("HTTP java_status, /healthz, and /readyz surface active projects.json reload errors without leaking aliases or paths", async t => {
@@ -644,59 +687,6 @@ function statusWithHost(address: JavaLspHttpServerAddress, host: string): Promis
 
 function git(cwd: string, ...args: string[]): void {
   execFileSync("git", args, { cwd, stdio: "ignore" });
-}
-
-function fakeJdtlsProgram(): string {
-  return `#!${process.execPath}
-let buffer = Buffer.alloc(0);
-let rootUri;
-
-function sendMessage(message) {
-  const body = JSON.stringify(message);
-  process.stdout.write("Content-Length: " + Buffer.byteLength(body) + "\\r\\n\\r\\n" + body);
-}
-
-function send(id, result) {
-  if (id !== undefined) sendMessage({ jsonrpc: "2.0", id, result });
-}
-
-function handle(message) {
-  if (message.method === "initialize") {
-    rootUri = message.params.rootUri;
-    send(message.id, { capabilities: {} });
-  } else if (message.method === "initialized") {
-    sendMessage({ jsonrpc: "2.0", method: "language/status", params: { type: "ServiceReady", message: "ServiceReady" } });
-  } else if (message.method === "shutdown") {
-    send(message.id, null);
-  } else if (message.method === "workspace/executeCommand" && message.params?.command === "java.project.getAll" && message.params?.arguments?.length === 0) {
-    send(message.id, [rootUri]);
-  } else if (message.method === "workspace/symbol") {
-    send(message.id, []);
-  }
-}
-
-function consume() {
-  while (true) {
-    const headerEnd = buffer.indexOf("\\r\\n\\r\\n");
-    if (headerEnd < 0) return;
-    const header = buffer.subarray(0, headerEnd).toString("utf8");
-    const match = header.match(/content-length:\\s*(\\d+)/i);
-    if (!match) throw new Error("Missing Content-Length");
-    const bodyStart = headerEnd + 4;
-    const bodyEnd = bodyStart + Number(match[1]);
-    if (buffer.length < bodyEnd) return;
-    const body = buffer.subarray(bodyStart, bodyEnd).toString("utf8");
-    buffer = buffer.subarray(bodyEnd);
-    handle(JSON.parse(body));
-  }
-}
-
-process.stdin.on("data", chunk => {
-  buffer = Buffer.concat([buffer, chunk]);
-  consume();
-});
-process.stdin.on("end", () => process.exit(0));
-`;
 }
 
 function freePort(): Promise<number> {

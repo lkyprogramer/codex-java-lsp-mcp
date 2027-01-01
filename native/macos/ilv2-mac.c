@@ -31,11 +31,11 @@ static int capability(const char *directory) {
     struct statfs volume;
     if (statfs(directory, &volume) != 0) return failure("STATFS_FAILED", errno);
     bool apfs = strcmp(volume.f_fstypename, "apfs") == 0;
-    printf("{\"protocol\":\"%s\",\"kind\":\"capability\",\"arch\":\"%s\",\"apfs\":%s,\"clonefile\":true}\n", ILV2_NATIVE_PROTOCOL, ARCH, apfs ? "true" : "false");
+    printf("{\"protocol\":\"%s\",\"kind\":\"capability\",\"arch\":\"%s\",\"apfs\":%s,\"clonefile\":true,\"exchangeCheckout\":true}\n", ILV2_NATIVE_PROTOCOL, ARCH, apfs ? "true" : "false");
     return 0;
 }
 
-static int clone_database(const char *source, const char *target) {
+static int clone_item(const char *source, const char *target) {
     if (source[0] != '/' || target[0] != '/') return failure("ABSOLUTE_PATH_REQUIRED", 0);
     char *parent = strdup(target);
     if (parent == NULL) return failure("ALLOCATION_FAILED", errno);
@@ -73,10 +73,15 @@ static int clone_database(const char *source, const char *target) {
 #include "fsevents.h"
 
 int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "exchange-checkout") == 0) {
+        if (renamex_np(argv[2], argv[3], RENAME_SWAP) != 0) return failure("EXCHANGE_FAILED", errno);
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[1], "capability") == 0) return capability(argv[2]);
-    if (argc == 4 && strcmp(argv[1], "clone") == 0) return clone_database(argv[2], argv[3]);
+    if (argc == 4 && strcmp(argv[1], "clone") == 0) return clone_item(argv[2], argv[3]);
     if (argc >= 4 && strcmp(argv[1], "owner") == 0) return launch_owner(argc, argv);
-    if (argc == 4 && strcmp(argv[1], "watch") == 0) return watch_fsevents(argv[2], argv[3]);
+    if (argc == 4 && strcmp(argv[1], "watch") == 0) return watch_fsevents(argv[2], argv[3], false);
+    if (argc == 4 && strcmp(argv[1], "watch-checkout") == 0) return watch_fsevents(argv[2], argv[3], true);
     if (argc == 3 && strcmp(argv[1], "verify-owner-lock") == 0) return verify_owner_lock(argv[2]);
     return failure("INVALID_ARGUMENTS", 0);
 }

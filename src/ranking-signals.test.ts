@@ -102,13 +102,13 @@ test("hasProtectedStructuralSignal reads positive protected deltas from scoreBre
     true,
     "a direct method parameter/return type is exact static evidence and must survive candidate-tail trimming"
   );
-  const persistedReference = cand("/h.java", 10, [{ id: "finalize.match-count", source: "finalize", delta: 1, reason: "" }]);
-  persistedReference.verifiedBy = ["persisted-reference"];
-  assert.equal(
-    hasProtectedStructuralSignal(persistedReference),
-    true,
-    "an exact persisted semantic reference must survive candidate-tail trimming"
-  );
+  for (const source of ["persisted-reference", "persisted-implementation", "persisted-typeHierarchy"]) {
+    const legacy = noise("/h.java", 10);
+    legacy.verifiedBy = [source];
+    assert.equal(hasProtectedStructuralSignal(legacy), false, `${source} must not protect a lexical hit`);
+    assert.equal(hasProtectedStructuralSignal({ ...directMethodType, verifiedBy: [source] }), true,
+      "a legacy label must not suppress an independent static method relation");
+  }
   const mapstructUses = noise("/i.java", 10);
   mapstructUses.categories = ["framework"];
   mapstructUses.reasons = ["MAPSTRUCT_USES"];

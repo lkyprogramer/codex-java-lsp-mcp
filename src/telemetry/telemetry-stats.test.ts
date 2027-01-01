@@ -52,6 +52,7 @@ test("summary groups by tool and operation, keeps the window, and counts errors,
   const group = (tool: string, operation: string) => summary.groups.find(item => item.tool === tool && item.operation === operation);
   assert.deepEqual(group("java_symbol", "query"), {
     tool: "java_symbol", operation: "query", calls: 2, ok: 1, okRate: 0.5, p50Ms: 10, p95Ms: 30, maxMs: 30,
+    okDenominator: 2, okUnknown: 0,
     errorCodes: { INDEX_PARTIAL: 1 }, indexStates: { FRESH: 1, NOT_READY: 1 }
   });
   assert.equal(group("java_symbol", "references")?.calls, 1);
@@ -105,14 +106,76 @@ test("stats separates the impact plan return rate from protocol success and lega
   const now = Date.parse("2026-11-17T12:00:00Z");
   const json = JSON.parse(await runStats([...args, "--json"], now));
   assert.equal(json.groups[0].okRate, 6 / 7);
-  assert.deepEqual(json.groups[0].planOutcome, { returned: 1, noPlan: 4, errors: 1, unknown: 1, rate: 1 / 6 });
+  assert.deepEqual(json.groups[0].planOutcome, { returned: 1, noPlan: 4, errors: 1, unknown: 1, denominator: 6, rate: 1 / 6 });
   assert.deepEqual(json.groups[0].requestDiagnostics.resultKinds, { PLAN: 1, NOT_READY: 1, AMBIGUOUS: 1, NOT_FOUND: 1, REJECTED: 1 });
   assert.equal(json.groups[1].planOutcome, undefined);
   const text = await runStats(args, now);
   assert.match(text, /java_impact\t-\t7\t85\.7\t.*plan%=16\.7\(1\/6\) noPlan=4 errors=1 unknown=1/);
   const legacy = JSON.parse(await runStats([...args, "--json"], now - DAY));
-  assert.deepEqual(legacy.groups[0].planOutcome, { returned: 0, noPlan: 0, errors: 0, unknown: 1 });
+  assert.deepEqual(legacy.groups[0].planOutcome, { returned: 0, noPlan: 0, errors: 0, unknown: 1, denominator: 0 });
   assert.match(await runStats(args, now - DAY), /java_impact\t-\t1\t100\.0\t.*plan%=n\/a\(0\/0\) noPlan=0 errors=0 unknown=1/);
+});
+
+test("stats locates failed requests and reports observed stage durations without filling gaps", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "telemetry-stats-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ts = "2026-12-29T01:00:00Z";
+  const base = { ts, tool: "java_impact", elapsedMs: 20, error: false };
+  const rows = [
+    { ...base, error: true, errorCode: "DEADLINE_EXCEEDED", failureStage: "runtime.retire",
+      retireWaitMs: 20, retireStep: "workspace-stop" },
+    { ...base, error: true, errorCode: "CANCELLED", failureStage: "impact.lexical",
+      impactStageMs: { "impact.symbol": 0, "impact.lexical": 17 }, stageEntryRemainingMs: 0 },
+    { ...base, resultKind: "PLAN", planDegraded: true, rgSectionsSkipped: 1, rangeRequests: 0,
+      requestedPolicy: "auto", effectivePolicy: "fast", detail: "summary",
+      impactStageMs: { "impact.symbol": 3 }, stageEntryRemainingMs: 10 },
+    { ...base, resultKind: "PLAN", planDegraded: false, rgSectionsSkipped: 0, rangeRequests: Number.MAX_SAFE_INTEGER },
+    { ...base, resultKind: "PLAN", rangeRequests: Number.MAX_SAFE_INTEGER + 1 },
+    { ...base, resultKind: "NOT_READY", planDegraded: true, prepareMs: 20, hadBinding: false, sameRoundRepeat: false,
+      prepareReason: "first-seed-cap", seedState: "checking" },
+    { ...base, failureStage: "private/日本語", impactStageMs: { "private/日本語": 42, "impact.lexical": -1 },
+      stageEntryRemainingMs: -1, planDegraded: "true" }
+  ];
+  const lines = rows.map(row => JSON.stringify(row)).join("\n");
+  await writeFile(path.join(dir, "impact-20261229.jsonl"), `${lines}\n{"ts":\n`);
+  const args = ["--dir", dir, "--since", "1d"];
+  const now = Date.parse(ts);
+  const output = await runStats([...args, "--json"], now);
+  const json = JSON.parse(output);
+  const group = json.groups[0];
+  assert.equal(json.malformed, 1);
+  assert.deepEqual(group.errorCodes, { DEADLINE_EXCEEDED: 1, CANCELLED: 1 });
+  assert.equal(group.okRate, 5 / 7);
+  assert.equal(group.okDenominator, 7);
+  assert.equal(group.okUnknown, 0);
+  assert.deepEqual(group.planOutcome, { returned: 3, noPlan: 1, errors: 2, unknown: 1, denominator: 6, rate: 0.5 });
+  assert.deepEqual(group.planDegradation, { degraded: 1, full: 1, unknown: 1, denominator: 2, rate: 0.5 });
+  const diagnostics = group.requestDiagnostics;
+  assert.deepEqual(diagnostics.failureStages, { "runtime.retire": 1, "impact.lexical": 1 });
+  assert.deepEqual(diagnostics.retireSteps, { "workspace-stop": 1 });
+  assert.deepEqual(diagnostics.prepareReasons, { "first-seed-cap": 1 });
+  assert.deepEqual(diagnostics.seedStates, { checking: 1 });
+  assert.deepEqual(diagnostics.requestedPolicies, { auto: 1 });
+  assert.deepEqual(diagnostics.effectivePolicies, { fast: 1 });
+  assert.deepEqual(diagnostics.details, { summary: 1 });
+  assert.deepEqual(diagnostics.impactStages, {
+    "impact.symbol": { known: 2, missing: 5, p50: 0, p95: 3 },
+    "impact.lexical": { known: 1, missing: 6, p50: 17, p95: 17 }
+  });
+  assert.deepEqual(diagnostics.metrics.prepareMs, { known: 1, missing: 6, p50: 20, p95: 20 });
+  assert.deepEqual(diagnostics.metrics.retireWaitMs, { known: 1, missing: 6, p50: 20, p95: 20 });
+  assert.deepEqual(diagnostics.metrics.stageEntryRemainingMs, { known: 2, missing: 5, p50: 0, p95: 10 });
+  assert.deepEqual(diagnostics.metrics.seedCandidateCount, { known: 0, missing: 7 });
+  assert.deepEqual(diagnostics.metrics.rgSectionsSkipped, { known: 2, missing: 5, p50: 0, p95: 1 });
+  assert.deepEqual(diagnostics.metrics.rangeRequests, { known: 2, missing: 5, p50: 0, p95: Number.MAX_SAFE_INTEGER });
+  assert.deepEqual(diagnostics.hadBinding, { false: 1 });
+  assert.deepEqual(diagnostics.sameRoundRepeat, { false: 1 });
+  assert.doesNotMatch(output, /private\/日本語/);
+  const text = await runStats(args, now);
+  assert.match(text, /ok=5\/7 okUnknown=0/);
+  assert.match(text, /degraded%=50\.0\(1\/2\) full=1 unknown=1/);
+  assert.match(text, /impact\.lexical\(n=1,missing=6,p50=17,p95=17\)/);
+  assert.match(text, /seedCandidateCount\(n=0,missing=7\)/);
 });
 
 test("arguments require an absolute directory and a bounded day window", () => {

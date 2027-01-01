@@ -8,7 +8,6 @@ import { randomUUID } from "node:crypto";
 import { acquireFixtureSlot, acquireLaunchdFixtureSlot, fixtureQuotaFile, inspectFixtureSlots, reclaimAbandonedExternalFixtures } from "./ilv2-mac-fixture-quota.mjs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { isolatedJdtBenchmarkEnvironment } from "./run-isolated-jdt-benchmark.mjs";
 import { isolatedValidationEnvironment } from "./run-isolated-validation.mjs";
 import { matrixRuntimeEnvironment } from "./run-three-repo-cold-matrix.mjs";
 import { createIsolatedTestEnvironment } from "./run-isolated-tests.mjs";
@@ -27,21 +26,18 @@ test("permission-denial-never-proves-owned-process-exit", async () => {
   } finally { process.kill = original; }
 });
 
-test("nested validation and JDT domains replace inherited service state", () => {
+test("validation environments replace inherited service state", () => {
   const previous = process.env.JAVA_LSP_SERVICE_STATE_ROOT;
   process.env.JAVA_LSP_SERVICE_STATE_ROOT = "/private/foreign-domain";
   try {
     for (const env of [isolatedValidationEnvironment("/private/broker", { JAVA_LSP_SERVICE_STATE_ROOT: "/private/injected" }),
-      isolatedJdtBenchmarkEnvironment("/private/nested-jdt", "/private/repo", { JAVA_LSP_SERVICE_STATE_ROOT: "/private/injected" }),
       matrixRuntimeEnvironment("/private/matrix")]) {
       assert.notEqual(env.JAVA_LSP_SERVICE_STATE_ROOT, "/private/foreign-domain");
       assert.notEqual(env.JAVA_LSP_SERVICE_STATE_ROOT, "/private/injected");
-      assert.equal(env.GRADLE_USER_HOME, path.join(env.JAVA_LSP_SERVICE_STATE_ROOT, "jdt-gradle-home"));
     }
     const isolated = createIsolatedTestEnvironment(process.env);
     try {
       assert.equal(isolated.environment.JAVA_LSP_SERVICE_STATE_ROOT, path.join(isolated.root, "service-state"));
-      assert.equal(isolated.environment.GRADLE_USER_HOME, path.join(isolated.root, "service-state/jdt-gradle-home"));
     } finally { isolated.cleanup(); }
   } finally {
     if (previous === undefined) delete process.env.JAVA_LSP_SERVICE_STATE_ROOT; else process.env.JAVA_LSP_SERVICE_STATE_ROOT = previous;

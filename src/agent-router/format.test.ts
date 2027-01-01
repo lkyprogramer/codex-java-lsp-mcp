@@ -3,7 +3,7 @@ import test from "node:test";
 import type { ImpactResult } from "../agent-types.js";
 import { applyVerbosity, projectImpactResultV6 } from "./format.js";
 
-const LOMBOK_GAP = "Lombok is detected but the JDT javaagent is missing/disabled; generated members (getters/setters/builders) on types in scope may not resolve - verify with a full compile before assuming a member is absent.";
+const LOMBOK_GAP = "Static analysis may miss Lombok-generated members on types in scope. Verify with a build before assuming a member is absent.";
 
 function resultWithLombokGap(): ImpactResult {
   return {
@@ -29,7 +29,7 @@ function resultWithLombokGap(): ImpactResult {
     readPlan: [],
     evidenceGaps: [
       "Run Gradle compile/test before claiming behavior.",
-      "LSP semantic enrichment was skipped by policy; raise semanticPolicy or mode if exact symbol binding is required.",
+      "Some source facts used the degraded fallback because JavaIndex facts were unavailable.",
       "Review persistence/config evidence in the returned files (role=config or framework) before changing behavior.",
       LOMBOK_GAP
     ],

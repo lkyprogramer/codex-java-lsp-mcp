@@ -1,6 +1,6 @@
 // input: HTTP listener readiness, MCP POST admission, and daemon shutdown requests.
 // output: A bounded READY -> DRAINING -> CLOSED lifecycle with in-flight request accounting.
-// pos: Transport-level lifecycle; JavaLspApplication owns repository/JDT shutdown separately.
+// pos: Transport-level lifecycle; JavaLspApplication owns repository and index shutdown separately.
 export type HttpServerState = "created" | "ready" | "draining" | "closed";
 
 export type HttpServerLifecycleSnapshot = {

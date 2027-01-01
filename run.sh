@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# input: Codex MCP stdio invocation plus optional JAVA_LSP_* / JDTLS_* environment.
+# input: Codex MCP stdio invocation plus optional JAVA_LSP_* environment.
 # output: Starts the built codex-java-lsp MCP server over stdio.
 # pos: User-level runtime entrypoint; repo resolution happens inside the MCP server.
 set -euo pipefail

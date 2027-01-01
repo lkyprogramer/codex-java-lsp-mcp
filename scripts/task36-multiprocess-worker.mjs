@@ -5,19 +5,18 @@ import { FileCrossProcessLeaseStore, defaultLeaseClockDeps } from "../dist/cross
 import { DeadlineBudget } from "../dist/runtime/deadline-budget.js";
 
 const leaseRoot = process.env.TASK36_LEASE_ROOT;
-const jdtSlots = Number(process.env.TASK36_JDT_SLOTS);
 const sweepSlots = Number(process.env.TASK36_SWEEP_SLOTS);
 const workerId = process.env.TASK36_WORKER_ID ?? `worker-${process.pid}`;
 
-if (!leaseRoot || !Number.isInteger(jdtSlots) || jdtSlots <= 0 || !Number.isInteger(sweepSlots) || sweepSlots <= 0) {
-  throw new Error("TASK36_LEASE_ROOT and positive integer slot capacities are required");
+if (!leaseRoot || !Number.isInteger(sweepSlots) || sweepSlots <= 0) {
+  throw new Error("TASK36_LEASE_ROOT and a positive integer sweep capacity are required");
 }
 if (typeof process.send !== "function") {
   throw new Error("task36-multiprocess-worker.mjs requires a Node IPC channel");
 }
 
 const store = new FileCrossProcessLeaseStore(leaseRoot, defaultLeaseClockDeps());
-let jdtLease;
+let buildLease;
 let sweepLease;
 
 function identity(repoHash) {
@@ -35,20 +34,25 @@ async function releaseAll() {
     sweepLease = undefined;
     await lease.release();
   }
-  if (jdtLease) {
-    const lease = jdtLease;
-    jdtLease = undefined;
+  if (buildLease) {
+    const lease = buildLease;
+    buildLease = undefined;
     await lease.release();
   }
 }
 
 async function handleCommand(message) {
   const { requestId, op } = message;
-  if (op === "try-jdt") {
-    if (jdtLease) throw new Error("worker already holds a JDT lease");
-    const result = await store.tryAcquireJdt(identity(message.repoHash));
-    if (result.kind === "ACQUIRED") jdtLease = result.lease;
-    process.send({ type: "response", requestId, result: { kind: result.kind, pid: process.pid } });
+  if (op === "acquire-build") {
+    if (buildLease) throw new Error("worker already holds a build slot");
+    try {
+      buildLease = await store.acquireBuild(identity(message.repoHash), DeadlineBudget.fromTimeout(message.timeoutMs));
+      process.send({ type: "response", requestId, result: { kind: "BUILD_SLOT", pid: process.pid } });
+    } catch (error) {
+      const messageText = error instanceof Error ? error.message : String(error);
+      const kind = /deadline exceeded/i.test(messageText) ? "DEADLINE_EXCEEDED" : "ERROR";
+      process.send({ type: "response", requestId, result: { kind, message: messageText, pid: process.pid } });
+    }
     return;
   }
 
@@ -73,10 +77,10 @@ async function handleCommand(message) {
     return;
   }
 
-  if (op === "release-jdt") {
-    if (jdtLease) {
-      const lease = jdtLease;
-      jdtLease = undefined;
+  if (op === "release-build") {
+    if (buildLease) {
+      const lease = buildLease;
+      buildLease = undefined;
       await lease.release();
     }
     process.send({ type: "response", requestId, result: { released: true } });
@@ -103,14 +107,14 @@ async function handleCommand(message) {
 
   if (op === "crash-without-release") {
     // This is the deliberate dead-owner fixture. process.exit bypasses normal
-    // cleanup so the next real process must reclaim both lease directories.
+    // cleanup so the next real process must reclaim the build slot.
     process.exit(86);
   }
 
   throw new Error(`unknown worker operation: ${String(op)}`);
 }
 
-await store.open({ jdtSlots, sweepSlots });
+await store.open({ sweepSlots });
 process.send({ type: "ready", workerId, pid: process.pid });
 
 let commandChain = Promise.resolve();

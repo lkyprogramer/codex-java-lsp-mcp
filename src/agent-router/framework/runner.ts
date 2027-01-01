@@ -117,6 +117,12 @@ export async function runFrameworkAdapters(
     try {
       active = await adapter.isActive(boundedContext);
     } catch (error) {
+      if (context.budget.ownsExpiry(error)) {
+        // Keep evidence delivered by earlier adapters when this stage reaches its own limit.
+        completion = worseCompletion(completion, "PARTIAL_TIMEOUT");
+        diagnostics.push(`framework adapter "${adapter.id}" exhausted its stage budget`);
+        break;
+      }
       rethrowIfTerminal(error);
       // Unknown activation must keep the bounded collector eligible.
       diagnostics.push(`framework adapter "${adapter.id}" isActive() threw: ${errorMessage(error)}`);
@@ -139,6 +145,12 @@ export async function runFrameworkAdapters(
       diagnostics.push(...result.diagnostics);
       completion = worseCompletion(completion, result.outcome.completion);
     } catch (error) {
+      if (context.budget.ownsExpiry(error)) {
+        // Keep evidence delivered by earlier adapters when this stage reaches its own limit.
+        completion = worseCompletion(completion, "PARTIAL_TIMEOUT");
+        diagnostics.push(`framework adapter "${adapter.id}" exhausted its stage budget`);
+        break;
+      }
       rethrowIfTerminal(error);
       // An adapter failure leaves independent framework evidence usable.
       diagnostics.push(`framework adapter "${adapter.id}" collect() threw: ${errorMessage(error)}`);

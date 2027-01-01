@@ -20,7 +20,7 @@
 4. 不引入 heap/RSS kill 阈值。记录 RSS/CPU 用于分析，不能替代阶段进度与明确时限。
 5. 不更换存储引擎、不重写语言。原生 helper 使用系统 API，作为版本化构建产物；不是插件式跨平台抽象。
 6. 不删除历史归档及其引用：`docs/evidence-archive/`、`/Users/luo/Documents/evidence-archive/codex-java-lsp-mcp/`。MAC/5之前的工作根`…/evidence-archive/codex-java-lsp-mcp/ilv2-mac/`属于后者，只读保留，新运行不再写入。
-7. 继续禁止 `--activate-http` 和 `JAVA_LSP_ENGINE`。保留 [HANDOFF](../../../HANDOFF.md) 与 [操作文档](../../phase-f/production-operations.md) 的“不得新增第四个 live daemon”限制，不据此把现有实例数当作已核验事实；常驻测试只用已授权 `:38457` canary，不增设第二个常驻canary。单次fixture daemon使用独立临时HOME/cache/owner/projects及随机未占用端口，默认禁用JDT（真实JDT专项除外），登记PID/PGID/端口并在运行结束回收；这类有界测试进程不计入常驻实例，不得接生产根。同机所有测试runner合计最多2个fixture daemon，受管配额同时约束并行测试；达到上限排队，不把每个runner的2个相加。
+7. 继续禁止 `--activate-http` 和 `JAVA_LSP_ENGINE`。保留 [HANDOFF](../../../HANDOFF.md) 与 [操作文档](../../phase-f/production-operations.md) 的“不得新增第四个 live daemon”限制，不据此把现有实例数当作已核验事实；常驻测试只用已授权 `:38457` canary，不增设第二个常驻canary。单次fixture daemon使用独立临时HOME/cache/owner/projects及随机未占用端口，登记PID/PGID/端口并在运行结束回收；这类有界测试进程不计入常驻实例，不得接生产根。同机所有测试runner合计最多2个fixture daemon，受管配额同时约束并行测试；达到上限排队，不把每个runner的2个相加。
 8. 正式三仓矩阵遵守 [主机政策](../../phase-v4/three-repo-host-load-policy.md)：load < 20 应跑，load ≥ 20 仍跑并记录；唯一主机硬门是可用内存 ≥ 4 GiB。真实 ENOSPC 等执行失败如实报告。文档改写和小范围单测不触发矩阵。该政策只适用于候选与基线交错运行、按比值判定的三仓矩阵；full墙钟、seed首次正确查询、noop等绝对时间门的计时窗口起止均须load1 < 20（CPU数仅作记录，见[验证§5.5](verification.md#55-mac-05-fulldelta-runner)），否则该计时记`INVALID_EXPERIMENT`，不能记PASS或FAIL。此上限于2026-10-21按用户要求调整，历史运行保留原口径和结论。
 9. 不修改TCC数据库，不代用户授予或撤销隐私权限。探针或测试引出TCC对话框时按拒绝处理并记`BLOCKED_ENV_TCC`；是否授权由用户另行决定（生产launcher的开放决定见§2.1）。
 
@@ -58,13 +58,13 @@
 
 持久工作根 `ILV2_WORK_ROOT=/Users/luo/Developer/ilv2-work/codex-java-lsp-mcp/ilv2-mac/` 保存本计划输入和证据：`inputs/frozen-java-repos/<repo>/` 为经完整性核验的冻结副本；`plans/mac-00/<freeze-id>/` 保存runtime.json、thresholds.json和冻结manifest；`datasets/<dataset-id>/` 放任务、答案合同、私有gold/oracle；`runs/<task-id>/<run-id>/` 为受管运行根；`archives/<task-id>/<run-id>/` 保存通过核验的RAW归档。执行agent只获得agent-visible部分，gold由独立scorer读取。文件写权限不足时，只阻塞依赖持久产物的步骤并记BLOCKED_AUTH；不能改放公开仓库，也不能以/tmp作为跨门保留的替代。
 
-**工作根、运行根、TMPDIR和fixture根不得位于TCC保护目录**（`~/Desktop`、`~/Documents`、`~/Downloads`、`~/Library/Mobile Documents`、`~/Library/CloudStorage`，大小写不敏感）：launchd job加载或读取其中的文件会在main之前等待TCC决定，G02B有两次运行因此超时。`createRegisteredBrokerRoot`和launchd fixture配额遇到这类路径直接报`BLOCKED_ENV_TCC_PATH`。MAC/5迁移用APFS clone把四个冻结仓复制到新根，输入manifest只改`repoRoot`，文件清单逐字节不变；现行输入清单为`plans/relocation/20261014T133452Z/inputs.json`，四仓均重新通过完整核验。`plans/mac-00/20261013T144536Z/`是原样副本，runtime.json的hash不变，其中inputs.json只作历史。MAC-02B的JDT/TAPI/JDK/Gradle清单已持久化为INPUT `inputs/toolchains/jdt-1.56.0-gradle-9.3.1-jdk-25.0.2/toolchains.json`，由`ILV2_TOOLCHAINS`传入；它引用Homebrew Cellar路径，brew升级会使其漂移，环境探针报`BLOCKED_ENV_TOOLCHAIN_DRIFT`。
+**工作根、运行根、TMPDIR和fixture根不得位于TCC保护目录**（`~/Desktop`、`~/Documents`、`~/Downloads`、`~/Library/Mobile Documents`、`~/Library/CloudStorage`，大小写不敏感）：launchd job加载或读取其中的文件会在main之前等待TCC决定，G02B有两次运行因此超时。`createRegisteredBrokerRoot`和launchd fixture配额遇到这类路径直接报`BLOCKED_ENV_TCC_PATH`。MAC/5迁移用APFS clone把四个冻结仓复制到新根，输入manifest只改`repoRoot`，文件清单逐字节不变；现行输入清单为`plans/relocation/20261014T133452Z/inputs.json`，四仓均重新通过完整核验。`plans/mac-00/20261013T144536Z/`是原样副本，runtime.json的hash不变，其中inputs.json只作历史。旧版 MAC-02B 的工具链清单仅用于历史证据和旧版回滚。现行静态验证使用冻结 Node、runtime manifest 与已登记的运行根。
 
 **临时目录不提供保留保证。** 本机macOS的`com.apple.tmp_cleaner`每天调度`/usr/libexec/tmp_cleaner`；脚本设`daily_clean_tmps_days=3`，以`-atime +3 -mtime +3 -ctime +3`删文件、以`-empty -mtime +3`删空目录。这里的“3天”是当前清理配置，不是精确72小时的安全保留承诺；不用touch/atime续期保住证据。历史`/tmp/frozen-java-repos`只作待核验的恢复输入，不能继续充当权威冻结根。冻结输入、批准记录、runtime manifest、`--keep`产物和跨门carry-over全部放持久根；/tmp仅用于同次调用结束就可丢弃的探针。MAC-00先按§1.1核验或重建持久副本，之后consumer只使用该副本。
 
 源码新增目录为 `native/macos/`、`src/mac-platform/`、`src/java-index/snapshot/`；新runner为 `scripts/ilv2-mac-*.mjs`、测试平铺 `scripts/ilv2-mac-*.test.mjs`，避免现有收集器漏测。
 
-运行目录为 `$ILV2_WORK_ROOT/runs/<task-id>/<run-id>/`，每次新建。启动broker前先登记该根并设置 `TMPDIR=<run-root>/tmp`（§5.1）；所有临时HOME/TMPDIR/JDT/构建缓存归入本次受管根。环境仅在任务子shell/脚本内生效，不能污染调用shell。broker建随机子根后立即登记/输出，不等clone或依赖复制完成；工具输出用于补全子路径，预登记父根负责覆盖输出前被杀的窗口，不通过全局通配猜测归属。默认SIGTERM/SIGKILL可能绕过JavaScript finally，收尾必须先确认进程退出，再核对和清理本次精确路径。持久路径避免系统临时清理，不豁免下列到期清理。
+运行目录为 `$ILV2_WORK_ROOT/runs/<task-id>/<run-id>/`，每次新建。启动broker前先登记该根并设置 `TMPDIR=<run-root>/tmp`（§5.1）；所有临时 HOME、TMPDIR 和构建缓存归入本次受管根。环境仅在任务子shell/脚本内生效，不能污染调用shell。broker建随机子根后立即登记/输出，不等clone或依赖复制完成；工具输出用于补全子路径，预登记父根负责覆盖输出前被杀的窗口，不通过全局通配猜测归属。默认SIGTERM/SIGKILL可能绕过JavaScript finally，收尾必须先确认进程退出，再核对和清理本次精确路径。持久路径避免系统临时清理，不豁免下列到期清理。
 
 | 类别 | 收尾时机 | 必留信息 |
 | --- | --- | --- |
