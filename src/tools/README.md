@@ -1,17 +1,11 @@
-# `src/tools/`
+# MCP 工具
 
-本目录承载 public MCP tools 的薄 handler。公开工具面真源是 `src/mcp-server-factory.ts` 的 `PUBLIC_JAVA_TOOLS`（`java_status`、`java_impact`、`java_symbol`、`java_diagnostics`、`java_runtime`）。`java_impact` 仍是当前 compact 链。`java_context` 在 L1 FAIL 后不再注册，本目录也没有它的 handler 文件。每个 handler 只负责入参解析、request budget 传播、调用共享服务和响应格式化。历史 v5 tools 面已删除。
+公开工具面由 [PUBLIC_JAVA_TOOLS](../mcp-server-factory.ts) 固定为五个工具。工具负责参数校验、传递请求预算和格式化响应。
 
-## 文件清单
+- `java_status` 读取 daemon 或工作区的内存状态，返回静态索引状态及恢复指引。`start=true` 返回 `started:false` 和 JDT 退役说明。
+- `java_symbol` 用 `operation=query` 查询静态声明。`detail=locate` 只返回定位信息，`detail=compact` 保留可供 `java_impact` 使用的 `symbolId`。实验性 `outline` 和 `evidence` 由 `JAVA_LSP_EXPERIMENTAL_SYMBOL_OPS=1` 启用。
+- `java_impact` 用符号、位置或多个锚点生成静态影响计划。`auto` 与 `fast` 使用相同的静态路径并保留各自的默认期限。调用方和实现关系应在源码中核实。
+- `java_diagnostics` 在参数校验后返回 `JDT_REMOVED`。编译诊断可由项目自身的构建流程提供。
+- `java_runtime` 的旧控制参数在校验后返回 `JDT_REMOVED`。共享 HTTP 拒绝 `all=true`。
 
-- `README.md` | 目录职责与文件清单。
-- `context.ts` | 注入给 handler 的 JDT session、JavaIndex、AgentRouter、watcher/resource 状态。
-- `diagnostics.ts` | `java_diagnostics`。
-- `impact.ts` | 当前 compact 链 `java_impact`；创建唯一 absolute `DeadlineBudget` 并传入 router。
-- `runtime.ts` | `java_runtime`（action=restart\|shutdown）。
-- `shared.ts` | repo-relative、JSON-safe 的 location/hover/symbol formatter。
-- `status.ts` | `java_status`；汇总 runtime、RepoChangeCoordinator、JavaIndex coverage/generation、lease 与 cache 状态。
-- `symbol.ts` | `java_symbol`（operation=query\|position\|references\|evidence；公开 mac1 symbolId/evidenceHandle，`symbolId` 入参）。
-- `symbol-target.ts` | `java_impact(symbol=)` 与 `java_symbol(symbolId=)` 共用的定位：symbolId 或名称 → 唯一声明，或 REJECTED/NOT_FOUND/AMBIGUOUS/NOT_READY（不猜）。
-
-目录内容变化时必须同步更新本文件。
+旧版 `backend=jdt`、`operation=position`、`operation=references` 和 `semanticPolicy=required` 调用会收到 `JDT_REMOVED`。

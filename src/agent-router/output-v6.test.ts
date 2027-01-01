@@ -92,10 +92,7 @@ test("withConvergedCostV6 handles a resultBytes digit-width crossing (e.g. 999->
 });
 
 test("roleOf prefers a resolved CALLS/METHOD_RELATION edge over an overlapping lexical hit", () => {
-  // The bug this precedence exists to avoid: categories collapses both
-  // EXACT_SEMANTIC and STATIC_STRUCTURE onto "semantic", so a category-based
-  // precedence could never tell a resolved call apart from a same-package
-  // type reference. reasons carries the real kind string.
+  // Reasons distinguish a resolved call from a same-package type reference.
   assert.equal(roleOf(["rg:java", "CALLS"]), "collaborator");
   assert.equal(roleOf(["CALLS", "rg:java"]), "collaborator", "order-independent - CALLS wins regardless of position");
 });
@@ -122,6 +119,10 @@ test("evidencePhrasesFor caps at 4 phrases, dedupes, and never leaks a raw provi
     assert.notEqual(phrase, "CALLS");
     assert.notEqual(phrase, "SPRING_INJECTION");
   }
+});
+
+test("static reference evidence is described as a candidate", () => {
+  assert.deepEqual(evidencePhrasesFor(["REFERENCE", "AST_EXACT"]), ["static reference candidate", "AST source match"]);
 });
 
 test("evidencePhrasesFor degrades an unknown kind to a humanized phrase instead of dropping or throwing", () => {

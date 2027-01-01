@@ -2,8 +2,152 @@ import type { JavaFileBundle, JavaMethodFacts, JavaTypeFacts } from "../java-ind
 import { bindChunks, inClause, prepareCached, toSafeInt, type IndexDatabase } from "../java-index/sql/driver.js";
 import { SqlFactsStore } from "../java-index/sql/facts-store.js";
 import { decodeFacts } from "../java-index/sql/rows.js";
+import { FACT_MARKER_KIND } from "../java-index/sql/schema.js";
 import { symId } from "../java-index/sql/sym.js";
 import { MAX_DISPATCH, dispatchMethodShape, dispatchTypeShape } from "../java-knowledge/call-resolver.js";
+import { DELTA_INPUT_LIMIT } from "./build-scheduler.js";
+
+export const LOCAL_DECLARATION = "local:";
+
+type NameCandidate = {
+  fileId: number;
+  packageName: string;
+  packages: Set<string>;
+  repoWide: boolean;
+  ctorNames: Set<string>;
+};
+
+function changedNamePackages(
+  before: ReadonlyMap<string, string>,
+  after: ReadonlyMap<string, string>,
+  packages: ReadonlyMap<string, string>
+): Map<string, Set<string>> {
+  const visibleFrom = new Map<string, Set<string>>();
+  const add = (key: string, simpleName: string): void => {
+    const set = visibleFrom.get(simpleName) ?? new Set<string>();
+    // Local types can only affect the repo-wide fallback.
+    if (!key.startsWith(LOCAL_DECLARATION)) set.add(packages.get(key) ?? "");
+    visibleFrom.set(simpleName, set);
+  };
+  for (const [key, simpleName] of before) if (!after.has(key)) add(key, simpleName);
+  for (const [key, simpleName] of after) if (!before.has(key)) add(key, simpleName);
+  return visibleFrom;
+}
+
+function collectNameCandidates(
+  db: IndexDatabase,
+  visibleFrom: ReadonlyMap<string, ReadonlySet<string>>,
+  exclude: ReadonlySet<string>
+): Map<string, NameCandidate> {
+  const candidates = new Map<string, NameCandidate>();
+  const query = prepareCached(db, `
+    SELECT f.id AS fileId, f.path, f.package AS packageName, r.repo_wide AS repoWide, r.ctor
+    FROM type_ref_name r JOIN file f ON f.id=r.file_id WHERE r.name_sym=?
+  `);
+  for (const [name, declaredIn] of visibleFrom) {
+    const nameSym = symId(db, name);
+    if (nameSym === undefined) continue;
+    const rows = query.iterate(nameSym) as Iterable<{
+      fileId: number | bigint;
+      path: string;
+      packageName: string | null;
+      repoWide: number | bigint;
+      ctor: number | bigint;
+    }>;
+    for (const row of rows) {
+      if (exclude.has(row.path)) continue;
+      const candidate = candidates.get(row.path) ?? {
+        fileId: toSafeInt(row.fileId),
+        packageName: row.packageName ?? "",
+        packages: new Set<string>(),
+        repoWide: false,
+        ctorNames: new Set<string>()
+      };
+      for (const packageName of declaredIn) candidate.packages.add(packageName);
+      if (toSafeInt(row.repoWide) !== 0) candidate.repoWide = true;
+      if (toSafeInt(row.ctor) !== 0) candidate.ctorNames.add(name);
+      candidates.set(row.path, candidate);
+    }
+  }
+  return candidates;
+}
+
+/** Two untouched main declarations keep the repo-wide constructor fallback
+ * ambiguous for every source set. Stored ambiguous type refs still need
+ * updating because their candidate IDs may change. */
+function stableConstructorAmbiguity(
+  db: IndexDatabase, names: Iterable<string>, exclude: ReadonlySet<string>
+): Set<string> {
+  const stable = new Set<string>();
+  const lookup = prepareCached(db, `
+    SELECT f.path FROM type t JOIN file f ON f.id=t.file_id WHERE t.simple_name=? AND f.source_set='main'
+  `);
+  for (const name of names) {
+    let count = 0;
+    for (const { path } of lookup.iterate(name) as Iterable<{ path: string }>) {
+      if (exclude.has(path)) continue;
+      if (++count === 2) { stable.add(name); break; }
+    }
+  }
+  return stable;
+}
+
+function matchingPackageFileIds(db: IndexDatabase, packageName: string, fileIds: readonly number[]): Set<number> {
+  const matched = new Set<number>();
+  for (const chunk of bindChunks(fileIds, 3)) {
+    // '/' immediately follows '.' in SQLite BINARY order, regardless of the package's Unicode text.
+    const rows = db.prepare(`
+      SELECT DISTINCT file_id AS fileId FROM fact_marker
+      WHERE kind IN (${FACT_MARKER_KIND.IMPORT}, ${FACT_MARKER_KIND.ANNOTATION}, ${FACT_MARKER_KIND.QUALIFIED_REF})
+      AND (qualified_name=? OR (qualified_name>=? AND qualified_name<?))
+      AND file_id IN ${inClause(chunk.length)}
+    `).iterate(packageName, `${packageName}.`, `${packageName}/`, ...chunk) as Iterable<{ fileId: number | bigint }>;
+    for (const row of rows) matched.add(toSafeInt(row.fileId));
+  }
+  return matched;
+}
+
+/** Name postings cover missing edges on additions, unresolved refs and ambiguous refs.
+ * Each selected path also records whether its existing facts need a graph rewrite
+ * even when re-resolution leaves its type refs unchanged. */
+export function nameDependentPaths(
+  db: IndexDatabase,
+  before: ReadonlyMap<string, string>,
+  after: ReadonlyMap<string, string>,
+  packages: ReadonlyMap<string, string>,
+  exclude: ReadonlySet<string>
+): Map<string, boolean> {
+  const paths = new Map<string, boolean>();
+  const visibleFrom = changedNamePackages(before, after, packages);
+  if (visibleFrom.size === 0) return paths;
+  const candidates = collectNameCandidates(db, visibleFrom, exclude);
+  const ambiguous = candidates.size > DELTA_INPUT_LIMIT
+    ? stableConstructorAmbiguity(db, visibleFrom.keys(), exclude)
+    : new Set<string>();
+  const remainingByPackage = new Map<string, Map<number, string>>();
+  for (const [relativePath, candidate] of candidates) {
+    if (candidate.packages.has(candidate.packageName) || candidate.packages.has("") || candidate.repoWide
+      || [...candidate.ctorNames].some(name => !ambiguous.has(name))) {
+      paths.set(relativePath, candidate.repoWide || candidate.ctorNames.size > 0);
+      continue;
+    }
+    for (const packageName of candidate.packages) {
+      const group = remainingByPackage.get(packageName) ?? new Map<number, string>();
+      group.set(candidate.fileId, relativePath);
+      remainingByPackage.set(packageName, group);
+    }
+  }
+  for (const [packageName, group] of remainingByPackage) {
+    const uncheckedIds = [...group].filter(([, relativePath]) => !paths.has(relativePath)).map(([fileId]) => fileId);
+    for (const fileId of matchingPackageFileIds(db, packageName, uncheckedIds)) {
+      const relativePath = group.get(fileId);
+      if (relativePath === undefined) continue;
+      const candidate = candidates.get(relativePath);
+      if (candidate) paths.set(relativePath, candidate.ctorNames.size > 0);
+    }
+  }
+  return paths;
+}
 
 /** What other files' resolution reads from a declaration: all but its body and positions. */
 const INTERFACE_IGNORED = new Set(["range", "nameRange", "bodyRange", "argumentsStartLine", "capturedSignature", "leadingComments", "callSites", "localTypes"]);

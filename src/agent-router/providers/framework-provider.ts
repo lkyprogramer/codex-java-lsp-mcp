@@ -6,7 +6,7 @@
 //      reaches production ranking on every request (not just Spring repos): frameworkOutcome stops
 //      being permanently empty, afterFrameworkPaths in index.ts starts diverging from
 //      afterStaticPaths, and framework-category candidates start consuming read-plan-budget.ts's
-//      "verified" quota alongside JDT-exact/semantic-definition evidence for SPRING_CALL_PATH
+//      "verified" quota for SPRING_CALL_PATH
 //      (that classification is Slice C's own deliberate design - see read-plan-budget.ts's
 //      evidenceClassOf comment). Task 28 Slice D added mybatisAdapter here, extending the same
 //      "verified" quota to MYBATIS_NAMESPACE/MYBATIS_STATEMENT_METHOD. Both packs' isActive() calls

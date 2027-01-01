@@ -223,12 +223,11 @@ export async function runRequestStep(harness: Harness, input: { concurrency: num
 export async function startRequestHarness(scratch: string, files: number, readyTimeoutMs: number): Promise<Harness & { readyMs: number; stop(): Promise<void> }> {
   const repoRoot = path.join(scratch, "repo");
   const relative = generateRepo(repoRoot, files);
-  // Isolated state for the leases, ownership and JDT settings the manager opens; JDT is never started.
+  // Isolated state for the runtime leases and ownership metadata.
   for (const [name, dir] of [["JAVA_LSP_CACHE_BASE", "cache-base"], ["JAVA_LSP_OWNERSHIP_BASE", "ownership"]] as const) {
     mkdirSync(path.join(scratch, dir), { recursive: true });
     process.env[name] = path.join(scratch, dir);
   }
-  process.env.JDTLS_BIN = "/usr/bin/false";
   const projectsConfigPath = path.join(scratch, "projects.json");
   writeFileSync(projectsConfigPath, '{"aliases":[],"defaults":{}}\n');
   const source = injectedSource();
@@ -238,7 +237,6 @@ export async function startRequestHarness(scratch: string, files: number, readyT
   const registry = new AliasRegistry(projectsConfigPath);
   const resolver = new RepoResolver(registry, { cwdFallback: "reject" });
   const runtimes = new RepoRuntimeManager(resolver, {
-    transportMode: "streamable_http",
     index: async () => {
       const owner = await IndexOwner.open({ cacheRoot: path.join(scratch, "owner-cache"), trackerSource: () => source.factory, onEvent: event => {
         if (event.type !== "prepare") return;

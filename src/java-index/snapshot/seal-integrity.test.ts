@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
 import { deflateRawSync } from "node:zlib";
-import { assertVerificationComplete, runSealStep, runVerificationTasks, sealWorkerUsage, SEAL_WORKER_LIMIT } from "./seal.js";
+import { SNAPSHOT_MANIFEST_FORMAT, type SnapshotManifest } from "../sql/snapshot-manifest.js";
+import { assertVerificationComplete, DB_FILE, hashSeedFile, mac1Layout, MANIFEST_FILE, readSealedManifest, runSealStep, runVerificationTasks,
+  sealWorkerUsage, SEAL_WORKER_LIMIT, verificationFile, writeVerification, type SeedDigest } from "./seal.js";
 import type { VerificationTask } from "./seal-worker.js";
 
 type Check = { sql: string; rows?: string[]; error?: string };
@@ -222,5 +225,119 @@ test("a bad facts batch preserves its error and drains siblings without forced t
       assert.equal(sealWorkerUsage().active, 0);
       assert.equal(sealWorkerUsage().queued, 0);
     } finally { terminate.mock.restore(); }
+  });
+});
+
+async function withVerifiedSeed(check: (seed: {
+  file: string;
+  directory: string;
+  layout: ReturnType<typeof mac1Layout>;
+  snapshotId: string;
+  preRead: () => Promise<SeedDigest>;
+  verify: (seedDigest: SeedDigest) => Promise<SnapshotManifest>;
+}) => Promise<void>) {
+  await fixture("PRAGMA page_size=4096; CREATE TABLE sample(id INTEGER PRIMARY KEY); INSERT INTO sample VALUES (1);", async source => {
+    const layout = mac1Layout(path.dirname(source));
+    const snapshotId = "s-integrity-seed";
+    const directory = path.join(layout.snapshots, snapshotId);
+    const file = path.join(directory, DB_FILE);
+    const original = await readFile(source);
+    const manifest: SnapshotManifest = {
+      formatVersion: SNAPSHOT_MANIFEST_FORMAT, snapshotId, schemaVersion: 1, identityVersion: 1, factsRevision: 1,
+      contentManifestId: "0".repeat(64), buildKey: "1".repeat(64), sources: { java: 0, resources: 0 },
+      file: { bytes: original.length, pageSize: 4096, pages: original.length / 4096 },
+    };
+    await mkdir(directory, { recursive: true });
+    await rename(source, file);
+    await chmod(file, 0o444);
+    const manifestFile = path.join(directory, MANIFEST_FILE);
+    await writeFile(manifestFile, JSON.stringify(manifest), { mode: 0o444 });
+    const sha256 = createHash("sha256").update(original).digest("hex");
+    await writeVerification(layout, { snapshotId, result: "VERIFIED", bytes: original.length, sha256 });
+    await chmod(directory, 0o555);
+    const verify = (seedDigest: SeedDigest) => readSealedManifest(layout, snapshotId, { verifyFile: true, seedDigest });
+    const preRead = async () => {
+      const digest = await hashSeedFile(file, new AbortController().signal);
+      assert.equal(digest.sha256, sha256);
+      assert.deepEqual(await verify(digest), manifest);
+      return digest;
+    };
+    try {
+      await check({ file, directory, layout, snapshotId, preRead, verify });
+    } finally {
+      await chmod(directory, 0o755);
+    }
+  });
+}
+
+test("a verified seed rejects a same-length replacement after a successful digest pre-read", async () => {
+  await withVerifiedSeed(async ({ file, directory, layout, preRead, verify }) => {
+    const digest = await preRead();
+    const before = await stat(file, { bigint: true });
+    const replacement = path.join(layout.root, "replacement.sqlite");
+    const corrupted = await readFile(file);
+    corrupted.write("X", 0, "ascii");
+    await writeFile(replacement, corrupted, { mode: 0o444 });
+    await chmod(directory, 0o755);
+    await rename(replacement, file);
+    await chmod(directory, 0o555);
+    const after = await stat(file, { bigint: true });
+    assert.equal(after.size, before.size);
+    assert.notEqual(after.ino, before.ino);
+    await assert.rejects(verify(digest), /database digest mismatch/);
+    const current = await hashSeedFile(file, new AbortController().signal);
+    assert.notEqual(current.sha256, digest.sha256);
+    await assert.rejects(verify(current), /database digest mismatch/);
+  });
+});
+
+test("a verified seed rejects an in-place edit with the original mtime restored", async () => {
+  await withVerifiedSeed(async ({ file, preRead, verify }) => {
+    await chmod(file, 0o644);
+    const writer = await open(file, "r+");
+    try {
+      // Whole seconds survive the timestamp setter's precision on every target filesystem.
+      const timestamp = 1_700_000_000;
+      await writer.utimes(timestamp, timestamp);
+      await chmod(file, 0o444);
+      const digest = await preRead();
+      const before = await writer.stat({ bigint: true });
+      await writer.write(Buffer.from("X"), 0, 1, 0);
+      await writer.utimes(timestamp, timestamp);
+      const after = await writer.stat({ bigint: true });
+      assert.equal(after.ino, before.ino);
+      assert.equal(after.size, before.size);
+      assert.equal(after.mode, before.mode);
+      assert.equal(after.mtimeNs, before.mtimeNs);
+      await assert.rejects(verify(digest), /database digest mismatch/);
+    } finally {
+      await writer.close();
+    }
+  });
+});
+
+test("a successful digest pre-read does not bypass database permissions or WAL checks", async () => {
+  await withVerifiedSeed(async ({ file, directory, preRead, verify }) => {
+    const digest = await preRead();
+    await chmod(file, 0o644);
+    await assert.rejects(verify(digest), /database is writable/);
+    await chmod(file, 0o444);
+
+    // Pre-read again so the WAL alone invalidates a matching database identity.
+    const sealedDigest = await preRead();
+    await chmod(directory, 0o755);
+    await writeFile(`${file}-wal`, "");
+    await chmod(directory, 0o555);
+    await assert.rejects(verify(sealedDigest), /index\.sqlite-wal present/);
+  });
+});
+
+test("a successful digest pre-read cannot survive a FAILED or removed verification record", async () => {
+  await withVerifiedSeed(async ({ layout, snapshotId, preRead, verify }) => {
+    const digest = await preRead();
+    await writeVerification(layout, { snapshotId, result: "FAILED", error: "verification rejected the snapshot" });
+    await assert.rejects(verify(digest), /not verified/);
+    await rm(verificationFile(layout, snapshotId));
+    await assert.rejects(verify(digest), /not verified/);
   });
 });

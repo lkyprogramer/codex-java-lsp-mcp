@@ -9,8 +9,8 @@ import test, { after, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { ownerChildStdio } from "../mac-platform/owner-lock.js";
 import type { SourceCapture } from "../java-index/source-capture.js";
-import { builderJobFor, startBuildProcess } from "./build-process.js";
-import { BuildScheduler, type BuildHint, type BuildOutcome, type BuildSchedulerEvent, type BuildSchedulerOptions } from "./build-scheduler.js";
+import { builderJobFor, DeltaBuilder, startBuildProcess } from "./build-process.js";
+import { BuildScheduler, eligibleJavaBatch, WIDE_SOURCE_BYTES, type BuildHint, type BuildOutcome, type BuildSchedulerEvent, type BuildSchedulerOptions } from "./build-scheduler.js";
 
 const fixtureScript = `import { existsSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -545,20 +545,28 @@ const epochNow = () => performance.timeOrigin + performance.now();
 
 /** A synthetic repo: `packages` x `perPackage` classes, each calling its predecessor. */
 async function writeRepo(dir: string, packages: number, perPackage: number): Promise<string[]> {
-  const files: string[] = [];
-  for (let p = 0; p < packages; p += 1) {
-    const pkg = path.join(dir, "src/main/java/demo", `p${p}`);
-    await mkdir(pkg, { recursive: true });
-    for (let i = 0; i < perPackage; i += 1) {
-      const file = path.join(pkg, `C${i}.java`);
-      const body = i === 0
-        ? `package demo.p${p};\npublic class C0 { public int value; public int get0() { return value; } }\n`
-        : `package demo.p${p};\npublic class C${i} { private final C${i - 1} prev = new C${i - 1}(); public int get${i}() { return prev.get${i - 1}() + ${i}; } }\n`;
-      await writeFile(file, body);
-      files.push(file);
+  const files: string[][] = [];
+  const lanes = Math.min(4, packages);
+  const writeLane = async (first: number) => {
+    for (let p = first; p < packages; p += lanes) {
+      const batch: string[] = [];
+      files[p] = batch;
+      const pkg = path.join(dir, "src/main/java/demo", `p${p}`);
+      await mkdir(pkg, { recursive: true });
+      for (let i = 0; i < perPackage; i += 1) {
+        const file = path.join(pkg, `C${i}.java`);
+        const body = i === 0
+          ? `package demo.p${p};\npublic class C0 { public int value; public int get0() { return value; } }\n`
+          : `package demo.p${p};\npublic class C${i} { private final C${i - 1} prev = new C${i - 1}(); public int get${i}() { return prev.get${i - 1}() + ${i}; } }\n`;
+        await writeFile(file, body);
+        batch.push(file);
+      }
     }
-  }
-  return files;
+  };
+  // Keep file order deterministic and finish all started writes before cleanup.
+  const writers = await Promise.allSettled(Array.from({ length: lanes }, (_, i) => writeLane(i)));
+  for (const writer of writers) if (writer.status === "rejected") throw writer.reason;
+  return files.flat();
 }
 
 async function rootsFor(base: string, layout: Array<[string, number, number]>) {
@@ -660,7 +668,7 @@ test("owner-restart-admission-with-active-workers", { timeout: 240_000 }, async 
   const oldExitedMs = epochNow() - faultAt;
   await a.close();
 
-  // 4. Restart: queued work waits for static admission; semantic admission waits for external cleanup.
+  // 4. Restart: queued work waits for static admission.
   const c = await fixtures.createOwnerFixture(t, { route: "direct", entry: HARNESS_ENTRY, cacheRoot: a.cacheRoot, scheduler: { ...settings, startup: [
     { workspaceId: "big", kind: "delta", generation: 100 },
     { workspaceId: "small-1", kind: "delta", generation: 100 },
@@ -673,8 +681,6 @@ test("owner-restart-admission-with-active-workers", { timeout: 240_000 }, async 
   assert.equal(gated.admission.staticAdmission, "CLOSED");
   assert.equal(gated.scheduler.builders, 0);
   assert.equal(gated.scheduler.queued, 3);
-  await send(c, { type: "check-semantic" });
-  assert.equal((await when(c, row => row.type === "semantic-blocked")).code, "JDT_NOT_READY");
   await delay(200);
   assert.equal((await c.records()).some(row => row.type === "fork"), false, "no worker before static admission");
   await send(c, { type: "open-static" });
@@ -689,8 +695,6 @@ test("owner-restart-admission-with-active-workers", { timeout: 240_000 }, async 
   const bigResultsC = recordsC.filter(row => row.type === "build-result" && row.workspaceId === "big").map(row => row.outcome);
   assert.deepEqual(bigResultsC, bigBaseBeforeFault ? ["result"] : ["needs-full", "result"]);
   assert.deepEqual(recordsC.filter(row => row.type === "fork" && row.workspaceId === "big").map(row => row.kind), bigBaseBeforeFault ? ["delta"] : ["delta", "full"]);
-  await send(c, { type: "check-semantic" });
-  assert.equal((await c.records()).filter(row => row.type === "semantic-blocked").length, 2, "static work ran while semantic admission waited");
 
   // 5. Result, deadline and cancellation converge with real query processes.
   await send(c, { type: "query", name: "normal", workspaceId: "big", task: "C42", timeoutMs: 10_000 });
@@ -712,11 +716,6 @@ test("owner-restart-admission-with-active-workers", { timeout: 240_000 }, async 
   const cancelClose = await when(c, row => row.type === "close" && row.name === "cancel", 5000);
   assert.ok(cancelClose.at - cancelAt <= 2000, `cancel reap ${cancelClose.at - cancelAt} ms`);
 
-  // 6. Semantic admission opens only after the external cleanup.
-  await send(c, { type: "recover-semantic" });
-  assert.equal((await when(c, row => row.type === "semantic-recovered")).admission.semanticState, "READY");
-  await send(c, { type: "check-semantic" });
-  await when(c, row => row.type === "semantic-admitted");
   await c.command({ type: "stop" });
   const stopped = await when(c, row => row.type === "stopped", 20_000);
   assert.equal(stopped.held, 0);
@@ -754,9 +753,28 @@ test("a real builder's liveness lines reach onHeartbeat through the scheduler's 
     startBuildProcess({ repoRoot: root!.repo, dbPath: root!.db, job: builderJobFor(hint), grant, onHeartbeat: beat => beats.push(beat) }) }) });
   const outcome = await scheduler.submit({ workspaceId: "beat", kind: "full", generation: 1 });
   assert.equal(outcome.ok, true, outcome.error);
+  assert.equal(outcome.result?.stages?.warm?.files, 0, "a new database has no pages to prefetch");
   assert.ok(beats.length >= 1, "the builder's first liveness line is written at start");
   assert.deepEqual(beats.map(beat => beat.seq), beats.map((_, index) => index + 1));
   assert.ok(beats.every((beat, index) => index === 0 || beat.work >= beats[index - 1]!.work), "work never moves backwards");
+});
+
+test("a single Java refresh reads SQLite pages on demand", async t => {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), "ilv2-single-refresh-")));
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 3 }));
+  const [root] = await rootsFor(base, [["single", 1, 2]]);
+  assert.ok(root);
+  const scheduler = new BuildScheduler({ select: hint => ({ kind: hint.kind, start: grant =>
+    startBuildProcess({ repoRoot: root.repo, dbPath: root.db, job: builderJobFor(hint), grant }) }) });
+  t.after(() => scheduler.stop());
+  assert.equal((await scheduler.submit({ workspaceId: "single", kind: "full", generation: 1 })).ok, true);
+  const [file] = root.files;
+  assert.ok(file);
+  await writeFile(file, `${await readFile(file, "utf8")}// 中文编辑\n`);
+  const result = await scheduler.submit({ workspaceId: "single", kind: "delta", generation: 2, changed: [file] });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.buildKind, "delta");
+  assert.equal(result.result?.stages?.warm?.files, 0);
 });
 
 test("a delta accepts 400 input paths and rejects 401 before parsing", { timeout: 120_000 }, async t => {
@@ -777,6 +795,11 @@ test("a delta accepts 400 input paths and rejects 401 before parsing", { timeout
   const boundary = await scheduler.submit({ workspaceId: "wide", kind: "delta", generation: 2, changed });
   assert.equal(boundary.ok, true, boundary.error);
   assert.equal(boundary.buildKind, "delta");
+  assert.equal(boundary.result?.censusComplete, true);
+  assert.match(boundary.result?.merkleRoot ?? "", /^[0-9a-f]{64}$/);
+  assert.match(boundary.result?.contentManifestId ?? "", /^[0-9a-f]{64}$/);
+  assert.equal(boundary.result?.census?.length, undefined, "the worker returns identities without the census");
+  assert.equal(boundary.result?.stages?.warm?.files, 1);
   const deleted = root.files.slice(400, 401);
   assert.equal(deleted.length, 1);
   for (const file of deleted) await rm(file);
@@ -848,4 +871,60 @@ test("mixed-full-load-short-delta-queue-latency", { timeout: 240_000 }, async t 
   assert.ok(p95 <= 2000, `short delta queued p95 ${p95} ms`);
   assert.ok(sorted.at(-1)! <= 5000, `short delta queued max ${sorted.at(-1)} ms`);
   assert.ok(bFork.at - aClose.at <= 5000, `waiting full dispatched ${bFork.at - aClose.at} ms after the previous full exited`);
+});
+
+test("wide Java admission bounds input count, bytes and change kind", () => {
+  const names = Array.from({ length: 801 }, (_, i) => `src/订单${i}.java`);
+  for (const n of [0, 400, 401, 573, 800, 801]) {
+    assert.equal(eligibleJavaBatch(names.slice(0, n), [], WIDE_SOURCE_BYTES), n > 400 && n <= 800);
+  }
+  assert.equal(eligibleJavaBatch(names.slice(0, 573), [], 15_462_523), true);
+  assert.equal(eligibleJavaBatch(names.slice(0, 401), [], WIDE_SOURCE_BYTES + 1), false);
+  assert.equal(eligibleJavaBatch(names.slice(0, 401), ["deleted.java"], 0), false);
+  assert.equal(eligibleJavaBatch([...names.slice(0, 400), "mapper.xml"], [], 0), false);
+});
+
+test("wide Java jobs share the large slot with full builds and leave the small slot free", async t => {
+  const f = await fixture(t);
+  const first = f.scheduler.submit(hint("full", "full"));
+  const full = await f.started("full");
+  const wide = f.scheduler.submit({ ...hint("wide"), changed: Array.from({ length: 573 }, (_, i) => i + ".java") });
+  const small = f.scheduler.submit(hint("small"));
+  const delta = await f.started("small");
+  assert.equal(f.attempts.length, 2);
+  await f.finish(delta);
+  await f.finish(full);
+  await f.finish(await f.started("wide"));
+  assert.ok((await first).ok && (await wide).ok && (await small).ok);
+});
+
+test("warm delta worker crash while idle is reaped and the next job gets a new process", async t => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), "w7-park-")));
+  const [root] = await rootsFor(dir, [["park", 1, 3]]);
+  assert.ok(root);
+  const pool = new DeltaBuilder();
+  const children: ChildProcess[] = [];
+  const scheduler = new BuildScheduler({ select: job => ({ kind: job.kind, start: grant => {
+    const attempt = pool.start({ repoRoot: root.repo, dbPath: root.db, job: builderJobFor(job), grant });
+    children.push(attempt.child);
+    return attempt;
+  } }) });
+  t.after(async () => {
+    await Promise.all([scheduler.stop(), pool.stop()]);
+    await rm(dir, {recursive:true, force:true});
+  });
+  assert.ok((await scheduler.submit(hint("park", "full"))).ok);
+  assert.ok((await scheduler.submit(hint("park", "delta", 2))).ok);
+  const parked = children.at(-1);
+  assert.ok(parked && parked.connected);
+  const closed = new Promise<void>(resolve => parked.once("close", () => resolve()));
+  parked.kill("SIGKILL");
+  await bounded(closed, "reap idle worker");
+  assert.ok((await scheduler.submit(hint("park", "delta", 3))).ok);
+  assert.notEqual(children.at(-1)?.pid, parked.pid);
+  const warm = children.at(-1);
+  assert.ok(warm?.connected);
+  assert.ok((await scheduler.submit(hint("park", "full", 4))).ok);
+  assert.equal(children.at(-1)?.pid, warm.pid);
+  assert.equal(warm.connected, false);
 });

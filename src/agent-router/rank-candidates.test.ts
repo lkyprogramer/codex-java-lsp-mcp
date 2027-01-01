@@ -10,7 +10,7 @@ import {
 import type { CandidateFile, ImpactOptions, ResolvedAnchor } from "../agent-types.js";
 import type { CandidateEvidence, EvidenceSignal } from "./evidence.js";
 import { buildImpactResult } from "./format.js";
-import { createImportGraphMetrics, createSemanticMetrics, createTypeReferenceMetrics } from "./impact-metrics.js";
+import { createImportGraphMetrics, createTypeReferenceMetrics } from "./impact-metrics.js";
 import { viewSelectedRangesByFile } from "./output-compact.js";
 import { selectReadPlanFiles } from "./read-plan.js";
 
@@ -85,7 +85,6 @@ function options(overrides: Partial<ImpactOptions> = {}): ImpactOptions {
     mode: "minimal",
     profile: "auto",
     semanticPolicy: "fast",
-    semanticTimeoutMs: 200,
     testReadMode: "defer",
     focusModules: [],
     excludeModules: [],
@@ -434,9 +433,8 @@ test("selected read-plan files take precedence over legacy coverage in both impa
     rgExecution: { files: [], evidenceMatches: [], sections: [], rawBytes: 0, totalMatches: 0, commandCount: 0, completion: "COMPLETE", suppressed: {} },
     suppressed: {}, evidenceGaps: [], compactPositionGaps: new Map(),
     freshness: { requestGeneration: 1, indexedGeneration: 1, coverage: "COMPLETE", changedDuringRequest: false },
-    semanticCompletion: "COMPLETE",
-    metrics: { semantic: createSemanticMetrics(request), typeReference: createTypeReferenceMetrics(),
-      importGraph: createImportGraphMetrics(), persistedSemantic: {}, cache: {}, rgCache: {}, sourceFacts: {}, javaIndex: {} }
+    metrics: { typeReference: createTypeReferenceMetrics(),
+      importGraph: createImportGraphMetrics(), rgCache: {}, sourceFacts: {}, javaIndex: {} }
   };
   const diagnostic = buildImpactResult({ ...input, options: { ...request, verbosity: "diagnostic" } });
   const compact = buildImpactResult({ ...input, options: { ...request, verbosity: "compact" } });
@@ -597,7 +595,7 @@ test("candidate tail retains bounded main-source representatives from every expl
   }
 });
 
-test("pre-semantic protection does not reserve a slot for lexical-only evidence", async () => {
+test("static core protection does not reserve a slot for lexical-only evidence", async () => {
   const names = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "ZLegacyBoost"];
   const files = names.map(name => `/repo/module-a/src/main/java/demo/${name}.java`);
   const signals = files.map(file => signal({
@@ -626,7 +624,7 @@ test("pre-semantic protection does not reserve a slot for lexical-only evidence"
   );
 });
 
-test("pre-semantic protection reserves resolved Spring call paths, not injection metadata", async () => {
+test("static core protection reserves resolved Spring call paths, not injection metadata", async () => {
   const injectionFile = "/repo/module-a/src/main/java/demo/InjectedService.java";
   const responseFile = "/repo/module-a/src/main/java/demo/OrderResponse.java";
   const injectionSignal = signal({
@@ -660,7 +658,7 @@ test("pre-semantic protection reserves resolved Spring call paths, not injection
   assert.equal(protectedPaths.has(responseFile), false);
 });
 
-test("pre-semantic Spring call protection is limited to a call sourced by the request anchor", async () => {
+test("Spring call protection is limited to a call sourced by the request anchor", async () => {
   const anchorEntry = anchor();
   const directCallFile = "/repo/module-a/src/main/java/demo/DirectRepository.java";
   const nestedCallFile = "/repo/module-a/src/main/java/demo/NestedRepository.java";
@@ -698,7 +696,7 @@ test("pre-semantic Spring call protection is limited to a call sourced by the re
   assert.equal(protectedPaths.has(nestedCallFile), false);
 });
 
-test("pre-semantic protection leaves deferred-test direct calls out of the range-query core", async () => {
+test("static core protection leaves deferred-test direct calls out of the range-query core", async () => {
   const anchorEntry = anchor();
   const mainFile = "/repo/module-a/src/main/java/demo/OrderClient.java";
   const deferredTestFile = "/repo/module-a/src/test/java/demo/OrderClientTest.java";
@@ -840,7 +838,7 @@ test("contract anchors leave direct imports outside the protected execution core
   assert.equal(protectedPaths.has(directImportFile), false);
 });
 
-test("pre-semantic protection retains only method-level second-hop implementation dependencies", async () => {
+test("static core protection retains only method-level second-hop implementation dependencies", async () => {
   const mapperFile = "/repo/module-a/src/main/java/demo/OrderMapper.java";
   const entityFile = "/repo/module-a/src/main/java/demo/OrderEntity.java";
   const mapper = signal({
@@ -876,7 +874,7 @@ test("pre-semantic protection retains only method-level second-hop implementatio
   assert.deepEqual(protectedPaths, new Set([entityFile]));
 });
 
-test("pre-semantic protection admits exact MyBatis namespace/statement matches but not parameter-type relations", async () => {
+test("static core protection admits exact MyBatis namespace/statement matches but not parameter-type relations", async () => {
   const namespaceFile = "/repo/module-a/src/main/java/demo/OrderMapper.java";
   const paramTypeFile = "/repo/module-a/src/main/java/demo/OrderEntity.java";
   const namespaceSignal = signal({

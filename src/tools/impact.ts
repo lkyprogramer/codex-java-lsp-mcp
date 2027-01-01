@@ -3,11 +3,9 @@
 // pos: Public current-chain impact tool handler (single main line since M3 T12).
 import { z } from "zod";
 import { withConvergedCostV6 } from "../agent-router/output-v6.js";
-import { DeadlineBudget } from "../runtime/deadline-budget.js";
-import { defaultDeadlineMs, MAX_REQUEST_DEADLINE_MS, type RequestContext } from "../runtime/request-context.js";
+import { createRequestContext, MAX_REQUEST_DEADLINE_MS, type RequestContext } from "../runtime/request-context.js";
 import type { ViewLabels } from "../java-index/snapshot/request-view.js";
-import { noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
-import { lspDisabledError } from "../repo-resolver.js";
+import { noteImpactStage, noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { ToolContext } from "./context.js";
 import { detailSchema, resolveDetail, type CanonicalDetail } from "./shared.js";
@@ -15,26 +13,19 @@ import { waitStaticIndexReady } from "./symbol.js";
 import { locateSymbol } from "./symbol-target.js";
 import type { ImpactAnchorInput, ImpactOptions, ImpactResult, ImpactVerbosity } from "../agent-types.js";
 
-// Iteration A adapter: JDT calls still take a plain timeout, so the request-level
-// absolute deadline is projected onto the single legacy stage timeout. Task 7
-// replaces this by passing the budget itself down to every JDT call.
-const SEMANTIC_STAGE_CAP_MS = 1500;
-
-export const IMPACT_DEADLINE_MS_MAX = 15000;
+export const IMPACT_DEADLINE_MS_MAX = MAX_REQUEST_DEADLINE_MS;
 export const IMPACT_READ_PLAN_MAX_ITEMS = 30;
 export const IMPACT_DEADLINE_MS_ERROR =
-  "java_impact deadlineMs maximum is 15000ms. Omit deadlineMs (default is 2–5s by mode/semanticPolicy) or pass an integer 1–15000.";
+  "java_impact deadlineMs maximum is 15000ms. Omit deadlineMs (default is 1.5–3s by mode and semanticPolicy) or pass an integer 1–15000.";
 export const IMPACT_READ_PLAN_MAX_ITEMS_ERROR =
   "java_impact readPlanMaxItems maximum is 30. Omit readPlanMaxItems (default depends on mode, typically 6) or pass an integer 1–30.";
 
 /** Agent-facing tools/list text. Does not change java_impact result bytes. */
 export const JAVA_IMPACT_TOOL_DESCRIPTION =
-  "Build a compact Java impact plan with JavaIndex routing, internal rg summary, optional bounded LSP enrichment, and read plan. Target: symbol (a java_symbol declaration.symbolId, or a name such as Type#method; an ambiguous name returns status=AMBIGUOUS candidates and runs nothing), file/line/column, or anchors[]. indexView.state is the index freshness (FRESH|STALE|NOT_READY). semanticPolicy=auto (default) uses live JDT only for service-profile anchors; pass required for exact implementations/references, or call java_symbol for a single position.";
+  "Build a Java impact plan from static index facts, text search and framework evidence. Use symbol (a declaration.symbolId or Type#method), file/line/column, or anchors[]. AMBIGUOUS returns candidates. indexView.state reports FRESH, STALE or NOT_READY. Verify call sites in source. Generated code and dynamic dispatch may be incomplete.";
 
-/** Field hint for tools/list. Compact output only has semantic.used; this names the retry lever. */
 export const IMPACT_SEMANTIC_POLICY_DESCRIPTION =
-  "auto (default): live JDT only for service-profile anchors; controller/dto/mapper skip. fast: never. required: always, needs LSP. If semantic.used=false and you need exact implementations/references, retry with required or call java_symbol.";
-
+  "auto (default) and fast use static candidates with semantic.used=false. required is retired.";
 export const IMPACT_SYMBOL_DESCRIPTION =
   "Instead of file/line/column: a symbolId from java_symbol, or a name (FQN, Type#method, Type#method(ParamType, ...)). An ambiguous name returns candidates, never a guess.";
 export const IMPACT_TARGET_EXAMPLE =
@@ -81,56 +72,68 @@ type ImpactArgs = z.input<z.ZodObject<typeof impactSchema>> & {
 };
 type ParsedImpactArgs = z.infer<z.ZodObject<typeof impactSchema>>;
 
-export async function javaImpact(
-  context: ToolContext,
-  args: ImpactArgs,
-  request?: RequestContext
-): Promise<unknown> {
+/** Validate target shape and reject the legacy required policy before preparing a workspace. */
+export function prepareJavaImpact(args: ImpactArgs): (context: ToolContext, request?: RequestContext) => Promise<unknown> {
   const legacyProfile = readLegacyProfile(args);
-  const legacyVerbosity = readLegacyVerbosity(args);
   const parsed = z.object(impactSchema).parse(args);
-  const verbosity = resolveImpactVerbosity(parsed.detail, legacyVerbosity);
-  if (parsed.semanticPolicy === "required" && context.lsp && !context.lsp.enabled) {
-    throw lspDisabledError(context.lsp);
+  const verbosity = resolveImpactVerbosity(parsed.detail, readLegacyVerbosity(args));
+  const symbol = parsed.symbol;
+  if (symbol !== undefined &&
+      (parsed.anchors?.length || parsed.file !== undefined || parsed.line !== undefined || parsed.column !== undefined)) {
+    throw new JavaIntelligenceError("INVALID_INPUT", `java_impact takes symbol or anchors/file; pass only one target. ${IMPACT_TARGET_EXAMPLE}`);
   }
-  const semanticPolicy = context.lsp?.enabled ? parsed.semanticPolicy : "fast";
-  let anchors: ImpactAnchorInput[];
-  if (parsed.symbol !== undefined) {
-    if (parsed.anchors?.length || parsed.file !== undefined || parsed.line !== undefined || parsed.column !== undefined) {
-      throw new JavaIntelligenceError("INVALID_INPUT", `java_impact takes symbol or anchors/file, not both. ${IMPACT_TARGET_EXAMPLE}`);
-    }
-    noteTelemetryRequest({ stage: "impact.symbol" });
-    if (context.javaIndexClient) await waitStaticIndexReady(context.javaIndexClient, request?.budget, "java_impact");
-    const located = await locateSymbol(context, parsed.symbol, request);
-    // No single declaration: report it with the candidates; impact never runs on a guess.
-    if (!located.ok) return { ...located.miss, ...(context.indexView ? { indexView: context.indexView } : {}) };
-    anchors = [{ file: located.target.relativePath, line: located.target.line, column: located.target.column, role: legacyProfile }];
-  } else {
-    anchors = normalizeAnchors(parsed, readLegacyAnchorRoles(args), legacyProfile);
-    if (context.javaIndexClient) await waitStaticIndexReady(context.javaIndexClient, request?.budget, "java_impact");
+  const inputAnchors = symbol === undefined ? normalizeAnchors(parsed, readLegacyAnchorRoles(args), legacyProfile) : undefined;
+  noteTelemetryRequest({ requestedPolicy: parsed.semanticPolicy, detail: verbosity === "standard" ? "summary" : verbosity });
+  if (parsed.semanticPolicy === "required") {
+    throw new JavaIntelligenceError("JDT_REMOVED", "Exact JDT impact analysis is permanently retired. Use semanticPolicy=fast for static candidates and verify call sites in source.");
   }
-  // The runtime manager's freshness barrier owns the request budget and
-  // generation. Fall back to a local budget only when called without one.
-  const budget = request?.budget ?? DeadlineBudget.fromTimeout(Math.min(
-    MAX_REQUEST_DEADLINE_MS,
-    parsed.deadlineMs ?? defaultDeadlineMs(parsed.mode, semanticPolicy)
-  ));
-  const options: ImpactOptions = {
-    anchors,
+
+  noteTelemetryRequest({ effectivePolicy: "fast" });
+  return async (context, request = createRequestContext({
+    repoRoot: context.repoRoot,
+    repoHash: context.repoHash ?? "",
+    generation: 0,
+    freshnessMode: "NORMAL",
+    cacheReadAllowed: true,
+    cacheWriteAllowed: true,
+    negativeLookupAllowed: true,
     mode: parsed.mode,
-    profile: legacyProfile || parsed.profile,
-    semanticPolicy,
-    semanticTimeoutMs: budget.remainingMs(SEMANTIC_STAGE_CAP_MS),
-    readPlanMaxItems: parsed.readPlanMaxItems,
-    testReadMode: parsed.testReadMode,
-    focusModules: parsed.focusModules,
-    excludeModules: parsed.excludeModules,
-    taskKeywords: parsed.taskKeywords,
-    crossModulePolicy: parsed.crossModulePolicy,
-    verbosity
+    semanticPolicy: parsed.semanticPolicy,
+    deadlineMs: parsed.deadlineMs
+  })) => {
+    if (symbol !== undefined) noteImpactStage("impact.symbol", request.budget);
+    if (context.javaIndexClient) await waitStaticIndexReady(context.javaIndexClient, request.budget, "java_impact");
+    let anchors = inputAnchors ?? [];
+    if (symbol !== undefined) {
+      const located = await locateSymbol(context, symbol, request);
+      // Report a missing or ambiguous declaration with the candidates.
+      if (!located.ok) return { ...located.miss, semantic: { used: false }, ...(context.indexView ? { indexView: context.indexView } : {}) };
+      anchors = [{ file: located.target.relativePath, line: located.target.line, column: located.target.column, role: legacyProfile }];
+    }
+
+    const options: ImpactOptions = {
+      anchors,
+      mode: parsed.mode,
+      profile: legacyProfile || parsed.profile,
+      semanticPolicy: parsed.semanticPolicy,
+      readPlanMaxItems: parsed.readPlanMaxItems,
+      testReadMode: parsed.testReadMode,
+      focusModules: parsed.focusModules,
+      excludeModules: parsed.excludeModules,
+      taskKeywords: parsed.taskKeywords,
+      crossModulePolicy: parsed.crossModulePolicy,
+      verbosity
+    };
+    const result = await context.router.impact(options, request);
+    const response = withIndexView(result, verbosity, context.indexView);
+    if (request.signal?.aborted) throw new JavaIntelligenceError("CANCELLED", "Impact request cancelled");
+    request.budget.throwIfExpired("impact.finalize");
+    return response;
   };
-  const result = await context.router.impact(options, request);
-  return withIndexView(result, verbosity, context.indexView);
+}
+
+export async function javaImpact(context: ToolContext, args: ImpactArgs, request?: RequestContext): Promise<unknown> {
+  return prepareJavaImpact(args)(context, request);
 }
 
 function readLegacyVerbosity(args: unknown): ImpactVerbosity | undefined {

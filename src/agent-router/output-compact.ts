@@ -70,7 +70,7 @@ export function toCompactImpact(payload: ImpactResultV6, verbosity: "standard" |
     const file = byId.get(item.fileId);
     const path = file?.path;
     if (!path) continue;
-    if (item.reason === "indexed caller lines") callers.add(path);
+    if (item.expectedEvidence.includes("CALLS")) callers.add(path);
     const spans = selected.get(path) ?? [];
     for (const range of item.ranges) {
       spans.push({ s: range.startLine, e: range.endLine, b: range.estimatedBytes });
@@ -84,7 +84,7 @@ export function toCompactImpact(payload: ImpactResultV6, verbosity: "standard" |
     spans: selected.get(file.path) ?? []
   }));
   const slim = verbosity === "compact";
-  const visibleContexts = slim ? selectCompactContexts(contexts, payload.files) : contexts;
+  const visibleContexts = slim ? selectCompactContexts(contexts, payload.files, selected) : contexts;
   const compact: CompactImpact = {
     version: COMPACT_IMPACT_VERSION,
     target: { file: payload.target.file, symbol: payload.target.symbol },
@@ -115,12 +115,14 @@ export function toCompactImpact(payload: ImpactResultV6, verbosity: "standard" |
   return withConvergedCostV6(compact, payload.cost.readBytes, payload.cost.suppressedRawBytes);
 }
 
-function selectCompactContexts(contexts: CompactContext[], files: ImpactFileV6[]): CompactContext[] {
+function selectCompactContexts(
+  contexts: CompactContext[], files: ImpactFileV6[], planned: ReadonlyMap<string, readonly CompactSpan[]>
+): CompactContext[] {
   // Framework evidence can set the display role of an explicit anchor to FW.
   const anchorPaths = new Set(files
     .filter(file => file.reasons?.some(reason => reason === "target" || reason === "anchor"))
     .map(file => file.path));
-  const required = (context: CompactContext) => context.spans.length > 0 || anchorPaths.has(context.path);
+  const required = (context: CompactContext) => planned.has(context.path) || anchorPaths.has(context.path);
   // Reserve one slot for configuration/framework evidence outside the read plan.
   const supplemental = contexts.filter(context => !required(context));
   const wiring = supplemental.find(context => context.role === "CFG" || context.role === "FW");

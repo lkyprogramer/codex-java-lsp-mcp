@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { RgRunner } from "./rg-runner.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
+import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { RgQuery } from "./search-types.js";
 
 /**
@@ -83,6 +84,7 @@ test("rg timeout returns partial evidence but is not complete", async () => {
 
   assert.equal(result.completion, "PARTIAL_TIMEOUT");
   assert.equal(result.errorCode, "SEARCH_TIMEOUT");
+  assert.equal(result.commandStarted, true);
   assert.equal(result.files.length, 1);
   assert.equal(result.totalMatches, 1);
 });
@@ -105,6 +107,43 @@ setInterval(() => {}, 1000);
 
   assert.equal(result.completion, "PARTIAL_TIMEOUT");
   assert.equal(result.files.length, 1);
+});
+
+test("an expired budget prevents a command from reaching spawn", async t => {
+  const root = mkdtempSync(path.join(tmpdir(), "rg-expired-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const runner = new RgRunner({ binary: path.join(root, "does-not-exist") });
+  const budget = DeadlineBudget.fromTimeout(1, () => 0).forStage(1, 1);
+  const result = await runner.run(query(root), budget);
+
+  assert.equal(result.completion, "PARTIAL_TIMEOUT");
+  assert.equal(result.commandStarted, false);
+});
+
+test("cancelling an active rg command closes its process before rejecting", async t => {
+  const root = mkdtempSync(path.join(tmpdir(), "rg-cancel-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const script = path.join(root, "rg.mjs");
+  const started = path.join(root, "started.txt");
+  writeFileSync(script, `
+import { writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {});
+writeFileSync(${JSON.stringify(started)}, String(process.pid));
+setInterval(() => {}, 1000);
+`);
+  const controller = new AbortController();
+  const watcher = watch(root, () => {
+    if (existsSync(started)) controller.abort();
+  });
+  watcher.on("error", () => controller.abort());
+  t.after(() => watcher.close());
+  const runner = fakeRunner(script);
+  const result = runner.run(query(root), DeadlineBudget.fromTimeout(10_000), controller.signal);
+
+  await assert.rejects(result, (error: unknown) => error instanceof JavaIntelligenceError && error.code === "CANCELLED");
+  const pid = Number(readFileSync(started, "utf8"));
+  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 
 test("a noisy child cannot block on a full stderr pipe", async () => {
@@ -228,6 +267,7 @@ test("a missing binary is reported as a failed search, not a throw", async () =>
 
   assert.equal(result.completion, "FAILED");
   assert.equal(result.errorCode, "SEARCH_FAILED");
+  assert.equal(result.commandStarted, false);
 });
 
 test("positions per file are bounded while matchCount keeps counting", async () => {

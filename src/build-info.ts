@@ -7,7 +7,7 @@ import path from "node:path";
 import { resourceDefaults } from "./resource-defaults.js";
 import type { MacNativeIdentity } from "./mac-platform/clonefile.js";
 
-export type RuntimeBuildInfo = {
+type RuntimeBuildInfo = {
   gitSha: string;
   generatedAt: string;
   defaults: Record<string, unknown>;
@@ -29,10 +29,7 @@ export function readRuntimeBuild(stampPath = path.join(import.meta.dirname, "bui
   }
   const defaults = resourceDefaults();
   const compactDefaults = {
-    idleTtlMs: defaults.idleTtlMs,
-    importConcurrency: defaults.importConcurrency,
-    jdtlsXmx: defaults.jdtlsXmx,
-    maxActiveRepos: defaults.maxActiveRepos
+    idleTtlMs: defaults.idleTtlMs
   };
   return {
     gitSha: "unknown",

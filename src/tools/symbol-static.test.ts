@@ -1,9 +1,4 @@
-// input: A fixture repo with a real on-disk V2 index and a JDT session that
-//        must never be touched by the static backend.
-// output: K25/K26 contract evidence: static java_symbol query succeeds with
-//         JDT disabled and zero JDT interactions; position/references keep
-//         the JDT requirement; a returned locator feeds java_impact directly.
-// pos: T06 RED→GREEN target tests (static discovery backend for java_symbol).
+// Static symbol discovery and impact against a real fixture index.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
@@ -14,7 +9,7 @@ import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { ToolContext } from "./context.js";
 import { z } from "zod";
-import { javaSymbol, symbolNeedsJdt, symbolSchema } from "./symbol.js";
+import { javaSymbol, symbolSchema } from "./symbol.js";
 import { javaImpact } from "./impact.js";
 import { locateSymbol } from "./symbol-target.js";
 import { openIndexDb, close } from "../java-index/sql/driver.js";
@@ -53,72 +48,20 @@ public class PaymentClient {
 }
 `;
 
-type JdtArgs = Record<string, unknown>;
+type RawSymbolArgs = Record<string, unknown>;
 
 /** The handler receives zod OUTPUT (defaults applied); tests cast raw args. */
-const args = (value: JdtArgs): Parameters<typeof javaSymbol>[1] => value as unknown as Parameters<typeof javaSymbol>[1];
+const args = (value: RawSymbolArgs): Parameters<typeof javaSymbol>[1] => Object.assign({ semanticTimeoutMs: 3000, includeDeclaration: false, positionsPerFile: 3 }, value);
 
-type JdtProbe = {
-  startCalls: number;
-  workspaceSymbolsCalls: number;
-  referencesCalls: number;
-  symbolContextCalls: number;
-};
-
-function makeContext(repoRoot: string, client: JavaIndexClientApi | undefined, probe: JdtProbe, extra?: { router?: AgentRouter; javaIndex?: RouterJavaIndex }): ToolContext {
-  const context = {
+function makeContext(repoRoot: string, client: JavaIndexClientApi | undefined, extra?: { router?: AgentRouter; javaIndex?: RouterJavaIndex }): ToolContext {
+  return {
     repoRoot,
     repoHash: "test-repo-hash",
     rootSource: "explicit",
-    lsp: { enabled: false, matchedBy: "none", effectiveRepoRoot: repoRoot },
-    session: {
-      cacheStatus() {
-        return { invalidations: 0, entries: 0, hits: 0, misses: 0 };
-      },
-      drainPhaseMetrics() {
-        return {};
-      },
-      async start() {
-        probe.startCalls += 1;
-        throw new Error("JDT must not start for static discovery");
-      },
-      async workspaceSymbols() {
-        probe.workspaceSymbolsCalls += 1;
-        throw new Error("JDT workspace symbols must not be used for static discovery");
-      },
-      async symbolContext() {
-        probe.symbolContextCalls += 1;
-        return { hover: undefined, definitions: [], implementations: [] };
-      },
-      async references() {
-        probe.referencesCalls += 1;
-        return { items: [], totalReferences: 0, truncated: false };
-      },
-      status() {
-        return { started: false, ready: false, progress: { active: 0 }, generatedCode: { lombok: { detected: false } } };
-      },
-      async stop() {
-        return { started: false, ready: false, progress: { active: 0 } };
-      },
-      async restart() {
-        probe.startCalls += 1;
-        throw new Error("JDT must not restart for static discovery");
-      },
-      async diagnosticsFor() {
-        return {};
-      },
-      async documentSymbols() {
-        return [];
-      },
-      async executeCommand() {
-        throw new Error("unsupported in test");
-      }
-    } as unknown as ToolContext["session"],
     javaIndexClient: client,
-    ...(extra?.javaIndex ? { javaIndex: extra.javaIndex } : {}),
-    router: (extra?.router ?? { impact: async () => { throw new Error("router not wired"); } }) as unknown as ToolContext["router"]
-  };
-  return context as unknown as ToolContext;
+    javaIndex: extra?.javaIndex,
+    router: extra?.router
+  } as ToolContext;
 }
 
 class EmptyRgRunner extends RgRunner {
@@ -166,10 +109,9 @@ async function openFixtureClient(fixture: Fixture): Promise<void> {
 
 test("MAC11 stale view cannot return a confident static miss", async () => {
   const fixture = await buildFixture();
-  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
   try {
     await openFixtureClient(fixture);
-    const context = makeContext(fixture.repoRoot, fixture.client, probe);
+    const context = makeContext(fixture.repoRoot, fixture.client);
     const held = { state: "STALE" as const, workspaceId: "workspace-held", snapshotId: "snapshot-held", bindingVersion: 7, coveredThroughSeq: 7 };
     context.indexView = held;
     const query = args({ query: "com.acme.AbsentMac11Type", searchMode: "exact", preview: "none" });
@@ -198,16 +140,14 @@ test("MAC11 stale view cannot return a confident static miss", async () => {
     assert.equal(cold.exact, undefined);
     assert.equal(cold.stopReason, "index_partial");
     assert.deepEqual(staleSummary.indexView, held, "later bindings cannot relabel an earlier response");
-    assert.equal(probe.startCalls, 0);
   } finally { await fixture.cleanup(); }
 });
 
 test("MAC11 stale evidence exposes the held view and remains partial", async () => {
   const fixture = await buildFixture();
-  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
   try {
     await openFixtureClient(fixture);
-    const context = makeContext(fixture.repoRoot, fixture.client, probe);
+    const context = makeContext(fixture.repoRoot, fixture.client);
     context.indexView = { state: "STALE", snapshotId: "snapshot-held", bindingVersion: 7 };
     const out = await javaSymbol(context, args({ operation: "evidence", file: "src/main/java/com/acme/OrderService.java", line: 4, column: 21 })) as Record<string, unknown>;
     assert.equal(out.scopeState, "PARTIAL");
@@ -220,10 +160,9 @@ test("MAC11 stale evidence exposes the held view and remains partial", async () 
 
 test("explicit evidence uses the static index and does not start JDT", async () => {
   const fixture = await buildFixture();
-  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
   try {
     await openFixtureClient(fixture);
-    const context = makeContext(fixture.repoRoot, fixture.client, probe);
+    const context = makeContext(fixture.repoRoot, fixture.client);
     const result = await javaSymbol(context, args({ operation: "evidence",
       file: "src/main/java/com/acme/OrderService.java", line: 4, column: 21
     }), { budget: DeadlineBudget.fromTimeout(15000) }) as Record<string, unknown>;
@@ -236,21 +175,18 @@ test("explicit evidence uses the static index and does not start JDT", async () 
     assert.deepEqual(units.map(unit => [unit.path, unit.role, unit.startLine, unit.endLine, unit.text, unit.proof]),
       [["src/main/java/com/acme/OrderService.java", "signature", 4, 4, "public class OrderService {\n", "SOURCE_FACT"]]);
     assert.equal(JSON.stringify(result).includes("declarationKey"), false);
-    assert.deepEqual(probe, { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 });
     await assert.rejects(javaSymbol(context, args({ operation: "evidence" })), /requires file\/line\/column/);
     await assert.rejects(javaSymbol(context, args({ operation: "evidence", backend: "jdt",
       file: "src/main/java/com/acme/OrderService.java", line: 4, column: 21
-    })), /static index/);
-    assert.equal(probe.startCalls, 0);
+    })), { code: "JDT_REMOVED" });
   } finally { await fixture.cleanup(); }
 });
 
 test("Q03: outline lists bounded declarations by public identity without JDT", async () => {
   const fixture = await buildFixture();
-  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
   try {
     await openFixtureClient(fixture);
-    const context = makeContext(fixture.repoRoot, fixture.client, probe);
+    const context = makeContext(fixture.repoRoot, fixture.client);
     context.indexView = { state: "FRESH", workspaceId: "workspace-outline", snapshotId: "snapshot-outline", bindingVersion: 1 };
     const file = "src/main/java/com/acme/OrderService.java";
     const request = { budget: DeadlineBudget.fromTimeout(15000) };
@@ -271,7 +207,7 @@ test("Q03: outline lists bounded declarations by public identity without JDT", a
     assert.deepEqual(out.indexView, { state: "FRESH", workspaceId: "workspace-outline" });
     const outSummary = await javaSymbol(context, args({ operation: "outline", file, nearLine: 10, limit: 2, detail: "summary" }), request) as Record<string, unknown>;
     assert.deepEqual(outSummary.indexView, context.indexView);
-    for (const bad of [{ query: "OrderService" }, { symbolId: entries[1]!.symbolId }, { backend: "jdt" }, { line: 10 }, { limit: 21 }, { limit: 0 }]) {
+    for (const bad of [{ query: "OrderService" }, { symbolId: entries[1]!.symbolId }, { line: 10 }, { limit: 21 }, { limit: 0 }]) {
       await assert.rejects(javaSymbol(context, args({ operation: "outline", file, ...bad }), request), /operation=outline|limit 1\.\.20|positive/);
     }
     await assert.rejects(javaSymbol(context, args({ operation: "outline" }), request), /requires file/);
@@ -281,17 +217,15 @@ test("Q03: outline lists bounded declarations by public identity without JDT", a
     const stale = await javaSymbol(context, args({ operation: "outline", file }), request) as Record<string, unknown>;
     assert.notEqual(stale.scopeState, "READY");
     assert.deepEqual(stale.entries, []);
-    assert.equal(symbolNeedsJdt(args({ operation: "outline", file })), false);
-    assert.deepEqual(probe, { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 });
+    await assert.rejects(javaSymbol(context, args({ operation: "outline", file, backend: "jdt" }), request), { code: "JDT_REMOVED" });
   } finally { await fixture.cleanup(); }
 });
 
 test("Q03: outline under a held STALE or NOT_READY view is labelled by that view, never READY", async () => {
   const fixture = await buildFixture();
-  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
   try {
     await openFixtureClient(fixture);
-    const context = makeContext(fixture.repoRoot, fixture.client, probe);
+    const context = makeContext(fixture.repoRoot, fixture.client);
     const file = "src/main/java/com/acme/OrderService.java";
     const request = { budget: DeadlineBudget.fromTimeout(15000) };
     const held = { state: "STALE" as const, workspaceId: "workspace-held", snapshotId: "snapshot-held", bindingVersion: 7, coveredThroughSeq: 7 };
@@ -318,13 +252,11 @@ test("Q03: outline under a held STALE or NOT_READY view is labelled by that view
     assert.equal(cold.relativePath, file);
     assert.equal(JSON.stringify(cold).includes("symbolId"), false, "no workspace binding, no workspace-bound symbolId");
     assert.deepEqual(staleSummary.indexView, held, "later bindings cannot relabel an earlier outline");
-    assert.deepEqual(probe, { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 });
   } finally { await fixture.cleanup(); }
 });
 
 test("a NOT_READY index fails java_symbol and java_impact with a coded error that keeps its cause and names the caller", async () => {
-  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
-  const context = makeContext("/repo-not-ready", new NotReadyJavaIndexClient(), probe);
+  const context = makeContext("/repo-not-ready", new NotReadyJavaIndexClient());
   const request = { budget: DeadlineBudget.fromTimeout(15000) } as unknown as Parameters<typeof javaImpact>[2];
   const notReady = (tool: string) => (error: unknown) => {
     assert.ok(error instanceof JavaIntelligenceError, String(error));
@@ -342,7 +274,6 @@ test("a NOT_READY index fails java_symbol and java_impact with a coded error tha
     notReady("java_impact"));
   await assert.rejects(javaImpact(context, { anchors: [{ file: "src/main/java/com/acme/OrderService.java", line: 4, column: 14 }] }, request),
     notReady("java_impact"));
-  assert.deepEqual(probe, { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 });
 });
 
 test("symbolSchema rejects whitespace-only query and terms without mutating valid queries", () => {
@@ -353,13 +284,10 @@ test("symbolSchema rejects whitespace-only query and terms without mutating vali
   assert.equal(parsed.query, "  OrderService 试卷  ", "valid query text stays verbatim");
 });
 
-test("K25: static query succeeds with JDT disabled and zero JDT interactions", async () => {
+test("K25: static query returns a hash-verified declaration from the fixture index", async () => {
   const fixture = await buildFixture();
   await openFixtureClient(fixture);
-  const previousJdtBin = process.env.JDT_BIN;
-  process.env.JDT_BIN = "/usr/bin/false";
-  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
-  const context = makeContext(fixture.repoRoot, fixture.client, probe);
+  const context = makeContext(fixture.repoRoot, fixture.client);
   try {
     const result = (await javaSymbol(context, args({
       query: "order refund payment",
@@ -415,13 +343,7 @@ test("K25: static query succeeds with JDT disabled and zero JDT interactions", a
     const onDisk = await readFile(path.join(fixture.repoRoot, firstFile.relativePath), "utf8");
     assert.equal(createHash("sha256").update(onDisk, "utf8").digest("hex"), firstFile.contentHash);
 
-    assert.equal(probe.startCalls, 0, "static discovery must never start JDT");
-    assert.equal(probe.workspaceSymbolsCalls, 0);
-    assert.equal(probe.referencesCalls, 0);
-    assert.equal(probe.symbolContextCalls, 0);
   } finally {
-    if (previousJdtBin === undefined) delete process.env.JDT_BIN;
-    else process.env.JDT_BIN = previousJdtBin;
     await fixture.cleanup();
   }
 });
@@ -433,8 +355,7 @@ test("T06: preview evidenceRange stays within physical file lines and is byte-ex
   // near end-of-file as out of bounds.
   const fixture = await buildFixture();
   await openFixtureClient(fixture);
-  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
-  const context = makeContext(fixture.repoRoot, fixture.client, probe);
+  const context = makeContext(fixture.repoRoot, fixture.client);
   try {
     const result = (await javaSymbol(context, args({ query: "refundOrder", semanticTimeoutMs: 3000 }))) as Record<string, unknown>;
     const candidates = (result.candidates as Array<Record<string, unknown>>).filter(candidate => typeof candidate.preview === "string");
@@ -456,8 +377,7 @@ test("T06: preview evidenceRange stays within physical file lines and is byte-ex
 test("K25: exact FQN query returns a unique source-declaration with a usable locator", async () => {
   const fixture = await buildFixture();
   await openFixtureClient(fixture);
-  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
-  const context = makeContext(fixture.repoRoot, fixture.client, probe);
+  const context = makeContext(fixture.repoRoot, fixture.client);
   try {
     const result = (await javaSymbol(context, args({ query: "com.acme.OrderService", semanticTimeoutMs: 3000 }))) as Record<string, unknown>;
     assert.equal(result.schemaVersion, "java-discovery/v2");
@@ -470,7 +390,6 @@ test("K25: exact FQN query returns a unique source-declaration with a usable loc
     assert.equal(declaration.kind, "type");
     assert.equal(declaration.relativePath, "src/main/java/com/acme/OrderService.java");
     assert.equal(candidates[0].binding, "source-declaration");
-    assert.equal(probe.startCalls, 0);
   } finally {
     await fixture.cleanup();
   }
@@ -480,8 +399,7 @@ test("static symbol query and impact target selection agree on method signatures
   const fixture = await buildFixture();
   try {
     await openFixtureClient(fixture);
-    const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
-    const context = makeContext(fixture.repoRoot, fixture.client, probe);
+    const context = makeContext(fixture.repoRoot, fixture.client);
     const query = (selector: string) => javaSymbol(context, args({ query: selector, searchMode: "exact", preview: "none" }));
     const correct = "com.acme.OrderService#updateOrder(int)";
     const incorrect = "com.acme.OrderService#updateOrder(String)";
@@ -498,74 +416,6 @@ test("static symbol query and impact target selection agree on method signatures
     const impactMiss = await locateSymbol(context, incorrect);
     assert.equal(impactMiss.ok, false);
     if (!impactMiss.ok) assert.equal(impactMiss.miss.status, "NOT_FOUND");
-    assert.equal(probe.startCalls, 0);
-  } finally {
-    await fixture.cleanup();
-  }
-});
-
-test("K26: position/references keep the explicit JDT requirement", async () => {
-  assert.equal(symbolNeedsJdt({ operation: "query" }), false, "default query backend is static");
-  assert.equal(symbolNeedsJdt({ operation: "query", detail: "compact" }), false, "static query accepts compact");
-  assert.equal(symbolNeedsJdt({ operation: "query", detail: "locate" }), false, "static query accepts locate");
-  assert.equal(symbolNeedsJdt({ operation: "query", backend: "jdt" }), true);
-  assert.equal(symbolNeedsJdt({ operation: "query", backend: "jdt", detail: "compact" }), true);
-  assert.equal(symbolNeedsJdt({ operation: "position" }), true);
-  assert.equal(symbolNeedsJdt({ operation: "position", detail: "compact" }), true);
-  assert.equal(symbolNeedsJdt({ operation: "references" }), true);
-  assert.equal(symbolNeedsJdt({ operation: "references", detail: "compact" }), true);
-  for (const invalid of [
-    { operation: "references", detail: "locate" },
-    { operation: "position", detail: "locate" },
-    { operation: "query", backend: "jdt", detail: "locate" }
-  ] as const) {
-    assert.throws(
-      () => symbolNeedsJdt(invalid),
-      error => error instanceof JavaIntelligenceError && error.code === "INVALID_INPUT",
-      `invalid combination must fail fast with INVALID_INPUT: ${JSON.stringify(invalid)}`
-    );
-  }
-  assert.equal(symbolNeedsJdt({ operation: "evidence" }), false, "explicit evidence never starts JDT");
-  assert.equal(symbolNeedsJdt({ operation: "evidence", backend: "jdt" }), false, "invalid evidence backend is rejected without starting JDT");
-  assert.equal(symbolNeedsJdt({ query: "OrderService" }), false, "omitted operation infers query");
-
-  const fixture = await buildFixture();
-  await openFixtureClient(fixture);
-  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
-  const context = makeContext(fixture.repoRoot, fixture.client, probe);
-  try {
-    // position: routed to the session (JDT channel untouched by T06).
-    const position = (await javaSymbol(context, args({
-      file: "src/main/java/com/acme/OrderService.java",
-      line: 4,
-      column: 21,
-      semanticTimeoutMs: 3000
-    }))) as Record<string, unknown>;
-    assert.equal(position.mode, "position");
-    assert.equal(probe.symbolContextCalls, 1, "position must keep using the LSP session");
-
-    // references: same.
-    const references = (await javaSymbol(context, args({
-      operation: "references",
-      file: "src/main/java/com/acme/OrderService.java",
-      line: 4,
-      column: 21,
-      semanticTimeoutMs: 3000
-    }))) as Record<string, unknown>;
-    assert.equal(typeof references.totalReferences, "number");
-    assert.equal(probe.referencesCalls, 1);
-
-    // backend=jdt keeps the legacy workspace symbol channel.
-    const jdtProbe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
-    const jdtContext = makeContext(fixture.repoRoot, fixture.client, jdtProbe);
-    (jdtContext.session as unknown as { workspaceSymbols: () => Promise<{ items: unknown[]; truncated: boolean }> }).workspaceSymbols = async () => {
-      jdtProbe.workspaceSymbolsCalls += 1;
-      return { items: [], truncated: false };
-    };
-    const jdt = (await javaSymbol(jdtContext, args({ query: "OrderService", backend: "jdt", semanticTimeoutMs: 3000 }))) as Record<string, unknown>;
-    assert.equal(jdt.mode, "query", "backend=jdt keeps the legacy result shape");
-    assert.equal(jdtProbe.workspaceSymbolsCalls, 1);
-    assert.equal(jdtProbe.startCalls, 0, "an already-open session is used, never started");
   } finally {
     await fixture.cleanup();
   }
@@ -581,9 +431,8 @@ test("query→impact: the returned locator feeds java_impact on the same snapsho
     await routerIndex.open(1);
     await routerIndex.reconcile(1);
     await waitForCompleteIndex(routerIndex);
-    const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
-    const router = new AgentRouter(fixture.repoRoot, makeContext(fixture.repoRoot, client, probe).session as never, routerIndex, undefined, undefined, new EmptyRgRunner());
-    const context = makeContext(fixture.repoRoot, client, probe, { router, javaIndex: routerIndex });
+    const router = new AgentRouter(fixture.repoRoot, routerIndex, undefined, undefined, new EmptyRgRunner());
+    const context = makeContext(fixture.repoRoot, client, { router, javaIndex: routerIndex });
 
     const discovery = (await javaSymbol(context, args({ query: "com.acme.OrderService", semanticTimeoutMs: 3000 }), { budget: DeadlineBudget.fromTimeout(15000) })) as Record<string, unknown>;
     const declaration = ((discovery.candidates as Array<Record<string, unknown>>)[0].declaration) as {
@@ -610,15 +459,13 @@ test("query→impact: the returned locator feeds java_impact on the same snapsho
     assert.equal(discovery.generation, status.indexedGeneration, "query and impact must agree on the generation");
     const onDisk = await readFile(path.join(fixture.repoRoot, declaration.relativePath), "utf8");
     assert.equal(createHash("sha256").update(onDisk, "utf8").digest("hex"), declaration.contentHash);
-    assert.equal(probe.startCalls, 0);
   } finally {
     await fixture.cleanup();
   }
 });
 
 test("javaSymbol classifies all input and missing-index failures with JSON examples and symbolId", async () => {
-  const probe: JdtProbe = { startCalls: 0, workspaceSymbolsCalls: 0, referencesCalls: 0, symbolContextCalls: 0 };
-  const withoutIndex: ToolContext = makeContext("/tmp/demo", undefined, probe);
+  const withoutIndex: ToolContext = makeContext("/tmp/demo", undefined);
   const isCoded = (code: JavaIntelligenceError["code"], pattern: RegExp) => (error: unknown): boolean =>
     error instanceof JavaIntelligenceError
     && error.code === code
@@ -631,7 +478,7 @@ test("javaSymbol classifies all input and missing-index failures with JSON examp
   );
   await assert.rejects(
     javaSymbol(withoutIndex, args({ operation: "evidence", backend: "jdt", file: "A.java", line: 1, column: 1 })),
-    isCoded("INVALID_INPUT", /static index[\s\S]*\{"operation":"evidence"/)
+    isCoded("JDT_REMOVED", /java_symbol query and java_impact/)
   );
   await assert.rejects(
     javaSymbol(withoutIndex, args({ operation: "evidence", file: "A.java", line: 1, column: 1 })),
@@ -643,11 +490,11 @@ test("javaSymbol classifies all input and missing-index failures with JSON examp
   );
   await assert.rejects(
     javaSymbol(withoutIndex, args({ operation: "query", query: "OrderService" })),
-    isCoded("INDEX_PARTIAL", /java_status\(start=false\)[\s\S]*"backend":"jdt"/)
+    isCoded("INDEX_PARTIAL", /java_status\(start=false\)/)
   );
   await assert.rejects(
     javaSymbol(withoutIndex, args({})),
-    isCoded("INVALID_INPUT", /symbolId[\s\S]*\{"operation":"position"/)
+    isCoded("INVALID_INPUT", /symbolId[\s\S]*\{"operation":"query"/)
   );
   await assert.rejects(
     javaSymbol(withoutIndex, args({ operation: "outline", file: "A.java" })),
@@ -655,6 +502,6 @@ test("javaSymbol classifies all input and missing-index failures with JSON examp
   );
   await assert.rejects(
     javaSymbol(withoutIndex, args({ operation: "references" })),
-    isCoded("INVALID_INPUT", /symbolId[\s\S]*\{"operation":"references"/)
+    isCoded("INVALID_INPUT", /symbolId[\s\S]*\{"operation":"query"/)
   );
 });

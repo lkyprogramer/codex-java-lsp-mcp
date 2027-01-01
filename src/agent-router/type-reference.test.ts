@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ResolvedAnchor } from "../agent-types.js";
 import type { JavaSourceFacts } from "./router-facts.js";
+import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import { normalizeEvidence } from "./evidence-normalizer.js";
 import { genericFamilyRankPolicy, rankCandidates as rankByFamily } from "./family-ranker.js";
@@ -458,6 +459,65 @@ test("deadline and cancellation stop definition, implementer, and later-anchor w
     assert.deepEqual(result.deadlineExceededAnchorIds, code === "DEADLINE_EXCEEDED" ? ["A1"] : []);
     assert.deepEqual(result.cancelledAnchorIds, code === "CANCELLED" ? ["A1"] : []);
   }
+});
+
+test("S4 type reference preserves evidence collected before a stage-owned deadline", async () => {
+  let now = 0;
+  const parentBudget = DeadlineBudget.fromTimeout(2000, () => now);
+  const budget = parentBudget.forStage(2000, 500);
+  const response = facts("/repo/src/main/java/demo/ConfirmResponse.java");
+  const result = await collect({
+    factsFor: async () => facts(anchor.absolutePath, { referencedTypes: ["demo.ConfirmResponse"] }),
+    findTypeReferences: async () => [response],
+    findTypeDefinitions: async () => {
+      now = 1500;
+      throw budget.deadlineError("type definition stage expired");
+    }
+  }, { budget, parentBudget });
+
+  assert.deepEqual(result.evidence.map(signal => signal.candidateFile), [response.absolutePath]);
+  assert.deepEqual(result.deadlineExceededAnchorIds, [anchor.id]);
+  assert.equal(parentBudget.remainingMs(), 500);
+});
+
+test("S4 type reference propagates request termination through a stage cutoff", async () => {
+  for (const scenario of ["unknown", "cancelled", "parent", "signal"] as const) {
+    let now = 0;
+    const parentBudget = DeadlineBudget.fromTimeout(2000, () => now);
+    const budget = parentBudget.forStage(2000, 500);
+    const controller = new AbortController();
+    const code = scenario === "cancelled" || scenario === "signal" ? "CANCELLED" : "DEADLINE_EXCEEDED";
+    const error = new JavaIntelligenceError(code, scenario);
+    await assert.rejects(collect({
+      factsFor: async () => facts(anchor.absolutePath),
+      findTypeReferences: async () => {
+        now = scenario === "parent" ? 2000 : 1500;
+        if (scenario === "signal") controller.abort();
+        if (scenario === "unknown" || scenario === "cancelled") throw error;
+        throw budget.deadlineError("type reference stage expired");
+      }
+    }, { budget, parentBudget, signal: controller.signal }), (failure: unknown) => {
+      if (scenario === "unknown" || scenario === "cancelled") return failure === error;
+      return failure instanceof JavaIntelligenceError && failure.code === code;
+    }, scenario);
+  }
+});
+
+test("S4 type reference propagates a deadline code without ownership in batch facts", async () => {
+  let now = 0;
+  const parentBudget = DeadlineBudget.fromTimeout(2000, () => now);
+  const budget = parentBudget.forStage(2000, 500);
+  await assert.rejects(collect({
+    factsForFiles: async ([inputFile]: string[]) => {
+      now = 1500;
+      return {
+        generation: 7,
+        completion: "PARTIAL",
+        truncated: false,
+        items: [{ inputFile, state: "DEGRADED", reason: "DEADLINE_EXCEEDED", detail: "batch deadline" }]
+      };
+    }
+  }, { budget, parentBudget }), { code: "DEADLINE_EXCEEDED", message: "batch deadline" });
 });
 
 test("multiple implementers keep only the @Primary bean", async () => {

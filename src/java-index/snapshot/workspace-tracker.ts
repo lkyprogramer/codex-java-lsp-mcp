@@ -2,19 +2,20 @@
 // output: dispatch rounds frozen at a fenced local seq, content-verified views, and FRESH/STALE/INVALID_ROOT.
 // pos: MAC-03B (contract §2.4). The confirmation watermark is (workspaceGeneration, trackerEpoch, seq).
 //      Native cursors (eventId) never leave this process: nothing here is persisted, and a new stream
-//      is a new epoch whose first round hashes every file. This is the only change source (MAC-08B
+//      is a new epoch. Only a live, certified checkout may inherit its first view. This is the only change source (MAC-08B
 //      removed the fs.watch tracker).
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { BUILD_MARKER_RELATIVE_PATHS, computeInputFingerprints } from "../build-fingerprint.js";
-import { IGNORED_DIRECTORY_NAMES, ignoredJavaDirectory, javaSourceRoot, resourceMemberRoot } from "../manifest.js";
+import { eachLimited, IGNORED_DIRECTORY_NAMES, ignoredJavaDirectory, javaSourceRoot, resourceMemberRoot } from "../manifest.js";
 import { runSealStep, sealWorkerUsage, SEAL_WORKER_LIMIT } from "./seal.js";
 import { hashSourceWithin, isMissing, statKey, type SourceHash } from "../source-capture.js";
 import { probeLayoutOffThread, type LayoutContext } from "../../layout-probe.js";
 import { MacFSEvents } from "../../mac-platform/fsevents.js";
-import { contentManifestIdOf, currentBuildKey, type ContentEntry } from "../sql/snapshot-manifest.js";
+import { currentBuildKey, type ContentEntry } from "../sql/snapshot-manifest.js";
+import { MemberManifest } from "./member-manifest.js";
 import type { RootIdentity, WorkspaceBinding } from "./binding.js";
 import type { BindPlan, TrackedWorkspace } from "./snapshot-store.js";
 
@@ -26,6 +27,7 @@ export const FSEVENT_FLAGS = {
 
 /** A full content hash of every active workspace at least this often (§2.4). */
 export const FULL_HASH_INTERVAL_MS = 10 * 60 * 1000;
+const HANDOFF_MS = 60_000;
 
 /** One event stream: its random epoch, a fence over the flushed prefix, and stop. */
 export type TrackerSource = { readonly epoch: string; fence(timeoutMs: number): Promise<void>; stop(timeoutMs: number): Promise<void>; readonly closed: Promise<void> };
@@ -33,9 +35,9 @@ export type TrackerSource = { readonly epoch: string; fence(timeoutMs: number): 
 export type TrackerSourceFactory = (onSignal: (flags: number, path: string) => void, onResume: () => void) => Promise<TrackerSource>;
 
 /** The production source: the native helper's raw flags, paths and wake signals, its epoch as trackerEpoch. */
-export function nativeTrackerSource(canonicalRoot: string): TrackerSourceFactory {
+export function nativeTrackerSource(canonicalRoot: string, checkout = false): TrackerSourceFactory {
   return async (onSignal, onResume) => {
-    const events = await MacFSEvents.start(canonicalRoot, event => onSignal(event.flags, event.path), () => onResume());
+    const events = await MacFSEvents.start(canonicalRoot, event => onSignal(event.flags, event.path), onResume, checkout);
     const ready = await events.ready;
     return { epoch: ready.epoch, fence: async timeoutMs => { await events.fence(timeoutMs); }, stop: timeoutMs => events.stop(timeoutMs), closed: events.closed };
   };
@@ -54,22 +56,52 @@ export function workspaceIdFor(root: RootIdentity): string {
   return `w-${createHash("sha256").update(`${root.canonicalRoot}\0${root.volume}\0${root.dev}\0${root.ino}`).digest("hex").slice(0, 40)}`;
 }
 
+function comparePaths(paths: Iterable<string>, entries: TrackerVerification["entries"], base: TrackerVerification["entries"],
+  changed: string[], deleted: string[]): void {
+  for (const path of paths) {
+    const current = entries.get(path);
+    const previous = base.get(path);
+    if (!current && previous) deleted.push(path);
+    else if (current && (!previous || current.hash !== previous.hash || current.kind !== previous.kind)) changed.push(path);
+  }
+}
+
+type ComparisonBase = { entries: ReadonlyMap<string, ContentEntry>; buildKey: string; contentManifestId?: string };
+
 /**
  * The verification's capture against `base`: changed/deleted members and whether it is a verified noop.
  * Without a base every captured member is changed. The capture itself (entries, manifest id) is kept,
  * so the same round can be judged against a sibling workspace's snapshot (seed) instead of its own.
  */
-export function rebase(verification: TrackerVerification, base?: { entries: ReadonlyMap<string, ContentEntry>; buildKey: string }): TrackerVerification {
+export function rebase(verification: TrackerVerification, base?: ComparisonBase): TrackerVerification {
   const { entries } = verification;
   const changed: string[] = [];
   const deleted: string[] = [];
-  if (base) {
+  const paths = entries instanceof MemberManifest && base ? entries.comparisonPaths(base.entries) : undefined;
+  if (paths && base) {
+    comparePaths(paths, entries, base.entries, changed, deleted);
+  } else if (base) {
     for (const entry of entries.values()) if (base.entries.get(entry.path)?.hash !== entry.hash || base.entries.get(entry.path)?.kind !== entry.kind) changed.push(entry.path);
     for (const name of base.entries.keys()) if (!entries.has(name)) deleted.push(name);
   } else changed.push(...entries.keys());
   changed.sort();
   deleted.sort();
-  return { ...verification, changed, deleted, noop: Boolean(base) && !changed.length && !deleted.length && base!.buildKey === verification.round.buildKey };
+  const noop = base !== undefined && base.buildKey === verification.round.buildKey && !changed.length && !deleted.length;
+  const matched = noop && base.entries instanceof MemberManifest ? base.entries : entries;
+  // Only a verified, same-root noop may reuse the ID of its own committed binding.
+  const committed = noop && paths ? base.contentManifestId : undefined;
+  // Spreading verification here would evaluate the lazy mac3 digest on every path edit.
+  const { round, hashed, statted, sourceBytes, directories, inheritedSnapshot } = verification;
+  return { round, hashed, statted, sourceBytes, directories, inheritedSnapshot,
+    get contentManifestId() { return committed ?? verification.contentManifestId; }, entries: matched, changed, deleted, noop };
+}
+
+/** Only a same-protocol builder can substitute its independent root for a flat comparison. */
+export function matchesCapture(verification: TrackerVerification, built: string, merkleRoot?: string): boolean {
+  if (merkleRoot && verification.round.mode === "paths" && verification.entries instanceof MemberManifest) {
+    return verification.entries.merkleRoot === merkleRoot;
+  }
+  return verification.contentManifestId === built;
 }
 
 export class TrackerRootInvalid extends Error {
@@ -100,7 +132,17 @@ export type TrackerRound = {
   readonly workMark: number;
 };
 
+export type CheckoutView = {
+  layout?: LayoutContext;
+  entries: ReadonlyMap<string, ContentEntry>;
+  buildKey: string;
+  snapshotId: string;
+  contentManifestId: string;
+};
+export type InheritCheckout = (root: RootIdentity) => Promise<CheckoutView | undefined>;
+
 export type TrackerVerification = {
+  readonly inheritedSnapshot?: string;
   readonly round: TrackerRound;
   readonly contentManifestId: string;
   readonly entries: ReadonlyMap<string, ContentEntry>;
@@ -110,13 +152,17 @@ export type TrackerVerification = {
   readonly noop: boolean;
   readonly hashed: number;
   readonly statted: number;
+  readonly sourceBytes: number;
+  readonly directories: number;
 };
 
 type StatKey = string;
 type Cached = { key: StatKey; hash: string };
 
 export type WorkspaceTrackerOptions = {
+  inherit?: InheritCheckout;
   canonicalRoot: string;
+  expectedWorkspaceId?: string;
   /** The generation to continue from (a restored binding's), default 1; a function is asked with this root's workspaceId. */
   workspaceGeneration?: number | ((workspaceId: string) => number | undefined);
   source: TrackerSourceFactory;
@@ -148,10 +194,12 @@ export class WorkspaceTracker {
   private fingerprint = "";
   private readonly cache = new Map<string, Cached>();
   /** The last verified content view of this epoch; partial rounds start from it. */
-  private view?: Map<string, ContentEntry>;
+  private view?: ReadonlyMap<string, ContentEntry>;
+  private inherited?: CheckoutView;
   private lastFullHashAt = -Infinity;
   private inFlight?: TrackerRound;
   private verified?: TrackerRound;
+  private deferred?: { verification: TrackerVerification; expires: number };
   private confirmed?: { seq: number; bindingVersion: number };
   private invalid?: TrackerRootInvalid;
   private streamLost?: Error;
@@ -174,8 +222,32 @@ export class WorkspaceTracker {
 
   /** The watcher starts first; the startup full hash is then owed at seq 1 (§2.4). */
   static async start(options: WorkspaceTrackerOptions): Promise<WorkspaceTracker> {
-    const tracker = new WorkspaceTracker(await rootIdentityOf(options.canonicalRoot), options);
+    const { inherit, ...settings } = options;
+    const tracker = new WorkspaceTracker(await rootIdentityOf(options.canonicalRoot), settings);
+    if (options.expectedWorkspaceId && tracker.workspaceId !== options.expectedWorkspaceId) {
+      throw new TrackerRootInvalid("worktree workspace identity changed");
+    }
     await tracker.openStream();
+    if (inherit) {
+      try {
+        const view = await inherit(tracker.root);
+        await tracker.checkRoot();
+        // Consume only the original startup debt. Never acknowledge a drop, resume or intervening edit.
+        if (view && tracker.work === 1 && tracker.seq === 1 && !tracker.streamLost) {
+          tracker.inherited = view;
+          if (view.layout) {
+            tracker.layout = view.layout;
+            tracker.layoutKey = JSON.stringify([view.layout.sourceRoots, view.layout.resourceRoots, view.layout.layout]);
+          }
+          tracker.view = view.entries;
+          tracker.fullHashThrough = 0;
+          tracker.lastFullHashAt = tracker.now();
+        }
+      } catch (error) {
+        await tracker.stop();
+        throw error;
+      }
+    }
     return tracker;
   }
 
@@ -188,8 +260,10 @@ export class WorkspaceTracker {
     this.subtrees.clear();
     this.fullStatThrough = this.envThrough = 0;
     this.view = undefined;
+    this.inherited = undefined;
     this.inFlight = undefined;
     this.verified = undefined;
+    this.deferred = undefined;
     this.confirmed = undefined;
     this.streamLost = undefined;
     // A new epoch never trusts the stat cache: every file is hashed again.
@@ -205,11 +279,15 @@ export class WorkspaceTracker {
   }
 
   async stop(timeoutMs = 5000): Promise<void> {
+    if (this.deferred) this.abandon(this.deferred.verification.round);
     await this.source.stop(timeoutMs);
   }
 
-  /** The most recent fenced layout, for detecting gaps in a held snapshot's coverage. */
-  latestLayout(): LayoutContext | undefined {
+  /** Unfiltered for coverage gaps. For reuse, require the binding confirmed by this round.
+   * Ignored events advance currentSeq without invalidating that confirmation. */
+  latestLayout(binding?: WorkspaceBinding): LayoutContext | undefined {
+    if (binding && (binding.trackerEpoch !== this.epoch || binding.bindingVersion !== this.confirmed?.bindingVersion
+      || binding.coveredThroughSeq !== this.confirmed.seq)) return undefined;
     return this.layout;
   }
 
@@ -220,7 +298,9 @@ export class WorkspaceTracker {
     return { root, workspaceGeneration: this.generation, trackerEpoch: this.epoch };
   }
 
+  get inheritedSnapshot(): string | undefined { return this.inherited?.snapshotId; }
   get trackerEpoch(): string { return this.epoch; }
+  get pendingPathCount(): number { return this.pending.size; }
   get currentSeq(): number { return this.seq; }
   /**
    * Grows whenever new work becomes owed, across stream restarts (unlike seqs). A signal that owes
@@ -345,6 +425,54 @@ export class WorkspaceTracker {
 
   // ------------------------------------------------------------ dispatch
 
+  private async inputs() {
+    await this.checkRoot();
+    // The layout walk is synchronous fs; keep it off the owner thread.
+    const layout = await probeLayoutOffThread(this.root.canonicalRoot);
+    const layoutKey = JSON.stringify([layout.sourceRoots, layout.resourceRoots, layout.layout]);
+    const { buildFingerprint: fingerprint, layoutFingerprint } = await computeInputFingerprints(this.root.canonicalRoot, layout);
+    return { layout, layoutKey, fingerprint, layoutFingerprint };
+  }
+
+  /** Preserve the unconfirmed cut, without retaining a seed, source bytes or a lease. */
+  deferUntilDemand(verification: TrackerVerification): boolean {
+    const { round } = verification;
+    if (!this.canContinue(round)) return false;
+    this.deferred = { verification, expires: performance.now() + HANDOFF_MS };
+    return true;
+  }
+
+  get currentCaptureId(): string | undefined { return this.inFlight?.captureId; }
+  get deferredRound(): TrackerRound | undefined { return this.deferred?.verification.round; }
+
+  private canContinue(round: TrackerRound): boolean {
+    return this.inFlight === round && this.verified === round && !this.invalid && !this.streamLost
+      && this.epoch === round.epoch && this.generation === round.workspaceGeneration && this.work === round.workMark
+      && this.now() - round.dispatchedAt < this.fullHashIntervalMs;
+  }
+
+  /** Claimed only by the scheduler's single flight. A new event never extends the original cut. */
+  async takeDeferred(bindingVersion: () => number): Promise<TrackerVerification | undefined> {
+    const saved = this.deferred;
+    if (!saved) return;
+    this.deferred = undefined;
+    const { round } = saved.verification;
+    let accepted = false;
+    try {
+      if (!this.canContinue(round) || performance.now() >= saved.expires) return;
+      await this.source.fence(5000);
+      if (!this.canContinue(round)) return;
+      const { layoutKey, layoutFingerprint, fingerprint } = await this.inputs();
+      this.recheckRootSync();
+      accepted = this.canContinue(round) && performance.now() < saved.expires
+        && bindingVersion() === round.bindingVersion && layoutKey === this.layoutKey
+        && layoutFingerprint === round.layoutFingerprint && currentBuildKey(fingerprint) === round.buildKey;
+      return accepted ? saved.verification : undefined;
+    } finally {
+      if (!accepted) this.abandon(round);
+    }
+  }
+
   /** Fence the stream, then freeze the cut, root/environment identity and the owed work (§2.4). */
   async dispatch(input: { bindingVersion: number; fenceTimeoutMs?: number }): Promise<TrackerRound> {
     if (this.invalid) throw this.invalid;
@@ -360,18 +488,15 @@ export class WorkspaceTracker {
     const owedFullHash = this.fullHashThrough > 0;
     const owedFullStat = this.fullStatThrough > 0;
     const dispatchedAt = this.now();
-    await this.checkRoot();
-    // Off this thread: the walk is synchronous fs, and the owner serves requests while rounds run.
-    const layout = await probeLayoutOffThread(this.root.canonicalRoot);
-    const layoutKey = JSON.stringify([layout.sourceRoots, layout.resourceRoots, layout.layout]);
-    const { buildFingerprint: fingerprint, layoutFingerprint } = await computeInputFingerprints(this.root.canonicalRoot, layout);
+    const { layout, layoutKey, fingerprint, layoutFingerprint } = await this.inputs();
     if (this.epoch !== epoch) throw new Error("event stream restarted during dispatch");
     // A layout this round reads differently from the last one is walked in full by this round itself.
     const layoutMoved = Boolean(this.layout) && layoutKey !== this.layoutKey;
     // Owed until a full walk at or after this cut is confirmed, even if this round is abandoned.
     if (layoutMoved) this.fullStatThrough = Math.max(this.fullStatThrough, cut);
     // The input boundary moved: results dispatched under the old environment are refused.
-    const fingerprintMoved = Boolean(this.fingerprint) && fingerprint !== this.fingerprint;
+    const fingerprintMoved = this.inherited ? this.inherited.buildKey !== currentBuildKey(fingerprint)
+      : Boolean(this.fingerprint) && fingerprint !== this.fingerprint;
     if (fingerprintMoved) {
       this.generation += 1;
       // A different build key can use a sibling base. Validate the entire census before comparing it.
@@ -395,7 +520,7 @@ export class WorkspaceTracker {
     this.judgeRoot(current);
   }
 
-  private recheckRootSync(): void {
+  recheckRootSync(): void {
     if (this.invalid) return;
     let current: RootIdentity | undefined;
     try {
@@ -411,6 +536,7 @@ export class WorkspaceTracker {
     if (current && current.dev === this.root.dev && current.ino === this.root.ino) return;
     this.invalid = new TrackerRootInvalid(current ? `${this.root.canonicalRoot} was replaced` : `${this.root.canonicalRoot} is gone`, current);
     this.generation += 1;
+    this.deferred = undefined;
     this.inFlight = undefined;
     this.options.onInvalidRoot?.(this.invalid);
     throw this.invalid;
@@ -418,6 +544,7 @@ export class WorkspaceTracker {
 
   /** Abandon a round (job failed or was rejected): nothing is cleared, everything stays owed. */
   abandon(round: TrackerRound): void {
+    if (this.deferred?.verification.round === round) this.deferred = undefined;
     if (this.inFlight === round) this.inFlight = undefined;
     if (this.verified === round) this.verified = undefined;
   }
@@ -428,11 +555,24 @@ export class WorkspaceTracker {
    * Read the round's scope once, without waiting for quiet: suspects are always hashed, stable paths
    * may reuse the stat cache (ns mtime/ctime, size, ino, dev). Later events keep higher seqs for the next round.
    */
-  async verify(round: TrackerRound, base?: { entries: ReadonlyMap<string, ContentEntry>; buildKey: string }): Promise<TrackerVerification> {
+  async verify(round: TrackerRound, base?: ComparisonBase,
+    counts = { hashed: 0, statted: 0, sourceBytes: 0, directories: 0 }): Promise<TrackerVerification> {
     if (this.inFlight !== round) throw new Error("round is not the one in flight");
+    const inherited = this.inherited;
+    this.inherited = undefined;
+    if (inherited && round.mode === "paths" && !round.pending.size && !round.subtrees.size && !base) {
+      this.verified = round;
+      return { round, entries: inherited.entries, contentManifestId: inherited.contentManifestId,
+        inheritedSnapshot: inherited.snapshotId, changed: [], deleted: [], noop: false, ...counts };
+    }
+    return this.verifyMembers(round, base, counts);
+  }
+
+  private async verifyMembers(round: TrackerRound, base: ComparisonBase | undefined,
+    counts: { hashed: number; statted: number; sourceBytes: number; directories: number }): Promise<TrackerVerification> {
     const root = this.root.canonicalRoot;
-    const entries = round.mode === "paths" ? new Map(this.view!) : new Map<string, ContentEntry>();
-    const counts = { hashed: 0, statted: 0 };
+    if (round.mode === "paths" && !this.view) throw new Error("path verification requires a prior view");
+    const draft = MemberManifest.draft(round.mode === "paths" ? this.view : undefined);
     // Outermost subtree prefixes only (a prefix under another one adds nothing), computed once per verify.
     const prefixes = outermostPrefixes(round.subtrees.keys());
     // By ancestor lookup, O(path depth): a full-stat round can carry thousands of subtree hints.
@@ -467,7 +607,7 @@ export class WorkspaceTracker {
       if (actual === undefined) respelled = true;
       return actual;
     };
-    const gone = (relative: string) => { entries.delete(relative); this.cache.delete(relative); };
+    const gone = (relative: string) => { draft.delete(relative); this.cache.delete(relative); };
     // `respelt`: a hint reached this path under another spelling, so it is as suspect as the hint was.
     const read = async (relative: string, kind: ContentEntry["kind"], respelt = false) => {
       const absolute = path.join(root, relative);
@@ -480,13 +620,17 @@ export class WorkspaceTracker {
       let hash: string;
       if (!respelt && !suspect(relative) && cached && cached.key === key) hash = cached.hash;
       else {
-        try { hash = await hashSourceWithin(root, absolute); } catch (error) { if (isMissing(error)) { gone(relative); return; } throw error; }
+        try {
+          const result = await hashSourceWithin(root, absolute);
+          hash = result.hash;
+          counts.sourceBytes += result.bytes;
+        } catch (error) { if (isMissing(error)) { gone(relative); return; } throw error; }
         counts.hashed += 1;
         const after = await lstat(absolute, { bigint: true }).catch(() => undefined);
         // Cached only when the read was stable; a racing write has its own, later event.
         if (after && statKey(after) === key) this.cache.set(relative, { key, hash }); else this.cache.delete(relative);
       }
-      entries.set(relative, { kind, path: relative, hash });
+      draft.set({ kind, path: relative, hash });
       await this.options.afterRead?.(relative);
     };
     // Each path is read on its own (distinct entries and cache keys), so the reads overlap; the phases stay in order.
@@ -500,16 +644,16 @@ export class WorkspaceTracker {
         const actualKind = actual === relative ? kind : memberKind(actual, round.layout);
         if (actualKind) await read(actual, actualKind, actual !== relative);
       });
-      if (prefixes.length > 0) for (const existing of [...entries.keys()]) if (underPrefix(existing)) gone(existing);
+      if (prefixes.length > 0) for (const existing of [...draft.keys()]) if (underPrefix(existing)) gone(existing);
       for (const prefix of prefixes) {
         // A directory renamed by case only: the old spelling still opens, its members are not there.
         const walked = await spelled(prefix);
         if (walked === undefined) continue;
-        if (walked !== prefix) for (const existing of [...entries.keys()]) if (existing === walked || existing.startsWith(`${walked}/`)) gone(existing);
-        await eachLimited(await walkMembers(root, walked, round.layout), VERIFY_READS, found => read(found.path, found.kind, walked !== prefix));
+        if (walked !== prefix) for (const existing of [...draft.keys()]) if (existing === walked || existing.startsWith(`${walked}/`)) gone(existing);
+        await eachLimited(await walkMembers(root, walked, round.layout, counts), VERIFY_READS, found => read(found.path, found.kind, walked !== prefix));
       }
     } else {
-      const files = await walkMembers(root, "", round.layout);
+      const files = await walkMembers(root, "", round.layout, counts);
       // Bounded readers amortize per-file libuv round trips on large cold trees. Never queue
       // a census behind a running integrity check. The per-read race hook needs the serial seam.
       const available = SEAL_WORKER_LIMIT - sealWorkerUsage().active;
@@ -518,10 +662,11 @@ export class WorkspaceTracker {
         const batches = Array.from({ length: available }, (_, i) => files.slice(i * size, (i + 1) * size));
         await eachLimited(batches, available, async batch => {
           const hashes = await runSealStep<SourceHash[]>({ step: "hash-sources", root, paths: batch.map(file => file.path) });
-          for (const { index, hash, key } of hashes) {
+          for (const { index, hash, key, bytes } of hashes) {
+            counts.sourceBytes += bytes;
             const member = batch[index];
             if (!member) throw new Error("invalid source census index");
-            entries.set(member.path, { ...member, hash });
+            draft.set({ ...member, hash });
             if (key) this.cache.set(member.path, { hash, key }); else this.cache.delete(member.path);
           }
           counts.hashed += hashes.length;
@@ -531,26 +676,44 @@ export class WorkspaceTracker {
         await eachLimited(files, VERIFY_READS, found => read(found.path, found.kind));
       }
       // A full walk saw every member: stat keys of paths that are gone are dropped, so the cache never outgrows the census.
-      for (const cached of [...this.cache.keys()]) if (!entries.has(cached)) this.cache.delete(cached);
+      for (const cached of [...this.cache.keys()]) if (!draft.has(cached)) this.cache.delete(cached);
     }
     // Owed after this round's cut, so its completion cannot clear it: the next round walks every root.
     if (respelled && this.epoch === round.epoch) {
       this.fullStatThrough = this.bump();
       this.work += 1;
     }
-    const content = contentManifestIdOf(entries.values());
+    const entries = draft.finish();
     if (this.epoch === round.epoch && this.inFlight === round) {
       this.view = entries;
       this.verified = round;
     }
-    return rebase({ round, contentManifestId: content.id, entries, changed: [], deleted: [], noop: false, ...counts }, base);
+    return rebase({ round, get contentManifestId() { return entries.contentManifestId; }, entries, changed: [], deleted: [], noop: false, ...counts }, base);
   }
 
   /** The confirmation a SnapshotStore publish or noop asks for, frozen at this round's dispatch. */
-  planFor(verification: TrackerVerification, contentManifestId = verification.contentManifestId): BindPlan {
+  planFor(verification: TrackerVerification, contentManifestId = verification.contentManifestId, speculative = false): BindPlan {
     const { round } = verification;
     return { workspaceId: this.workspaceId, workspaceGeneration: round.workspaceGeneration, trackerEpoch: round.epoch, bindingVersion: round.bindingVersion,
+      ...(this.options.expectedWorkspaceId && !this.confirmed ? { checkCheckout: () => this.checkCheckout(round, speculative) } : {}),
       coveredThroughSeq: round.cut, root: { ...round.root }, captureId: round.captureId, contentManifestId, buildKey: round.buildKey };
+  }
+
+  private checkCheckout(round: TrackerRound, speculative: boolean): void {
+    this.recheckRootSync();
+    if (this.invalid) throw this.invalid;
+    // Foreground builds may publish a consistent cut and keep later edits owed as STALE.
+    if (speculative && (this.streamLost || this.epoch !== round.epoch || this.work !== round.workMark)) {
+      throw new Error("worktree changed during initial verification");
+    }
+  }
+
+  /** A full rescan or an exact sibling can recover the shared root, but only after binding succeeds. */
+  completeNoop(verified: TrackerVerification, binding: WorkspaceBinding): TrackerStatus {
+    if (!verified.noop || verified.contentManifestId !== binding.contentManifestId) throw new Error("unmatched noop binding");
+    const status = this.complete(verified.round, binding);
+    if (verified.entries instanceof MemberManifest) this.view = verified.entries;
+    return status;
   }
 
   /**
@@ -597,19 +760,6 @@ const FLUSH_FENCE_TIMEOUT_MS = 30_000;
 
 /** Reads one verify round keeps in flight: a new worktree hashes its whole census, latency-bound one file at a time. */
 const VERIFY_READS = 16;
-
-/** Runs `work` over `items` with at most `limit` in flight. After a failure no item starts; it rejects once every read in flight ended. */
-async function eachLimited<T>(items: readonly T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
-  let next = 0, failure: { error: unknown } | undefined;
-  const lane = async () => {
-    while (!failure && next < items.length) {
-      const item = items[next++]!;
-      try { await work(item); } catch (error) { failure ??= { error }; }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
-  if (failure) throw failure.error;
-}
 
 /**
  * Whether every component of `relative` is a directory entry under exactly that spelling. Listings
@@ -713,7 +863,7 @@ function isBuildMarker(relative: string): boolean {
 }
 
 /** Census members under `prefix` ("" for the whole root), never following symlinks out. */
-async function walkMembers(root: string, prefix: string, layout: LayoutContext): Promise<Array<{ path: string; kind: ContentEntry["kind"] }>> {
+export async function walkMembers(root: string, prefix: string, layout: LayoutContext, counts: { directories: number }): Promise<Array<{ path: string; kind: ContentEntry["kind"] }>> {
   const found: Array<{ path: string; kind: ContentEntry["kind"] }> = [];
   const starts = prefix ? [prefix] : contentRoots(layout);
   const seen = new Set<string>();
@@ -732,6 +882,7 @@ async function walkMembers(root: string, prefix: string, layout: LayoutContext):
     const next: string[] = [];
     await eachLimited(level, VERIFY_READS, async relative => {
       let entries;
+      counts.directories += 1;
       try { entries = await readdir(path.join(root, relative), { withFileTypes: true }); } catch (error) { if (isMissing(error)) return; throw error; }
       for (const entry of entries) {
         const child = relative ? `${relative}/${entry.name}` : entry.name;

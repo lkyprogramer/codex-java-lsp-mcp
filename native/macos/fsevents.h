@@ -68,7 +68,7 @@ static void power_callback(void *context, io_service_t service, natural_t type, 
     if (type == kIOMessageCanSystemSleep || type == kIOMessageSystemWillSleep) IOAllowPowerChange(state->power, (long)argument);
     else if (type == kIOMessageSystemHasPoweredOn) watch_resume(state, "system-has-powered-on");
 }
-static int watch_fsevents(const char *cache_root, const char *root) {
+static int watch_fsevents(const char *cache_root, const char *root, bool checkout) {
     native_startup_error = true;
     const char *binding = getenv("ILV2_OWNER_CACHE_ROOT");
     if (binding == NULL || strcmp(binding, cache_root) != 0) return failure("OWNER_BINDING_REQUIRED", 0);
@@ -86,7 +86,7 @@ static int watch_fsevents(const char *cache_root, const char *root) {
     CFArrayRef roots = CFArrayCreate(NULL, (const void **)&directory, 1, &kCFTypeArrayCallBacks);
     FSEventStreamContext context = {0, &state, NULL, NULL, NULL};
     state.stream = FSEventStreamCreate(NULL, watch_callback, &context, roots,
-        kFSEventStreamEventIdSinceNow, 0.05,
+        kFSEventStreamEventIdSinceNow, checkout ? 0.010 : 0.050,
         kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagNoDefer);
     CFRelease(roots); CFRelease(directory);
     if (state.stream == NULL) { dispatch_release(state.queue); return failure("STREAM_CREATE_FAILED", 0); }

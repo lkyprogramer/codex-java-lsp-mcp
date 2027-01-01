@@ -1,7 +1,6 @@
 import { compileIntent } from "../../context-engine/intent-compiler.js";
 import { navigateGraph, searchContextGraph } from "../../context-engine/graph-search.js";
 import { shouldLexicalFallback } from "../../context-engine/lexical-fallback.js";
-import { shouldEscalateToJdt } from "../../context-engine/semantic-escalation.js";
 import { PLANNER_VERSION } from "../../context-engine/context-contract.js";
 import { anchorMethodStartIds, attachAnchorSignatureBundles, planContextQuery } from "../../context-engine/plan-query.js";
 import { reachableFiles } from "../../java-knowledge/graph-walk.js";
@@ -108,7 +107,6 @@ export function queryContextGraph(deps: SqlQueryDeps, input: ContextGraphInput, 
   if (input.mode !== "navigate") {
     result = attachAnchorSignatureBundles(result, graph, deps.store, relativePath, input.anchorLine);
   }
-  shouldEscalateToJdt({ unresolvedRoles: result.unresolved.map(item => item.role), jdtlsBin: process.env.JDTLS_BIN });
   if (!input.plan) return result;
   const contract = planContextQuery({
     graph,

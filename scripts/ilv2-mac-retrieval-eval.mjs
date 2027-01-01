@@ -68,10 +68,13 @@ export async function readWindow(corpusRoot, relativePath, line, window = WINDOW
   return received(relativePath, lines, startLine, Math.min(lines.length, startLine + window.maxLines - 1, line + window.after));
 }
 /** An exact span (a read-plan range), capped at maxLines like every other read. */
-export async function readSpan(corpusRoot, relativePath, startLine, endLine, window = WINDOW_DEFAULT) {
+export async function readSpan(corpusRoot, relativePath, startLine, endLine, window = WINDOW_DEFAULT, { physicalEnd = false } = {}) {
   const lines = await corpusLines(corpusRoot, relativePath);
   const start = Math.max(1, Math.min(startLine, lines.length));
-  return received(relativePath, lines, start, Math.min(lines.length, Math.max(start, endLine), start + window.maxLines - 1));
+  // Impact ends at the last physical line. Dataset coordinates include the empty
+  // element after a final LF, so translate before applying the same window cap.
+  const end = physicalEnd && endLine === lines.length - 1 && lines.at(-1) === "" ? lines.length : endLine;
+  return received(relativePath, lines, start, Math.min(lines.length, Math.max(start, end), start + window.maxLines - 1));
 }
 
 /** Phase 3, per slot. */
@@ -228,12 +231,12 @@ export function productMcpDriver(config) {
       return { kind: "product-mcp/v1", serverJs: config.serverJs, buildStampSha256: sha256(stamp), gitSha: JSON.parse(stamp).gitSha, dist: await distDigest(dist), limit, impactPerTerm, window };
     },
     async open(corpusRoot, { workDir, signal }) {
-      const { startOwnerDaemon } = await import("./owner-daemon.mjs");
+      const { pinnedCorpus, startOwnerDaemon } = await import("./owner-daemon.mjs");
       const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
       const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
-      const env = { PATH: `/opt/homebrew/bin:${process.env.PATH ?? "/usr/bin:/bin"}`, TMPDIR: workDir, JDTLS_BIN: "/usr/bin/false",
+      const env = { PATH: `/opt/homebrew/bin:${process.env.PATH ?? "/usr/bin:/bin"}`, TMPDIR: workDir,
         ...(config.kind === PAIRED_DRIVER ? { JAVA_LSP_TELEMETRY: "0" } : {}) };
-      const owner = await startOwnerDaemon({ serverJs: config.serverJs, cacheRoot: path.join(workDir, "cache"), env, ephemeralCache: false });
+      const owner = await startOwnerDaemon({ serverJs: config.serverJs, cacheRoot: path.join(workDir, "cache"), env, projects: pinnedCorpus(corpusRoot), ephemeralCache: false });
       let client;
       try {
         client = new Client({ name: "ilv2-mac10-retrieval", version: "1.0.0" });
@@ -248,7 +251,6 @@ export function productMcpDriver(config) {
         };
         // The index must be FRESH for this corpus before any slot is timed.
         const started = performance.now();
-        await call("java_status", { repoRoot: corpusRoot, start: true }, 60000);
         for (;;) {
           signal?.throwIfAborted();
           const status = (await call("java_status", { repoRoot: corpusRoot }, 60000)).value;
@@ -314,7 +316,7 @@ async function readImpact({ call, corpusRoot, window, receipts }, candidates, { 
       if (delivery?.stopped()) break;
       for (const span of context.spans ?? []) {
         if (delivery?.stopped()) break;
-        const source = await readSpan(corpusRoot, context.path, span.s, span.e, window);
+        const source = await readSpan(corpusRoot, context.path, span.s, span.e, window, { physicalEnd: true });
         if (delivery) delivery.source("impact", source);
         else receipts.push(source);
       }
