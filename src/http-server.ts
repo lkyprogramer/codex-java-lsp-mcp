@@ -219,13 +219,18 @@ export class JavaLspHttpServer {
     const healthy = snapshot.state !== "closed" && this.application.state().state !== "closed";
     const ok = readiness ? ready : healthy;
     const build = readRuntimeBuild();
+    const registryStatus = this.application.registry.status();
     response.status(ok ? 200 : 503).json({
       status: ok ? "ok" : readiness ? "not_ready" : "unhealthy",
       state: snapshot.state,
       activeRequests: snapshot.activeRequests,
       uptimeMs: snapshot.uptimeMs,
       buildSha: build.gitSha,
-      ...(this.instanceId ? { instanceId: this.instanceId } : {})
+      ...(this.instanceId ? { instanceId: this.instanceId } : {}),
+      ...(registryStatus.lastReloadError ? {
+        configReloadError: true,
+        ...(registryStatus.lastReloadErrorAt ? { lastReloadErrorAt: registryStatus.lastReloadErrorAt } : {})
+      } : {})
     });
   }
 

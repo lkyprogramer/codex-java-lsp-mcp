@@ -1168,6 +1168,43 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
   }
 });
 
+test("stdio java_status attaches registry status only when a reload error is active", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-stdio-reload-err-"));
+  const configPath = path.join(root, "projects.json");
+  await writeFile(configPath, JSON.stringify({ aliases: [{ id: "demo", root, lspEnabled: false }] }));
+  const application = new JavaLspApplication({
+    transportMode: "stdio",
+    projectsConfigPath: configPath,
+    cacheJanitorIntervalMs: 0,
+    cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] })
+  });
+  const originalError = console.error;
+  console.error = () => undefined;
+  t.after(() => {
+    console.error = originalError;
+  });
+  await application.initialize();
+  const session = await connect(application, "stdio-reload-status", { transportMode: "stdio" });
+  try {
+    const healthy = toolJson(await session.client.callTool({ name: "java_status", arguments: {} }));
+    assert.equal("registry" in healthy, false);
+
+    await writeFile(configPath, "{broken");
+    const degraded = toolJson(await session.client.callTool({ name: "java_status", arguments: {} }));
+    const registry = degraded.registry as { lastReloadError?: string; lastReloadErrorAt?: string } | undefined;
+    assert.match(registry?.lastReloadError ?? "", /JSON/);
+    assert.ok(registry?.lastReloadErrorAt);
+
+    await writeFile(configPath, JSON.stringify({ aliases: [{ id: "demo", root, lspEnabled: false }] }));
+    const recovered = toolJson(await session.client.callTool({ name: "java_status", arguments: {} }));
+    assert.equal("registry" in recovered, false);
+  } finally {
+    await session.client.close();
+    await application.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 async function connect(
   application: JavaLspApplication,
   name: string,

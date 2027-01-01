@@ -450,3 +450,50 @@ test("JavaLspApplication does not transition to ready when closed during async i
   await Promise.all([initPromise, closePromise]);
   assert.equal(application.state().state, "closed");
 });
+
+test("JavaLspApplication logs periodic cache janitor tick failures and keeps the interval active", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let cleanupCalls = 0;
+  let reloadCalls = 0;
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  t.after(() => {
+    console.error = originalError;
+  });
+
+  const application = new JavaLspApplication({
+    runtimes: { shutdownAll: async () => undefined } as never,
+    cacheJanitorIntervalMs: 10,
+    cleanup: () => {
+      cleanupCalls += 1;
+      return { scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] };
+    }
+  });
+  await application.initialize();
+  assert.equal(cleanupCalls, 1);
+
+  application.registry.reloadIfChanged = async () => {
+    reloadCalls += 1;
+    if (reloadCalls === 1) {
+      throw new Error("injected tick reload failure");
+    }
+  };
+
+  t.mock.timers.tick(10);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(reloadCalls, 1);
+  assert.equal(cleanupCalls, 1);
+  assert.ok(logged.some(line => line.includes("cache janitor tick failed") && line.includes("injected tick reload failure")));
+
+  t.mock.timers.tick(10);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(reloadCalls, 2);
+  assert.equal(cleanupCalls, 2, "interval must remain active after a logged tick failure");
+
+  await application.close();
+});

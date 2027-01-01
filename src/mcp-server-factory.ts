@@ -173,6 +173,7 @@ export function createMcpServer(
         return daemonStatus(application, await application.runtimes.indexStatus());
       }
       await application.registry.reloadIfChanged();
+      const registry = application.registry.status();
       return {
         server: {
           name: "codex-java-lsp",
@@ -181,7 +182,8 @@ export function createMcpServer(
         },
         resource: application.runtimes.resourceStatus(),
         aliases: application.registry.aliases(),
-        activeRepos: application.runtimes.activeRepos()
+        activeRepos: application.runtimes.activeRepos(),
+        ...(registry.lastReloadError ? { registry } : {})
       };
     }
     if (!args.start) {
@@ -345,6 +347,7 @@ function daemonStatus(application: JavaLspApplication, index: Awaited<ReturnType
   const state = application.state();
   const resource = application.runtimes.resourceStatus();
   const build = readRuntimeBuild();
+  const registry = application.registry.status();
   return {
     server: {
       name: "codex-java-lsp",
@@ -363,6 +366,7 @@ function daemonStatus(application: JavaLspApplication, index: Awaited<ReturnType
       workspaceRetainedOnShutdown: resource.workspaceRetainedOnShutdown
     },
     ...semanticAdmission(application),
+    ...(registry.lastReloadError ? { registry } : {}),
     index: index && ("unavailable" in index ? index : {
       workspaces: index.workspaces.map(workspace => ({ canonicalRoot: workspace.canonicalRoot, view: workspace.view, snapshotId: workspace.snapshotId,
         rounds: workspace.rounds, roundInFlight: workspace.roundInFlight })),

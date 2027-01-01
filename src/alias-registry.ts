@@ -79,6 +79,7 @@ export class AliasRegistry {
       // Before any valid config has ever loaded there is no last-known-good
       // to fall back to, so a broken first load must still fail loudly.
       if (!this.loadedOnce) throw error;
+      console.error(`[codex-java-lsp] failed to reload ${this.configPath}; keeping last-known-good aliases:`, this.lastReloadError);
     }
   }
 
@@ -95,12 +96,28 @@ export class AliasRegistry {
 
   /** Destructive cache GC must use the current file, never the last-known-good request configuration. */
   isUnpinnedForReclaim(canonicalRoot: string): boolean {
+    let config: z.infer<typeof configSchema>;
     try {
-      const config = configSchema.parse(JSON.parse(readFileSync(this.configPath, "utf8")));
-      return !config.aliases.some(alias => alias.lspEnabled && realpathSync.native(path.resolve(alias.root)) === canonicalRoot);
+      config = configSchema.parse(JSON.parse(readFileSync(this.configPath, "utf8")));
     } catch {
+      // Fail closed if projects.json is unreadable or malformed.
       return false;
     }
+    for (const alias of config.aliases) {
+      if (!alias.lspEnabled) continue;
+      try {
+        if (realpathSync.native(path.resolve(alias.root)) === canonicalRoot) {
+          return false;
+        }
+      } catch (error) {
+        const code = fsErrorCode(error);
+        // A deleted or non-directory alias path cannot match an existing worktree; skip it.
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        // Fail closed on ambiguous resolution errors (e.g. ELOOP, EACCES).
+        return false;
+      }
+    }
+    return true;
   }
 
   defaults(): Record<string, unknown> {
@@ -110,6 +127,10 @@ export class AliasRegistry {
   findById(projectId: string): ProjectAliasConfig | undefined {
     return this.snapshot.aliases.find(alias => alias.id === projectId);
   }
+}
+
+function fsErrorCode(error: unknown): string | undefined {
+  return error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
 }
 
 function defaultConfigPath(): string {
