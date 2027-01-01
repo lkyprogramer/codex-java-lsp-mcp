@@ -42,9 +42,16 @@ export function newSnapshotId(): string {
 // Moved to src/atomic-file.ts; re-exported so snapshot modules keep one import site.
 export { syncDir, syncFile, writeFileAtomic } from "../../atomic-file.js";
 
-async function fileSha256(file: string, signal?: AbortSignal): Promise<string> {
+export async function fileSha256(file: string, signal?: AbortSignal, afterFirstChunk?: (bytesRead: number) => Promise<void>): Promise<string> {
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file, { signal, highWaterMark: 1024 * 1024 })) hash.update(chunk as Buffer);
+  for await (const chunk of createReadStream(file, { signal, highWaterMark: 1024 * 1024 })) {
+    const bytes = chunk as Buffer;
+    hash.update(bytes);
+    if (afterFirstChunk) {
+      await afterFirstChunk(bytes.byteLength);
+      afterFirstChunk = undefined;
+    }
+  }
   return hash.digest("hex");
 }
 
@@ -195,53 +202,73 @@ export async function sealJobDatabase(layout: Mac1Layout, jobDir: string, option
     const at = performance.now();
     try { return await work(); } finally { timings[name] = performance.now() - at; }
   };
-  await timed("checkpointMs", () => runSealStep({ step: "checkpoint", source }));
-  await options.faultAt?.("sealed-checkpointed");
   const noSidecars = () => {
     for (const suffix of SIDECARS) if (existsSync(`${source}${suffix}`)) throw new Error(`seal: ${DB_FILE}${suffix} remains`);
   };
-  noSidecars();
-  await chmod(source, 0o444);
-  const before = await stat(source, { bigint: true });
-  const bytes = Number(before.size);
   let manifest: SnapshotManifest, verified: { bytes: number; sha256: string } | undefined;
-  if (mode === "full") {
-    const file = await verifyDatabaseFile(source, { faultAt: options.faultAt, timings });
-    verified = file;
-    manifest = await timed("manifestMs", () => runSealStep<SnapshotManifest>({ step: "manifest", source, sealed: { snapshotId, bytes, pageSize: file.pageSize } }));
+  let beforeKey: string;
+  if (mode === "delta" && !options.faultAt) {
+    const start = performance.now();
+    const delta = await runSealStep<{ manifest: SnapshotManifest; key: string; verifyMs: number }>(
+      { step: "checkpoint-delta", source, snapshotId });
+    timings.verifyMs = delta.verifyMs;
+    timings.checkpointMs = performance.now() - start - delta.verifyMs;
+    beforeKey = delta.key;
+    manifest = delta.manifest;
   } else {
-    manifest = await timed("verifyMs", () => runSealStep<SnapshotManifest>({ step: "seal-delta", source, sealed: { snapshotId, bytes } }));
+    await timed("checkpointMs", () => runSealStep({ step: "checkpoint", source }));
+    await options.faultAt?.("sealed-checkpointed");
+    noSidecars();
+    await chmod(source, 0o444);
+    const before = await stat(source, { bigint: true });
+    beforeKey = statKey(before);
+    const bytes = Number(before.size);
+    if (mode === "full") {
+      const file = await verifyDatabaseFile(source, { faultAt: options.faultAt, timings });
+      verified = file;
+      manifest = await timed("manifestMs", () => runSealStep<SnapshotManifest>({ step: "manifest", source, sealed: { snapshotId, bytes, pageSize: file.pageSize } }));
+    } else {
+      manifest = await timed("verifyMs", () => runSealStep<SnapshotManifest>({ step: "seal-delta", source, sealed: { snapshotId, bytes } }));
+    }
   }
   const persistStarted = performance.now();
   await options.faultAt?.("sealed-verified");
   // Cover the entire read interval, including hash and manifest, before rename.
   noSidecars();
   const after = await stat(source, { bigint: true });
-  if (["dev", "ino", "size", "mtimeNs", "ctimeNs"].some(key => before[key as keyof typeof before] !== after[key as keyof typeof after])) {
+  if (beforeKey !== statKey(after)) {
     throw new Error("seal: database changed during verification");
   }
-  if (verified && verified.bytes !== bytes) throw new Error("seal: database changed during verification");
+  if (verified && verified.bytes !== Number(after.size)) throw new Error("seal: database changed during verification");
   const staging = path.join(jobDir, "sealed");
   await mkdir(staging);
   await rename(source, path.join(staging, DB_FILE));
-  await writeFile(path.join(staging, MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx" });
-  for (const name of [DB_FILE, MANIFEST_FILE]) {
-    await chmod(path.join(staging, name), 0o444);
-    await syncFile(path.join(staging, name));
-  }
+  // The sealed database was already made read-only before verification.
+  // Drain both independent files before syncing their containing directory.
+  const manifestPath = path.join(staging, MANIFEST_FILE);
+  await syncPair(syncFile(path.join(staging, DB_FILE)), (async () => {
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx" });
+    await chmod(manifestPath, 0o444);
+    await syncFile(manifestPath);
+  })());
   await syncDir(staging);
   await syncDir(jobDir);
   await options.faultAt?.("manifest-written");
   await rename(staging, target);
   // Read-only by ownership as well as by code (driver.isSealedSnapshotPath).
   await chmod(target, 0o555);
-  await syncDir(layout.snapshots);
-  await syncDir(jobDir);
+  await syncPair(syncDir(layout.snapshots), syncDir(jobDir));
   timings.persistMs = performance.now() - persistStarted;
   await options.faultAt?.("snapshot-renamed");
   // A crash before this leaves a sealed but unverified snapshot: the background verifier's.
   if (verified) await timed("recordMs", () => writeVerification(layout, { snapshotId, result: "VERIFIED", bytes: verified!.bytes, sha256: verified!.sha256 }));
   return manifest;
+}
+
+async function syncPair(first: Promise<void>, second: Promise<void>): Promise<void> {
+  for (const result of await Promise.allSettled([first, second])) {
+    if (result.status === "rejected") throw result.reason;
+  }
 }
 
 export type SeedDigest = { file: string; key: string; sha256: string };
@@ -252,8 +279,10 @@ export async function hashSeedFile(file: string, signal: AbortSignal): Promise<S
   return runSealStep<SeedDigest>({ step: "seed-digest", file }, signal);
 }
 
+type Verified = Extract<VerificationRecord, { result: "VERIFIED" }>;
+
 /** Strictly read a sealed snapshot's manifest; `verifyFile` also requires its VERIFIED record and re-hashes the database against it. */
-export async function readSealedManifest(layout: Mac1Layout, snapshotId: string, options: { verifyFile?: boolean; seedDigest?: SeedDigest } = {}): Promise<SnapshotManifest> {
+export async function readSealedManifest(layout: Mac1Layout, snapshotId: string, options: { verifyFile?: boolean; seedDigest?: SeedDigest; expected?: Verified } = {}): Promise<SnapshotManifest> {
   assertId("snapshotId", snapshotId);
   const directory = path.join(layout.snapshots, snapshotId);
   const manifest = parseSnapshotManifest(JSON.parse(await readFile(path.join(directory, MANIFEST_FILE), "utf8")));
@@ -268,8 +297,16 @@ export async function readSealedManifest(layout: Mac1Layout, snapshotId: string,
     const record = await readVerification(layout, snapshotId);
     if (record?.result !== "VERIFIED") throw new Error(`snapshot ${snapshotId}: not verified`);
     const prior = options.seedDigest;
-    const digest = prior?.file === file && prior.key === statKey(await stat(file, { bigint: true }))
-      ? prior.sha256 : await fileSha256(file);
+    const expected = options.expected;
+    if (expected && (record.at !== expected.at || record.bytes !== expected.bytes || record.sha256 !== expected.sha256)) {
+      throw new Error(`snapshot ${snapshotId}: verification changed`);
+    }
+    const key = statKey(await stat(file, { bigint: true }));
+    const matches = prior?.file === file && prior.key === key;
+    // Store commits must never start a new full read while holding the serialization queue.
+    if (expected && !matches) throw new Error(`snapshot ${snapshotId}: database changed after digest`);
+    const digest = matches ? prior.sha256 : await fileSha256(file);
+    if (!matches && statKey(await stat(file, { bigint: true })) !== key) throw new Error(`snapshot ${snapshotId}: database changed during digest`);
     if (record.bytes !== info.size || digest !== record.sha256) throw new Error(`snapshot ${snapshotId}: database digest mismatch`);
   }
   return manifest;

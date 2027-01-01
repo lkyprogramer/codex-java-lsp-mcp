@@ -353,13 +353,12 @@ async function verifyHeldViewDuringPublish(engine: Engine, target: string, repoH
       const latest = await settleMutation(engine, [target], async () => {
         await writeFile(target, targetSource({ body: "oldBody", packagePrivate: true, nestedRecord: true }));
       });
-      const router = new AgentRouter(engine.root, noLspSession() as never, index, layout, undefined, new EmptyRgRunner(), noOpSemanticEdgeStore() as never);
+      const router = new AgentRouter(engine.root, index, layout, undefined, new EmptyRgRunner());
       const options: ImpactOptions & { verbosity: "diagnostic" } = {
         anchors: [{ file: target, line: 3, column: 24 }],
         mode: "balanced",
         profile: "service",
         semanticPolicy: "fast",
-        semanticTimeoutMs: 100,
         testReadMode: "defer",
         focusModules: [],
         excludeModules: [],
@@ -393,44 +392,6 @@ async function verifyHeldViewDuringPublish(engine: Engine, target: string, repoH
       };
     }
   });
-}
-
-function noLspSession(): Record<string, unknown> {
-  return {
-    cacheStatus: () => ({ invalidations: 0, entries: 0, hits: 0, misses: 0 }),
-    status: () => ({
-      state: "NEW",
-      started: false,
-      progress: { active: 0, activeMessages: [] },
-      generatedCode: {
-        lombok: { detected: false, agentEnabled: false, status: "not-detected" },
-        annotationProcessing: { detectedProcessors: [], enabled: false, source: "auto" },
-        generatedCodeSemantics: "complete"
-      }
-    })
-  };
-}
-
-function noOpSemanticEdgeStore(): Record<string, unknown> {
-  return {
-    findFrom: () => [],
-    putComplete: async () => undefined,
-    applyChanges: () => undefined,
-    clearForBuildChange: () => undefined,
-    flush: async () => undefined,
-    status: () => ({
-      entries: 0,
-      snapshotBytes: 0,
-      generation: 0,
-      buildFingerprint: "",
-      hits: 0,
-      misses: 0,
-      invalidations: 0,
-      promoted: 0,
-      completeWrites: 0,
-      rejectedWrites: 0
-    })
-  };
 }
 
 async function createFixture(root: string): Promise<Fixture> {

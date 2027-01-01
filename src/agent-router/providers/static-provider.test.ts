@@ -4,7 +4,9 @@ import type { ImpactOptions, ResolvedAnchor } from "../../agent-types.js";
 import { resolveRoutingPolicy } from "../../routing-policy.js";
 import type { ProviderInput } from "../evidence.js";
 import type { JavaSourceFacts } from "../router-facts.js";
+import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
+import { deferred } from "../../test-support/deferred.test.js";
 import {
   collectStaticEvidence,
   collectStaticStructureEvidence,
@@ -16,7 +18,6 @@ const options: ImpactOptions = {
   mode: "balanced",
   profile: "auto",
   semanticPolicy: "fast",
-  semanticTimeoutMs: 1_500,
   testReadMode: "defer",
   focusModules: [],
   excludeModules: [],
@@ -584,4 +585,87 @@ test("collectTypeReferenceEvidence rethrows terminal errors from routerStatus an
   }));
   assert.equal(degraded.completion, "COMPLETE");
   assert.ok(degraded.evidence.some(signal => signal.candidateFile === consumer.absolutePath && signal.kind === "REFERENCE"));
+});
+
+test("S4 keeps the exact implementation when a later implementation read hits its local deadline", async () => {
+  const first = { ...anchor("A1", "FirstPort", "port"), methodName: "load", symbolName: "load" };
+  const impl = facts("/repo/src/main/java/demo/FirstPortImpl.java");
+  let now = 0;
+  const parentBudget = DeadlineBudget.fromTimeout(2_000, () => now);
+  const budget = parentBudget.forStage(2_000, 500);
+  let imports = 0;
+  const result = await collectStaticStructureEvidence({
+    ...providerInput([first], {
+      factsFor: async (file: string) => {
+        if (file === impl.absolutePath) {
+          now = 1_500;
+          budget.throwIfExpired("implementation");
+        }
+        return facts(file, { kind: "interface" });
+      },
+      findImplementers: async () => [impl],
+      findTypeDefinitions: async () => [],
+      findImporters: async () => { imports++; return []; }
+    }),
+    budget, parentBudget
+  });
+  assert.equal(result.completion, "PARTIAL_TIMEOUT");
+  assert.ok(result.evidence.some(signal => signal.candidateFile === impl.absolutePath && signal.kind === "IMPLEMENTS"));
+  assert.equal(imports, 0);
+});
+
+test("import lookups overlap and still fold declarations before importers", async () => {
+  const request = { ...anchor("A1", "Request", "dto"), kind: "class" };
+  const declaration = facts("/repo/src/main/java/demo/Declaration.java");
+  const importer = facts("/repo/src/main/java/demo/Importer.java");
+  const declarationEntered = deferred<void>();
+  const releaseDeclaration = deferred<void>();
+  let reverseStarted = false;
+  const collecting = collectStaticStructureEvidence(providerInput([request], {
+    factsFor: async (file: string) => facts(file, { imports: ["demo.Declaration"] }),
+    findTypeDefinitions: async () => {
+      declarationEntered.resolve();
+      await releaseDeclaration.promise;
+      return [declaration];
+    },
+    findImporters: async () => {
+      reverseStarted = true;
+      return [importer];
+    }
+  }));
+  try {
+    await declarationEntered.promise;
+    assert.equal(reverseStarted, true, "the reverse lookup starts before the direct lookup completes");
+  } finally {
+    releaseDeclaration.resolve();
+    await collecting;
+  }
+  const result = await collecting;
+  assert.deepEqual(result.evidence.map(signal => [signal.kind, signal.candidateFile]), [
+    ["DIRECT_DECLARATION", declaration.absolutePath],
+    ["IMPORTED_BY", importer.absolutePath]
+  ]);
+});
+
+test("S4 retains a direct declaration when the reverse importer query expires", async () => {
+  const first = anchor("A1", "First");
+  const imported = facts("/repo/src/main/java/demo/Imported.java");
+  let now = 0;
+  const parentBudget = DeadlineBudget.fromTimeout(2_000, () => now);
+  const budget = parentBudget.forStage(2_000, 500);
+  const result = await collectStaticStructureEvidence({
+    ...providerInput([first], {
+      factsFor: async (file: string) => facts(file, { imports: ["demo.Imported"] }),
+      findImplementers: async () => [],
+      findTypeDefinitions: async () => [imported],
+      findImporters: async () => {
+        now = 1_500;
+        budget.throwIfExpired("reverse importers");
+        return [];
+      }
+    }),
+    budget, parentBudget
+  });
+  assert.equal(result.completion, "PARTIAL_TIMEOUT");
+  assert.ok(result.evidence.some(signal => signal.candidateFile === imported.absolutePath && signal.kind === "DIRECT_DECLARATION"));
 });

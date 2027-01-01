@@ -7,6 +7,19 @@ import { JavaIntelligenceError } from "./intelligence-error.js";
 export type MonotonicNow = () => number;
 
 export class DeadlineBudget {
+  private static readonly origins = new WeakMap<JavaIntelligenceError, DeadlineBudget>();
+
+  /** Only the stage that set this deadline may consume its expiry as a partial result. */
+  deadlineError(message: string): JavaIntelligenceError {
+    const error = new JavaIntelligenceError("DEADLINE_EXCEEDED", message);
+    DeadlineBudget.origins.set(error, this);
+    return error;
+  }
+
+  ownsExpiry(error: unknown): boolean {
+    return error instanceof JavaIntelligenceError && DeadlineBudget.origins.get(error) === this && this.expired();
+  }
+
   private constructor(
     readonly deadlineAtMs: number,
     private readonly now: MonotonicNow
@@ -54,10 +67,7 @@ export class DeadlineBudget {
 
   throwIfExpired(stage: string): void {
     if (this.expired()) {
-      throw new JavaIntelligenceError(
-        "DEADLINE_EXCEEDED",
-        `Deadline exceeded before ${stage}`
-      );
+      throw this.deadlineError(`Deadline exceeded before ${stage}`);
     }
   }
 
@@ -72,23 +82,15 @@ export class DeadlineBudget {
       // The operation has already started. Cleanup can reject it even though we cannot wait.
       void operation.catch(() => undefined);
       onTimeout?.();
-      throw new JavaIntelligenceError(
-        "DEADLINE_EXCEEDED",
-        `Deadline exceeded before ${stage}`
-      );
+      throw this.deadlineError(`Deadline exceeded before ${stage}`);
     }
     let timer: NodeJS.Timeout | undefined;
-    // Deliberately not unref'd. Some raced operations (an in-process slot
-    // waiter, for example) hold nothing else open, and an unref'd timer would
-    // let the process exit instead of delivering the deadline rejection. The
-    // finally below always clears it, so it never outlives the race.
+    // Keep the timer referenced so a pending in-process operation can deliver
+    // its deadline rejection even when it holds no other event-loop handles.
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         onTimeout?.();
-        reject(new JavaIntelligenceError(
-          "DEADLINE_EXCEEDED",
-          `Deadline exceeded during ${stage} after ${timeoutMs}ms`
-        ));
+        reject(this.deadlineError(`Deadline exceeded during ${stage} after ${timeoutMs}ms`));
       }, timeoutMs);
     });
     try {
@@ -97,4 +99,33 @@ export class DeadlineBudget {
       if (timer) clearTimeout(timer);
     }
   }
+}
+
+/** Cancel only this caller's waiting right. The shared operation keeps its own lifetime. */
+export function waitForSharedOperation<T>(shared: Promise<T>, budget: DeadlineBudget, signal?: AbortSignal, stage = "shared build"): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (complete: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      complete();
+    };
+    const abort = () => finish(() => reject(new JavaIntelligenceError("CANCELLED", `Caller cancelled ${stage} wait`)));
+    const expiry = () => {
+      if (budget.expired()) finish(() => reject(new JavaIntelligenceError("DEADLINE_EXCEEDED", `Deadline exceeded during ${stage}`)));
+      else timer = setTimeout(expiry, budget.remainingMs(2_147_483_647));
+    };
+    // Always observe shared rejection, including an already-expired caller.
+    const deliver = (complete: () => void) => budget.expired() ? expiry() : finish(complete);
+    shared.then(value => deliver(() => resolve(value)), error => deliver(() => reject(error)));
+    if (signal?.aborted) abort();
+    else if (budget.expired()) expiry();
+    else {
+      signal?.addEventListener("abort", abort, { once: true });
+      timer = setTimeout(expiry, budget.remainingMs(2_147_483_647));
+    }
+  });
 }

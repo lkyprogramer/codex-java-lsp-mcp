@@ -51,6 +51,9 @@ export async function collectLexicalEvidence(input: ProviderInput): Promise<Lexi
   }));
   const rgExecution = await timed(input.phaseMs, "rg", async () => executeRgPlan({
     plan: rgPlan,
+    budget: input.budget,
+    parentBudget: input.parentBudget,
+    signal: input.signal,
     options: input.options,
     anchors: input.anchors,
     concurrency: input.concurrency,

@@ -7,7 +7,7 @@ import {
   resourceDefaults
 } from "./resource-defaults.js";
 
-test("resource defaults expose JDT idle and omit heap hibernate TTL", () => {
+test("resource defaults expose static runtime idle and omit heap hibernate TTL", () => {
   const previous = process.env.JAVA_LSP_HIBERNATE_TTL_MS;
   process.env.JAVA_LSP_HIBERNATE_TTL_MS = "1";
   try {

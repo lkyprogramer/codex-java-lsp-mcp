@@ -3,10 +3,9 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { deferred } from "./test-support/fake-jdtls.test.js";
+import { deferred } from "./test-support/deferred.test.js";
 import { JavaLspApplication } from "./application.js";
 import { repoHash } from "./path-utils.js";
-import { warmupInstalledJdks } from "./project-jdk.js";
 
 test("JavaLspApplication initialize opens the runtime lease store", async () => {
   let initialized = 0;
@@ -28,9 +27,9 @@ test("JavaLspApplication initializes and closes shared resources exactly once", 
   await writeFile(configPath, JSON.stringify({ aliases: [] }));
   let cleanups = 0;
   let shutdowns = 0;
-  const shutdownOptions: Array<{ releaseOwnership?: boolean; terminal?: boolean } | undefined> = [];
+  const shutdownOptions: Array<{ releaseOwnership?: boolean } | undefined> = [];
   const runtimes = {
-    async shutdownAll(options?: { releaseOwnership?: boolean; terminal?: boolean }) {
+    async shutdownAll(options?: { releaseOwnership?: boolean }) {
       shutdowns += 1;
       shutdownOptions.push(options);
     }
@@ -50,7 +49,7 @@ test("JavaLspApplication initializes and closes shared resources exactly once", 
 
   await Promise.all([application.close(), application.close()]);
   assert.equal(shutdowns, 1);
-  assert.deepEqual(shutdownOptions, [{ releaseOwnership: true, terminal: true }]);
+  assert.deepEqual(shutdownOptions, [{ releaseOwnership: true }]);
   assert.equal(application.state().state, "closed");
 });
 
@@ -72,10 +71,10 @@ test("JavaLspApplication drain blocks new work and waits only for entered reques
 });
 
 test("JavaLspApplication shutdown drains entered requests before releasing ownership", async () => {
-  const shutdownOptions: Array<{ releaseOwnership?: boolean; terminal?: boolean }> = [];
+  const shutdownOptions: Array<{ releaseOwnership?: boolean }> = [];
   const application = new JavaLspApplication({
     runtimes: {
-      async shutdownAll(options: { releaseOwnership?: boolean; terminal?: boolean }) {
+      async shutdownAll(options: { releaseOwnership?: boolean }) {
         shutdownOptions.push(options);
       }
     } as never,
@@ -97,14 +96,14 @@ test("JavaLspApplication shutdown drains entered requests before releasing owner
   assert.deepEqual(shutdownOptions, [], "runtime shutdown must wait for the entered request");
   release();
   await Promise.all([request, shutdown]);
-  assert.deepEqual(shutdownOptions, [{ releaseOwnership: true, terminal: true }]);
+  assert.deepEqual(shutdownOptions, [{ releaseOwnership: true }]);
 });
 
 test("JavaLspApplication retains ownership when bounded drain times out", async () => {
-  const shutdownOptions: Array<{ releaseOwnership?: boolean; terminal?: boolean }> = [];
+  const shutdownOptions: Array<{ releaseOwnership?: boolean }> = [];
   const application = new JavaLspApplication({
     runtimes: {
-      async shutdownAll(options: { releaseOwnership?: boolean; terminal?: boolean }) {
+      async shutdownAll(options: { releaseOwnership?: boolean }) {
         shutdownOptions.push(options);
       }
     } as never,
@@ -116,16 +115,15 @@ test("JavaLspApplication retains ownership when bounded drain times out", async 
   const request = application.runRequest(async () => held);
 
   await assert.rejects(() => application.shutdown(10), /Timed out draining 1 MCP request/);
-  assert.deepEqual(shutdownOptions, [{ releaseOwnership: false, terminal: true }]);
+  assert.deepEqual(shutdownOptions, [{ releaseOwnership: false }]);
   assert.equal(application.state().state, "closed");
   release();
   await request;
 });
 
-test("JavaLspApplication daemon preflight rejects every unsafe path override before cleanup", async t => {
+test("JavaLspApplication starts with legacy JDT environment variables", async t => {
   const variables = ["JDTLS_DATA_DIR", "JDTLS_LOG_DIR", "JDTLS_EXTRA_ARGS"] as const;
   const previous = Object.fromEntries(variables.map(name => [name, process.env[name]]));
-  const previousIsolation = process.env.JAVA_LSP_ISOLATED_VALIDATION;
   t.after(() => {
     for (const name of variables) {
       if (previous[name] === undefined) {
@@ -134,16 +132,7 @@ test("JavaLspApplication daemon preflight rejects every unsafe path override bef
         process.env[name] = previous[name];
       }
     }
-    if (previousIsolation === undefined) {
-      delete process.env.JAVA_LSP_ISOLATED_VALIDATION;
-    } else {
-      process.env.JAVA_LSP_ISOLATED_VALIDATION = previousIsolation;
-    }
   });
-  // Isolated validation injects private JDTLS_* dirs as harness plumbing.
-  // Production HTTP daemon rejection is only meaningful without that marker.
-  delete process.env.JAVA_LSP_ISOLATED_VALIDATION;
-  for (const name of variables) delete process.env[name];
 
   for (const [name, value] of [
     ["JDTLS_DATA_DIR", "/tmp/shared-jdtls-data"],
@@ -160,12 +149,10 @@ test("JavaLspApplication daemon preflight rejects every unsafe path override bef
         return { scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] };
       }
     });
-    await assert.rejects(
-      () => application.initialize(),
-      name === "JDTLS_EXTRA_ARGS" ? /must not override -data/ : /rejects JDTLS_DATA_DIR\/JDTLS_LOG_DIR/
-    );
-    assert.equal(cleanupCalled, false);
-    delete process.env[name];
+    await application.initialize();
+    assert.equal(cleanupCalled, true);
+    assert.equal(application.state().state, "ready");
+    await application.close();
   }
 });
 
@@ -226,13 +213,14 @@ test("HTTP application prewarms pinned repos serially and skips unpinned or dupl
   await writeFile(path.join(dir, "projects.json"), JSON.stringify({
     aliases: [
       { id: "one", root: first, lspEnabled: true },
-      { id: "one-alias", root: first, lspEnabled: true },
-      { id: "skip", root: skipped, lspEnabled: false },
-      { id: "two", root: second, lspEnabled: true }
+      { id: "one-alias", root: first, pinned: true },
+      { id: "skip", root: skipped, lspEnabled: true, pinned: false },
+      { id: "two", root: second, lspEnabled: false, pinned: true }
     ]
   }));
   const events: string[] = [];
   let releaseFirst: () => void = () => undefined;
+  const firstStarted = deferred<void>();
   const firstGate = new Promise<void>(resolve => {
     releaseFirst = resolve;
   });
@@ -245,28 +233,27 @@ test("HTTP application prewarms pinned repos serially and skips unpinned or dupl
     runtimes: {
       initialize: async () => undefined,
       shutdownAll: async () => undefined,
-      forceTerminateOwnedJdtls: async () => undefined,
-      prewarmRepo: async (selector: { projectId?: string }, options?: { hydrate?: boolean }) => {
-        events.push(`start:${selector.projectId}:${options?.hydrate ? "hot" : "cold"}`);
-        if (selector.projectId === "one") await firstGate;
+      prewarmRepo: async (selector: { projectId?: string }) => {
+        events.push(`start:${selector.projectId}`);
+        if (selector.projectId === "one") {
+          firstStarted.resolve();
+          await firstGate;
+        }
         events.push(`end:${selector.projectId}`);
       }
     } as never
   });
-  await warmupInstalledJdks();
   await application.initialize();
   const prewarm = application.startPinnedRepoPrewarm();
-  for (let attempt = 0; attempt < 200 && !events.includes("start:one:cold"); attempt += 1) {
-    await new Promise(resolve => setTimeout(resolve, 5));
-  }
-  assert.deepEqual(events, ["start:one:cold"]);
+  await firstStarted.promise;
+  assert.deepEqual(events, ["start:one"]);
   releaseFirst();
   await prewarm;
-  assert.deepEqual(events, ["start:one:cold", "end:one", "start:two:cold", "end:two"]);
+  assert.deepEqual(events, ["start:one", "end:one", "start:two", "end:two"]);
   await application.close();
 });
 
-test("HTTP application prewarms pinned aliases without a hydrate hot-set", async () => {
+test("HTTP application logs pinned prewarm progress", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "java-lsp-prewarm-hot-"));
   await writeFile(path.join(dir, "projects.json"), JSON.stringify({
     aliases: [
@@ -274,7 +261,7 @@ test("HTTP application prewarms pinned aliases without a hydrate hot-set", async
       { id: "cipherlink", root: path.join(dir, "cipherlink"), lspEnabled: true }
     ]
   }));
-  const flags: Array<{ id?: string; hydrate?: boolean }> = [];
+  const flags: Array<{ id?: string }> = [];
   const originalError = console.error;
   const errors: string[] = [];
   console.error = (...args: unknown[]) => {
@@ -289,15 +276,13 @@ test("HTTP application prewarms pinned aliases without a hydrate hot-set", async
     runtimes: {
       initialize: async () => undefined,
       shutdownAll: async () => undefined,
-      forceTerminateOwnedJdtls: async () => undefined,
       prewarmRepo: async (selector: { projectId?: string }) => {
         flags.push({ id: selector.projectId });
       }
     } as never
   });
   try {
-    await warmupInstalledJdks();
-    await application.initialize();
+      await application.initialize();
     await application.startPinnedRepoPrewarm();
     assert.deepEqual(flags, [
       { id: "lishuedu" },
@@ -331,7 +316,6 @@ test("HTTP application continues pinned prewarm after a per-repo failure", async
     runtimes: {
       initialize: async () => undefined,
       shutdownAll: async () => undefined,
-      forceTerminateOwnedJdtls: async () => undefined,
       prewarmRepo: async (selector: { projectId?: string }) => {
         events.push(selector.projectId || "");
         if (selector.projectId === "one") throw new Error("first pin failed");
@@ -339,8 +323,7 @@ test("HTTP application continues pinned prewarm after a per-repo failure", async
     } as never
   });
   try {
-    await warmupInstalledJdks();
-    await application.initialize();
+      await application.initialize();
     await application.startPinnedRepoPrewarm();
     assert.deepEqual(events, ["one", "two"]);
     await application.close();

@@ -11,7 +11,15 @@ import { readIndexCounts, readMeta, readSourceRootCounts } from "../../index-bui
 import { DELTA_DEPTH_META, EXTRACTOR_VERSION_META, LAYOUT_FINGERPRINT_META } from "../build-fingerprint.js";
 import { schemaVersionsMatch } from "../sql/schema.js";
 import type { DetailedEntitySearchResult, EntityHit, EntitySearchMode, EntitySearchScope } from "../entity-search.js";
-import { bundleToFrameworkFileFacts } from "../../agent-router/framework-index-view.js";
+import {
+  bundleToFrameworkFileFacts,
+  MAX_DECLARATION_IDS_PER_CALL,
+  relativePathOfDeclarationId,
+  toFrameworkFieldDeclaration,
+  toFrameworkMethodDeclaration,
+  toFrameworkTypeDeclaration,
+  type FrameworkDeclarations
+} from "../../agent-router/framework-index-view.js";
 import { bundleToSourceFacts } from "../../agent-router/router-facts.js";
 import type { EvidenceSourcesResult, RouterFileProjection } from "../java-index-client-api.js";
 import { resolvedPathWithinRepo } from "../java-index-file-parse.js";
@@ -22,13 +30,16 @@ import type {
   GraphReachable,
   IndexedReadRangeRequest, IndexedReadRangeResult,
   IndexedReference,
+  JavaFieldFacts,
   JavaFileBundle,
+  JavaMethodFacts,
   JavaTypeFacts,
   JavaTypeLookupResult,
   MyBatisResourceByNamespaceBatch,
   SourceRootCoverage,
   StaticEdgeKind
 } from "../index-types.js";
+import { javaParameterId, METHOD_ID_PREFIX } from "../stable-id.js";
 import type { MyBatisMapperResourceFacts } from "../mybatis-types.js";
 import type { ContentEntry } from "../sql/snapshot-manifest.js";
 import { close as closeDb, openImmutableIndexDb, prepareCached, type IndexDatabase } from "../sql/driver.js";
@@ -72,6 +83,7 @@ export type QueryOps = {
   calleesBatch: { args: { methodIds: string[]; limit: number }; result: Array<{ methodId: string; callees: IndexedReference[] }> };
   methodsWithParameterTypes: { args: { typeIds: string[]; limit: number }; result: string[] };
   routerFacts: { args: { repoRoot: string; relativePaths: string[] }; result: RouterFileProjection[] };
+  declarationsById: { args: { ids: string[] }; result: FrameworkDeclarations };
   files: { args: { relativePaths: string[] }; result: JavaFileBundle[] };
   readRanges: { args: { repoRoot: string; requests: ReadRangeRequest[] }; result: IndexedReadRangeResult[] };
   myBatisResource: { args: { relativePath: string }; result: MyBatisMapperResourceFacts | undefined };
@@ -205,6 +217,45 @@ async function verifiedSource(repoRoot: string, relativePath: string, expectedHa
   return contentHashOf(bytes) === expectedHash ? { state: "ok", content: bytes.toString("utf8") } : { state: "changed" };
 }
 
+function declarationFacts(store: SqlFactsStore, id: string): JavaTypeFacts | JavaMethodFacts | JavaFieldFacts | undefined {
+  if (id.startsWith(METHOD_ID_PREFIX)) return store.methodsById.get(id);
+  if (id.startsWith("field:")) return store.fieldsById.get(id);
+  return store.typesById.get(id);
+}
+
+function queryDeclarationsById(store: SqlFactsStore, ids: readonly string[]): FrameworkDeclarations {
+  const unique = [...new Set(ids)];
+  const missingIds: string[] = [];
+  const declarations = unique.slice(0, MAX_DECLARATION_IDS_PER_CALL).flatMap(id => {
+    const relativePath = relativePathOfDeclarationId(id);
+    const facts = relativePath ? declarationFacts(store, id) : undefined;
+    if (relativePath && facts) return [{ id, relativePath, facts }];
+    missingIds.push(id);
+    return [];
+  });
+  const annotatedIds: string[] = [];
+  for (const { id, facts } of declarations) {
+    if (facts.annotations.length > 0) annotatedIds.push(id);
+    if ("methodId" in facts) {
+      facts.parameters.forEach((parameter, index) => {
+        if (parameter.annotations.length > 0) annotatedIds.push(javaParameterId(id, index));
+      });
+    }
+  }
+  const edges = store.annotatedWithEdgesFor(annotatedIds);
+  const result: FrameworkDeclarations = {
+    types: [], fields: [], methods: [],
+    missingIds: [...missingIds, ...unique.slice(MAX_DECLARATION_IDS_PER_CALL)],
+    truncated: unique.length > MAX_DECLARATION_IDS_PER_CALL
+  };
+  for (const { facts, relativePath } of declarations) {
+    if ("typeId" in facts) result.types.push(toFrameworkTypeDeclaration(facts, relativePath, edges));
+    else if ("methodId" in facts) result.methods.push(toFrameworkMethodDeclaration(facts, relativePath, edges));
+    else result.fields.push(toFrameworkFieldDeclaration(facts, relativePath, edges));
+  }
+  return result;
+}
+
 /** Runs one operation against one sealed snapshot. `remainingMs` bounds the budgeted scans. */
 export async function runQueryOp<K extends QueryOpName>(
   conn: SnapshotConnection,
@@ -236,14 +287,15 @@ const OPS: Impl = {
     source: bundleToSourceFacts(repoRoot, bundle),
     framework: bundleToFrameworkFileFacts(bundle)
   })),
+  declarationsById: (conn, { ids }) => queryDeclarationsById(conn.store, ids),
   files: (conn, { relativePaths }) => conn.store.files(relativePaths),
   readRanges: async (conn, { repoRoot, requests }) => Promise.all(requests.map(async request => {
-    const bundle = request.relativePath.endsWith(".java") ? conn.store.files([request.relativePath])[0] : undefined;
-    const resource = bundle ? undefined : conn.store.myBatisResource(request.relativePath);
-    const source = await verifiedSource(repoRoot, request.relativePath, bundle?.file.contentHash ?? resource?.contentHash);
+    const javaFacts = request.relativePath.endsWith(".java") ? conn.store.readRangeFacts(request.relativePath) : undefined;
+    const resource = javaFacts ? undefined : conn.store.myBatisResource(request.relativePath);
+    const source = await verifiedSource(repoRoot, request.relativePath, javaFacts?.contentHash ?? resource?.contentHash);
     // §2.3.6: a live file whose bytes differ from the held snapshot gets no ranges, only an explicit gap.
     if (source.state !== "ok") return { file: request.file, ranges: [], ...(source.state === "changed" ? { sourceChanged: true } : {}) };
-    return { ...readRangesFor(bundle, resource, source.content, request.positions, request.callerRanges), file: request.file };
+    return { ...readRangesFor(javaFacts, resource, source.content, request.positions, request.callerRanges), file: request.file };
   })),
   myBatisResource: (conn, { relativePath }) => conn.store.myBatisResource(relativePath),
   myBatisResourcesByNamespace: (conn, { namespaces }) => namespaces.map(namespace => {

@@ -7,7 +7,7 @@ import path from "node:path";
 import { sha256 } from "./ilv2-mac-contracts.mjs";
 import { convertDataset } from "./ilv2-mac-eval-dataset.mjs";
 import { evalFixture, removeTree } from "./ilv2-mac-eval-fixture.mjs";
-import { CORE_EXCEEDED_GAP, IMPACT_CONFIGS, compactSpanKeys, diagnosticSpanKeys, labelTarget, observeTask, projectionMismatches, runImpactDiagnosis } from "./ilv2-impact-budget-diagnosis.mjs";
+import { CORE_EXCEEDED_GAP, IMPACT_CONFIGS, compactSpanKeys, diagnosticSpanKeys, labelTarget, observeTask, projectionMismatches, receiptsFor, runImpactDiagnosis } from "./ilv2-impact-budget-diagnosis.mjs";
 
 const coreGap = `${CORE_EXCEEDED_GAP}; lower-value core files were omitted.`;
 const impact = ({ selected, pool, gaps = [] }) => ({
@@ -18,6 +18,17 @@ const impact = ({ selected, pool, gaps = [] }) => ({
     readPlan: selected.map(([file, s, e]) => ({ fileId: `F${pool.findIndex(([name]) => name === file) + 1}`, ranges: [{ startLine: s, endLine: e }] })),
     evidenceGaps: gaps, freshness: { coverage: "COMPLETE" }, semantic: { completion: "COMPLETE" }, status: null
   }
+});
+
+test("impact-only replay charges the product reader's complete final line against frozen gold", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "impact-eof-"));
+  t.after(() => removeTree(dir));
+  const text = "类\nb\n";
+  await writeFile(path.join(dir, "A.java"), text);
+  const C0 = impact({ selected: [["A.java", 1, 2]], pool: [["A.java", "IMP"]] });
+  const { receipts } = await receiptsFor({ terms: [{ term: "a", symbolBytes: 0, symbol: {}, impacts: { C0 } }] }, "C0", dir);
+  assert.deepEqual(receipts, [{ source: "impact", path: "A.java", ordinal: 1, term: "a", atMs: 0,
+    startLine: 1, endLine: 3, text, bytes: Buffer.byteLength(text), sha256: sha256(text) }]);
 });
 
 test("compact and diagnostic projections are compared span by span", () => {

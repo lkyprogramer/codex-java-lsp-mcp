@@ -33,6 +33,7 @@ export type RgCommandSummary = {
   elapsedMs: number;
   files: CandidateFile[];
   cacheHit: boolean;
+  commandStarted: boolean;
   /** Whether the underlying search actually finished; gates caching. */
   completion: Completion;
 };
@@ -137,6 +138,7 @@ export function summaryFromSearchResult(input: SummaryFromSearchResultInput): Rg
     elapsedMs: Math.round(input.result.elapsedMs),
     files,
     cacheHit: false,
+    commandStarted: input.result.commandStarted === true,
     completion: input.result.completion
   };
 }

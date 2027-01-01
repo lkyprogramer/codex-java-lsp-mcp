@@ -35,9 +35,7 @@ import {
   MAX_FRAMEWORK_MYBATIS_NAMESPACES,
   bundleToFrameworkFileFacts,
   bundlesToRequestedDeclarations,
-  ownerTypeIdOf,
-  relativePathOfLocalTypeId,
-  relativePathOfNamedTypeId,
+  relativePathOfDeclarationId,
   type FrameworkCallees,
   type FrameworkDeclarations,
   type FrameworkFileFacts,
@@ -74,22 +72,10 @@ import {
   MAX_COLD_DECLARATION_FQN_RETRIES
 } from "./router-java-index-cold.js";
 
-
 /** Bounds a single marker file read (e.g. pom.xml) - repositoryMarkers is meant for small dependency-declaration files, not arbitrary large sources. */
 const REPOSITORY_MARKER_MAX_BYTES = 65_536;
 
-// declarationsById is a bounded, batched lookup, not an arbitrary bulk
-// export: an uncapped id list (e.g. every callee of a hot method) could
-// resolve to hundreds of distinct files and pull their full bundles across
-// the worker IPC boundary in one call. The id cap itself is
-// MAX_DECLARATION_IDS_PER_CALL, exported from framework-index-view.ts so a
-// batching caller can chunk against the same number instead of duplicating
-// it; MAX_DECLARATION_PATHS is a second, independent bound purely internal
-// to this method (how many distinct files the bounded ids may still resolve
-// into), so it stays local.
-const MAX_DECLARATION_PATHS = 64;
-// RgRunner may spend up to 100 ms escalating a timed-out child; a 1 s stage
-// keeps no-budget foreground discovery within a 1.2 s wall-clock envelope.
+// Allow up to 100 ms of child cleanup beyond the 1 s fallback scan.
 const FOREGROUND_IMPLEMENTATION_SCAN_MS = 1_000;
 const MAX_FOREGROUND_IMPLEMENTATION_MATCHES = 64;
 const MAX_FOREGROUND_IMPLEMENTATION_RAW_BYTES = 2 * 1024 * 1024;
@@ -798,6 +784,9 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
         });
       }
     } catch (error) {
+      // Request providers need the original stop error to identify its deadline owner.
+      const { budget, signal } = this.currentRequestOptions();
+      if (budget || signal) rethrowIfTerminal(error);
       if (this.isStaleGeneration(generation)) {
         for (const absolutePath of absolutePaths) outcomes.set(absolutePath, generationMismatchItem(absolutePath));
         return outcomes;
@@ -979,8 +968,9 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     try {
       const simpleName = typeName.slice(typeName.lastIndexOf(".") + 1);
       if (!/^[A-Za-z_$][\w$]*$/.test(simpleName)) return fallback;
-      const parentBudget = this.currentRequestOptions().budget
-        ?? DeadlineBudget.fromTimeout(FOREGROUND_IMPLEMENTATION_SCAN_MS);
+      const { budget, signal } = this.currentRequestOptions();
+      const scanBudget = (budget ?? DeadlineBudget.fromTimeout(FOREGROUND_IMPLEMENTATION_SCAN_MS))
+        .forStage(FOREGROUND_IMPLEMENTATION_SCAN_MS);
       const runner = new RgRunner({
         prefixArgs: ["--multiline"],
         maxPositionsPerFile: 1,
@@ -995,25 +985,23 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
         roots,
         globs: ["*.java"],
         pattern: `\\b(?:implements|extends)\\b[^{};]{0,${MAX_FOREGROUND_IMPLEMENTATION_CLAUSE_BYTES}}(?:^|[^A-Za-z0-9_$])${escaped}(?:$|[^A-Za-z0-9_$])`
-      }, parentBudget.forStage(FOREGROUND_IMPLEMENTATION_SCAN_MS));
-      const reusableScan = result.completion === "COMPLETE" || result.completion === "PARTIAL_LIMIT";
-      const candidates = result.files
-        .map(item => item.absolutePath)
+      }, scanBudget, signal);
+      budget?.throwIfExpired("java-index.foreground-implementers");
+      const candidates = result.files.map(item => item.absolutePath)
         .sort((left, right) => left.localeCompare(right))
         .slice(0, MAX_FOREGROUND_IMPLEMENTATION_MATCHES);
-      if (candidates.length === 0) {
-        if (reusableScan) this.foregroundImplementationScans.add(scanKey);
-        return fallback;
+      let implementers = fallback;
+      if (candidates.length > 0) {
+        await this.ensureFresh(candidates, this.generation);
+        // Bypass the pre-refresh RPC memo.
+        const retried = await this.client.queryImplementers(typeId, limit, this.currentRequestOptions());
+        implementers = mergeTypes(fallback, retried).slice(0, limit);
       }
-      await this.ensureFresh(candidates, this.generation);
-      // See retryColdExactTypeLookups: do not reuse the pre-refresh empty RPC.
-      const retried = await this.client.queryImplementers(typeId, limit, this.currentRequestOptions());
-      if (reusableScan) this.foregroundImplementationScans.add(scanKey);
-      return mergeTypes(fallback, retried).slice(0, limit);
+      if (result.completion === "COMPLETE") this.foregroundImplementationScans.add(scanKey);
+      return implementers;
     } catch (error) {
       rethrowIfTerminal(error);
-      // Candidate discovery is opportunistic and cannot turn a valid partial
-      // lookup into a request failure or an authoritative negative result.
+      // An opportunistic scan failure leaves the initial lookup usable.
       return fallback;
     }
   }
@@ -1196,17 +1184,19 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     await this.ensureOpened(this.generation);
     const uniqueIds = unique([...ids]);
     const boundedIds = uniqueIds.slice(0, MAX_DECLARATION_IDS_PER_CALL);
-    const relativePaths = new Set<string>();
+    const pathById = new Map<string, string>();
     for (const id of boundedIds) {
-      const ownerTypeId = ownerTypeIdOf(id);
-      const relativePath = ownerTypeId && (relativePathOfLocalTypeId(ownerTypeId) ?? relativePathOfNamedTypeId(ownerTypeId));
-      if (relativePath) relativePaths.add(relativePath);
+      const relative = relativePathOfDeclarationId(id);
+      if (relative) pathById.set(id, path.resolve(this.repoRoot, relative));
     }
-    const boundedPaths = [...relativePaths].slice(0, MAX_DECLARATION_PATHS);
-    const absolutePaths = boundedPaths.map(relative => path.resolve(this.repoRoot, relative));
+    const absolutePaths = [...new Set(pathById.values())];
     const held = this.heldProjections(absolutePaths, this.frameworkFactsByPath);
     const missing = absolutePaths.filter(file => !held.has(file));
-    const bundles = missing.length ? await this.queryFiles(missing) : [];
+    let bundles: (FrameworkDeclarations | JavaFileBundle)[] = [];
+    if (missing.length && this.client.snapshotId !== undefined && this.client.queryDeclarationsById) {
+      const uncachedIds = [...pathById].filter(([, file]) => !held.has(file)).map(([id]) => id);
+      bundles = [await this.client.queryDeclarationsById(uncachedIds, this.currentRequestOptions())];
+    } else if (missing.length) bundles = await this.queryFiles(missing);
     const result = bundlesToRequestedDeclarations([...held.values(), ...bundles], boundedIds);
     return {
       ...result,
@@ -1279,39 +1269,41 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     return result;
   }
 
-  /**
-   * Small, direct filesystem reads of caller-specified files - no worker
-   * round-trip, no directory scan, so an inactive/no-framework repo's cost
-   * here is exactly the handful of reads the caller chooses to make (e.g.
-   * a Spring pack checking pom.xml/build.gradle for a dependency string).
-   */
+  /** Read only the marker files the caller names, without an index round-trip. */
   async repositoryMarkers(relativePaths: readonly string[]): Promise<Map<string, string>> {
-    const requestOptions = this.currentRequestOptions();
-    requestOptions.budget?.throwIfExpired("java-index.repository-markers");
+    const { budget, signal } = this.currentRequestOptions();
+    const stage = "java-index.repository-markers";
+    const checkActive = () => {
+      if (signal?.aborted) throw new JavaIntelligenceError("CANCELLED", `Caller cancelled ${stage}`, signal.reason);
+      budget?.throwIfExpired(stage);
+    };
+    const deadline = budget ? new AbortController() : undefined;
+    const readSignal = deadline && signal ? AbortSignal.any([deadline.signal, signal]) : deadline?.signal ?? signal;
     const result = new Map<string, string>();
     for (const relativePath of relativePaths) {
-      requestOptions.budget?.throwIfExpired("java-index.repository-markers");
+      checkActive();
       const cached = this.repositoryMarkerCache.get(relativePath);
       if (cached !== undefined) {
         if (cached !== null) result.set(relativePath, cached);
         continue;
       }
       try {
-        const readOperation = readFile(path.resolve(this.repoRoot, relativePath));
-        const content = requestOptions.budget
-          ? await requestOptions.budget.race("java-index.repository-markers", readOperation)
-          : await readOperation;
+        const readOperation = readFile(path.resolve(this.repoRoot, relativePath), { signal: readSignal });
+        const content = await (budget?.race(stage, readOperation, undefined, () => deadline?.abort()) ?? readOperation);
+        checkActive();
         // The bound is in bytes; StringDecoder holds back a character split by the cut.
         const bounded = new StringDecoder("utf8").write(content.subarray(0, REPOSITORY_MARKER_MAX_BYTES));
         this.repositoryMarkerCache.set(relativePath, bounded);
         result.set(relativePath, bounded);
       } catch (error) {
-        if (error instanceof JavaIntelligenceError) throw error;
+        rethrowIfTerminal(error);
+        checkActive();
         // Only a missing file is a stable "absent"; a transient error (EMFILE, EACCES, ...) is retried next time.
         const code = (error as NodeJS.ErrnoException).code;
         if (code === "ENOENT" || code === "ENOTDIR") this.repositoryMarkerCache.set(relativePath, null);
       }
     }
+    checkActive();
     return result;
   }
 

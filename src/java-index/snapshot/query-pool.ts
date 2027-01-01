@@ -1,6 +1,5 @@
 import type { ChildProcess } from "node:child_process";
 import type { DeadlineBudget } from "../../runtime/deadline-budget.js";
-import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
 
 /** Owner lease token: release is synchronous and non-throwing. */
 export type QueryLease = { readonly snapshotId: string; release(): void };
@@ -413,33 +412,4 @@ export class QueryPool<T> {
     pending.task.signal?.removeEventListener("abort", pending.abort);
     pending.resolve(outcome);
   }
-}
-
-/** Cancel only this caller's waiting right. The scheduler owns the shared job. */
-export function waitForSharedBuild<T>(shared: Promise<T>, budget: DeadlineBudget, signal?: AbortSignal): Promise<T> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let timer: NodeJS.Timeout | undefined;
-    const finish = (complete: () => void) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      signal?.removeEventListener("abort", abort);
-      complete();
-    };
-    const abort = () => finish(() => reject(new JavaIntelligenceError("CANCELLED", "Caller cancelled shared build wait")));
-    const expiry = () => {
-      if (budget.expired()) finish(() => reject(new JavaIntelligenceError("DEADLINE_EXCEEDED", "Shared build wait exceeded caller deadline")));
-      else timer = setTimeout(expiry, budget.remainingMs(2_147_483_647));
-    };
-    // Always observe shared rejection, including an already-expired caller.
-    const deliver = (complete: () => void) => budget.expired() ? expiry() : finish(complete);
-    shared.then(value => deliver(() => resolve(value)), error => deliver(() => reject(error)));
-    if (signal?.aborted) abort();
-    else if (budget.expired()) expiry();
-    else {
-      signal?.addEventListener("abort", abort, { once: true });
-      timer = setTimeout(expiry, budget.remainingMs(2_147_483_647));
-    }
-  });
 }

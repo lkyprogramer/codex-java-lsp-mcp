@@ -8,6 +8,7 @@ import type { ImpactOptions, ResolvedAnchor, RouterPosition } from "../agent-typ
 import type { EvidenceSignal } from "./evidence.js";
 import { JavaIntelligenceError } from "../runtime/intelligence-error.js";
 import type { DeadlineBudget } from "../runtime/deadline-budget.js";
+import { providerBudgetExpired, rethrowProviderBatchTerminal, rethrowProviderRequestFailure, throwIfProviderRequestStopped } from "./provider-budget.js";
 import {
   calleeNamesFromRelations,
   isSpringBootApplicationType,
@@ -38,6 +39,8 @@ export type CollectTypeReferenceSignalsInput = {
   readonly metrics: TypeReferenceMetrics;
   readonly javaIndex: RouterIndex;
   readonly budget?: DeadlineBudget;
+  readonly parentBudget?: DeadlineBudget;
+  readonly signal?: AbortSignal;
   readonly generation?: number;
   readonly existingCandidatePaths: readonly string[];
   readonly providerId: string;
@@ -105,18 +108,15 @@ export async function collectTypeReferenceSignals(
       referenceTypeName: anchor.className || path.basename(anchor.absolutePath, ".java")
     } satisfies TypeReferenceAnchorPlan));
   const outcome = newTypeReferenceOutcome();
-  if (input.budget?.expired()) {
-    for (const plan of plans) recordBudgetDeadline(outcome, plan.anchor.id);
-    return materializeResult([], outcome);
-  }
   const anchorFacts = await loadAnchorFacts(input, plans, outcome);
+  throwIfProviderRequestStopped(input, "type reference lookup");
   const knownPaths = new Set(input.existingCandidatePaths);
   const evidence: EvidenceSignal[] = [];
 
   if (terminalOutcome(outcome)) return materializeResult(evidence, outcome);
 
   for (const plan of plans) {
-    if (input.budget?.expired()) {
+    if (providerBudgetExpired(input, "type reference lookup")) {
       recordBudgetDeadline(outcome, plan.anchor.id);
       break;
     }
@@ -136,7 +136,7 @@ export async function collectTypeReferenceSignals(
       });
       input.metrics.scannedPatterns += 1;
     } catch (error) {
-      recordOperationFailure(outcome, plan.anchor.id, "direct reference lookup", error);
+      recordOperationFailure(input, outcome, plan.anchor.id, "direct reference lookup", error);
       if (terminalOutcome(outcome)) {
         evidence.push(...materializeDrafts(input, drafts, pathOrder));
         break;
@@ -164,7 +164,7 @@ export async function collectTypeReferenceSignals(
     }
 
     input.metrics.scannedPatterns += 1;
-    if (input.budget?.expired()) {
+    if (providerBudgetExpired(input, "type reference lookup")) {
       recordBudgetDeadline(outcome, plan.anchor.id);
       evidence.push(...materializeDrafts(input, drafts, pathOrder));
       break;
@@ -173,7 +173,7 @@ export async function collectTypeReferenceSignals(
     try {
       definitions = await input.javaIndex.findTypeDefinitions(referencedTypes, 20, true);
     } catch (error) {
-      recordOperationFailure(outcome, plan.anchor.id, "definition lookup", error);
+      recordOperationFailure(input, outcome, plan.anchor.id, "definition lookup", error);
       evidence.push(...materializeDrafts(input, drafts, pathOrder));
       if (terminalOutcome(outcome)) break;
       continue;
@@ -199,7 +199,7 @@ export async function collectTypeReferenceSignals(
       const qualifiedTypeName = definition.packageName
         ? `${definition.packageName}.${definition.typeName}`
         : definition.typeName;
-      if (input.budget?.expired()) {
+      if (providerBudgetExpired(input, "type reference lookup")) {
         recordBudgetDeadline(outcome, plan.anchor.id);
         stopAfterPlan = true;
         break;
@@ -229,14 +229,14 @@ export async function collectTypeReferenceSignals(
           knownPaths.add(implementation.absolutePath);
         }
       } catch (error) {
-        recordOperationFailure(outcome, plan.anchor.id, "implementer lookup", error);
+        recordOperationFailure(input, outcome, plan.anchor.id, "implementer lookup", error);
         if (terminalOutcome(outcome)) {
           stopAfterPlan = true;
           break;
         }
       }
     }
-    if (!stopAfterPlan && !input.budget?.expired() && needsAnchorBootApplication(facts, preferredImplementers)) {
+    if (!stopAfterPlan && !providerBudgetExpired(input, "type reference lookup") && needsAnchorBootApplication(facts, preferredImplementers)) {
       try {
         const application = await discoverAnchorBootApplication(input, facts);
         if (application) {
@@ -246,7 +246,7 @@ export async function collectTypeReferenceSignals(
           knownPaths.add(application.absolutePath);
         }
       } catch (error) {
-        recordOperationFailure(outcome, plan.anchor.id, "boot application lookup", error);
+        recordOperationFailure(input, outcome, plan.anchor.id, "boot application lookup", error);
         if (terminalOutcome(outcome)) stopAfterPlan = true;
       }
     }
@@ -254,6 +254,7 @@ export async function collectTypeReferenceSignals(
     if (stopAfterPlan) break;
   }
 
+  throwIfProviderRequestStopped(input, "type reference lookup");
   return materializeResult(evidence, outcome);
 }
 
@@ -286,11 +287,11 @@ async function loadAnchorFacts(
   outcome: TypeReferenceOutcome
 ): Promise<Map<string, JavaSourceFacts>> {
   const factsByAnchor = new Map<string, JavaSourceFacts>();
-  if (plans.length === 0) return factsByAnchor;
-  if (input.budget?.expired()) {
+  if (providerBudgetExpired(input, "type reference lookup")) {
     for (const plan of plans) recordBudgetDeadline(outcome, plan.anchor.id);
     return factsByAnchor;
   }
+  if (plans.length === 0) return factsByAnchor;
   if (input.javaIndex.factsForFiles) {
     try {
       const result = await input.javaIndex.factsForFiles(plans.map(plan => plan.anchor.absolutePath), input.generation);
@@ -300,24 +301,24 @@ async function loadAnchorFacts(
         if (item?.state === "FOUND") {
           factsByAnchor.set(plan.anchor.id, item.facts);
         } else {
-          recordFactsItemOutcome(outcome, plan.anchor.id, item);
+          recordFactsItemOutcome(input, outcome, plan.anchor.id, item);
         }
       }
       return factsByAnchor;
     } catch (error) {
-      for (const plan of plans) recordOperationFailure(outcome, plan.anchor.id, "facts batch", error);
+      for (const plan of plans) recordOperationFailure(input, outcome, plan.anchor.id, "facts batch", error);
       return factsByAnchor;
     }
   }
   for (const plan of plans) {
-    if (input.budget?.expired()) {
+    if (providerBudgetExpired(input, "type reference lookup")) {
       recordBudgetDeadline(outcome, plan.anchor.id);
       break;
     }
     try {
       factsByAnchor.set(plan.anchor.id, await input.javaIndex.factsFor(plan.anchor.absolutePath, input.generation));
     } catch (error) {
-      recordOperationFailure(outcome, plan.anchor.id, "anchor facts", error);
+      recordOperationFailure(input, outcome, plan.anchor.id, "anchor facts", error);
     }
   }
   return factsByAnchor;
@@ -334,6 +335,7 @@ function newTypeReferenceOutcome(): TypeReferenceOutcome {
 }
 
 function recordFactsItemOutcome(
+  input: CollectTypeReferenceSignalsInput,
   outcome: TypeReferenceOutcome,
   anchorId: string,
   item: FactsForFileItem | undefined
@@ -343,6 +345,7 @@ function recordFactsItemOutcome(
     : item?.state === "MISSING"
       ? item.reason
       : "INDEX_INCOMPLETE";
+  rethrowProviderBatchTerminal(input, item, `typeReference ${anchorId}`);
   if (reason === "DEADLINE_EXCEEDED") outcome.deadlineExceededAnchorIds.add(anchorId);
   else if (reason === "CANCELLED") outcome.cancelledAnchorIds.add(anchorId);
   else if (reason === "QUERY_FAILED") outcome.failedAnchorIds.add(anchorId);
@@ -351,11 +354,13 @@ function recordFactsItemOutcome(
 }
 
 function recordOperationFailure(
+  input: CollectTypeReferenceSignalsInput,
   outcome: TypeReferenceOutcome,
   anchorId: string,
   operation: string,
   error: unknown
 ): void {
+  rethrowProviderRequestFailure(input, error, "type reference lookup");
   if (error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED") {
     outcome.deadlineExceededAnchorIds.add(anchorId);
   } else if (error instanceof JavaIntelligenceError && error.code === "CANCELLED") {

@@ -17,15 +17,18 @@ function checkedPath(root: string, absolutePath: string, resolved: string): stri
 }
 /** A bounded attempt, never retries until a workspace becomes quiet. */
 export async function captureSource(repoRoot: string, absolutePath: string): Promise<SourceCapture> {
- // The root is resolved once per capture: every file of a full build or a seed verify comes through here.
- const root = await realpath(repoRoot);
- const readable = await resolvedWithin(root, absolutePath);
+ return captureSourceWithin(await realpath(repoRoot), absolutePath);
+}
+
+/** The caller already holds the root's canonical path. Each candidate still has to resolve within it. */
+export async function captureSourceWithin(canonicalRoot: string, absolutePath: string): Promise<SourceCapture> {
+ const readable = await resolvedWithin(canonicalRoot, absolutePath);
  const fd = await open(readable, "r");
  try {
   const before = await fd.stat({ bigint: true }); const bytes = await fd.readFile(); const after = await fd.stat({ bigint: true });
   const observed = fileStatOf(before);
   const stable = Number(before.size) === bytes.length && JSON.stringify(observed) === JSON.stringify(fileStatOf(after));
-  return {repoRoot: root,inputPath:path.resolve(absolutePath),bytes,contentHash:createHash("sha256").update(bytes).digest("hex"),...(stable ? {observed} : {})};
+  return {repoRoot: canonicalRoot,inputPath:path.resolve(absolutePath),bytes,contentHash:createHash("sha256").update(bytes).digest("hex"),...(stable ? {observed} : {})};
  } finally {await fd.close();}
 }
 
@@ -34,9 +37,12 @@ export async function captureSource(repoRoot: string, absolutePath: string): Pro
  * Unlike captureSource it keeps no bytes and takes no fd stat pair: the caller lstats the path around
  * the read and caches the hash only when that stat key did not move.
  */
-export async function hashSourceWithin(canonicalRoot: string, absolutePath: string): Promise<string> {
+export async function hashSourceWithin(canonicalRoot: string, absolutePath: string): Promise<{ hash: string; bytes: number }> {
  const fd = await open(await resolvedWithin(canonicalRoot, absolutePath), "r");
- try {return createHash("sha256").update(await fd.readFile()).digest("hex");} finally {await fd.close();}
+ try {
+  const bytes = await fd.readFile();
+  return { hash: createHash("sha256").update(bytes).digest("hex"), bytes: bytes.length };
+ } finally {await fd.close();}
 }
 
 export function fileStatOf(info: BigIntStats): FileStat {
@@ -52,7 +58,7 @@ export function isMissing(error: unknown): boolean {
   return code === "ENOENT" || code === "ENOTDIR";
 }
 
-export type SourceHash = { index: number; hash: string; key?: string };
+export type SourceHash = { index: number; hash: string; bytes: number; key?: string };
 
 /** Worker only. Like hashSourceWithin, verify the path under the canonical root before reading it.
  * A change during capture still contributes its bytes but never populates the stat cache. */
@@ -64,10 +70,11 @@ export function hashSourcesSync(root: string, paths: readonly string[]): SourceH
       const before = lstatSync(absolute, { bigint: true });
       if (!before.isFile()) continue;
       const file = checkedPath(root, absolute, realpathSync.native(absolute));
-      const hash = createHash("sha256").update(readFileSync(file)).digest("hex");
+      const bytes = readFileSync(file);
+      const hash = createHash("sha256").update(bytes).digest("hex");
       const key = statKey(before);
       const after = lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
-      result.push({ index, hash, ...(after && statKey(after) === key ? { key } : {}) });
+      result.push({ index, hash, bytes: bytes.length, ...(after && statKey(after) === key ? { key } : {}) });
     } catch (error) {
       if (!isMissing(error)) throw error;
       // A deleted member is absent from this census. Its wake-up also survives the round cut.

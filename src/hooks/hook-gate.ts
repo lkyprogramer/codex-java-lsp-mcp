@@ -1,13 +1,11 @@
 #!/usr/bin/env node
 // input: Codex hook JSON on stdin.
 // output: Hook JSON that silently continues or adds compact non-blocking Java advice.
-// pos: Out-of-process advisory gate; shares AliasRegistry, RepoResolver, and build-root detection.
+// pos: Out-of-process advisory gate; uses local build-root detection.
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { AliasRegistry } from "../alias-registry.js";
 import { canonicalPath } from "../path-utils.js";
 import { findBuildRoot } from "../repo-layout.js";
-import { RepoResolver, type LspEnablement } from "../repo-resolver.js";
 import { WorktreeIdentityCache } from "../worktree-identity.js";
 
 type HookPayload = {
@@ -20,11 +18,6 @@ type HookPayload = {
   message?: string;
   input?: string;
 };
-
-type RepoCapability =
-  | { kind: "lsp-enabled"; repoRoot: string; matchedBy: LspEnablement["matchedBy"] }
-  | { kind: "static-only"; repoRoot: string }
-  | { kind: "skip" };
 
 const JAVA_FILE_RE = /\.java\b/i;
 const JAVA_SYMBOL_RE = /\b[A-Z][A-Za-z0-9_$]*#[A-Za-z_$][A-Za-z0-9_$]*/;
@@ -41,43 +34,18 @@ const cwd = payload.cwd || payload.working_directory || payload.workspace_root |
 const prompt = payload.prompt || payload.user_prompt || payload.userPrompt || payload.message || payload.input || "";
 
 try {
-  const registry = new AliasRegistry();
-  await registry.reloadIfChanged();
-  const resolver = new RepoResolver(registry);
-  const identities = new WorktreeIdentityCache();
-  const [lsp, identity] = await Promise.all([
-    resolver.resolveEnablement(cwd),
-    identities.resolve(cwd)
-  ]);
-  const capability = classifyRepoCapability(cwd, lsp);
-  if (capability.kind === "skip" || !matchesJavaPrompt(prompt)) {
+  const root = matchesJavaPrompt(prompt) && findBuildRoot(path.resolve(cwd));
+  if (!root) {
     writeContinue();
   } else {
-    writeAdvice(advisorMessage(capability, identity.isLinkedWorktree));
+    const repoRoot = canonicalPath(root);
+    const identity = await new WorktreeIdentityCache().resolve(repoRoot);
+    const worktree = identity.isLinkedWorktree ? ", Git worktree" : "";
+    writeAdvice(`JAVA_LSP_ADVISOR: repoRoot="${repoRoot}" [static-only${worktree}]; use java_symbol/java_impact.`);
   }
 } catch {
   // Advisory hook must never block prompt submission on unexpected filesystem or config errors.
   writeContinue();
-}
-
-function classifyRepoCapability(cwdPath: string, lsp: LspEnablement): RepoCapability {
-  if (lsp.matchedBy === "conflict") {
-    return { kind: "skip" };
-  }
-  if (lsp.enabled) {
-    return { kind: "lsp-enabled", repoRoot: lsp.effectiveRepoRoot, matchedBy: lsp.matchedBy };
-  }
-  const buildRoot = findBuildRoot(path.resolve(cwdPath));
-  if (buildRoot) {
-    return { kind: "static-only", repoRoot: canonicalPath(buildRoot) };
-  }
-  return { kind: "skip" };
-}
-
-function advisorMessage(capability: Exclude<RepoCapability, { kind: "skip" }>, linkedWorktree: boolean): string {
-  const mode = capability.kind === "lsp-enabled" ? "lsp" : "static-only";
-  const worktree = linkedWorktree ? ", Git worktree" : "";
-  return `JAVA_LSP_ADVISOR: repoRoot="${capability.repoRoot}" [${mode}${worktree}]; use java_symbol/java_impact.`;
 }
 
 function readPayload(): HookPayload {

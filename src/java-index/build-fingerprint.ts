@@ -3,7 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { detectLayout, type LayoutContext } from "../layout-probe.js";
-import { hasIndexableFiles } from "./manifest.js";
+import { eachLimited, hasIndexableFiles } from "./manifest.js";
 import { sourcePathWithinRoot } from "./source-capture.js";
 
 const require = createRequire(import.meta.url);
@@ -57,11 +57,14 @@ export function computeExtractorVersion(): string {
 export async function computeBuildFingerprintEntries(repoRoot: string, layout: LayoutContext): Promise<string[]> {
   const activeSources: LayoutContext["sourceRoots"] = [];
   const entries: string[] = [];
-  for (const sourceRoot of layout.sourceRoots) {
+  // A root walk can hold multiple directory handles. Bound the independent
+  // walks and drain them before returning. Only sorted entries feed the hash.
+  const lanes = 4;
+  await eachLimited(layout.sourceRoots, lanes, async sourceRoot => {
     if (await hasIndexableFiles(repoRoot, sourceRoot.relativePath, ".java")) activeSources.push(sourceRoot);
-  }
+  });
   const hasRootSource = activeSources.some(root => root.module === ".");
-  for (const moduleDir of layout.moduleBases) {
+  await eachLimited(layout.moduleBases, lanes, async moduleDir => {
     // Configuration belongs to the module even when the checkout has no source directory.
     const names: string[] = await readdir(path.join(repoRoot, moduleDir)).catch(error => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
@@ -82,15 +85,15 @@ export async function computeBuildFingerprintEntries(repoRoot: string, layout: L
       // The previous fingerprint also keyed root markers under "." when root Java sources exist.
       if (moduleDir === "" && hasRootSource) entries.push(`build:./${marker}:${contentHash}`);
     }
-  }
+  });
   for (const sourceRoot of activeSources) {
     entries.push(`sourceRoot:${sourceRoot.relativePath}:${sourceRoot.module}:${sourceRoot.sourceSet}`);
     for (const fixture of sourceRoot.testFixtureRoots ?? []) entries.push(`sourceRootFixture:${sourceRoot.relativePath}:${fixture}`);
     if (sourceRoot.includesUnitTestOutput) entries.push(`sourceRootTestOutput:${sourceRoot.relativePath}`);
   }
-  for (const resourceRoot of layout.resourceRoots) {
+  await eachLimited(layout.resourceRoots, lanes, async resourceRoot => {
     if (await hasIndexableFiles(repoRoot, resourceRoot, ".xml")) entries.push(`resourceRoot:${resourceRoot}`);
-  }
+  });
   for (const root of layout.symlinkedRoots ?? []) entries.push(`symlinkedRoot:${root}`);
   entries.push(`layout:${detectLayout(repoRoot, activeSources)}`, `layoutProfile:${layout.layoutProfile}`);
   entries.sort();
@@ -107,7 +110,7 @@ export async function computeBuildFingerprint(repoRoot: string, layout: LayoutCo
  * source roots with their module/source set, resource roots, symlinked roots, layout kind and
  * profile), without raw build file bytes. Include the recognized integrationTest compile dependency
  * on local unit tests because name binding uses it. The buildKey keeps the full
- * fingerprint, so a build-file edit still moves it and reaches JDT and the router as a build change;
+ * fingerprint, so a build-file edit still moves it and reaches the router as a build change;
  * this one only lets the builder take that edit as a delta on its base instead of a full rebuild.
  */
 export async function computeInputFingerprints(repoRoot: string, layout: LayoutContext): Promise<{ buildFingerprint: string; layoutFingerprint: string }> {

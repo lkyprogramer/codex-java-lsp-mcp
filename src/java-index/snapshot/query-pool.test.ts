@@ -9,9 +9,9 @@ import test, { after, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { BuildScheduler } from "../../index-builder/build-scheduler.js";
 import { ownerChildStdio } from "../../mac-platform/owner-lock.js";
-import { DeadlineBudget } from "../../runtime/deadline-budget.js";
+import { DeadlineBudget, waitForSharedOperation } from "../../runtime/deadline-budget.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
-import { QueryPool, waitForSharedBuild, type QueryLease, type QueryPoolEvent, type QueryPoolOptions } from "./query-pool.js";
+import { QueryPool, type QueryLease, type QueryPoolEvent, type QueryPoolOptions } from "./query-pool.js";
 
 // A persistent worker speaking the QueryWorker protocol. Each run waits for the
 // test to answer it, or runs a deliberately long native SQLite step. This proves
@@ -383,10 +383,10 @@ test("caller-timeout-preserves-shared-build", async t => {
   const shared = scheduler.submit({ workspaceId: "shared-workspace", kind: "full", generation: 1 });
   await bounded(ready, "builder ready");
   await until(() => startedBuild, "builder started");
-  const impatient = waitForSharedBuild(shared, DeadlineBudget.fromTimeout(60));
-  const patient = waitForSharedBuild(shared, DeadlineBudget.fromTimeout(5000));
+  const impatient = waitForSharedOperation(shared, DeadlineBudget.fromTimeout(60));
+  const patient = waitForSharedOperation(shared, DeadlineBudget.fromTimeout(5000));
   const controller = new AbortController();
-  const cancelling = waitForSharedBuild(shared, DeadlineBudget.fromTimeout(5000), controller.signal);
+  const cancelling = waitForSharedOperation(shared, DeadlineBudget.fromTimeout(5000), controller.signal);
   const cancelledAssertion = assert.rejects(cancelling, classified("CANCELLED"));
   controller.abort();
   await cancelledAssertion;
@@ -411,7 +411,7 @@ test("deadline is checked at shared promise delivery before its timer runs", asy
   let now = 0;
   let resolve!: (value: string) => void;
   const shared = new Promise<string>(finish => { resolve = finish; });
-  const waiting = waitForSharedBuild(shared, DeadlineBudget.fromTimeout(10_000, () => now));
+  const waiting = waitForSharedOperation(shared, DeadlineBudget.fromTimeout(10_000, () => now));
   const rejected = assert.rejects(waiting, classified("DEADLINE_EXCEEDED"));
   now = 10_001;
   resolve("late success");

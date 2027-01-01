@@ -55,10 +55,8 @@ const FRAMEWORK_KIND = /^(?:SPRING|MYBATIS|MAPSTRUCT)_/;
 
 /**
  * One precedence list over `CandidateFile.reasons`' kind-string vocabulary
- * (not `categories`: categories collapses EXACT_SEMANTIC and STATIC_STRUCTURE
- * onto the single string "semantic", which would make a resolved CALLS edge
- * indistinguishable from a same-package type reference - exactly the
- * distinction `role` exists to convey). First matching bucket wins, highest
+ * so a resolved CALLS edge and a same-package type reference get distinct
+ * roles. First matching bucket wins, highest
  * confidence first. `role` is deliberately a small, generic, extensible
  * string (architecture doc §15.3 leaves it unconstrained) - this is the
  * default taxonomy this router happens to produce, not a closed enum.
@@ -70,8 +68,7 @@ const ROLE_PRECEDENCE: ReadonlyArray<{ role: string; kinds: ReadonlySet<string> 
   {
     role: "reference", kinds: new Set([
       "typeGraph", "importGraph", "reference", "typeReference", "typeHierarchy",
-      "semantic-definition", "semantic-implementation", "EXACT_SEMANTIC", "STATIC_STRUCTURE",
-      "AST_EXACT", "AST_RESOLVED", "JDT_EXACT", "PERSISTED_JDT", "REFERENCE", "EXPLICIT_IMPORT",
+      "STATIC_STRUCTURE", "AST_EXACT", "AST_RESOLVED", "REFERENCE", "EXPLICIT_IMPORT",
       "QUALIFIED", "WILDCARD_IMPORT", "DIRECT_DECLARATION", "FIELD_TYPE", "ENCLOSING_TYPE",
       "IMPORTED_BY", "KIND_PAIRING", "PACKAGE_PROXIMITY", "SAME_PACKAGE", "ANNOTATION_COLLABORATION",
       "IMPLEMENTATION_METHOD_TYPE", "METHOD_INVOCATION", "JAVA_LANG"
@@ -116,12 +113,9 @@ const EVIDENCE_PHRASES: Readonly<Record<string, string>> = {
   ANNOTATION_COLLABORATION: "shares an annotation-driven relationship",
   IMPLEMENTATION_METHOD_TYPE: "implementation method type match",
   METHOD_INVOCATION: "method invocation relationship",
-  REFERENCE: "JDT reference verified",
-  AST_EXACT: "exact AST-resolved reference",
+  REFERENCE: "static reference candidate",
+  AST_EXACT: "AST source match",
   AST_RESOLVED: "AST-resolved reference",
-  JDT_EXACT: "JDT reference verified",
-  PERSISTED_JDT: "previously verified JDT reference",
-  EXACT_SEMANTIC: "JDT reference verified",
   STATIC_STRUCTURE: "static structural reference",
   EXPLICIT_IMPORT: "explicitly imported",
   QUALIFIED: "qualified reference",
@@ -152,11 +146,9 @@ const EVIDENCE_PHRASES: Readonly<Record<string, string>> = {
   anchor: "anchor file",
   typeGraph: "resolved type graph edge",
   importGraph: "import graph edge",
-  reference: "JDT reference verified",
+  reference: "static reference candidate",
   typeReference: "type reference match",
   typeHierarchy: "type hierarchy relationship",
-  "semantic-definition": "JDT definition verified",
-  "semantic-implementation": "JDT implementation verified",
   config: "supporting config/resource file",
   naming: "name/task match"
 };

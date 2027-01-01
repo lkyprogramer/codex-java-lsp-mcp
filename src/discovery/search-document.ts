@@ -139,7 +139,7 @@ export type MyBatisBindingFilter = (resource: MyBatisMapperResourceFacts, bundle
 type DocBuilderArgs = {
   bundle: JavaFileBundle;
   content?: string;
-  myBatisResources?: readonly MyBatisMapperResourceFacts[];
+  myBatisResources?: readonly MyBatisMapperResourceFacts[] | ReadonlyMap<string, readonly MyBatisMapperResourceFacts[]>;
   bindsMyBatis?: MyBatisBindingFilter;
 };
 
@@ -303,7 +303,10 @@ export function buildSearchDocuments(args: DocBuilderArgs): SearchDocument[] {
         text: frameworkKeyText(annotation.name, annotation.argumentsText)
       });
     }
-    pushMyBatisDocuments(bundle, type, methods, myBatisResources, push, bindsMyBatis);
+    const resources = "get" in myBatisResources
+      ? myBatisResources.get(type.fqn ?? "") ?? []
+      : myBatisResources;
+    pushMyBatisDocuments(bundle, type, methods, resources, push, bindsMyBatis);
   }
 
   for (const method of bundle.methods) {
