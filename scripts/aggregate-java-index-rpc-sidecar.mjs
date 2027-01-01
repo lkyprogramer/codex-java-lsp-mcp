@@ -4,8 +4,10 @@
 // pos: Sprint 2 diagnostic-only evidence extractor; never changes public ImpactResultV6 or standard matrix accounting.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { isSha256 } from "./cli-utils.mjs";
 import { isWithin, sha256 } from "./isolation-utils.mjs";
 import { stableJson } from "./harness-utils.mjs";
+import { nearestRank } from "./stats-utils.mjs";
 import {
   FORMAL_REQUEST_DEADLINE_MS,
   MATRIX_PROJECTS,
@@ -129,7 +131,7 @@ function validateColdManifest(manifest) {
     || stableJson(manifest.rounds) !== stableJson(["old/new", "new/old", "old/new"])
     || manifest.diagnosticRpc?.requested !== true
     || stableJson(manifest.diagnosticRpc?.gatePolicy) !== stableJson(DIAGNOSTIC_RPC_GATE_POLICY)
-    || !sha256Value(manifest.candidatePatch?.sha256)) {
+    || !isSha256(manifest.candidatePatch?.sha256)) {
     throw new Error("JavaIndex RPC sidecar cold manifest is invalid");
   }
   validateRuntimeStateIsolation(manifest.diagnosticRpc);
@@ -150,10 +152,10 @@ function validateColdManifest(manifest) {
       || !nonEmpty(repository.root)
       || !nonEmpty(repository.head)
       || !nonEmpty(repository.tree)
-      || !sha256Value(repository.statusSha256)
+      || !isSha256(repository.statusSha256)
       || !scenario
       || !nonEmpty(scenario.file)
-      || !sha256Value(scenario.sha256)
+      || !isSha256(scenario.sha256)
       || !Array.isArray(scenario.rowIds)
       || scenario.rowIds.length === 0
       || new Set(scenario.rowIds).size !== scenario.rowIds.length
@@ -602,14 +604,10 @@ function distribution(values) {
   return {
     state: "MEASURED",
     count: sorted.length,
-    p50: percentile(sorted, 0.5),
-    p95: percentile(sorted, 0.95),
+    p50: nearestRank(sorted, 0.5, { sorted: true }),
+    p95: nearestRank(sorted, 0.95, { sorted: true }),
     max: sorted.at(-1)
   };
-}
-
-function percentile(sorted, quantile) {
-  return sorted[Math.max(0, Math.ceil(sorted.length * quantile) - 1)];
 }
 
 function validateOperation(value, operation) {
@@ -793,10 +791,6 @@ function nonNegativeInteger(value) {
 
 function nonEmpty(value) {
   return typeof value === "string" && value.length > 0;
-}
-
-function sha256Value(value) {
-  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 }
 
 export function parseCli(args) {

@@ -4,7 +4,9 @@
 // pos: V3.2-16/17/18 verifier; deliberately separate from the cold Token gate.
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { stableJson } from "./harness-utils.mjs";
 import { isWithin, sha256 } from "./isolation-utils.mjs";
+import { nearestRank as nearestRankValue } from "./stats-utils.mjs";
 
 export const PROGRESSIVE_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
 export const PROGRESSIVE_RUNS = 5;
@@ -161,8 +163,7 @@ export function compareProgressiveManifests({ baselineManifest, candidateManifes
 
 export function nearestRank(values, quantile) {
   if (!Array.isArray(values) || values.length === 0) throw new ProgressiveValidationError("cannot summarize an empty sample");
-  const sorted = [...values].sort((left, right) => left - right);
-  return sorted[Math.ceil(sorted.length * quantile) - 1];
+  return nearestRankValue(values, quantile);
 }
 
 function validateComparable(baseline, candidate) {
@@ -339,14 +340,6 @@ function parseJson(bytes, file) {
   } catch (error) {
     throw new ProgressiveValidationError(`${file}: invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
   }
-}
-
-function stableJson(value) {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
 }
 
 function parseCli(args) {

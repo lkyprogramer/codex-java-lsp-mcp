@@ -13,6 +13,7 @@ import {
   isWithin,
   sha256
 } from "./isolation-utils.mjs";
+import { positiveInteger, required } from "./cli-utils.mjs";
 import { capture, run } from "./harness-utils.mjs";
 import {
   assertCleanRepository,
@@ -359,17 +360,6 @@ function finished(stream) {
     stream.once("finish", resolve);
     stream.once("error", reject);
   });
-}
-
-function required(value, flag) {
-  if (!value) throw new Error(`${flag} is required`);
-  return value;
-}
-
-function positiveInteger(value, flag) {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${flag} must be a positive integer`);
-  return parsed;
 }
 
 function printUsage() {

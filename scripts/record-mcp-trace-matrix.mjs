@@ -7,6 +7,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { stableJson } from "./harness-utils.mjs";
+import { isSha256, required } from "./cli-utils.mjs";
 import { sha256 } from "./isolation-utils.mjs";
 
 const exec = promisify(execFile);
@@ -124,7 +126,7 @@ export async function buildTraceMatrix({
 }
 
 export async function verifyTraceReplay(trace, inputs) {
-  if (!trace || trace.schemaVersion !== TRACE_MATRIX_SCHEMA_VERSION || !sha256Value(trace.replaySha256)) {
+  if (!trace || trace.schemaVersion !== TRACE_MATRIX_SCHEMA_VERSION || !isSha256(trace.replaySha256)) {
     throw new TraceValidationError("trace matrix schema or replay hash is invalid");
   }
   const replay = await buildTraceMatrix(inputs);
@@ -179,7 +181,7 @@ function buildTaskTrace(task, events, tools) {
       request.state = "result";
     } else if (event.type === "mcp_response") {
       const request = requireRequest(requests, event, "result", task.taskId);
-      if (typeof event.isError !== "boolean" || !sha256Value(event.responseSha256)
+      if (typeof event.isError !== "boolean" || !isSha256(event.responseSha256)
         || !Number.isInteger(event.serializedBytes) || event.serializedBytes < 0
         || typeof event.responseArtifact !== "string" || !event.responseArtifact) {
         throw new TraceValidationError(`${task.taskId}: invalid MCP response evidence`);
@@ -235,7 +237,7 @@ function parseTraceEvents(text = "") {
 
 function requireRequestIdentity(event, taskId) {
   if (typeof event.requestId !== "string" || !event.requestId || typeof event.toolName !== "string" || !event.toolName
-    || event.method !== "tools/call" || !sha256Value(event.argumentsSha256)
+    || event.method !== "tools/call" || !isSha256(event.argumentsSha256)
     || typeof event.argumentsArtifact !== "string" || !event.argumentsArtifact
     || !Number.isInteger(event.argumentsBytes) || event.argumentsBytes < 0) {
     throw new TraceValidationError(`${taskId}: invalid MCP request evidence`);
@@ -267,7 +269,7 @@ function validateSourceRecords(records, taskId, label) {
     if (!record || typeof record !== "object"
       || typeof record.file !== "string" || !record.file || path.isAbsolute(record.file)
       || record.file.split(/[\\/]+/).includes("..")
-      || !sha256Value(record.contentSha256)
+      || !isSha256(record.contentSha256)
       || !Number.isInteger(record.bytes) || record.bytes < 0) {
       throw new TraceValidationError(`${taskId}: ${label} must contain source-locked repository file records`);
     }
@@ -371,7 +373,7 @@ async function verifySourceRecord(repository, record, cache, taskId) {
 
 async function verifyArtifactRecord({ artifactRoot, relativeFile, expectedSha256, expectedBytes, label, cache }) {
   if (typeof relativeFile !== "string" || !relativeFile || path.isAbsolute(relativeFile)
-    || relativeFile.split(/[\\/]+/).includes("..") || !sha256Value(expectedSha256)
+    || relativeFile.split(/[\\/]+/).includes("..") || !isSha256(expectedSha256)
     || !Number.isInteger(expectedBytes) || expectedBytes < 0) {
     throw new TraceValidationError(`${label} artifact record is invalid`);
   }
@@ -464,14 +466,6 @@ function parseJsonLines(text, file) {
   });
 }
 
-function stableJson(value) {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
-
 function uniqueStrings(values) {
   return [...new Set(values.filter(value => typeof value === "string" && value.length > 0))];
 }
@@ -486,10 +480,6 @@ function unmeasured(reason) {
 
 function fullGitObjectId(value) {
   return typeof value === "string" && /^[0-9a-f]{40,64}$/.test(value);
-}
-
-function sha256Value(value) {
-  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
 async function writeExclusive(file, value) {
@@ -508,8 +498,8 @@ function parseCli(args) {
     options.set(key, args[++index]);
   }
   if (mode !== "record" && mode !== "replay") throw new TraceValidationError("mode must be record or replay");
-  const events = required(options.get("--events"), "--events");
-  const toolSchema = required(options.get("--tool-schema"), "--tool-schema");
+  const events = required(options.get("--events"), "--events", TraceValidationError);
+  const toolSchema = required(options.get("--tool-schema"), "--tool-schema", TraceValidationError);
   return {
     mode,
     events,
@@ -517,18 +507,13 @@ function parseCli(args) {
     goldenDir: options.get("--golden-dir") ?? path.join(scriptRoot, "golden"),
     artifactRoot: options.get("--artifact-root") ?? path.dirname(path.resolve(events)),
     repositories: {
-      lishuedu: required(options.get("--lishuedu"), "--lishuedu"),
-      cipherlink: required(options.get("--cipherlink"), "--cipherlink"),
-      "exam-parent-v3": required(options.get("--exam-parent-v3"), "--exam-parent-v3")
+      lishuedu: required(options.get("--lishuedu"), "--lishuedu", TraceValidationError),
+      cipherlink: required(options.get("--cipherlink"), "--cipherlink", TraceValidationError),
+      "exam-parent-v3": required(options.get("--exam-parent-v3"), "--exam-parent-v3", TraceValidationError)
     },
-    output: mode === "record" ? required(options.get("--output"), "--output") : options.get("--output"),
-    trace: mode === "replay" ? required(options.get("--trace"), "--trace") : undefined
+    output: mode === "record" ? required(options.get("--output"), "--output", TraceValidationError) : options.get("--output"),
+    trace: mode === "replay" ? required(options.get("--trace"), "--trace", TraceValidationError) : undefined
   };
-}
-
-function required(value, name) {
-  if (!value) throw new TraceValidationError(`${name} is required`);
-  return value;
 }
 
 function printUsage() {

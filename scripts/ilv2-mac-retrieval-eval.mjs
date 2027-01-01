@@ -21,6 +21,7 @@ import { cliOptions, contains, isMain, readJson, requireValue, runCli, sha256, w
 import { lineRange, readJsonl, verifyDataset } from "./ilv2-mac-eval-dataset.mjs";
 import { isResourceSelector, readNamedResources } from "./ilv2-mac-named-resources.mjs";
 import { callerWindowPlan, readCallerWindows } from "./ilv2-mac-caller-windows.mjs";
+import { nearestRank as nearestRankValue } from "./stats-utils.mjs";
 
 const execute = promisify(execFile);
 export const REPORT_SCHEMA = "ilv2-mac10-retrieval-report/v1";
@@ -106,9 +107,7 @@ export function scoreSlot({ required, receipts, status }) {
 
 /** nearest-rank: the ceil(p*n)-th smallest; n and max are always reported with it. */
 export function nearestRank(values, p) {
-  if (!values.length) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.max(0, Math.ceil(p * sorted.length) - 1)];
+  return nearestRankValue(values, p, { emptyValue: null });
 }
 
 export function aggregate(slots) {

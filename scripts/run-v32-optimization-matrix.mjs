@@ -13,6 +13,7 @@ import {
   validateDiagnosticRpcGate,
   verifyJavaIndexRpcSidecar
 } from "./aggregate-java-index-rpc-sidecar.mjs";
+import { isSha256, required } from "./cli-utils.mjs";
 import { createDetachedLocalClone, scrubHostNodeRuntimeState, sha256 } from "./isolation-utils.mjs";
 import { stableJson } from "./harness-utils.mjs";
 import { assertOutputOutsideSource } from "./run-three-repo-cold-matrix.mjs";
@@ -635,7 +636,7 @@ function validateTaskLedgerEvidenceDescriptor(evidence) {
     || typeof evidence.file !== "string" || !path.isAbsolute(evidence.file)
     || !(evidence.sourceFile === null || (typeof evidence.sourceFile === "string" && path.isAbsolute(evidence.sourceFile)))
     || !isNonNegativeInteger(evidence.bytes)
-    || !sha256Value(evidence.sha256)) {
+    || !isSha256(evidence.sha256)) {
     throw new Error("V3.2 task LOC ledger evidence is invalid");
   }
 }
@@ -666,7 +667,7 @@ function validateDependencyEvidence(dependencies) {
     || !isNonNegativeInteger(inventory.directoryCount)
     || !isNonNegativeInteger(inventory.symlinkCount)
     || !isNonNegativeInteger(inventory.totalBytes)
-    || !sha256Value(inventory.sha256)) {
+    || !isSha256(inventory.sha256)) {
     throw new Error("V3.2 isolated dependency evidence is invalid");
   }
 }
@@ -675,13 +676,13 @@ function validateDiagnosticRpcEvidence(evidence) {
   if (!evidence
     || typeof evidence.file !== "string" || !path.isAbsolute(evidence.file)
     || !isNonNegativeInteger(evidence.bytes)
-    || !sha256Value(evidence.sha256)
-    || !sha256Value(evidence.payloadSha256)
+    || !isSha256(evidence.sha256)
+    || !isSha256(evidence.payloadSha256)
     || evidence.role !== JAVA_INDEX_RPC_SIDECAR_ROLE
     || evidence.scope !== "STEADY_IMPACT_REQUESTS_ONLY_EXCLUDES_INDEX_PREPARE"
     || evidence.cellCount !== 18
     || typeof evidence.coldManifestFile !== "string" || !path.isAbsolute(evidence.coldManifestFile)
-    || !sha256Value(evidence.coldManifestSha256)) {
+    || !isSha256(evidence.coldManifestSha256)) {
     throw new Error("V3.2 diagnostic JavaIndex RPC evidence is invalid");
   }
   validateDiagnosticRpcGate(evidence.gate);
@@ -826,11 +827,6 @@ function parseCli(args) {
   };
 }
 
-function required(value, flag) {
-  if (!value) throw new Error(`${flag} is required`);
-  return value;
-}
-
 function frozenOptimizationBaseline(value) {
   const baseline = required(value, "--optimization-baseline");
   if (baseline !== V4_OPTIMIZATION_BASELINE_COMMIT) {
@@ -844,10 +840,6 @@ function numeric(value, fallback, flag) {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) throw new Error(`${flag} must be numeric`);
   return parsed;
-}
-
-function sha256Value(value) {
-  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 }
 
 function printUsage() {

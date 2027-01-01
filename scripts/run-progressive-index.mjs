@@ -5,7 +5,8 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { capture } from "./harness-utils.mjs";
+import { positiveInteger } from "./cli-utils.mjs";
 import { sha256 } from "./isolation-utils.mjs";
 
 export function parseProgressiveCli(args) {
@@ -146,12 +147,6 @@ async function main() {
   if (!reached) process.exitCode = 1;
 }
 
-function positiveInteger(value, flag) {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${flag} requires a positive integer`);
-  return parsed;
-}
-
 function inside(root, target) {
   const relative = path.relative(root, target);
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
@@ -167,18 +162,6 @@ async function canonicalProspectivePath(value) {
     cursor = parent;
   }
   return path.resolve(await realpath(cursor), ...suffix);
-}
-
-function capture(command, args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", chunk => { stdout += chunk; });
-    child.stderr.on("data", chunk => { stderr += chunk; });
-    child.once("error", reject);
-    child.once("exit", code => code === 0 ? resolve(stdout) : reject(new Error(`${command} exited ${code}: ${stderr.trim()}`)));
-  });
 }
 
 function printUsage() {

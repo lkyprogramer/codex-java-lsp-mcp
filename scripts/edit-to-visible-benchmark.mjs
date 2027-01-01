@@ -17,6 +17,7 @@ import { RepoResolver } from "../dist/repo-resolver.js";
 import { AliasRegistry } from "../dist/alias-registry.js";
 import { javaImpact, impactSchema } from "../dist/tools/impact.js";
 import { MAX_REQUEST_DEADLINE_MS } from "../dist/runtime/request-context.js";
+import { nearestRank } from "./stats-utils.mjs";
 
 const CYCLES = 30;
 const POLL_INTERVAL_MS = 25;
@@ -87,12 +88,6 @@ async function runCycle(runtimes, repoRoot, javaDir, index) {
   }
 }
 
-function percentile(sorted, p) {
-  if (sorted.length === 0) return undefined;
-  const index = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
-  return sorted[Math.max(0, index)];
-}
-
 const { repoRoot, javaDir } = await buildFixture();
 const registry = new AliasRegistry(path.join(repoRoot, ".nonexistent-aliases.json"));
 const resolver = new RepoResolver(registry);
@@ -115,8 +110,8 @@ try {
 
   const staleCount = cycles.filter(cycle => cycle.stale).length;
   const elapsed = cycles.map(cycle => cycle.elapsedMs).sort((a, b) => a - b);
-  const p50 = percentile(elapsed, 50);
-  const p95 = percentile(elapsed, 95);
+  const p50 = nearestRank(elapsed, 0.5, { sorted: true });
+  const p95 = nearestRank(elapsed, 0.95, { sorted: true });
 
   const report = {
     fixture: "synthetic (golden repos unreadable in this environment)",

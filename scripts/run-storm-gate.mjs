@@ -16,7 +16,9 @@ import {
   scrubHostNodeRuntimeState,
   sha256
 } from "./isolation-utils.mjs";
+import { positiveInteger, required } from "./cli-utils.mjs";
 import { capture, run, stableJson } from "./harness-utils.mjs";
+import { nearestRank } from "./stats-utils.mjs";
 
 const scriptRoot = path.resolve(import.meta.dirname, "..");
 const MATRIX_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
@@ -190,7 +192,7 @@ async function runCell({
         stormObserved,
         stormBatches: mode === "storm" ? settled.stormBatches : undefined,
         stormTotalChangeCount: mode === "storm" ? settled.stormTotalChangeCount : undefined,
-        latencyMs: { p50: percentile(latencies, 50), p95: percentile(latencies, 95), samples: latencies },
+        latencyMs: { p50: nearestRank(latencies, 0.5), p95: nearestRank(latencies, 0.95), samples: latencies },
         staleCount,
         digest,
         // Per-anchor detail behind the digest, so a digest mismatch between a
@@ -436,8 +438,8 @@ function summarize(results) {
   const projects = {};
   let passed = true;
   for (const [project, bucket] of byProject) {
-    const quietP95 = percentile(bucket.quiet.map(cell => cell.latencyMs.p95).sort((left, right) => left - right), 50);
-    const stormP95 = percentile(bucket.storm.map(cell => cell.latencyMs.p95).sort((left, right) => left - right), 50);
+    const quietP95 = nearestRank(bucket.quiet.map(cell => cell.latencyMs.p95), 0.5);
+    const stormP95 = nearestRank(bucket.storm.map(cell => cell.latencyMs.p95), 0.5);
     const ratio = quietP95 && quietP95 > 0 ? stormP95 / quietP95 : undefined;
     const staleCount = [...bucket.quiet, ...bucket.storm].reduce((sum, cell) => sum + cell.staleCount, 0);
     const digests = new Set([...bucket.quiet, ...bucket.storm].map(cell => cell.digest));
@@ -484,12 +486,6 @@ function summarize(results) {
   };
 }
 
-function percentile(sortedValues, p) {
-  if (sortedValues.length === 0) return undefined;
-  const index = Math.min(sortedValues.length - 1, Math.ceil((p / 100) * sortedValues.length) - 1);
-  return sortedValues[Math.max(0, index)];
-}
-
 function applyIsolatedEnv(root) {
   const previous = { ...process.env };
   const isolated = scrubHostNodeRuntimeState(process.env);
@@ -527,17 +523,6 @@ function parseCli(args) {
       "exam-parent-v3": required(options.get("--exam-parent-v3"), "--exam-parent-v3")
     }
   };
-}
-
-function required(value, flag) {
-  if (!value) throw new Error(`${flag} is required`);
-  return value;
-}
-
-function positiveInteger(value, flag) {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${flag} must be a positive integer`);
-  return parsed;
 }
 
 function printUsage() {

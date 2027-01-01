@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, realpath, symlink } f
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { execute, sha256, writeJson, verifyFrozenInput, verifyRuntime, cliOptions, MAC_WORK_ROOT, tccProtectedFolder, requireUnprotectedRoot } from "./ilv2-mac-contracts.mjs";
+import { execute, isPidAlive, sha256, writeJson, verifyFrozenInput, verifyRuntime, cliOptions, MAC_WORK_ROOT, tccProtectedFolder, requireUnprotectedRoot } from "./ilv2-mac-contracts.mjs";
 import { validateCloseout } from "./ilv2-mac-closeout.mjs";
 import { scanStaged } from "./ilv2-mac-staged-scan.mjs";
 
@@ -198,4 +198,18 @@ test("managed roots reject TCC-protected user folders, case-insensitively and wi
   assert.equal(tccProtectedFolder("/fixture/home/Developer/ilv2-work", home), null);
   assert.equal(tccProtectedFolder(MAC_WORK_ROOT), null);
   assert.throws(() => requireUnprotectedRoot(path.join(os.userInfo().homedir, "Documents", "run"), "run root"), /BLOCKED_ENV_TCC_PATH/);
+});
+test("isPidAlive handles live PIDs, ESRCH, EPERM, rethrow, and invalid-PID policies", () => {
+  assert.equal(isPidAlive(process.pid), true);
+  assert.equal(isPidAlive(0), false);
+  assert.equal(isPidAlive(0, { invalidPid: true }), true);
+  assert.equal(isPidAlive(Number.NaN, { invalidPid: true }), true);
+  assert.equal(isPidAlive(1.5, { invalidPid: false }), false);
+  const withCode = code => () => { const error = new Error(code); error.code = code; throw error; };
+  assert.equal(isPidAlive(1234, { signal: withCode("ESRCH") }), false);
+  assert.equal(isPidAlive(1234, { signal: withCode("EPERM"), onEperm: true }), true);
+  assert.equal(isPidAlive(1234, { signal: withCode("EPERM"), onEperm: false }), false);
+  assert.throws(() => isPidAlive(1234, { signal: withCode("EPERM"), onEperm: "throw" }), { code: "EPERM" });
+  assert.equal(isPidAlive(1234, { signal: withCode("EINVAL"), rethrow: false }), true);
+  assert.throws(() => isPidAlive(1234, { signal: withCode("EINVAL"), rethrow: true }), { code: "EINVAL" });
 });

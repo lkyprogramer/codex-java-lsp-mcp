@@ -2,6 +2,7 @@
 import { readFile } from "node:fs/promises";
 import { CONTRACT_VERSION, readJson, writeJson, newOutput, requireValue, cliOptions, isMain, runCli, verifyRuntime, sha256 } from "./ilv2-mac-contracts.mjs";
 import { field } from "./ilv2-mac-driver.mjs";
+import { nearestRank } from "./stats-utils.mjs";
 
 export function validatePlan(plan) {
   requireValue(plan.contractVersion === CONTRACT_VERSION && Array.isArray(plan.slots) && plan.slots.length > 0, "invalid run plan");
@@ -38,7 +39,7 @@ export function evaluateOracle(value, expected) {
 }
 export function percentile(values, fraction) {
   requireValue(values.length > 0 && fraction > 0 && fraction <= 1 && values.every(value => Number.isFinite(value) && value >= 0), "invalid percentile sample");
-  return [...values].sort((a, b) => a - b)[Math.ceil(fraction * values.length) - 1];
+  return nearestRank(values, fraction);
 }
 export function summarize(plan, calls, { since = -Infinity, until = Infinity } = {}) {
   validatePlan(plan);

@@ -6,12 +6,9 @@ import path from "node:path";
 import os from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { acquireFixtureSlot } from "./ilv2-mac-fixture-quota.mjs";
-import { MAC_WORK_ROOT, isMain, managedPath, requireUnprotectedRoot, requireValue, verifyRuntime } from "./ilv2-mac-contracts.mjs";
+import { MAC_WORK_ROOT, isMain, isPidAlive, managedPath, requireUnprotectedRoot, requireValue, verifyRuntime } from "./ilv2-mac-contracts.mjs";
 
-function alive(pid) {
-  try { process.kill(pid, 0); return true; }
-  catch (error) { if (error.code === "ESRCH") return false; throw error; }
-}
+const alive = pid => isPidAlive(pid, { onEperm: "throw", rethrow: true, invalidPid: false });
 
 /** One owned detached process group; quota is released only after actual exit. */
 export async function runFixtureProcess(file, args, { workRoot = MAC_WORK_ROOT } = {}) {

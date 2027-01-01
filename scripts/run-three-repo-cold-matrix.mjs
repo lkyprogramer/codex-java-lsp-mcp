@@ -36,7 +36,8 @@ import {
   scrubHostNodeRuntimeState,
   sha256
 } from "./isolation-utils.mjs";
-import { run } from "./harness-utils.mjs";
+import { capture, run } from "./harness-utils.mjs";
+import { required } from "./cli-utils.mjs";
 import { inspectHostQuiet, THREE_REPO_LOADAVG_PROCEED_BELOW } from "./host-quiet.mjs";
 
 const scriptRoot = path.resolve(import.meta.dirname, "..");
@@ -647,10 +648,10 @@ export async function captureCandidatePatch(sourceRoot) {
       sha256: sha256(bytes),
       bytes: bytes.length
     });
-    patches.push(await captureWithAllowedExitCodes(
+    patches.push(await capture(
       "git",
       ["-C", sourceRoot, "diff", "--no-index", "--binary", "--", "/dev/null", relativePath],
-      new Set([0, 1])
+      { allowedExitCodes: new Set([0, 1]) }
     ));
   }
   return { patch: patches.join(""), untrackedInputs };
@@ -828,24 +829,6 @@ function comparePosition(left, right) {
   return left.line - right.line || left.column - right.column;
 }
 
-function capture(command, args) {
-  return captureWithAllowedExitCodes(command, args, new Set([0]));
-}
-
-function captureWithAllowedExitCodes(command, args, allowedExitCodes) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
-    const chunks = [];
-    const errors = [];
-    child.stdout.on("data", chunk => chunks.push(chunk));
-    child.stderr.on("data", chunk => errors.push(chunk));
-    child.once("error", reject);
-    child.once("exit", code => allowedExitCodes.has(code)
-      ? resolve(Buffer.concat(chunks).toString("utf8"))
-      : reject(new Error(`${command} ${args.join(" ")} exited with ${code}: ${Buffer.concat(errors).toString("utf8")}`)));
-  });
-}
-
 function runToFiles(command, args, stdoutFile, stderrFile, { cwd, env } = {}) {
   return new Promise((resolve, reject) => {
     const stdout = createWriteStream(stdoutFile);
@@ -953,11 +936,6 @@ export function parseCli(args) {
       "exam-parent-v3": required(options.get("--exam-parent-v3") || process.env.EXAM_PARENT_V3_ROOT, "--exam-parent-v3 or EXAM_PARENT_V3_ROOT")
     }
   };
-}
-
-function required(value, flag) {
-  if (!value) throw new Error(`${flag} is required`);
-  return value;
 }
 
 function numberOption(value, fallback, flag) {

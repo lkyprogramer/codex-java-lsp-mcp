@@ -58,6 +58,40 @@ test("capture rejects with command, exit code, and stderr on non-zero exit", asy
   );
 });
 
+test("capture honors allowedExitCodes for Set and array inputs", async () => {
+  const fromSet = await capture(
+    process.execPath,
+    ["-e", "process.stdout.write('diff'); process.exit(1)"],
+    { allowedExitCodes: new Set([0, 1]) }
+  );
+  assert.equal(fromSet, "diff");
+
+  const fromArray = await capture(
+    process.execPath,
+    ["-e", "process.stdout.write('ok2'); process.exit(2)"],
+    { allowedExitCodes: [0, 2] }
+  );
+  assert.equal(fromArray, "ok2");
+
+  await assert.rejects(
+    () => capture(process.execPath, ["-e", "process.stderr.write('bad'); process.exit(3)"], { allowedExitCodes: [0, 1] }),
+    /exited with 3: bad/
+  );
+});
+
+test("capture enforces timeoutMs and resolves normally when finishing before deadline", async () => {
+  const fast = await capture(process.execPath, ["-e", "process.stdout.write('fast')"], { timeoutMs: 2000 });
+  assert.equal(fast, "fast");
+
+  await assert.rejects(
+    () => capture(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { timeoutMs: 50 }),
+    error => {
+      assert.equal(error.message, `${process.execPath} timed out after 50ms`);
+      return true;
+    }
+  );
+});
+
 test("stableJson sorts nested object keys, preserves array order, and omits undefined properties", () => {
   assert.equal(
     stableJson({ b: 1, a: { z: true, m: [3, 1, 2], skip: undefined }, c: null }),

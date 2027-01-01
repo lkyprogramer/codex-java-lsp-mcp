@@ -7,7 +7,9 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promi
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { enumValue, nonNegativeInteger, positiveInteger } from "./cli-utils.mjs";
 import { sha256, validateCandidateNodeCommand } from "./isolation-utils.mjs";
+import { nearestRank } from "./stats-utils.mjs";
 
 async function main() {
   const cli = parseCli(process.argv.slice(2));
@@ -117,8 +119,8 @@ function summarizeSamplerOverhead(processTree) {
     status: durations.length > 0 ? "MEASURED" : "UNMEASURED",
     sampleCount: durations.length,
     missedSamples: processTree?.configuration?.missedSamples,
-    durationMsP50: percentile(durations, 0.5),
-    durationMsP95: percentile(durations, 0.95),
+    durationMsP50: nearestRank(durations, 0.5, { sorted: true }),
+    durationMsP95: nearestRank(durations, 0.95, { sorted: true }),
     durationMsMax: durations.at(-1)
   };
 }
@@ -183,28 +185,6 @@ function run(command, args, env) {
     child.once("error", reject);
     child.once("close", code => resolve(typeof code === "number" ? code : 1));
   });
-}
-
-function positiveInteger(value, label) {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${label} must be a positive integer`);
-  return parsed;
-}
-
-function nonNegativeInteger(value, label) {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`${label} must be a non-negative integer`);
-  return parsed;
-}
-
-function enumValue(value, label, allowed) {
-  if (!allowed.has(value)) throw new Error(`${label} must be one of ${[...allowed].join(", ")}`);
-  return value;
-}
-
-function percentile(sorted, percentileValue) {
-  if (sorted.length === 0) return undefined;
-  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * percentileValue) - 1))];
 }
 
 function printUsage() {

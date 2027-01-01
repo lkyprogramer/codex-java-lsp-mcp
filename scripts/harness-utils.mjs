@@ -11,19 +11,36 @@ export function run(command, args, { cwd, env } = {}) {
   });
 }
 
-export function capture(command, args) {
+export function capture(command, args, { allowedExitCodes, timeoutMs } = {}) {
+  const allowed = allowedExitCodes ? (allowedExitCodes instanceof Set ? allowedExitCodes : new Set(allowedExitCodes)) : null;
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
     const stdout = [];
     const stderr = [];
-    child.stdout.once("error", reject);
-    child.stderr.once("error", reject);
+    let settled = false;
+    let timer = null;
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      callback(value);
+    };
+    const fail = error => finish(reject, error);
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        fail(new Error(`${command} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref();
+    }
+    child.stdout.once("error", fail);
+    child.stderr.once("error", fail);
     child.stdout.on("data", chunk => stdout.push(chunk));
     child.stderr.on("data", chunk => stderr.push(chunk));
-    child.once("error", reject);
-    child.once("close", code => code === 0
-      ? resolve(Buffer.concat(stdout).toString("utf8"))
-      : reject(new Error(`${command} exited with ${code}: ${Buffer.concat(stderr).toString("utf8")}`)));
+    child.once("error", fail);
+    child.once("close", code => (allowed ? allowed.has(code) : code === 0)
+      ? finish(resolve, Buffer.concat(stdout).toString("utf8"))
+      : fail(new Error(`${command} exited with ${code}: ${Buffer.concat(stderr).toString("utf8")}`)));
   });
 }
 

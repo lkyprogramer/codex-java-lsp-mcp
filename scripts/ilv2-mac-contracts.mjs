@@ -27,6 +27,16 @@ export const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 export const readJson = async file => JSON.parse(await readFile(file, "utf8"));
 export const writeJson = (file, value) => writeFile(file, `${JSON.stringify(value, null, 2)}\n`);
 export function requireValue(condition, message) { if (!condition) throw new Error(message); }
+export function isPidAlive(pid, { onEperm = true, rethrow = false, invalidPid = false, signal = process.kill } = {}) {
+  if (!Number.isInteger(pid) || pid === 0) return invalidPid;
+  try { signal(pid, 0); return true; }
+  catch (error) {
+    if (error?.code === "ESRCH") return false;
+    if (error?.code === "EPERM") { if (onEperm === "throw") throw error; return Boolean(onEperm); }
+    if (rethrow) throw error;
+    return true;
+  }
+}
 // Node resolves symlinks in the entry module's URL but not in argv[1] (/var -> /private/var on macOS),
 // so compare real paths; otherwise a script started through a link silently does nothing.
 export function isMain(meta) {

@@ -6,6 +6,8 @@ import { existsSync } from "node:fs";
 import { link, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { capture } from "./harness-utils.mjs";
+import { enumValue, nonNegativeInteger, positiveInteger } from "./cli-utils.mjs";
 import { sha256, validateCandidateNodeCommand } from "./isolation-utils.mjs";
 
 export function parsePsTable(text) {
@@ -142,7 +144,7 @@ async function main() {
     activeSample = (async () => {
       const sampleStartedAt = performance.now();
       try {
-        const table = parsePsTable(await capture("ps", ["-axo", "pid=,ppid=,rss=,time=,command="], 1000));
+        const table = parsePsTable(await capture("ps", ["-axo", "pid=,ppid=,rss=,time=,command="], { timeoutMs: 1000 }));
         const tree = processTree(table, child.pid);
         const processes = [];
         for (const process of tree) {
@@ -284,7 +286,7 @@ function jdtProcess(command) {
 async function fdCount(pid) {
   if (process.platform === "linux") return (await readdir(`/proc/${pid}/fd`)).length;
   if (process.platform !== "darwin") throw new Error(`fd sampling unsupported on ${process.platform}`);
-  const output = await capture("lsof", ["-n", "-P", "-a", "-p", String(pid), "-Ff"], 500);
+  const output = await capture("lsof", ["-n", "-P", "-a", "-p", String(pid), "-Ff"], { timeoutMs: 500 });
   return output.split(/\r?\n/).filter(line => /^f/.test(line)).length;
 }
 
@@ -297,42 +299,11 @@ async function processStartIdentity(pid) {
     return `linux-proc-startticks:${fields[19]}`;
   }
   if (process.platform === "darwin") {
-    const started = (await capture("ps", ["-p", String(pid), "-o", "lstart="], 500)).trim();
+    const started = (await capture("ps", ["-p", String(pid), "-o", "lstart="], { timeoutMs: 500 })).trim();
     if (!started) throw new Error("missing process start time");
     return `darwin-lstart:${started}`;
   }
   throw new Error(`process identity unsupported on ${process.platform}`);
-}
-
-function capture(command, args, timeoutMs = 1000) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
-    const stdout = [];
-    const stderr = [];
-    child.stdout.on("data", chunk => stdout.push(chunk));
-    child.stderr.on("data", chunk => stderr.push(chunk));
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      child.kill("SIGKILL");
-      reject(new Error(`${command} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    timer.unref();
-    child.once("error", error => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.once("close", code => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (code === 0) resolve(Buffer.concat(stdout).toString("utf8"));
-      else reject(new Error(`${command} exited with ${code}: ${Buffer.concat(stderr).toString("utf8")}`));
-    });
-  });
 }
 
 async function writeJsonAtomically(target, payload) {
@@ -344,23 +315,6 @@ async function writeJsonAtomically(target, payload) {
   } finally {
     await rm(temporary, { force: true });
   }
-}
-
-function positiveInteger(value, label) {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${label} must be a positive integer`);
-  return parsed;
-}
-
-function nonNegativeInteger(value, label) {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`${label} must be a non-negative integer`);
-  return parsed;
-}
-
-function enumValue(value, label, allowed) {
-  if (!allowed.has(value)) throw new Error(`${label} must be one of ${[...allowed].join(", ")}`);
-  return value;
 }
 
 function roundedMs(value) {

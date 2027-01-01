@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { lstat, mkdir, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { MAC_WORK_ROOT, execute, isMain, readJson, requireUnprotectedRoot, requireValue, runCli, sha256, verifyRuntime, writeJson } from "./ilv2-mac-contracts.mjs";
+import { MAC_WORK_ROOT, execute, isMain, isPidAlive, readJson, requireUnprotectedRoot, requireValue, runCli, sha256, verifyRuntime, writeJson } from "./ilv2-mac-contracts.mjs";
 import { captureCandidatePatch } from "./run-three-repo-cold-matrix.mjs";
 import { bindCandidateNodeCommand, copyIsolatedNodeModules } from "./isolation-utils.mjs";
 import { isolatedValidationEnvironment, verifyNativeToolchain } from "./run-isolated-validation.mjs";
@@ -21,9 +21,6 @@ const STATE_DIRS = ["home", "cache", "xdg-cache", "xdg-config", "xdg-data", "xdg
 
 async function exists(file) {
   try { await lstat(file); return true; } catch (error) { if (error.code === "ENOENT") return false; throw error; }
-}
-function alive(pid) {
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== "ESRCH"; }
 }
 
 export function parseDevCli(args) {
@@ -53,7 +50,7 @@ export async function acquireDevLock(devRoot) {
   catch (error) {
     if (error.code !== "EEXIST") throw error;
     const holder = await readJson(file).catch(() => ({}));
-    requireValue(!(Number.isInteger(holder.pid) && alive(holder.pid)), `dev tree busy: pid ${holder.pid}`);
+    requireValue(!isPidAlive(holder.pid, { onEperm: true, rethrow: false, invalidPid: false }), `dev tree busy: pid ${holder.pid}`);
     await writeFile(file, JSON.stringify({ pid: process.pid }));
   }
   return () => rm(file, { force: true });

@@ -7,13 +7,9 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { realpath } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { requireUnprotectedRoot, requireValue } from "./ilv2-mac-contracts.mjs";
+import { isPidAlive, requireUnprotectedRoot, requireValue } from "./ilv2-mac-contracts.mjs";
 
-function alive(pid) {
-  if (!Number.isInteger(pid) || pid === 0) return true;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return error.code !== "ESRCH"; }
-}
+const alive = pid => isPidAlive(pid, { onEperm: true, rethrow: false, invalidPid: true });
 // Isolated jobs only; the production label is com.lky.codex-java-lsp-mcp.
 export const ISOLATED_LAUNCHD_LABEL = /^com\.lky\.ilv2-mac[a-z0-9-]*\.[a-zA-Z0-9.-]+$/;
 export const fixtureQuotaFile = workRoot => path.join(workRoot, "control", "fixture-daemons", "quota.sqlite");

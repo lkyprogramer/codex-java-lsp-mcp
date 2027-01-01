@@ -4,7 +4,10 @@
 // pos: Shared verifier for Task 30 and later ranking/framework changes.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { isSha256 } from "./cli-utils.mjs";
+import { stableJson } from "./harness-utils.mjs";
 import { sha256 } from "./isolation-utils.mjs";
+import { nearestRank } from "./stats-utils.mjs";
 
 export const MATRIX_PROJECTS = ["lishuedu", "cipherlink", "exam-parent-v3"];
 export const MATRIX_ROUNDS = [1, 2, 3];
@@ -406,14 +409,14 @@ function summarizeAttemptGroup(attempts) {
     rTaskBlocking: mean(attempts, "rTaskBlocking"),
     minReadMust: Math.min(...attempts.map(attempt => attempt.rReadMust)),
     minTaskBlocking: Math.min(...attempts.map(attempt => attempt.rTaskBlocking)),
-    estimatedTokensP50: percentile(attempts.map(attempt => attempt.estimatedTokens), 0.5),
-    estimatedTokensP95: percentile(attempts.map(attempt => attempt.estimatedTokens), 0.95),
+    estimatedTokensP50: nearestRank(attempts.map(attempt => attempt.estimatedTokens), 0.5),
+    estimatedTokensP95: nearestRank(attempts.map(attempt => attempt.estimatedTokens), 0.95),
     rangeEvidence: {
       line: summarizeRangeEvidence(attempts, "rangeLineRecall", "rangeLineExpected"),
       coordinate: summarizeRangeEvidence(attempts, "rangeCoordinateRecall", "rangeCoordinateExpected")
     },
-    p50: percentile(attempts.map(attempt => attempt.elapsedMs), 0.5),
-    p95: percentile(attempts.map(attempt => attempt.elapsedMs), 0.95),
+    p50: nearestRank(attempts.map(attempt => attempt.elapsedMs), 0.5),
+    p95: nearestRank(attempts.map(attempt => attempt.elapsedMs), 0.95),
     max: Math.max(...attempts.map(attempt => attempt.elapsedMs)),
     mustFailureScenarios: [...new Set(attempts
       .filter(attempt => attempt.rReadMust !== 1)
@@ -565,7 +568,7 @@ function readAndValidateManifest(file, expectedRuns, p95Limit) {
       throw new MatrixValidationError(`${file}: invalid repository manifest for ${project}`);
     }
     const scenario = value.scenarios?.[project];
-    if (!scenario || typeof scenario.file !== "string" || !path.isAbsolute(scenario.file) || !sha256Value(scenario.sha256)) {
+    if (!scenario || typeof scenario.file !== "string" || !path.isAbsolute(scenario.file) || !isSha256(scenario.sha256)) {
       throw new MatrixValidationError(`${file}: invalid scenario manifest for ${project}`);
     }
     if (!Array.isArray(scenario.rowIds) || scenario.rowIds.length === 0 || scenario.rowIds.some(id => typeof id !== "string" || !id)) {
@@ -680,7 +683,7 @@ function validateRuntime(runtime, manifestFile, variant, policy) {
 }
 
 function validateHashBoundFile(entry, manifestFile, label) {
-  if (!entry || typeof entry.file !== "string" || !path.isAbsolute(entry.file) || !sha256Value(entry.sha256)) {
+  if (!entry || typeof entry.file !== "string" || !path.isAbsolute(entry.file) || !isSha256(entry.sha256)) {
     throw new MatrixValidationError(`${manifestFile}: invalid ${label} file/hash binding`);
   }
   let bytes;
@@ -749,7 +752,7 @@ function validateDependencyInventory(dependencies, manifestFile) {
     || !Number.isInteger(inventory.directoryCount) || inventory.directoryCount < 0
     || !Number.isInteger(inventory.symlinkCount) || inventory.symlinkCount < 0
     || !Number.isInteger(inventory.totalBytes) || inventory.totalBytes < 0
-    || !sha256Value(inventory.sha256)) {
+    || !isSha256(inventory.sha256)) {
     throw new MatrixValidationError(`${manifestFile}: invalid isolated dependency inventory`);
   }
 }
@@ -803,14 +806,6 @@ function normalizeBuildStamp(value) {
   return stamp;
 }
 
-function stableJson(value) {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
-
 function sameStringArray(actual, expected) {
   return Array.isArray(actual) && actual.length === expected.length && actual.every((value, index) => value === expected[index]);
 }
@@ -821,10 +816,6 @@ function sameStringSet(actual, expected) {
 
 function gitObjectId(value) {
   return typeof value === "string" && /^[0-9a-f]{40,64}$/.test(value);
-}
-
-function sha256Value(value) {
-  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
 export function parseEnvAssignment(raw, flag) {
@@ -869,12 +860,6 @@ export function buildEnvLock(oldTreatment, newTreatment) {
 
 function mean(items, key) {
   return items.reduce((total, item) => total + item[key], 0) / items.length;
-}
-
-function percentile(values, fraction) {
-  const sorted = [...values].sort((left, right) => left - right);
-  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * fraction) - 1));
-  return sorted[index];
 }
 
 export class MatrixValidationError extends Error {

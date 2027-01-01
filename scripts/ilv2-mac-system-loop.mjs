@@ -4,6 +4,7 @@
 // pos: MAC-11 system-loop analysis (verification §5.2/§5.3/§6.1). Pure functions over recorded rows;
 //      the real-load driver is ilv2-mac-system-loop.test.mjs. Thresholds are the manual's, not relaxed.
 import { TIMING_LOAD1_LIMIT, timingWindowIdle } from "./ilv2-mac-contracts.mjs";
+import { nearestRank as nearestRankValue } from "./stats-utils.mjs";
 
 export const LIMITS = {
   fullMs: 327_900, fullSamples: 3,
@@ -21,9 +22,7 @@ export const LIMITS = {
 
 /** Nearest-rank percentile (§5.3): the ceil(p·n)-th sorted value. Censored samples are Infinity and stay in. */
 export function nearestRank(values, p) {
-  if (!values.length) return undefined;
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.max(0, Math.ceil(p * sorted.length) - 1)];
+  return nearestRankValue(values, p);
 }
 
 export function stats(values) {
