@@ -90,9 +90,6 @@ async function main() {
   if (process.env.JAVA_LSP_ISOLATED_VALIDATION !== "1") {
     throw new Error("progressive benchmark must run inside isolated validation");
   }
-  if (process.env.JDTLS_BIN !== "/usr/bin/false") {
-    throw new Error("progressive JavaIndex benchmark requires JDTLS_BIN=/usr/bin/false");
-  }
   const repoRoot = path.resolve(cli.repoRoot);
   const cacheDir = path.resolve(cli.indexCacheDir);
   const output = path.resolve(cli.output);
@@ -141,7 +138,7 @@ async function main() {
       generation: cli.generation,
       pollMs: cli.pollMs,
       timeoutMs: cli.timeoutMs,
-      jdtlsDisabled: process.env.JDTLS_BIN === "/usr/bin/false"
+      jdtlsDisabled: true
     },
     attempt
   };

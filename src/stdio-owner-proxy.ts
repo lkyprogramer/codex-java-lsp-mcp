@@ -1,7 +1,7 @@
 // input: MCP JSON-RPC messages on stdio and the owner daemon's loopback endpoint.
 // output: the same messages relayed to the owner's Streamable HTTP /mcp; its replies on stdout.
 // pos: D05 stdio entry (contract §1): stdio only forwards. It never builds a runtime, an index,
-//      a scheduler or a JDT session; with no reachable owner every request fails explicitly.
+//      or a scheduler; with no reachable owner every request fails explicitly.
 import { readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import path from "node:path";
@@ -15,12 +15,12 @@ export function ownerEndpointFile(env: NodeJS.ProcessEnv = process.env): string 
   return path.join(repoCacheBase(env), "owner-endpoint.json");
 }
 
-export type OwnerEndpointRecord = { url: string; pid: number; startedAt: string };
+export type OwnerEndpointRecord = { url: string; pid: number; startedAt: string; worktreeToken?: string };
 
 /** Daemon side: publish the endpoint after listen (atomic rename) and return its remover. */
-export async function advertiseOwnerEndpoint(url: string, env: NodeJS.ProcessEnv = process.env): Promise<() => Promise<void>> {
+export async function advertiseOwnerEndpoint(url: string, env: NodeJS.ProcessEnv = process.env, worktreeToken?: string): Promise<() => Promise<void>> {
   const file = ownerEndpointFile(env);
-  const record: OwnerEndpointRecord = { url, pid: process.pid, startedAt: new Date().toISOString() };
+  const record: OwnerEndpointRecord = { url, pid: process.pid, startedAt: new Date().toISOString(), worktreeToken };
   await writeFileAtomic(file, `${JSON.stringify(record)}\n`, 0o600);
   return async () => {
     // Only our own record is removed: a successor may already have advertised itself.
@@ -65,26 +65,29 @@ const DEFAULT_MAX_REQUEST_MS = 120_000;
 const SELECTOR_FREE_STATUS = new Set(["java_status"]);
 
 /**
- * stdio's local context becomes explicit selectors: the daemon rejects cwd fallback and relative
- * paths, so files are made absolute against the client's cwd, and a call without any root or file
- * gets repoRoot=cwd. Server-wide calls (status without a selector, runtime shutdown all) are kept.
+ * The daemon resolves files against the selected build root, including aliases and subdirectories.
+ * Only rootless selectors need the client's cwd for file inference or a repo-scoped fallback.
  */
 export function withLocalSelector(message: JSONRPCMessage, cwd: string): JSONRPCMessage {
   if (!("method" in message) || message.method !== "tools/call" || !("id" in message)) return message;
   const params = (message.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
   const args = { ...(params.arguments ?? {}) };
+  if (args.repoRoot !== undefined || args.projectId !== undefined) {
+    if (typeof args.repoRoot === "string" && args.repoRoot.trim() && !path.isAbsolute(args.repoRoot)) {
+      args.repoRoot = path.resolve(cwd, args.repoRoot);
+    }
+    return { ...message, params: { ...params, arguments: args } } as JSONRPCMessage;
+  }
   const absolute = (file: unknown) => typeof file === "string" && !path.isAbsolute(file) ? path.resolve(cwd, file) : file;
   if (args.file !== undefined) args.file = absolute(args.file);
   if (Array.isArray(args.files)) args.files = args.files.map(absolute);
   if (Array.isArray(args.anchors)) {
     args.anchors = args.anchors.map(anchor => anchor && typeof anchor === "object" ? { ...anchor, file: absolute((anchor as { file?: unknown }).file) } : anchor);
   }
-  if (typeof args.repoRoot === "string" && !path.isAbsolute(args.repoRoot)) args.repoRoot = path.resolve(cwd, args.repoRoot);
-  const hasRoot = args.repoRoot !== undefined || args.projectId !== undefined;
   const hasFile = args.file !== undefined || (Array.isArray(args.files) && args.files.length > 0) || (Array.isArray(args.anchors) && args.anchors.length > 0);
   const serverWide = (SELECTOR_FREE_STATUS.has(params.name ?? "") && args.start !== true)
     || (params.name === "java_runtime" && args.all === true);
-  if (!hasRoot && !hasFile && !serverWide) args.repoRoot = cwd;
+  if (!hasFile && !serverWide) args.repoRoot = cwd;
   return { ...message, params: { ...params, arguments: args } } as JSONRPCMessage;
 }
 

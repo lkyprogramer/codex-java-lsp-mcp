@@ -92,7 +92,7 @@ export async function receiptsFor(observation, configName, corpusRoot) {
     if (!impact) continue;
     payloadBytes += impact.compactBytes;
     for (const context of impact.compact.contexts ?? []) {
-      for (const span of context.spans ?? []) push(row.term, "impact", await readSpan(corpusRoot, context.path, span.s, span.e));
+      for (const span of context.spans ?? []) push(row.term, "impact", await readSpan(corpusRoot, context.path, span.s, span.e, undefined, { physicalEnd: true }));
     }
   }
   return { receipts, payloadBytes };

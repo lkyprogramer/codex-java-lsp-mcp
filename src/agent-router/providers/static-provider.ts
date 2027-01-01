@@ -14,6 +14,7 @@ import {
   collectTypeReferenceSignals,
   type TypeReferenceSignalResult
 } from "../type-reference.js";
+import { providerBudgetExpired, throwIfProviderRequestStopped } from "../provider-budget.js";
 import { timed } from "../runtime.js";
 import { rethrowIfTerminal } from "../../runtime/intelligence-error.js";
 import { updateTypeReferenceCacheMetrics } from "../impact-metrics.js";
@@ -64,7 +65,7 @@ type CandidateSnapshot = {
 
 /**
  * Runs the stages that preceded naming recall in the original shared-map
- * pipeline: persisted edges -> type graph -> import graph -> lexical recall.
+ * pipeline: type graph -> import graph -> lexical recall.
  */
 export async function collectStaticStructureEvidence(input: ProviderInput): Promise<ProviderOutcome> {
   const startedAt = Date.now();
@@ -74,45 +75,51 @@ export async function collectStaticStructureEvidence(input: ProviderInput): Prom
   const alternativeImplementationPaths = new Set<string>();
   const failedAnchors = new Set<string>();
 
-  await timed(input.phaseMs, "typeGraph", async () => {
-    await collectPerAnchor(input, candidates, evidence, failedAnchors, "typeGraph", async anchor => {
-      const implementations = await collectTypeGraphCandidates({
-        candidates,
-        anchors: [anchor],
-        options: input.options,
-        javaIndex: input.javaIndex,
-        routingPolicy: input.routingPolicy,
-        generation: input.generation,
-        alternativeImplementationPaths
+  try {
+    await timed(input.phaseMs, "typeGraph", async () => {
+      await collectPerAnchor(input, candidates, evidence, failedAnchors, "typeGraph", async anchor => {
+        const implementations = await collectTypeGraphCandidates({
+          candidates,
+          anchors: [anchor],
+          options: input.options,
+          javaIndex: input.javaIndex,
+          routingPolicy: input.routingPolicy,
+          generation: input.generation,
+          alternativeImplementationPaths
+        });
+        // Defer-mode test implementations remain visible as ordinary recall,
+        // but must not fan their fixtures/mocks into the main-source core.
+        const paths = new Set(implementations
+          .filter(implementation => implementation.sourceSet !== "test" || input.options.testReadMode !== "defer")
+          .map(implementation => implementation.absolutePath));
+        if (paths.size > 0) {
+          implementationPathsByAnchor.set(anchor.id, paths);
+        }
       });
-      // Defer-mode test implementations remain visible as ordinary recall,
-      // but must not fan their fixtures/mocks into the main-source core.
-      const paths = new Set(implementations
-        .filter(implementation => implementation.sourceSet !== "test" || input.options.testReadMode !== "defer")
-        .map(implementation => implementation.absolutePath));
-      if (paths.size > 0) {
-        implementationPathsByAnchor.set(anchor.id, paths);
+    });
+    await timed(input.phaseMs, "implementationDependencies", async () => {
+      for (const anchorId of await collectImplementationDependencies(input, candidates, evidence, implementationPathsByAnchor)) {
+        failedAnchors.add(anchorId);
       }
     });
-  });
-  await timed(input.phaseMs, "implementationDependencies", async () => {
-    for (const anchorId of await collectImplementationDependencies(input, candidates, evidence, implementationPathsByAnchor)) {
-      failedAnchors.add(anchorId);
-    }
-  });
-  await timed(input.phaseMs, "importGraph", async () => {
-    await collectPerAnchor(input, candidates, evidence, failedAnchors, "importGraph", async anchor => {
-      await collectImportGraphCandidates({
-        candidates,
-        anchors: [anchor],
-        options: input.options,
-        javaIndex: input.javaIndex,
-        routingPolicy: input.routingPolicy,
-        metrics: input.metrics.importGraph,
-        generation: input.generation
+    await timed(input.phaseMs, "importGraph", async () => {
+      await collectPerAnchor(input, candidates, evidence, failedAnchors, "importGraph", async anchor => {
+        await collectImportGraphCandidates({
+          candidates,
+          anchors: [anchor],
+          options: input.options,
+          javaIndex: input.javaIndex,
+          routingPolicy: input.routingPolicy,
+          metrics: input.metrics.importGraph,
+          generation: input.generation
+        });
       });
     });
-  });
+  } catch (error) {
+    if (!input.parentBudget || input.budget === input.parentBudget || !input.budget.ownsExpiry(error)) throw error;
+    // The local cutoff leaves completed lookups usable as long as the caller is still waiting.
+    throwIfProviderRequestStopped(input, "static");
+  }
 
   for (const paths of implementationPathsByAnchor.values()) {
     for (const preferred of paths) alternativeImplementationPaths.delete(preferred);
@@ -124,7 +131,10 @@ export async function collectStaticStructureEvidence(input: ProviderInput): Prom
       signal.implementationRole = "alternative";
     }
   }
-  return outcome(evidence, startedAt, failedAnchors);
+  const result = outcome(evidence, startedAt, failedAnchors);
+  return input.parentBudget && providerBudgetExpired(input, "static") && result.completion !== "FAILED"
+    ? { ...result, completion: "PARTIAL_TIMEOUT" }
+    : result;
 }
 
 /**
@@ -143,6 +153,8 @@ export async function collectTypeReferenceEvidence(input: ProviderInput): Promis
       metrics: input.metrics.typeReference,
       javaIndex: input.javaIndex,
       budget: input.budget,
+      parentBudget: input.parentBudget,
+      signal: input.signal,
       generation: input.generation,
       existingCandidatePaths: input.existingCandidatePaths,
       providerId: STATIC_PROVIDER_ID,
@@ -194,6 +206,7 @@ async function collectPerAnchor(
   collect: (anchor: ResolvedAnchor) => Promise<void>
 ): Promise<void> {
   for (const anchor of input.anchors) {
+    if (providerBudgetExpired(input, stage)) break;
     const before = snapshotCandidates(candidates);
     try {
       await collect(anchor);
@@ -201,13 +214,14 @@ async function collectPerAnchor(
       rethrowIfTerminal(error);
       // Non-terminal per-anchor lookup failures degrade to a failed anchor so remaining anchors still run.
       failedAnchors.add(anchor.id);
-    }
-    for (const candidate of candidates.values()) {
-      const prior = before.get(candidate.absolutePath);
-      if (!changedSince(candidate, prior)) {
-        continue;
+    } finally {
+      // A reverse lookup can time out after a declaration has already been resolved.
+      for (const candidate of candidates.values()) {
+        const prior = before.get(candidate.absolutePath);
+        if (changedSince(candidate, prior)) {
+          evidence.push(...evidenceForCandidate(input, candidate, anchor, stage, prior));
+        }
       }
-      evidence.push(...evidenceForCandidate(input, candidate, anchor, stage, prior));
     }
   }
 }
@@ -228,11 +242,12 @@ async function collectImplementationDependencies(
   const dependencies: ImplementationDependency[] = [];
   const failedAnchors = new Set<string>();
   for (const anchor of input.anchors) {
-    if (!anchor.methodName || input.budget.expired()) continue;
+    if (providerBudgetExpired(input, "implementationDependencies")) break;
+    if (!anchor.methodName) continue;
     const implementationPaths = [...(implementationPathsByAnchor.get(anchor.id) ?? [])]
       .slice(0, MAX_IMPLEMENTATIONS_PER_ANCHOR);
     for (const implementationPath of implementationPaths) {
-      if (input.budget.expired()) break;
+      if (providerBudgetExpired(input, "implementationDependencies")) break;
       let implementation;
       try {
         implementation = await input.javaIndex.factsFor(implementationPath, input.generation);
@@ -270,7 +285,7 @@ async function collectImplementationDependencies(
     }
   }
   const bounded = boundedImplementationDependencies(dependencies, input.anchors, MAX_IMPLEMENTATION_DEPENDENCY_TYPES);
-  if (bounded.length === 0) return failedAnchors;
+  if (bounded.length === 0 || providerBudgetExpired(input, "implementationDependencies")) return failedAnchors;
   const dependenciesByType = new Map<string, ImplementationDependency[]>();
   for (const dependency of bounded) {
     const values = dependenciesByType.get(dependency.qualifiedTypeName) ?? [];

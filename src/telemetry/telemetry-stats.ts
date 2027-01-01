@@ -11,6 +11,25 @@ import { parseRequestDiagnostics, parseSymbolQueryTelemetry, type RequestDiagnos
 const DAY_MS = 86400000;
 const FILE_PATTERN = /^impact-(\d{4})(\d{2})(\d{2})\.jsonl$/;
 const SLOWEST = 10;
+const REQUEST_METRICS = [
+  "prepareMs", "effectiveDeadlineMs", "handlerRemainingMs", "retireWaitMs", "seedCandidateCount"
+] as const;
+const IMPACT_METRICS = ["stageEntryRemainingMs", "rgSectionsSkipped", "rangeRequests"] as const;
+const DIAGNOSTIC_CATEGORIES = [
+  ["scopes", "scope", "scope"],
+  ["deadlineSources", "deadlineSource", "deadline"],
+  ["prepareOutcomes", "prepareOutcome", "prepare"],
+  ["failureStages", "failureStage", "failureStage"],
+  ["resultKinds", "resultKind", "result"],
+  ["retireSteps", "retireStep", "retireStep"],
+  ["prepareReasons", "prepareReason", "prepareReason"],
+  ["seedStates", "seedState", "seedState"],
+  ["requestedPolicies", "requestedPolicy", "requestedPolicy"],
+  ["effectivePolicies", "effectivePolicy", "effectivePolicy"],
+  ["details", "detail", "detail"],
+  ["hadBinding", "hadBinding", "hadBinding"],
+  ["sameRoundRepeat", "sameRoundRepeat", "sameRoundRepeat"]
+] as const;
 
 export type TelemetryRow = RequestDiagnostics & {
   ts: number; tool: string; operation: string; elapsedMs: number; ok: boolean;
@@ -19,28 +38,33 @@ export type TelemetryRow = RequestDiagnostics & {
   /** coldPath: phase-evidenced cold work only; slow: over the recorder's threshold without that evidence. */
   coldPath?: boolean; slow?: boolean; semanticUsed?: boolean; estimatedTokens?: number;
 };
-type RequestDiagnosticsSummary = {
-  scopes?: Record<string, number>;
+/** Missing counts are relative to all calls in the group. */
+type SampleSummary = { known: number; missing: number; p50?: number; p95?: number };
+type RequestMetric = typeof REQUEST_METRICS[number] | typeof IMPACT_METRICS[number];
+type CategoryCounts = Partial<Record<typeof DIAGNOSTIC_CATEGORIES[number][0], Record<string, number>>>;
+type RequestDiagnosticsSummary = CategoryCounts & {
   repoHashKnown?: number;
-  deadlineSources?: Record<string, number>;
-  failureStages?: Record<string, number>;
-  resultKinds?: Record<string, number>;
-  prepareOutcomes?: Record<string, number>;
   prepareP95Ms?: number;
   prepareKnown?: number;
   deadlineP50Ms?: number;
   deadlineKnown?: number;
   handlerRemainingP50Ms?: number;
   handlerRemainingKnown?: number;
+  metrics: Partial<Record<RequestMetric, SampleSummary>>;
+  /** Includes stages with at least one observed duration. */
+  impactStages?: Record<string, SampleSummary>;
 };
 export type GroupStats = {
   tool: string; operation: string; backend?: string; calls: number; ok: number; okRate: number;
+  okDenominator: number; okUnknown: number;
   p50Ms: number; p95Ms: number; maxMs: number;
   errorCodes: Record<string, number>; indexStates: Record<string, number>;
   requestDiagnostics?: RequestDiagnosticsSummary;
   symbolQuery?: { sampled: number; exact: Record<string, number>; candidatesP50: number; sourcePreviewsP50: number };
   /** Impact only. Rate excludes successful calls with an unknown result kind. */
-  planOutcome?: { returned: number; noPlan: number; errors: number; unknown: number; rate?: number };
+  planOutcome?: { returned: number; noPlan: number; errors: number; unknown: number; denominator: number; rate?: number };
+  /** Successful PLAN results only. Rate excludes plans without a recorded planDegraded flag. */
+  planDegradation?: { degraded: number; full: number; unknown: number; denominator: number; rate?: number };
   /** tokensKnown: calls that reported a cost; tokensP50 is over those only (unknown is not zero). */
   startCalls?: number; coldPath?: number; slow?: number; semanticUsed?: number; tokensKnown?: number; tokensP50?: number;
 };
@@ -145,20 +169,14 @@ function groupStats(rows: TelemetryRow[]): GroupStats {
     tool: first?.tool ?? "", operation: first?.operation ?? "",
     ...(first?.backend ? { backend: first.backend } : {}),
     calls: rows.length, ok, okRate: rows.length === 0 ? 0 : ok / rows.length,
+    okDenominator: rows.length, okUnknown: 0,
     p50Ms: percentile(latencies, 0.5), p95Ms: percentile(latencies, 0.95), maxMs: latencies[latencies.length - 1] ?? 0,
     errorCodes: count(rows.map(row => row.errorCode)), indexStates: count(rows.map(row => row.indexState))
   };
-  const requestDiagnostics = summarizeRequestDiagnostics(rows);
-  if (Object.keys(requestDiagnostics).length > 0) stats.requestDiagnostics = requestDiagnostics;
-  if (stats.tool === "java_impact") {
-    const returned = rows.filter(row => row.ok && row.resultKind === "PLAN").length;
-    const unknown = rows.filter(row => row.ok && row.resultKind === undefined).length;
-    const classified = rows.length - unknown;
-    stats.planOutcome = {
-      returned, noPlan: ok - returned - unknown, errors: rows.length - ok, unknown,
-      ...(classified > 0 ? { rate: returned / classified } : {})
-    };
-  }
+  const impact = stats.tool === "java_impact";
+  const requestDiagnostics = summarizeRequestDiagnostics(rows, impact);
+  if (requestDiagnostics) stats.requestDiagnostics = requestDiagnostics;
+  if (impact) Object.assign(stats, summarizeImpactOutcomes(rows, ok));
   const symbolQueries = rows.flatMap(row => row.symbolQuery === undefined ? [] : [row.symbolQuery]);
   if (symbolQueries.length > 0) stats.symbolQuery = summarizeSymbolQueries(symbolQueries);
   const starts = rows.filter(row => row.start === true).length;
@@ -176,6 +194,26 @@ function groupStats(rows: TelemetryRow[]): GroupStats {
   return stats;
 }
 
+function summarizeImpactOutcomes(rows: readonly TelemetryRow[], ok: number): Required<Pick<GroupStats, "planOutcome" | "planDegradation">> {
+  const plans = rows.filter(row => row.ok && row.resultKind === "PLAN");
+  const returned = plans.length;
+  const unknown = rows.filter(row => row.ok && row.resultKind === undefined).length;
+  const classified = rows.length - unknown;
+  const knownDegradations = plans.filter(row => row.planDegraded !== undefined);
+  const denominator = knownDegradations.length;
+  const degraded = knownDegradations.filter(row => row.planDegraded === true).length;
+  return {
+    planOutcome: {
+      returned, noPlan: ok - returned - unknown, errors: rows.length - ok, unknown, denominator: classified,
+      ...(classified > 0 ? { rate: returned / classified } : {})
+    },
+    planDegradation: {
+      degraded, full: denominator - degraded, unknown: returned - denominator, denominator,
+      ...(denominator > 0 ? { rate: degraded / denominator } : {})
+    }
+  };
+}
+
 function summarizeSymbolQueries(samples: SymbolQueryTelemetry[]): NonNullable<GroupStats["symbolQuery"]> {
   const metric = (key: "candidates" | "sourcePreviews") => percentile(samples.map(sample => sample[key]).sort((a, b) => a - b), 0.5);
   return {
@@ -186,35 +224,59 @@ function summarizeSymbolQueries(samples: SymbolQueryTelemetry[]): NonNullable<Gr
   };
 }
 
-function summarizeRequestDiagnostics(rows: TelemetryRow[]): RequestDiagnosticsSummary {
-  const samples = (key: "prepareMs" | "effectiveDeadlineMs" | "handlerRemainingMs") =>
-    rows.map(row => row[key]).filter(value => value !== undefined).sort((a, b) => a - b);
-  const prepare = samples("prepareMs");
-  const deadline = samples("effectiveDeadlineMs");
-  const handlerRemaining = samples("handlerRemainingMs");
-  const scopes = count(rows.map(row => row.scope));
-  const deadlineSources = count(rows.map(row => row.deadlineSource));
-  const failureStages = count(rows.map(row => row.failureStage));
-  const resultKinds = count(rows.map(row => row.resultKind));
-  const prepareOutcomes = count(rows.map(row => row.prepareOutcome));
+function summarizeRequestDiagnostics(rows: readonly TelemetryRow[], impact: boolean): RequestDiagnosticsSummary | undefined {
+  const categories: CategoryCounts = {};
+  for (const [name, field] of DIAGNOSTIC_CATEGORIES) {
+    const counts = count(rows.map(row => row[field]));
+    if (Object.keys(counts).length > 0) categories[name] = counts;
+  }
+  const metricNames = impact ? [...REQUEST_METRICS, ...IMPACT_METRICS] : REQUEST_METRICS;
+  const metrics: RequestDiagnosticsSummary["metrics"] = {};
+  for (const metric of metricNames) {
+    const samples = summarizeSamples(rows.map(row => row[metric]));
+    if (impact || samples.known > 0) metrics[metric] = samples;
+  }
+  if (!impact && !Object.keys(categories).length && !Object.keys(metrics).length) return undefined;
+  const prepare = metrics.prepareMs;
+  const deadline = metrics.effectiveDeadlineMs;
+  const handlerRemaining = metrics.handlerRemainingMs;
   return {
-    ...(Object.keys(scopes).length ? { scopes } : {}),
-    ...(scopes.repo ? { repoHashKnown: rows.filter(row => row.scope === "repo" && row.repoHash).length } : {}),
-    ...(Object.keys(deadlineSources).length ? { deadlineSources } : {}),
-    ...(Object.keys(failureStages).length ? { failureStages } : {}),
-    ...(Object.keys(resultKinds).length ? { resultKinds } : {}),
-    ...(Object.keys(prepareOutcomes).length ? { prepareOutcomes } : {}),
-    ...(prepare.length ? { prepareKnown: prepare.length, prepareP95Ms: percentile(prepare, 0.95) } : {}),
-    ...(deadline.length ? { deadlineKnown: deadline.length, deadlineP50Ms: percentile(deadline, 0.5) } : {}),
-    ...(handlerRemaining.length ? {
-      handlerRemainingKnown: handlerRemaining.length, handlerRemainingP50Ms: percentile(handlerRemaining, 0.5)
+    ...categories, metrics,
+    ...(impact ? { impactStages: summarizeImpactStages(rows) } : {}),
+    ...(categories.scopes?.repo ? { repoHashKnown: rows.filter(row => row.scope === "repo" && row.repoHash).length } : {}),
+    ...(prepare?.known ? { prepareKnown: prepare.known, prepareP95Ms: prepare.p95 } : {}),
+    ...(deadline?.known ? { deadlineKnown: deadline.known, deadlineP50Ms: deadline.p50 } : {}),
+    ...(handlerRemaining?.known ? {
+      handlerRemainingKnown: handlerRemaining.known, handlerRemainingP50Ms: handlerRemaining.p50
     } : {})
   };
 }
 
-function count(values: ReadonlyArray<string | undefined>): Record<string, number> {
+function summarizeImpactStages(rows: readonly TelemetryRow[]): Record<string, SampleSummary> {
+  const stageSamples = new Map<string, number[]>();
+  for (const row of rows) {
+    for (const [stage, value] of Object.entries(row.impactStageMs ?? {})) {
+      if (value === undefined) continue;
+      const samples = stageSamples.get(stage);
+      if (samples) samples.push(value); else stageSamples.set(stage, [value]);
+    }
+  }
+  return Object.fromEntries([...stageSamples].map(([stage, samples]) => [stage, summarizeSamples(samples, rows.length)]));
+}
+
+function summarizeSamples(values: readonly (number | undefined)[], total = values.length): SampleSummary {
+  const sorted = values.filter(value => value !== undefined).sort((a, b) => a - b);
+  const known = sorted.length;
+  return { known, missing: total - known, ...(known ? { p50: percentile(sorted, 0.5), p95: percentile(sorted, 0.95) } : {}) };
+}
+
+function count(values: ReadonlyArray<string | boolean | undefined>): Record<string, number> {
   const counts: Record<string, number> = {};
-  for (const value of values) if (value) counts[value] = (counts[value] ?? 0) + 1;
+  for (const value of values) {
+    if (value === undefined || value === "") continue;
+    const key = String(value);
+    counts[key] = (counts[key] ?? 0) + 1;
+  }
   return counts;
 }
 
@@ -245,9 +307,12 @@ export function formatSummary(summary: TelemetrySummary): string {
   ];
   for (const group of summary.groups) {
     const plan = group.planOutcome;
+    const degradation = group.planDegradation;
     const symbol = group.symbolQuery;
     const extra = [
-      plan ? `plan%=${plan.rate === undefined ? "n/a" : (plan.rate * 100).toFixed(1)}(${plan.returned}/${group.calls - plan.unknown}) noPlan=${plan.noPlan} errors=${plan.errors} unknown=${plan.unknown}` : "",
+      `ok=${group.ok}/${group.okDenominator} okUnknown=${group.okUnknown}`,
+      plan ? `plan%=${formatRate(plan.rate)}(${plan.returned}/${plan.denominator}) noPlan=${plan.noPlan} errors=${plan.errors} unknown=${plan.unknown}` : "",
+      degradation ? `degraded%=${formatRate(degradation.rate)}(${degradation.degraded}/${degradation.denominator}) full=${degradation.full} unknown=${degradation.unknown}` : "",
       group.startCalls !== undefined ? `start=${group.startCalls}` : "",
       group.coldPath !== undefined ? `cold=${group.coldPath} slow=${group.slow ?? 0}` : "",
       group.semanticUsed !== undefined ? `jdtUsed=${group.semanticUsed}` : "",
@@ -263,25 +328,33 @@ export function formatSummary(summary: TelemetrySummary): string {
   return `${lines.join("\n")}\n`;
 }
 
+function formatRate(rate: number | undefined): string {
+  return rate === undefined ? "n/a" : (rate * 100).toFixed(1);
+}
+
 function formatRequestDiagnostics(diagnostics?: RequestDiagnosticsSummary): string {
   if (!diagnostics) return "";
-  const categories = [
-    ["scope", diagnostics.scopes],
-    ["deadline", diagnostics.deadlineSources],
-    ["prepare", diagnostics.prepareOutcomes],
-    ["failureStage", diagnostics.failureStages],
-    ["result", diagnostics.resultKinds]
-  ] as const;
+  const categories = DIAGNOSTIC_CATEGORIES.flatMap(([key, , name]) => {
+    const counts = diagnostics[key];
+    return counts ? [`${name}=${pairs(counts)}`] : [];
+  });
   const metrics = [
     ["prepareP95ms", diagnostics.prepareP95Ms, diagnostics.prepareKnown],
     ["deadlineP50ms", diagnostics.deadlineP50Ms, diagnostics.deadlineKnown],
     ["handlerRemainingP50ms", diagnostics.handlerRemainingP50Ms, diagnostics.handlerRemainingKnown]
   ] as const;
   return [
-    ...categories.flatMap(([name, counts]) => counts ? [`${name}=${pairs(counts)}`] : []),
+    ...categories,
     ...metrics.flatMap(([name, value, samples]) => value === undefined ? [] : [`${name}=${value}(n=${samples})`]),
+    ...Object.entries(diagnostics.metrics).map(([name, samples]) => formatSamples(name, samples)),
+    ...Object.entries(diagnostics.impactStages ?? {}).map(([name, samples]) => formatSamples(name, samples)),
     diagnostics.repoHashKnown === undefined ? "" : `repoHashKnown=${diagnostics.repoHashKnown}`
   ].filter(Boolean).join(" ");
+}
+
+function formatSamples(name: string, samples: SampleSummary): string {
+  const quantiles = samples.known > 0 ? `,p50=${samples.p50},p95=${samples.p95}` : "";
+  return `${name}(n=${samples.known},missing=${samples.missing}${quantiles})`;
 }
 
 function pairs(counts: Record<string, number>): string {

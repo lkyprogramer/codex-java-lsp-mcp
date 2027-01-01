@@ -18,7 +18,6 @@ const ISOLATED_STATE_FLAGS = new Set([
   "--state-dir"
 ]);
 const CANDIDATE_ROOT_FLAGS = new Set(["--repo-root", "--candidate-root"]);
-const NESTED_ISOLATION_BROKERS = new Set(["scripts/run-isolated-jdt-benchmark.mjs"]);
 const HOST_NODE_RUNTIME_SELECTORS = [
   "NODE_OPTIONS",
   "NODE_PATH",
@@ -159,8 +158,6 @@ export function validateCandidateNodeCommand(values) {
 export function bindCandidateNodeCommand(values, { candidateRoot, stateRoot }) {
   validateCandidateNodeCommand(values);
   const command = [process.execPath, ...values.slice(1)];
-  const script = values.slice(1).find(value => /\.(?:[cm]?js|ts)$/.test(value));
-  if (script && NESTED_ISOLATION_BROKERS.has(path.normalize(script))) return command;
 
   for (let index = 0; index < command.length; index += 1) {
     const value = command[index];
@@ -226,10 +223,7 @@ export function isolatedDirectoryEnvironment(root) {
     XDG_DATA_HOME: path.join(root, "xdg-data"),
     XDG_STATE_HOME: path.join(root, "xdg-state"),
     TMPDIR: path.join(root, "tmp"),
-    JDTLS_DATA_DIR: path.join(root, "cache", "jdt-workspace"),
-    JDTLS_LOG_DIR: path.join(root, "cache", "jdt-logs"),
     JAVA_LSP_PROJECTS_JSON: path.join(root, "projects.json"),
-    GRADLE_USER_HOME: path.join(root, "service-state", "jdt-gradle-home"),
     JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state"),
     MAVEN_USER_HOME: path.join(root, "maven-home"),
     JAVA_LSP_ISOLATED_VALIDATION: "1"

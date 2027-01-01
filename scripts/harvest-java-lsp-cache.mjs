@@ -2,9 +2,9 @@
 // input: Optional --apply, cache/projects overrides, built dist/.
 // output: JSON janitor report; dry-run by default. Same rules as the daemon janitor.
 // pos: Offline harvest of production JAVA_LSP_CACHE_BASE; never rm -rf the cache root.
-import { writeFileSync } from "node:fs";
+import { statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -37,7 +37,7 @@ export function parseHarvestArgs(argv) {
     if (token.name === "dry-run") dryRun = true;
     else if (token.name === "apply") dryRun = false;
     else {
-      if (!token.value || token.value.startsWith("--")) throw new Error(`${token.rawName} requires a value.`);
+      if (!token.value || token.value === "-h" || token.value.startsWith("--")) throw new Error(`${token.rawName} requires a value.`);
       if (token.name === "cache-base") cacheBase = token.value;
       else if (token.name === "projects-json") projectsJson = token.value;
     }
@@ -51,23 +51,30 @@ export async function loadPinRoots(projectsJson, distRoot = path.join(projectRoo
   await registry.reloadIfChanged();
   return new Set(
     registry.aliases()
-      .filter(alias => alias.lspEnabled)
+      .filter(alias => alias.pinned ?? alias.lspEnabled ?? false)
       .map(alias => alias.root)
   );
 }
 
 export async function harvestJavaLspCache(options = {}) {
   const distRoot = options.distRoot ?? path.join(projectRoot, "dist");
-  const { cleanupStaleWorktreeCaches } = await import(
-    pathToFileURL(path.join(distRoot, "worktree-cache-cleanup.js")).href
-  );
+  const [{ cleanupStaleWorktreeCaches }, { repoCacheBase }] = await Promise.all([
+    import(pathToFileURL(path.join(distRoot, "worktree-cache-cleanup.js")).href),
+    import(pathToFileURL(path.join(distRoot, "repo-layout.js")).href)
+  ]);
+  const cacheBase = options.cacheBase ?? repoCacheBase();
+  const projects = options.projectsJson ?? process.env.JAVA_LSP_PROJECTS_JSON;
+  if (options.dryRun === false && !options.protectedRepoRoots && projects && !statSync(projects).isFile()) {
+    throw new Error(`Expected a projects file: ${projects}`);
+  }
   const protectedRepoRoots = options.protectedRepoRoots
     ?? await loadPinRoots(options.projectsJson, distRoot);
-  return cleanupStaleWorktreeCaches({
-    cacheBase: options.cacheBase,
+  const result = cleanupStaleWorktreeCaches({
+    cacheBase,
     dryRun: options.dryRun !== false,
     protectedRepoRoots
   });
+  return { ...result, cacheBase };
 }
 
 function printHelp() {
@@ -90,12 +97,9 @@ async function main(argv) {
     cacheBase: args.cacheBase,
     projectsJson: args.projectsJson
   });
-  const cacheBase = args.cacheBase
-    ?? process.env.JAVA_LSP_CACHE_BASE
-    ?? path.join(homedir(), "Library/Caches/codex-java-lsp");
   const report = {
     dryRun: args.dryRun,
-    cacheBase,
+    cacheBase: result.cacheBase,
     scanned: result.scanned,
     removed: result.removed,
     skipped: result.skipped,

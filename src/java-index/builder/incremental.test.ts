@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { cp, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { close, openIndexDb, SQLITE_MAX_VARIABLE_NUMBER, withTransaction } from "../sql/driver.js";
+import { close, forgetPrepared, openIndexDb, SQLITE_MAX_VARIABLE_NUMBER, withTransaction } from "../sql/driver.js";
 import { ensureSchema } from "../sql/schema.js";
 import { readEntityRecords } from "../sql/entity-tokens.js";
 import { SqlKnowledgeGraph } from "../sql/knowledge-graph.js";
@@ -17,6 +17,85 @@ import { readMeta } from "../../index-builder/progress.js";
 import { currentBuildKey } from "../sql/snapshot-manifest.js";
 import { computeBuildFingerprint } from "../build-fingerprint.js";
 import { discoverJavaFiles } from "../manifest.js";
+
+test("name closure uses postings for cross-module additions and deletions without reading unrelated bundles", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "iod-name-postings-"));
+  const db = openIndexDb(":memory:");
+  const oracle = openIndexDb(":memory:");
+  const java = (module: string, file: string) => `${module}/src/main/java/${file}.java`;
+  const write = async (file: string, body: string) => {
+    const absolute = path.join(repo, file);
+    await mkdir(path.dirname(absolute), { recursive: true });
+    await writeFile(absolute, body);
+  };
+  const added = java("client", "例/Config");
+  const root = java("client", "RootType");
+  const currency = java("client", "p/Cost¢");
+  const negative = java("client", "use/Unrelated");
+  try {
+    ensureSchema(db);
+    ensureSchema(oracle);
+    await write(java("library", "例/Config"), "package 例; public class Config {}");
+    await write(java("library", "例外/Config"), "package 例外; public class Config {}");
+    await write(java("client", "use/CostUse"), "package use; import p.Cost¢; class CostUse { Cost¢ value; }");
+    await write(negative, "package use; import 例外.Config; class Unrelated { Config value; }");
+    await write(java("client", "use/Wildcard"), "package use; import 例.*; class Wildcard { Config value; }");
+    await write(java("client", "use/Qualified"), "package use; class Qualified { 例.Config value; }");
+    await write(java("client", "例/SamePackage"), "package 例; class SamePackage { Config value; }");
+    await write(java("client", "use/Global"), "package use; class Global { Config value; RootType root; }");
+    await runSqlColdBuild({ repoRoot: repo, db });
+
+    forgetPrepared(db);
+    const reads: string[] = [];
+    let declaring = false;
+    const prepare = db.prepare.bind(db);
+    db.prepare = (sql: string) => {
+      const statement = prepare(sql);
+      if (sql === "SELECT id, facts FROM file WHERE path=?") {
+        const get = statement.get.bind(statement);
+        statement.get = (...args) => {
+          if (declaring && args[0] === negative) reads.push(negative);
+          return Reflect.apply(get, statement, args);
+        };
+      }
+      return statement;
+    };
+    for (const generation of [2, 3]) {
+      const adding = generation === 2;
+      if (adding) {
+        await write(currency, "package p; public class Cost¢ {}");
+        await write(added, "package 例; public class Config {}");
+        await write(root, "public class RootType {}");
+      } else {
+        await rm(path.join(repo, currency));
+        await rm(path.join(repo, added));
+        await rm(path.join(repo, root));
+      }
+      declaring = true;
+      const paths = [added, root, currency];
+      const result = await applyBuilderJob({
+        repoRoot: repo,
+        db,
+        job: { id: generation, kind: "refresh", generation, changed: adding ? paths : [], deleted: adding ? [] : paths },
+        onStage: async stage => {
+          if (stage === "parse-declare") declaring = false;
+        }
+      });
+      assert.equal(result.ok, true, result.error);
+      assert.equal(result.stages?.mode, "delta", result.stages?.reason);
+      assert.equal(result.stages?.resolve.closure?.names, 5);
+      assert.deepEqual(reads, []);
+      await runSqlColdBuild({ repoRoot: repo, db: oracle, generation });
+      assert.deepEqual(edgeSnapshot(db), edgeSnapshot(oracle));
+      assert.deepEqual(entitySnapshot(db), entitySnapshot(oracle));
+      assert.deepEqual(graphSnapshot(db), graphSnapshot(oracle));
+    }
+  } finally {
+    close(oracle);
+    close(db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});
 
 const dirname = import.meta.dirname;
 const fixturesRoot = path.resolve(dirname, "..", "..", "..", "fixtures", "java-index-v2");
@@ -415,6 +494,21 @@ test("a stat row matching the disk but not the facts hash forces Java and XML re
     assert.equal(scanned.hash, xmlHash);
   } finally {
     close(incremental.db);
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("an older generation reports the current committed census for identity checks", async () => {
+  const repo = await copyFixtures();
+  const built = await cold(repo, 2);
+  try {
+    const result = await applyBuilderJob({ repoRoot: repo, db: built.db, job: { kind: "full", generation: 1 } });
+    assert.equal(result.ok, true);
+    assert.equal(result.indexedGeneration, 2);
+    assert.equal(result.censusComplete, true);
+    assert.ok(result.census?.some(row => row.relativePath === serviceRel && row.contentHash));
+  } finally {
+    close(built.db);
     await rm(repo, { recursive: true, force: true });
   }
 });

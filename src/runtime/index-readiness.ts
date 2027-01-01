@@ -2,8 +2,9 @@
 // output: Preparation state and explicit recovery instructions for MCP callers.
 // pos: Shared readiness contract for java_status and cold static-query errors.
 import type { JavaIndexStatus } from "../java-index/index-types.js";
-import type { IndexOwner, PreparationPhase } from "../java-index/snapshot/index-owner.js";
-import { withRequestView, type ViewLabels } from "../java-index/snapshot/request-view.js";
+import { sameRoot } from "../java-index/snapshot/binding.js";
+import type { IndexOwner, PreparationPhase, WorkspaceIndex } from "../java-index/snapshot/index-owner.js";
+import { withRequestView, type RequestView, type ViewLabels } from "../java-index/snapshot/request-view.js";
 import type { LayoutContext } from "../layout-probe.js";
 import type { ManagedToolContext } from "../repo-runtime-manager.js";
 import type { ResolvedRepo } from "../repo-resolver.js";
@@ -40,10 +41,20 @@ export type MemoryIndexState = {
   indexPreparation?: IndexPreparation;
 };
 
+/** The tracked layout belongs to this binding's confirmed workspace round. */
+export function confirmedWorkspaceLayout(view: RequestView, workspace: WorkspaceIndex | undefined): LayoutContext | undefined {
+  const binding = view.binding;
+  if (!binding || !workspace || view.labels.state !== "FRESH" || workspace.workspaceId !== binding.workspaceId ||
+      workspace.viewState(binding) !== "FRESH") return undefined;
+  const tracker = workspace.tracker;
+  return sameRoot(binding.root, tracker.root) ? tracker.latestLayout(binding) : undefined;
+}
+
 /** Status-only reads the existing owner and runtime; this path never opens or prepares a workspace. */
 export async function readMemoryIndexStatus<T>(input: {
   resolved: ResolvedRepo;
-  entry?: { context: ManagedToolContext; stoppedAt?: number; shared: { layout: LayoutContext }; snapshots: ReadonlyMap<string, { status: JavaIndexStatus }> };
+  entry?: { context: ManagedToolContext; stoppedAt?: number;
+    snapshots: ReadonlyMap<string, { status: JavaIndexStatus; layout: LayoutContext; layoutRound?: LayoutContext }> };
   owner?: IndexOwner;
   budget: DeadlineBudget;
   signal?: AbortSignal;
@@ -60,8 +71,12 @@ export async function readMemoryIndexStatus<T>(input: {
   return withRequestView({ owner, budget, signal, start: false, resolve: async () => resolved.repoRoot,
     handler: async view => {
       const runtime = view.snapshotId ? entry.snapshots.get(view.snapshotId) : undefined;
-      return handler({ resolved, context: entry.context, labels: view.labels, javaIndex: runtime?.status, layout: entry.shared.layout,
-        ...(view.labels.state === "NOT_READY" ? { indexPreparation: describeIndexPreparation(workspace.status()) } : {}) });
+      const trackedLayout = confirmedWorkspaceLayout(view, workspace);
+      const layout = trackedLayout?.layoutProfile === resolved.layoutProfile ? trackedLayout
+        : trackedLayout && runtime?.layoutRound === trackedLayout && runtime.layout.layoutProfile === resolved.layoutProfile ? runtime.layout
+        : undefined;
+      return handler({ resolved, context: entry.context, labels: view.labels, javaIndex: runtime?.status, layout,
+        ...(view.labels.state === "NOT_READY" ? { indexPreparation: describeIndexPreparation(workspace.waitingForDemand ? undefined : workspace.status()) } : {}) });
     }
   });
 }

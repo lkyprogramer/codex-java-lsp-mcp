@@ -127,7 +127,7 @@
   },
   "src/agent-router/helper-move-k11.test.ts": {
     "no-restricted-syntax": {
-      "count": 5
+      "count": 4
     }
   },
   "src/agent-router/impact-metrics.test.ts": {
@@ -140,9 +140,6 @@
       "count": 1
     },
     "max-lines-per-function": {
-      "count": 1
-    },
-    "max-params": {
       "count": 1
     }
   },
@@ -197,24 +194,8 @@
     "@typescript-eslint/no-unused-vars": {
       "count": 1
     },
-    "complexity": {
-      "count": 1
-    },
     "max-params": {
       "count": 1
-    }
-  },
-  "src/agent-router/providers/semantic-provider.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 6
-    },
-    "no-restricted-syntax": {
-      "count": 16
-    }
-  },
-  "src/agent-router/providers/semantic-provider.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
     }
   },
   "src/agent-router/providers/static-provider.test.ts": {
@@ -270,11 +251,6 @@
       "count": 1
     }
   },
-  "src/agent-router/reference-ranking.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 12
-    }
-  },
   "src/agent-router/relationship-deltas.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 1
@@ -290,25 +266,9 @@
       "count": 7
     }
   },
-  "src/agent-router/rg-execution.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 2
-    }
-  },
   "src/agent-router/router-facts.ts": {
     "complexity": {
       "count": 1
-    }
-  },
-  "src/agent-router/semantic.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
-    },
-    "complexity": {
-      "count": 1
-    },
-    "max-lines-per-function": {
-      "count": 2
     }
   },
   "src/agent-router/type-reference.test.ts": {
@@ -410,16 +370,6 @@
   "src/benchmark/release-source-contracts.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 50
-    }
-  },
-  "src/benchmark/semantic-first-touch.test.ts": {
-    "no-restricted-syntax": {
-      "count": 9
-    }
-  },
-  "src/benchmark/semantic-first-touch.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 4
     }
   },
   "src/benchmark/task36-mutation-matrix.ts": {
@@ -644,14 +594,6 @@
       "count": 1
     }
   },
-  "src/index-builder/build-process.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
-    },
-    "no-restricted-syntax": {
-      "count": 1
-    }
-  },
   "src/index-builder/build-scheduler.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 1
@@ -673,7 +615,7 @@
   },
   "src/index-builder/cold-build.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
+      "count": 1
     },
     "@typescript-eslint/no-unused-vars": {
       "count": 2
@@ -850,7 +792,7 @@
   },
   "src/java-index/snapshot/index-owner.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 12
+      "count": 5
     },
     "complexity": {
       "count": 1
@@ -954,7 +896,7 @@
   },
   "src/java-index/snapshot/workspace-tracker.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 5
+      "count": 2
     },
     "complexity": {
       "count": 1
@@ -962,7 +904,7 @@
   },
   "src/java-index/snapshot/worktree-idle.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 3
+      "count": 2
     }
   },
   "src/java-index/sql/entity-search-bounded.test.ts": {
@@ -1049,7 +991,7 @@
   },
   "src/java-index/sql/rows.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
+      "count": 1
     }
   },
   "src/java-index/sql/search-docs.test.ts": {
@@ -1151,45 +1093,6 @@
       "count": 1
     }
   },
-  "src/jdt-process-tree.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 10
-    }
-  },
-  "src/jdtls-hierarchy-walk.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
-  "src/jdtls-lsp-io.ts": {
-    "max-params": {
-      "count": 4
-    }
-  },
-  "src/jdtls-session.test.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 2
-    },
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 25
-    },
-    "no-restricted-syntax": {
-      "count": 1
-    }
-  },
-  "src/jdtls-session.ts": {
-    "complexity": {
-      "count": 1
-    },
-    "max-lines-per-function": {
-      "count": 1
-    }
-  },
-  "src/jdtls-transport.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 2
-    }
-  },
   "src/layout-probe-worker.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 3
@@ -1206,16 +1109,6 @@
     },
     "no-restricted-syntax": {
       "count": 4
-    }
-  },
-  "src/mac-platform/jdt-gradle-home.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
-  "src/mac-platform/native-exec.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
     }
   },
   "src/mcp-server-factory.test.ts": {
@@ -1236,22 +1129,9 @@
       "count": 1
     }
   },
-  "src/project-jdk.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    },
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "src/ranking-signals.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 2
-    }
-  },
-  "src/repo-ownership-lease.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
     }
   },
   "src/repo-resolver.test.ts": {
@@ -1259,24 +1139,7 @@
       "count": 3
     }
   },
-  "src/repo-runtime-manager.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 16
-    },
-    "@typescript-eslint/no-unused-vars": {
-      "count": 2
-    },
-    "no-restricted-syntax": {
-      "count": 20
-    }
-  },
   "src/repo-runtime-manager.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
-    },
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    },
     "max-params": {
       "count": 1
     }
@@ -1292,16 +1155,6 @@
   "src/runtime-lifecycle-gate.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
-    }
-  },
-  "src/search/rg-runner.ts": {
-    "max-lines-per-function": {
-      "count": 1
-    }
-  },
-  "src/semantic-edge-store.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 19
     }
   },
   "src/server-lifecycle.test.ts": {
@@ -1332,19 +1185,6 @@
       "count": 2
     }
   },
-  "src/telemetry/impact-telemetry.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    },
-    "@typescript-eslint/no-unused-vars": {
-      "count": 2
-    }
-  },
-  "src/test-support/fake-jdtls.test.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 4
-    }
-  },
   "src/tools/impact.test.ts": {
     "no-restricted-syntax": {
       "count": 2
@@ -1352,7 +1192,7 @@
   },
   "src/tools/output-shape.test.ts": {
     "no-restricted-syntax": {
-      "count": 8
+      "count": 2
     }
   },
   "src/tools/runtime.ts": {
@@ -1360,17 +1200,12 @@
       "count": 1
     }
   },
-  "src/tools/status.test.ts": {
-    "no-restricted-syntax": {
-      "count": 6
-    }
-  },
   "src/tools/symbol-static.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 2
     },
     "no-restricted-syntax": {
-      "count": 10
+      "count": 5
     }
   },
   "src/tools/symbol-target.test.ts": {
@@ -1389,9 +1224,6 @@
     },
     "@typescript-eslint/no-unused-vars": {
       "count": 2
-    },
-    "complexity": {
-      "count": 1
     },
     "no-restricted-syntax": {
       "count": 4

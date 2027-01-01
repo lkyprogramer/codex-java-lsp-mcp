@@ -1,17 +1,16 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { changeBatchFor, RepoRuntimeManager, type IndexOwnerSource, type ManagedToolContext } from "./repo-runtime-manager.js";
-import { GenerationClock, type RepoChangeBatch } from "./repo-generation.js";
-import type { JavaIndexStatus } from "./java-index/index-types.js";
-import { DeadlineBudget } from "./runtime/deadline-budget.js";
+import { Worker } from "node:worker_threads";
+import { RepoRuntimeManager, type IndexOwnerSource, type ManagedToolContext } from "./repo-runtime-manager.js";
 import { JavaIntelligenceError } from "./runtime/intelligence-error.js";
 import { isJavaIndexPrewarmReady } from "./java-index/java-index-client-api.js";
 import { repoCacheRoot } from "./repo-layout.js";
-import { deferred, delay, type Deferred } from "./test-support/fake-jdtls.test.js";
-import type { JdtlsLifecycleState } from "./jdtls-session.js";
+import { deferred } from "./test-support/deferred.test.js";
 import type { ResolvedRepo } from "./repo-resolver.js";
 import type { RepoOwnershipLease, RepoOwnershipProvider } from "./repo-ownership-lease.js";
 import {
@@ -21,75 +20,145 @@ import {
   type CrossProcessLeaseStore,
   type LeaseHandle
 } from "./cross-process-lease.js";
-import type { PublishEvent } from "./java-index/snapshot/index-owner.js";
-import { GradleDomain, type GradleCleanupIO } from "./mac-platform/gradle-domain.js";
-
-test("RepoRuntimeManager evicts the oldest idle started runtime before starting another", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false,
-    maxActiveRepos: 1,
-    idleTtlMs: 100000, pressureIntervalMs: 0,
-    requestTimeoutMs: 100
-  }, resolved => fakeContext(resolved, sessions),
-    undefined, new NoopCrossProcessLeaseStore());
-
-  await manager.withContext({ repoRoot: "/repo-a" }, async context => {
-    await (context.session as unknown as FakeSession).ensureStarted();
-  }, { mayStartLsp: true });
-
-  await manager.withContext({ repoRoot: "/repo-b" }, async context => {
-    await (context.session as unknown as FakeSession).ensureStarted();
-  }, { mayStartLsp: true });
-
-  assert.equal(sessions.get("/repo-a")?.stops, 1);
-  assert.equal(sessions.get("/repo-b")?.stops, 0);
-});
+import { IndexOwner, type PublishEvent } from "./java-index/snapshot/index-owner.js";
+import { FSEVENT_FLAGS } from "./java-index/snapshot/workspace-tracker.js";
+import { ownerFixture } from "./test-support/owner-fixture.js";
+import { startBuildProcess } from "./index-builder/build-process.js";
+import { recordToolInvocation, withTelemetryRequestScope } from "./telemetry/impact-telemetry.js";
 
 test("requests wait for overflow retirement before acquiring a replacement runtime", async t => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = managerWith({ maxRuntimeEntries: 1 }, sessions);
-  const reap = deferred<void>();
+  const owner = new FakeOwner();
+  const manager = managerWith({ maxRuntimeEntries: 1 }, owner.source());
+  const started = deferred<void>();
+  const release = deferred<void>();
+  const retire = owner.retire.bind(owner);
+  owner.retire = async root => {
+    started.resolve();
+    await release.promise;
+    await retire(root);
+  };
   t.after(async () => {
-    reap.resolve();
+    release.resolve();
     await manager.shutdownAll();
   });
 
   const selector = { repoRoot: "/repo-a" };
-  await manager.withContext(selector, async context => {
-    await (context.session as unknown as FakeSession).ensureStarted();
-  }, { mayStartLsp: true });
-  const victim = sessions.get(selector.repoRoot)!;
-  victim.reapGate = reap;
-  await manager.withContext({ repoRoot: "/repo-b" }, async () => {});
-  await waitFor(() => victim.reaps === 1);
+  owner.bindings.set("wsrepoa", { snapshotId: "snap-1" });
+  await manager.prewarmRepo(selector);
+  const victim = await manager.contextFor(selector);
+  await manager.contextFor({ repoRoot: "/repo-b" });
+  await started.promise;
 
-  await assert.rejects(
+  const timedOut = await recordRetirementRequest(selector, () =>
     manager.withContext(selector, async () => {}, {
       requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 50 }
-    }),
-    (error: unknown) => error instanceof JavaIntelligenceError
-      && error.code === "DEADLINE_EXCEEDED"
-      && /runtime\.retire/.test(error.message)
+    })
   );
-  assert.equal(victim.stops, 0);
+  assert.ok(timedOut.failure instanceof JavaIntelligenceError);
+  assert.match(timedOut.failure.message, /runtime\.retire/);
+  assert.equal(timedOut.row.errorCode, "DEADLINE_EXCEEDED");
+  assert.equal(timedOut.row.failureStage, "runtime.retire");
+  assert.equal(timedOut.row.retireStep, "workspace-stop");
+  assert.ok(typeof timedOut.row.retireWaitMs === "number" && timedOut.row.retireWaitMs > 0);
 
-  reap.resolve();
-  await manager.withContext(selector, async context => {
-    assert.notEqual(context.session, victim);
-    assert.equal(victim.stops, 1);
+  release.resolve();
+  assert.notEqual(await manager.contextFor(selector), victim);
+  assert.equal(owner.retired[0], selector.repoRoot);
+});
+
+test("retirement waiters record shared progress independently when one request is cancelled", async t => {
+  const selector = { repoRoot: "/repo-退出证据" };
+  const owner = new FakeOwner();
+  const workspaceStarted = deferred<void>();
+  const workspaceRelease = deferred<void>();
+  const leaseStarted = deferred<void>();
+  const leaseRelease = deferred<void>();
+  const cancel = new AbortController();
+  const retire = owner.retire.bind(owner);
+  owner.retire = async root => {
+    workspaceStarted.resolve();
+    await workspaceRelease.promise;
+    await retire(root);
+  };
+  class BlockingLeaseStore extends NoopCrossProcessLeaseStore {
+    override async acquireRuntime(): Promise<LeaseHandle> {
+      return { ...fakeLeaseHandle(), async release() {
+        leaseStarted.resolve();
+        await leaseRelease.promise;
+      } };
+    }
+  }
+  const manager = new RepoRuntimeManager(fakeResolver(),
+    { index: owner.source(), idleTtlMs: 0, pressureIntervalMs: 0 },
+    fakeContext, recordingOwnership().provider, new BlockingLeaseStore());
+  t.after(async () => {
+    workspaceRelease.resolve();
+    leaseRelease.resolve();
+    cancel.abort();
+    await manager.shutdownAll();
   });
+
+  owner.bindings.set("wsrepo", { snapshotId: "snap-1" });
+  await manager.prewarmRepo(selector);
+  const previous = await manager.contextFor(selector);
+  const retirement = manager.shutdown(selector.repoRoot);
+  await workspaceStarted.promise;
+  let background: Promise<ManagedToolContext> | undefined;
+  const cancellation = recordRetirementRequest(selector, () => {
+    background = manager.withContext(selector, async context => context, { signal: cancel.signal });
+    return Promise.race([
+      background,
+      once(cancel.signal, "abort").then(() => { throw new JavaIntelligenceError("CANCELLED", selector.repoRoot); })
+    ]);
+  });
+  const completion = recordRetirementRequest(selector, () => manager.contextFor(selector));
+  // Let both requests reach the pending retirement before advancing the shared operation.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  workspaceRelease.resolve();
+  await leaseStarted.promise;
+  cancel.abort();
+
+  const cancelled = await cancellation;
+  assert.equal(cancelled.row.errorCode, "CANCELLED");
+  assert.equal(cancelled.row.failureStage, "runtime.retire");
+  assert.equal(cancelled.row.retireStep, "lease-release");
+  assert.ok(typeof cancelled.row.retireWaitMs === "number" && cancelled.row.retireWaitMs >= 0);
+  assert.equal(JSON.stringify(cancelled.row).includes(selector.repoRoot), false);
+
+  leaseRelease.resolve();
+  await retirement;
+  const completed = await completion;
+  assert.ok(background);
+  await assert.rejects(background, { code: "CANCELLED" });
+  assert.equal(completed.failure, undefined);
+  assert.ok(completed.value);
+  assert.notEqual(completed.value, previous);
+  assert.equal(completed.row.failureStage, undefined);
+  assert.equal(completed.row.retireStep, "cache-flush");
+  assert.ok(typeof completed.row.retireWaitMs === "number" && completed.row.retireWaitMs >= 0);
+  assert.deepEqual(owner.retired, [selector.repoRoot]);
 });
 
-test("prewarmRepo opens a pinned runtime without starting JDT", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false,
-    idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 1000
-  }, resolved => fakeContext(resolved, sessions), undefined, new NoopCrossProcessLeaseStore());
-  await manager.prewarmRepo({ repoRoot: "/repo-a" });
-  assert.equal(manager.activeRepos().length, 1);
-  assert.equal(manager.activeRepos()[0]?.started, false);
-  assert.equal(sessions.get("/repo-a")?.ensureStartedCalls, 0);
-});
+function recordRetirementRequest<T>(selector: { repoRoot: string }, operation: () => Promise<T>) {
+  return withTelemetryRequestScope(async () => {
+    let value: T | undefined;
+    let failure: unknown;
+    try {
+      value = await operation();
+    } catch (error) {
+      failure = error;
+    }
+    const rows: Record<string, unknown>[] = [];
+    recordToolInvocation({
+      tool: "java_impact", args: selector, value, elapsedMs: 0, error: failure !== undefined, failure, env: {},
+      sink: { record: row => rows.push(row), flush() {} }
+    });
+    const [row] = rows;
+    assert.equal(rows.length, 1);
+    assert.ok(row);
+    return { row, value, failure };
+  });
+}
 
 test("isJavaIndexPrewarmReady requires durable snapshot or complete coverage without background work", () => {
   const base = {
@@ -128,324 +197,21 @@ test("isJavaIndexPrewarmReady requires durable snapshot or complete coverage wit
   assert.equal(isJavaIndexPrewarmReady(base), true);
 });
 
-test("prewarmRepo skips repos that are not LSP-enabled", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = new RepoRuntimeManager(fakeResolver(false), { index: false,
-    idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 1000
-  }, resolved => fakeContext(resolved, sessions), undefined, new NoopCrossProcessLeaseStore());
+test("prewarmRepo opens only pinned repos", async () => {
+  const manager = new RepoRuntimeManager(fakeResolver(false), {
+    index: false, idleTtlMs: 100000, pressureIntervalMs: 0
+  }, fakeContext, undefined, new NoopCrossProcessLeaseStore());
   await manager.prewarmRepo({ repoRoot: "/repo-a" });
   assert.equal(manager.activeRepos().length, 0);
-  assert.equal(sessions.has("/repo-a"), false);
-});
-
-test("RepoRuntimeManager binds its GenerationClock onto the session", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = managerWith({}, sessions);
-  await manager.withContext({ repoRoot: "/repo-a" }, async () => {});
-  assert.equal(sessions.get("/repo-a")?.boundClock instanceof GenerationClock, true);
-});
-
-test("RepoRuntimeManager fails fast when all active runtimes are in use", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false,
-    maxActiveRepos: 1,
-    idleTtlMs: 100000, pressureIntervalMs: 0,
-    requestTimeoutMs: 30
-  }, resolved => fakeContext(resolved, sessions),
-    undefined, new NoopCrossProcessLeaseStore());
-  const held = deferred<void>();
-  const firstEntered = deferred<void>();
-
-  const first = manager.withContext({ repoRoot: "/repo-a" }, async context => {
-    await (context.session as unknown as FakeSession).ensureStarted();
-    firstEntered.resolve();
-    await held.promise;
-  }, { mayStartLsp: true });
-  await firstEntered.promise;
-
-  await assert.rejects(
-    () => manager.withContext({ repoRoot: "/repo-b" }, async context => {
-      await (context.session as unknown as FakeSession).ensureStarted();
-    }, {
-      mayStartLsp: true,
-      requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 30 }
-    }),
-    (error: unknown) => error instanceof JavaIntelligenceError
-      && error.code === "DEADLINE_EXCEEDED"
-      && /runtime\.lsp-slot/.test(error.message)
-  );
-
-  held.resolve();
-  await first;
-});
-
-test("RepoRuntimeManager uses the request deadline, not the manager timeout, while waiting for a saturated LSP slot", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false,
-    maxActiveRepos: 1,
-    idleTtlMs: 100000, pressureIntervalMs: 0,
-    requestTimeoutMs: 160
-  }, resolved => fakeContext(resolved, sessions),
-    undefined, new NoopCrossProcessLeaseStore());
-  const held = deferred<void>();
-  const entered = deferred<void>();
-
-  const first = manager.withContext({ repoRoot: "/repo-a" }, async context => {
-    await (context.session as unknown as FakeSession).ensureStarted();
-    entered.resolve();
-    await held.promise;
-  }, { mayStartLsp: true });
-  await entered.promise;
-
-  const startedAt = Date.now();
-  await assert.rejects(
-    () => manager.withContext(
-      { repoRoot: "/repo-b" },
-      async () => undefined,
-      {
-        mayStartLsp: true,
-        requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 20 }
-      }
-    ),
-    (error: unknown) => error instanceof JavaIntelligenceError
-      && error.code === "DEADLINE_EXCEEDED"
-      && /runtime\.lsp-slot/.test(error.message)
-  );
-  assert.ok(Date.now() - startedAt < 100, "the slot wait must consume the request's 20ms deadline, not the 160ms manager timeout");
-
-  held.resolve();
-  await first;
-});
-
-test("STARTING sessions count against the active repo limit", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const gateA = deferred<void>();
-  const enteredB = deferred<void>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false,
-    maxActiveRepos: 1,
-    idleTtlMs: 100000, pressureIntervalMs: 0,
-    requestTimeoutMs: 5000
-  }, resolved => fakeContext(resolved, sessions, { "/repo-a": gateA }),
-    undefined, new NoopCrossProcessLeaseStore());
-
-  const first = manager.withContext({ repoRoot: "/repo-a" }, async context => {
-    await (context.session as unknown as FakeSession).ensureStarted();
-  }, { mayStartLsp: true });
-
-  await waitFor(() => sessions.get("/repo-a")?.state === "STARTING");
-  assert.equal(sessions.get("/repo-a")!.status().started, false, "A is STARTING, not started");
-  assert.equal(manager.reservedCount(), 1, "a STARTING session holds the slot");
-
-  const second = manager.withContext({ repoRoot: "/repo-b" }, async context => {
-    enteredB.resolve();
-    await (context.session as unknown as FakeSession).ensureStarted();
-  }, { mayStartLsp: true });
-
-  await delay(20);
-  assert.equal(enteredB.settled, false, "B must not run while A holds the only slot");
-  assert.equal(manager.reservedCount(), 1);
-  assert.equal(sessions.has("/repo-b"), true);
-  assert.equal(sessions.get("/repo-b")!.state, "NEW", "B never spawned while queued");
-
-  gateA.resolve();
-  await first;
-  await second;
-
-  assert.equal(sessions.get("/repo-a")!.stops, 1, "idle A is evicted so the queued B can run");
-  assert.equal(sessions.get("/repo-b")!.state, "READY");
-});
-
-test("slot waiters are granted in FIFO order", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const held = deferred<void>();
-  const order: string[] = [];
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false,
-    maxActiveRepos: 1,
-    idleTtlMs: 100000, pressureIntervalMs: 0,
-    requestTimeoutMs: 5000
-  }, resolved => fakeContext(resolved, sessions),
-    undefined, new NoopCrossProcessLeaseStore());
-
-  const entered = deferred<void>();
-  const first = manager.withContext({ repoRoot: "/repo-a" }, async context => {
-    await (context.session as unknown as FakeSession).ensureStarted();
-    entered.resolve();
-    await held.promise;
-  }, { mayStartLsp: true });
-  await entered.promise;
-
-  const second = manager.withContext({ repoRoot: "/repo-b" }, async context => {
-    order.push("b");
-    await (context.session as unknown as FakeSession).ensureStarted();
-  }, { mayStartLsp: true });
-  await delay(10);
-  const third = manager.withContext({ repoRoot: "/repo-c" }, async context => {
-    order.push("c");
-    await (context.session as unknown as FakeSession).ensureStarted();
-  }, { mayStartLsp: true });
-  await delay(10);
-
-  assert.deepEqual(order, [], "neither waiter runs while A holds the slot");
-
-  held.resolve();
-  await first;
-  await second;
-  await third;
-
-  assert.deepEqual(order, ["b", "c"], "B queued before C, so B is granted first");
-});
-
-test("a waiter that misses its deadline is removed and never granted later", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const held = deferred<void>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false,
-    maxActiveRepos: 1,
-    idleTtlMs: 100000, pressureIntervalMs: 0,
-    requestTimeoutMs: 40
-  }, resolved => fakeContext(resolved, sessions),
-    undefined, new NoopCrossProcessLeaseStore());
-
-  const entered = deferred<void>();
-  const first = manager.withContext({ repoRoot: "/repo-a" }, async context => {
-    await (context.session as unknown as FakeSession).ensureStarted();
-    entered.resolve();
-    await held.promise;
-  }, { mayStartLsp: true });
-  await entered.promise;
-
-  let bRan = false;
-  await assert.rejects(
-    () => manager.withContext({ repoRoot: "/repo-b" }, async () => { bRan = true; }, {
-      mayStartLsp: true,
-      requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 30 }
-    }),
-    (error: unknown) => error instanceof JavaIntelligenceError && error.code === "DEADLINE_EXCEEDED"
-  );
-  assert.equal(bRan, false);
-
-  held.resolve();
-  await first;
-  await delay(30);
-
-  // The cancelled waiter must not be handed a reservation once A releases.
-  assert.equal(bRan, false);
-  assert.equal(manager.activeRepos().find(item => item.repoRoot === "/repo-b")?.lspReservation, "NONE");
-});
-
-test("a reservation taken but never used is released for the next caller", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false,
-    maxActiveRepos: 1,
-    idleTtlMs: 100000, pressureIntervalMs: 0,
-    requestTimeoutMs: 5000
-  }, resolved => fakeContext(resolved, sessions),
-    undefined, new NoopCrossProcessLeaseStore());
-
-  // mayStartLsp only means "the handler is allowed to start JDT", not that it will.
-  await manager.withContext({ repoRoot: "/repo-a" }, async () => undefined, { mayStartLsp: true });
-  assert.equal(manager.reservedCount(), 0, "an unused STARTING reservation is released");
-  assert.equal(sessions.get("/repo-a")!.stops, 0, "no eviction was needed");
-
-  await manager.withContext({ repoRoot: "/repo-b" }, async context => {
-    await (context.session as unknown as FakeSession).ensureStarted();
-  }, { mayStartLsp: true });
-  assert.equal(manager.reservedCount(), 1);
-  assert.equal(manager.activeRepos().find(item => item.repoRoot === "/repo-b")?.lspReservation, "READY");
-});
-
-test("a session that breaks releases its slot to a queued waiter", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const held = deferred<void>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false,
-    maxActiveRepos: 1,
-    idleTtlMs: 100000, pressureIntervalMs: 0,
-    requestTimeoutMs: 5000
-  }, resolved => fakeContext(resolved, sessions),
-    undefined, new NoopCrossProcessLeaseStore());
-
-  const entered = deferred<void>();
-  const first = manager.withContext({ repoRoot: "/repo-a" }, async context => {
-    const session = context.session as unknown as FakeSession;
-    await session.ensureStarted();
-    entered.resolve();
-    await held.promise;
-    session.transition("BROKEN");
-  }, { mayStartLsp: true });
-  await entered.promise;
-
-  let bRan = false;
-  const second = manager.withContext({ repoRoot: "/repo-b" }, async context => {
-    bRan = true;
-    await (context.session as unknown as FakeSession).ensureStarted();
-  }, { mayStartLsp: true });
-  await delay(10);
-  assert.equal(bRan, false);
-
-  held.resolve();
-  await first;
-  await second;
-  assert.equal(bRan, true);
-  assert.equal(sessions.get("/repo-a")!.stops, 0, "a BROKEN session releases without being stopped again");
-  assert.equal(sessions.get("/repo-a")!.reaps >= 1, true, "breaking the session still reaps a surviving child");
-});
-
-test("BROKEN keeps its machine slot until an abandoned child is reaped", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false,
-    maxActiveRepos: 1, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000
-  }, resolved => fakeContext(resolved, sessions), undefined, new NoopCrossProcessLeaseStore());
-  const broken = deferred<void>();
-  const releaseHandler = deferred<void>();
-  const first = manager.withContext({ repoRoot: "/repo-a" }, async context => {
-    const session = context.session as unknown as FakeSession;
-    await session.ensureStarted();
-    session.liveChild = true;
-    session.reapGate = deferred<void>();
-    session.transition("BROKEN");
-    broken.resolve();
-    await releaseHandler.promise;
-  }, { mayStartLsp: true });
-  await broken.promise;
-  let ran = false;
-  const second = manager.withContext({ repoRoot: "/repo-b" }, async () => { ran = true; }, { mayStartLsp: true });
-  releaseHandler.resolve();
-  await first;
-  await delay(20);
-  assert.equal(ran, false, "a surviving child still consumes the machine slot");
-  const session = sessions.get("/repo-a")!;
-  session.liveChild = false;
-  session.reapGate!.resolve();
-  await second;
   await manager.shutdownAll();
 });
 
-test("activeRepos exposes lifecycle state and reservation", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false,
-    maxActiveRepos: 2,
-    idleTtlMs: 100000, pressureIntervalMs: 0,
-    requestTimeoutMs: 5000
-  }, resolved => fakeContext(resolved, sessions),
-    undefined, new NoopCrossProcessLeaseStore());
-
-  await manager.withContext({ repoRoot: "/repo-a" }, async context => {
-    await (context.session as unknown as FakeSession).ensureStarted();
-  }, { mayStartLsp: true });
-
-  const [entry] = manager.activeRepos();
-  assert.equal(entry.repoRoot, "/repo-a");
-  assert.equal(entry.lifecycleState, "READY");
-  assert.equal(entry.lspReservation, "READY");
-  assert.equal(entry.started, true);
-});
-
 test("two concurrent contextFor calls share one runtime", async () => {
-  const sessions = new Map<string, FakeSession>();
   let contextCalls = 0;
   const manager = new RepoRuntimeManager(
     fakeResolver(),
-    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
-    resolved => { contextCalls += 1; return fakeContext(resolved, sessions); },
+    { index: false, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    resolved => { contextCalls += 1; return fakeContext(resolved); },
     undefined,
     new NoopCrossProcessLeaseStore()
   );
@@ -469,11 +235,10 @@ test("request-path cache stamps (sync meta I/O) run once per interval, not per r
     rmSync(base, { recursive: true, force: true });
     rmSync(repoRoot, { recursive: true, force: true });
   });
-  const sessions = new Map<string, FakeSession>();
   const manager = new RepoRuntimeManager(
     fakeResolver(),
-    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
-    resolved => fakeContext(resolved, sessions),
+    { index: false, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    fakeContext,
     undefined,
     new NoopCrossProcessLeaseStore()
   );
@@ -494,11 +259,10 @@ test("the first runtime creator honors its deadline without cancelling shared cr
       return leaseGate.promise;
     }
   }
-  const sessions = new Map<string, FakeSession>();
   const manager = new RepoRuntimeManager(
     fakeResolver(),
-    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
-    resolved => fakeContext(resolved, sessions),
+    { index: false, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    fakeContext,
     undefined,
     new BlockingRuntimeLeaseStore()
   );
@@ -543,11 +307,10 @@ test("a runtime creation hard-cap retires a stuck lease singleflight so a later 
       return fakeLeaseHandle();
     }
   }
-  const sessions = new Map<string, FakeSession>();
   const manager = new RepoRuntimeManager(
     fakeResolver(),
-    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 30 },
-    resolved => fakeContext(resolved, sessions),
+    { index: false, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 30 },
+    fakeContext,
     undefined,
     new OneStuckRuntimeLeaseStore()
   );
@@ -573,113 +336,6 @@ test("a runtime creation hard-cap retires a stuck lease singleflight so a later 
   await manager.shutdownAll();
 });
 
-/** A Gradle cleanup that never starts (or never ends) fails the test instead of hanging it. */
-async function cleanupSettled(domain: GradleDomain, timeoutMs = 5000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (domain.status().semanticState === "RECOVERING") {
-    if (Date.now() > deadline) throw new Error(`Gradle cleanup still RECOVERING after ${timeoutMs} ms`);
-    await delay(5);
-  }
-}
-
-test("under a Gradle domain, start runs its cleanup before any semantic admission and a normal stop closes JDT before stopping Gradle", async t => {
-  const home = realpathSync(mkdtempSync(path.join(tmpdir(), "runtime-gradle-")));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const order: string[] = [];
-  const firstStatus = deferred<void>();
-  let commands = 0;
-  const io: GradleCleanupIO = { alive: () => false, async execute(_dist, args) {
-    order.push(`gradle${args[0]}`);
-    if (++commands === 1) await firstStatus.promise;
-    return "No Gradle daemons are running.\n";
-  } };
-  const domain = new GradleDomain(home, [{ version: "9.3.1", launcher: "/private/gradle/bin/gradle", launcherSha256: "a".repeat(64), javaHome: "/private/jdk" }], io);
-  const sessions = new Map<string, FakeSession>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false, gradleDomain: domain, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
-    resolved => fakeContext(resolved, sessions), undefined, new NoopCrossProcessLeaseStore());
-  await manager.initialize();
-  assert.deepEqual(manager.semanticStatus(), { staticAdmission: "CLOSED", semanticState: "RECOVERING" });
-  assert.throws(() => domain.assertSemanticAdmission(), /semanticState=RECOVERING/);
-  firstStatus.resolve();
-  await cleanupSettled(domain);
-  assert.equal(manager.semanticStatus()?.semanticState, "READY");
-  assert.deepEqual(order.splice(0), ["gradle--status", "gradle--stop", "gradle--status"]);
-
-  await manager.withContext({ repoRoot: "/repo-a" }, async context => {
-    const session = context.session as unknown as FakeSession;
-    await session.ensureStarted();
-    const stop = session.stop.bind(session);
-    session.stop = async () => {
-      // Semantic admission is already closed while the session is still closing.
-      order.push(`session-stop:${domain.status().semanticState}`);
-      await delay(20);
-      await stop();
-      order.push("session-stopped");
-    };
-  }, { mayStartLsp: true });
-  await manager.shutdownAll({ terminal: true });
-  assert.deepEqual(order, ["session-stop:RECOVERING", "session-stopped", "gradle--status", "gradle--stop", "gradle--status"]);
-});
-
-test("terminal shutdown reports the original Gradle stop error after stopping the index owner", { timeout: 5000 }, async t => {
-  const home = realpathSync(mkdtempSync(path.join(tmpdir(), "runtime-gradle-stop-error-")));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const original = new Error("injected terminal Gradle stop error");
-  const owner = new FakeOwner();
-  owner.bindings.set("wsrepoa", { snapshotId: "snap-1" });
-  let closing = false;
-  const domain = new GradleDomain(home, [{ version: "9.3.1", launcher: "/private/gradle/bin/gradle",
-    launcherSha256: "a".repeat(64), javaHome: "/private/jdk" }], {
-    alive: () => false,
-    async execute(_dist, args) {
-      if (closing && args[0] === "--stop") throw original;
-      return "No Gradle daemons are running.\n";
-    }
-  });
-  const sessions = new Map<string, FakeSession>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: owner.source(), gradleDomain: domain,
-    idleTtlMs: 100000, pressureIntervalMs: 0 }, resolved => fakeContext(resolved, sessions),
-    undefined, new NoopCrossProcessLeaseStore());
-  await manager.initialize();
-  await cleanupSettled(domain);
-  await manager.prewarmRepo({ repoRoot: "/repo-a" });
-  closing = true;
-  await assert.rejects(manager.shutdownAll({ terminal: true }), error => error === original);
-  assert.equal(owner.stops, 1);
-  assert.equal(sessions.get("/repo-a")?.stops, 1);
-});
-
-test("a blocked Gradle cleanup is retried only on semantic demand and not sooner than the retry floor", async t => {
-  const home = realpathSync(mkdtempSync(path.join(tmpdir(), "runtime-gradle-")));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  let statusCalls = 0;
-  const io: GradleCleanupIO = { alive: () => false, async execute(_dist, args) {
-    if (args[0] === "--status") statusCalls += 1;
-    if (args[0] === "--stop") throw new Error("injected stop failure");
-    return "No Gradle daemons are running.\n";
-  } };
-  const domain = new GradleDomain(home, [{ version: "9.3.1", launcher: "/private/gradle/bin/gradle", launcherSha256: "a".repeat(64), javaHome: "/private/jdk" }], io);
-  const sessions = new Map<string, FakeSession>();
-  const manager = new RepoRuntimeManager(fakeResolver(), { index: false, gradleDomain: domain, semanticRetryMs: 300, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
-    resolved => fakeContext(resolved, sessions), undefined, new NoopCrossProcessLeaseStore());
-  await manager.initialize();
-  await cleanupSettled(domain);
-  assert.deepEqual(manager.semanticStatus(), { staticAdmission: "CLOSED", semanticState: "RECOVERY_BLOCKED", failure: "injected stop failure" });
-  await delay(5);
-  await manager.withContext({ repoRoot: "/repo-a" }, async () => {}, {});
-  await manager.withContext({ repoRoot: "/repo-a" }, async () => {}, { mayStartLsp: true });
-  await delay(20);
-  assert.equal(statusCalls, 1, "neither a static request nor a semantic one inside the floor retries");
-  assert.equal(domain.status().semanticState, "RECOVERY_BLOCKED");
-  await delay(300);
-  await manager.withContext({ repoRoot: "/repo-a" }, async () => {}, {});
-  assert.equal(statusCalls, 1, "a static request never retries");
-  await manager.withContext({ repoRoot: "/repo-a" }, async () => {}, { mayStartLsp: true });
-  await cleanupSettled(domain);
-  assert.equal(statusCalls, 2, "the first semantic request after the floor retried once");
-  await manager.shutdownAll();
-});
-
 test("initialize() singleflights lease store opening and a degraded store still leaves the fast path usable", async () => {
   let openCalls = 0;
   const degradedLeaseStore: CrossProcessLeaseStore = {
@@ -688,26 +344,23 @@ test("initialize() singleflights lease store opening and a degraded store still 
       throw new Error("disk full");
     },
     async acquireRuntime() { throw new Error("not used by this test"); },
-    async tryAcquireJdt() { throw new Error("not used by this test"); },
-    async acquireJdt() { throw new Error("not used by this test"); },
     async acquireSweep() { throw new Error("not used by this test"); },
     async acquireBuild() { throw new Error("not used by this test"); },
     async activeRuntimeCount() { return 0; },
     async status() {
       return {
-        opened: false, configuredJdtSlots: 0, configuredSweepSlots: 0,
-        requestedJdtSlots: 0, requestedSweepSlots: 0, capacityConflict: false,
-        runtimeLeases: 0, jdtWorktreeLeases: 0, claimedJdtSlots: 0, claimedSweepSlots: 0,
+        opened: false, configuredSweepSlots: 0,
+        requestedSweepSlots: 0, capacityConflict: false,
+        runtimeLeases: 0, claimedSweepSlots: 0,
         claimedBuildSlots: 0,
         staleLeaseReclaims: 0
       };
     }
   };
-  const sessions = new Map<string, FakeSession>();
   const manager = new RepoRuntimeManager(
     fakeResolver(),
     { index: false, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
-    resolved => fakeContext(resolved, sessions),
+    fakeContext,
     undefined,
     degradedLeaseStore
   );
@@ -726,12 +379,11 @@ test("initialize() singleflights lease store opening and a degraded store still 
 test("a live runtime holds a runtime lease so activeRuntimeCount reflects it, and shutdown releases it", async () => {
   const leaseRoot = mkdtempSync(path.join(tmpdir(), "runtime-lease-"));
   const leaseStore = new FileCrossProcessLeaseStore(leaseRoot, defaultLeaseClockDeps());
-  await leaseStore.open({ jdtSlots: 1, sweepSlots: 1 });
-  const sessions = new Map<string, FakeSession>();
+  await leaseStore.open({ sweepSlots: 1 });
   const manager = new RepoRuntimeManager(
     fakeResolver(),
     { index: false, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
-    resolved => fakeContext(resolved, sessions),
+    fakeContext,
     undefined,
     leaseStore
   );
@@ -744,8 +396,7 @@ test("a live runtime holds a runtime lease so activeRuntimeCount reflects it, an
 });
 
 test("fully stopped idle runtimes are removed from the runtime map beyond the retention bound", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = managerWith({ maxRetainedStoppedRepos: 2 }, sessions);
+  const manager = managerWith({ maxRetainedStoppedRepos: 2 });
 
   for (const repo of ["/repo-a", "/repo-b", "/repo-c"]) {
     await manager.withContext({ repoRoot: repo }, async () => undefined);
@@ -758,7 +409,7 @@ test("fully stopped idle runtimes are removed from the runtime map beyond the re
   assert.equal(manager.hasRuntime("/repo-c"), true);
 });
 
-type FakeWorkspace = { workspaceId: string; canonicalRoot: string; viewState: () => "STALE" };
+type FakeWorkspace = { workspaceId: string; canonicalRoot: string; viewState: () => "STALE"; tracker: { latestLayout: () => undefined } };
 
 class FakeOwner {
   opens = 0;
@@ -782,13 +433,15 @@ class FakeOwner {
     this.workspaceCalls += 1;
     let workspace = this.workspaces.get(canonicalRoot);
     if (!workspace) {
-      workspace = { workspaceId: `ws${canonicalRoot.replace(/\W/g, "")}`, canonicalRoot, viewState: () => "STALE" as const };
+      workspace = { workspaceId: `ws${canonicalRoot.replace(/\W/g, "")}`, canonicalRoot, viewState: () => "STALE" as const,
+        tracker: { latestLayout: () => undefined } };
       this.workspaces.set(canonicalRoot, workspace);
     }
     return workspace;
   }
   peek(canonicalRoot: string): FakeWorkspace | undefined { return this.workspaces.get(canonicalRoot); }
   acquireBound(): undefined { return undefined; }
+  tryRetireIdle(canonicalRoot: string): Promise<void> { return this.retire(canonicalRoot); }
   async retire(canonicalRoot: string): Promise<void> {
     this.retired.push(canonicalRoot);
     this.workspaces.delete(canonicalRoot);
@@ -814,24 +467,21 @@ function publishEvent(canonicalRoot: string, overrides: Partial<PublishEvent> = 
 }
 
 test("status without start on an unknown repo opens no owner, creates no runtime and starts nothing", async () => {
-  const sessions = new Map<string, FakeSession>();
   const owner = new FakeOwner();
-  const manager = managerWith({}, sessions, {}, owner.source());
+  const manager = managerWith({}, owner.source());
   const state = await manager.statusOnly({ repoRoot: "/repo-a" }, async value => value);
   assert.equal(state.labels.state, "NOT_READY");
   assert.deepEqual(state.indexPreparation, { state: "NOT_STARTED" });
   assert.equal(state.context, undefined);
   assert.equal(manager.hasRuntime("/repo-a"), false, "status-only never creates a runtime entry");
-  assert.equal(sessions.size, 0, "no JDT session object exists");
   assert.equal(owner.opens, 0, "the index owner is not opened by status-only");
   assert.equal(owner.workspaceCalls, 0, "no workspace tracker or build is started");
   await manager.shutdownAll();
 });
 
 test("status without start on a known repo reads memory only and never starts its workspace", async () => {
-  const sessions = new Map<string, FakeSession>();
   const owner = new FakeOwner();
-  const manager = managerWith({}, sessions, {}, owner.source());
+  const manager = managerWith({}, owner.source());
   owner.bindings.set("wsrepob", { snapshotId: "snap-1" });
   await manager.prewarmRepo({ repoRoot: "/repo-b" });
   assert.equal(owner.opens, 1);
@@ -841,7 +491,6 @@ test("status without start on a known repo reads memory only and never starts it
   assert.equal(state.labels.state, "NOT_READY", "a repo whose workspace is not running is NOT_READY");
   assert.ok(state.context, "the existing runtime is reported");
   assert.equal(owner.workspaceCalls, before, "status-only did not start the workspace");
-  assert.equal(sessions.get("/repo-b")?.ensureStartedCalls, 0);
   await manager.shutdownAll();
 });
 
@@ -856,9 +505,8 @@ test("status without start on a running repo stamps no cache: no meta I/O and no
     rmSync(repoRoot, { recursive: true, force: true });
   });
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-  const sessions = new Map<string, FakeSession>();
   const owner = new FakeOwner();
-  const manager = managerWith({}, sessions, {}, owner.source());
+  const manager = managerWith({}, owner.source());
   owner.bindings.set(`ws${repoRoot.replace(/\W/g, "")}`, { snapshotId: "snap-1" });
   await manager.prewarmRepo({ repoRoot });
   const meta = path.join(repoCacheRoot(repoRoot), "repo-meta.json");
@@ -874,10 +522,9 @@ test("status without start on a running repo stamps no cache: no meta I/O and no
   await manager.shutdownAll();
 });
 
-test("prewarmRepo waits for the repo's own verified binding and does not start JDT", async () => {
-  const sessions = new Map<string, FakeSession>();
+test("prewarmRepo waits for the repo's own verified binding", async () => {
   const owner = new FakeOwner();
-  const manager = managerWith({}, sessions, {}, owner.source());
+  const manager = managerWith({}, owner.source());
   let returned = false;
   const done = manager.prewarmRepo({ repoRoot: "/repo-a" }).then(() => { returned = true; });
   await waitFor(() => owner.workspaceCalls === 1);
@@ -885,14 +532,167 @@ test("prewarmRepo waits for the repo's own verified binding and does not start J
   assert.equal(returned, false, "no binding yet: prewarm is still waiting");
   owner.bindings.set("wsrepoa", { snapshotId: "snap-1" });
   await done;
-  assert.equal(sessions.get("/repo-a")?.ensureStartedCalls, 0);
   await manager.shutdownAll();
 });
 
+for (const initialProfile of ["generic-java", "maven-reactor"] as const) {
+  test(`first fresh request sees Java and XML roots added at the fence (${initialProfile})`, { timeout: 60_000 }, async t => {
+    const { dir, owners } = await ownerFixture(t, "runtime-layout-");
+    const repoRoot = path.join(dir, "repo");
+    const javaRoot = "new-module/src/main/java";
+    const xmlRoot = "new-module/src/main/resources";
+    const mapper = `${xmlRoot}/Mapper.xml`;
+    mkdirSync(repoRoot);
+    const previousBase = process.env.JAVA_LSP_CACHE_BASE;
+    process.env.JAVA_LSP_CACHE_BASE = path.join(dir, "cache");
+    t.after(() => {
+      if (previousBase === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+      else process.env.JAVA_LSP_CACHE_BASE = previousBase;
+    });
+    const sendToWorker = Worker.prototype.postMessage;
+    const postMessage = t.mock.method(Worker.prototype, "postMessage");
+    let firstFence = true;
+    let signalChange: ((flags: number, file: string) => void) | undefined;
+    const owner = await IndexOwner.open({
+      cacheRoot: path.join(dir, "cache"),
+      trackerSource: () => async onSignal => {
+        signalChange = onSignal;
+        return {
+          epoch: "layout-test",
+          async fence() {
+            if (!firstFence) return;
+            firstFence = false;
+            mkdirSync(path.join(repoRoot, javaRoot), { recursive: true });
+            mkdirSync(path.join(repoRoot, xmlRoot), { recursive: true });
+            writeFileSync(path.join(repoRoot, javaRoot, "Mapper.java"), "package demo; public interface Mapper { int find(); }");
+            writeFileSync(path.join(repoRoot, mapper), '<mapper namespace="demo.Mapper"><select id="find">SELECT 1</select></mapper>');
+          },
+          async stop() {},
+          closed: new Promise<void>(() => undefined)
+        };
+      }
+    });
+    owners.push(owner);
+    const resolver = fakeResolver();
+    let layoutProfile: ResolvedRepo["layoutProfile"] = initialProfile;
+    const manager = new RepoRuntimeManager({
+      async resolve(selector) {
+        return { ...await resolver.resolve(selector), layoutProfile };
+      }
+    },
+      { index: async () => owner, idleTtlMs: 0, pressureIntervalMs: 0 },
+      undefined, recordingOwnership().provider, new NoopCrossProcessLeaseStore());
+
+    try {
+      await manager.prewarmRepo({ repoRoot });
+      const workspace = owner.peek(repoRoot);
+      assert.ok(workspace);
+      await workspace.firstRoundSettled();
+      const beforeRequest = await manager.statusOnly({ repoRoot }, async value => value);
+      assert.deepEqual(beforeRequest.layout?.resourceRoots, initialProfile === "generic-java" ? [xmlRoot] : undefined);
+      await manager.withContext({ repoRoot }, async context => {
+        assert.equal(context.indexView?.state, "FRESH");
+        assert.deepEqual(context.layout?.sourceRoots.map(root => root.relativePath), [javaRoot]);
+        assert.deepEqual(context.layout?.resourceRoots, [xmlRoot]);
+        const resource = await context.javaIndexClient?.queryMyBatisResource(mapper);
+        assert.equal(resource?.namespace, "demo.Mapper");
+      });
+      const status = await manager.statusOnly({ repoRoot }, async value => value);
+      assert.deepEqual(status.layout?.resourceRoots, [xmlRoot]);
+      const profiles = () => postMessage.mock.calls.flatMap(({ arguments: [message] }) =>
+        typeof message === "object" && message !== null && "repoRoot" in message && message.repoRoot === repoRoot &&
+        "layoutProfile" in message ? [message.layoutProfile] : []);
+      const firstProbes = initialProfile === "generic-java" ? ["generic-java"] : ["generic-java", initialProfile];
+      assert.deepEqual(profiles(), firstProbes);
+      assert.ok(signalChange);
+      const firstRouter = await manager.withContext({ repoRoot }, async context => context.router);
+      signalChange(FSEVENT_FLAGS.ItemIsFile, path.join(repoRoot, "README.md"));
+      for (let request = 0; request < 2; request += 1) {
+        await manager.withContext({ repoRoot }, async context => {
+          assert.equal(context.indexView?.state, "FRESH");
+          assert.ok(context.router === firstRouter, "ignored changes must preserve the same snapshot router");
+        });
+      }
+      const afterIgnored = await manager.statusOnly({ repoRoot }, async value => value);
+      assert.deepEqual(afterIgnored.layout?.resourceRoots, [xmlRoot]);
+      assert.deepEqual(profiles(), firstProbes);
+
+
+      if (initialProfile !== "generic-java") {
+        const emptyRoot = path.join(repoRoot, "docs/sql");
+        mkdirSync(emptyRoot, { recursive: true });
+        assert.ok(signalChange);
+        signalChange(FSEVENT_FLAGS.ItemIsDir, emptyRoot);
+        const staleStatus = await manager.statusOnly({ repoRoot }, async value => value);
+        assert.equal(staleStatus.labels.state, "STALE");
+        assert.equal(staleStatus.layout, undefined);
+        await manager.withContext({ repoRoot }, async context => {
+          assert.equal(context.indexView?.state, "FRESH");
+          assert.equal(context.indexView?.snapshotId, status.labels.snapshotId);
+          assert.notEqual(context.indexView?.bindingVersion, status.labels.bindingVersion);
+          assert.deepEqual(context.layout?.resourceRoots, ["docs/sql", xmlRoot]);
+        });
+        const updatedStatus = await manager.statusOnly({ repoRoot }, async value => value);
+        assert.deepEqual(updatedStatus.layout?.resourceRoots, ["docs/sql", xmlRoot]);
+        assert.deepEqual(profiles(), [...firstProbes, "generic-java", initialProfile]);
+        return;
+      }
+
+      layoutProfile = "maven-reactor";
+      for (const code of ["CANCELLED", "DEADLINE_EXCEEDED"]) {
+        await t.test(`a late standalone probe cannot handle or cache a ${code} request`, async phase => {
+          if (code === "DEADLINE_EXCEEDED") phase.mock.timers.enable({ apis: ["setTimeout"] });
+          const paused = deferred<() => Promise<void>>();
+          postMessage.mock.mockImplementation(function (this: Worker, ...args: Parameters<Worker["postMessage"]>) {
+            const [message] = args;
+            if (message?.repoRoot !== repoRoot || message.layoutProfile !== layoutProfile) return sendToWorker.apply(this, args);
+            paused.resolve(async () => {
+              const replied = once(this, "message");
+              sendToWorker.apply(this, args);
+              await replied;
+              await new Promise<void>(resolve => setImmediate(resolve));
+            });
+          });
+          const controller = new AbortController();
+          let called = false;
+          const request = manager.withContext({ repoRoot }, async () => { called = true; }, {
+            signal: controller.signal,
+            requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 10_000 }
+          });
+          const release = await Promise.race([
+            paused.promise,
+            request.then(() => assert.fail("request finished before its layout probe"))
+          ]);
+          try {
+            if (code === "CANCELLED") controller.abort();
+            else phase.mock.timers.tick(10_000);
+            await assert.rejects(request, { code });
+          } finally {
+            postMessage.mock.mockImplementation(sendToWorker);
+            await release();
+          }
+          assert.equal(called, false);
+          const stoppedStatus = await manager.statusOnly({ repoRoot }, async value => value);
+          assert.equal(stoppedStatus.layout, undefined);
+        });
+      }
+      await manager.withContext({ repoRoot }, async context => {
+        assert.equal(context.indexView?.snapshotId, status.labels.snapshotId);
+        assert.equal(context.layout?.layoutProfile, layoutProfile);
+        assert.deepEqual(context.layout?.resourceRoots, [xmlRoot]);
+      });
+      const customStatus = await manager.statusOnly({ repoRoot }, async value => value);
+      assert.equal(customStatus.layout?.layoutProfile, layoutProfile);
+      assert.deepEqual(profiles(), ["generic-java", "maven-reactor", "maven-reactor", "maven-reactor"]);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+}
+
 test("freemem pressure does not retire a pin while its prewarm is waiting", async () => {
-  const sessions = new Map<string, FakeSession>();
   const owner = new FakeOwner();
-  const manager = managerWith({ pressureIntervalMs: 15, freememPressureBytes: 1, freemem: () => 0 }, sessions, {}, owner.source());
+  const manager = managerWith({ pressureIntervalMs: 15, freememPressureBytes: 1, freemem: () => 0 }, owner.source());
   const done = manager.prewarmRepo({ repoRoot: "/repo-a" });
   await waitFor(() => owner.workspaceCalls === 1);
   await delay(80);
@@ -903,63 +703,25 @@ test("freemem pressure does not retire a pin while its prewarm is waiting", asyn
   await manager.shutdownAll();
 });
 
-test("a publish reaches the JDT session as one change batch at a newer generation", async () => {
-  const sessions = new Map<string, FakeSession>();
+test("a large publish invalidates the static router once at a monotonically increasing generation", async () => {
   const owner = new FakeOwner();
-  const manager = managerWith({}, sessions, {}, owner.source());
+  const manager = managerWith({}, owner.source());
   owner.bindings.set("wsrepoa", { snapshotId: "snap-1" });
   await manager.prewarmRepo({ repoRoot: "/repo-a" });
-  const session = sessions.get("/repo-a")!;
-  const before = session.boundClock!.snapshot().value;
-  owner.publish(publishEvent("/repo-a", { changed: ["src/main/java/demo/A.java", "src/main/resources/M.xml"], deleted: ["src/main/java/demo/B.java"] }));
-  await waitFor(() => session.repoChangeBatches.length === 1);
-  const batch = session.repoChangeBatches[0]!;
-  assert.ok(batch.generation > before && batch.generation >= 7, "the batch carries the publish's generation or later");
-  assert.deepEqual(batch.changes.map(change => [change.kind, change.absolutePath, change.event]), [
-    ["JAVA_CHANGE", "/repo-a/src/main/java/demo/A.java", "change"],
-    ["RESOURCE_CHANGE", "/repo-a/src/main/resources/M.xml", "change"],
-    ["JAVA_DELETE", "/repo-a/src/main/java/demo/B.java", "delete"]
-  ]);
-  const router = (await manager.contextFor({ repoRoot: "/repo-a" })).router as unknown as { invalidated: number[] };
-  assert.deepEqual(router.invalidated, [batch.generation], "the NOT_READY router drops results older than the publish");
+  const { router } = await manager.contextFor({ repoRoot: "/repo-a" });
+  const generations: number[] = [];
+  router.invalidateGeneration = generation => { generations.push(generation); };
+
+  owner.publish(publishEvent("/repo-a", { changed: Array.from({ length: 500 }, (_, index) => `src/main/java/demo/A${index}.java`) }));
   owner.publish(publishEvent("/repo-other"));
-  await delay(20);
-  assert.equal(session.repoChangeBatches.length, 1, "another workspace's publish is not this session's batch");
+  owner.publish(publishEvent("/repo-a", { indexedGeneration: 6, buildKeyChanged: true }));
+  assert.deepEqual(generations, [7, 8]);
   await manager.shutdownAll();
 });
 
-test("a failing JDT batch does not escape the publish listener", async () => {
-  const sessions = new Map<string, FakeSession>();
+test("shutdown retires the repo's workspace and shutdownAll stops the owner", async () => {
   const owner = new FakeOwner();
-  const manager = managerWith({}, sessions, {}, owner.source());
-  owner.bindings.set("wsrepoa", { snapshotId: "snap-1" });
-  await manager.prewarmRepo({ repoRoot: "/repo-a" });
-  const session = sessions.get("/repo-a")!;
-  session.repoChangeError = new Error("jdt rejected batch");
-  owner.publish(publishEvent("/repo-a", { changed: ["src/main/java/demo/A.java"] }));
-  owner.publish(publishEvent("/repo-a", { indexedGeneration: 8, changed: ["src/main/java/demo/A.java"] }));
-  await waitFor(() => session.repoChangeBatches.length === 2);
-  assert.ok(session.repoChangeBatches[1]!.generation > session.repoChangeBatches[0]!.generation, "generations stay monotonic");
-  await manager.shutdownAll();
-});
-
-test("changeBatchFor maps build files and a build-key change to BUILD_CHANGE and a large publish to one storm", () => {
-  const pom = changeBatchFor(publishEvent("/r", { changed: ["module/pom.xml"] }), 3);
-  assert.deepEqual(pom.changes.map(change => change.kind), ["BUILD_CHANGE"]);
-  const keyOnly = changeBatchFor(publishEvent("/r", { changed: ["src/main/java/A.java"], buildKeyChanged: true }), 4);
-  assert.equal(keyOnly.changes.filter(change => change.kind === "BUILD_CHANGE").length > 0, true, "a build-key change always reaches JDT as BUILD_CHANGE");
-  const many = Array.from({ length: 500 }, (_, index) => `src/main/java/p/C${index}.java`);
-  const storm = changeBatchFor(publishEvent("/r", { changed: many }), 5);
-  assert.equal(storm.storm, true, "a 500-file publish is delivered as one storm batch");
-  assert.equal(storm.changes.length, 500);
-  assert.ok(storm.affectedRoots.length > 0 && storm.affectedRoots.length <= 16, "affectedRoots is bounded and non-empty");
-  assert.equal(changeBatchFor(publishEvent("/r", { changed: ["src/main/java/A.java"] }), 6).storm, false);
-});
-
-test("shutdown retires the repo's workspace in the owner and shutdownAll stops the owner last", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const owner = new FakeOwner();
-  const manager = managerWith({}, sessions, {}, owner.source());
+  const manager = managerWith({}, owner.source());
   owner.bindings.set("wsrepoa", { snapshotId: "snap-1" });
   owner.bindings.set("wsrepob", { snapshotId: "snap-1" });
   await manager.prewarmRepo({ repoRoot: "/repo-a" });
@@ -969,16 +731,14 @@ test("shutdown retires the repo's workspace in the owner and shutdownAll stops t
   assert.equal(owner.stops, 0);
   await manager.shutdownAll();
   assert.equal(owner.stops, 1);
-  assert.equal(sessions.get("/repo-b")?.stops, 1, "sessions stop before the owner");
 });
 
 test("idle TTL retires an unprotected runtime and its workspace but keeps a protected pin", async () => {
-  const sessions = new Map<string, FakeSession>();
   const owner = new FakeOwner();
   const manager = new RepoRuntimeManager(fakeResolver(), {
     idleTtlMs: 40, pressureIntervalMs: 0, requestTimeoutMs: 1000, index: owner.source(),
     isProtectedRepo: repoRoot => repoRoot === "/repo-pin"
-  }, resolved => fakeContext(resolved, sessions), undefined, new NoopCrossProcessLeaseStore());
+  }, fakeContext, undefined, new NoopCrossProcessLeaseStore());
   owner.bindings.set("wsrepowt", { snapshotId: "snap-1" });
   owner.bindings.set("wsrepopin", { snapshotId: "snap-1" });
   await manager.prewarmRepo({ repoRoot: "/repo-wt" });
@@ -990,9 +750,380 @@ test("idle TTL retires an unprotected runtime and its workspace but keeps a prot
   await manager.shutdownAll();
 });
 
+for (const trigger of ["idle TTL", "capacity", "memory pressure"] as const) {
+  test(`S2 ${trigger} keeps a bound workspace available during an index round`, { timeout: 60_000 }, async t => {
+    const fixture = await retirementFixture(t, trigger);
+    const { manager, owner, selector, leases, trackerStarts, trackerStops } = fixture;
+    try {
+      const { workspace, binding } = await fixture.bind();
+      if (trigger === "idle TTL") {
+        // Register the next manager idle timer against the controlled clock.
+        await manager.withContext(selector, async context => {
+          assert.equal(context.indexView?.state, "FRESH");
+          t.mock.timers.enable({ apis: ["setTimeout"] });
+        });
+      }
+      if (trigger === "capacity") await manager.contextFor({ repoRoot: fixture.nextIdleRoot });
+      await manager.contextFor({ repoRoot: fixture.protectedRoot });
+
+      const pendingRound = fixture.pauseRound();
+      if (trigger === "idle TTL") t.mock.timers.tick(10);
+      await pendingRound;
+      assert.equal(workspace.roundInFlight, true);
+      const attempts = trigger === "idle TTL" ? t.mock.method(owner, "tryRetireIdle") : undefined;
+      await fixture.triggerRetirement();
+      if (attempts) {
+        assert.equal(attempts.mock.callCount(), 1);
+        await fixture.triggerRetirement();
+        assert.equal(attempts.mock.callCount(), 2, "one new attempt at the next TTL while busy");
+        t.mock.timers.reset();
+      }
+
+      const { row, value: view, failure } = await recordRetirementRequest(selector, () =>
+        manager.withContext(selector, async context => context.indexView, {
+          requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 3_000 }
+        }));
+      assert.equal(failure, undefined);
+      assert.equal(row.prepareCapMs, 1_000);
+      assert.equal(row.prepareOutcome, "capped");
+      assert.equal(view?.state, "STALE");
+      assert.equal(view?.snapshotId, binding.snapshotId);
+      assert.equal(view?.bindingVersion, binding.bindingVersion);
+      assert.equal(owner.peek(selector.repoRoot), workspace);
+      assert.equal(workspace.roundInFlight, true);
+      assert.equal(trackerStarts(), 1);
+      assert.equal(trackerStops(), 0);
+      assert.equal(leases.released.includes(selector.repoRoot), false);
+      assert.equal(manager.retainedRepoRoots().has(fixture.protectedRoot), true);
+      if (trigger === "capacity") {
+        assert.deepEqual(leases.released, [fixture.nextIdleRoot], "overflow continues past the busy oldest entry");
+      }
+    } finally {
+      await fixture.dispose();
+    }
+  });
+}
+
+test("S2 memory pressure keeps the first unbound build shared and returns NOT_READY", { timeout: 60_000 }, async t => {
+  const fixture = await retirementFixture(t, "memory pressure", { blockFirstBuild: true });
+  const { manager, owner, selector, leases, trackerStarts, trackerStops } = fixture;
+  try {
+    const initial = manager.withContext(selector, async context => context.indexView?.state);
+    assert.equal(await initial, "NOT_READY");
+    assert.equal(await fixture.enteredBuild, true, "the real builder was paused before it could exit");
+    const workspace = owner.peek(selector.repoRoot);
+    assert.ok(workspace);
+    assert.equal(workspace.roundInFlight, true);
+
+    await fixture.triggerRetirement();
+    await manager.withContext(selector, async context => {
+      assert.equal(context.indexView?.state, "NOT_READY");
+      assert.equal(context.indexView?.snapshotId, undefined);
+    });
+    assert.equal(owner.peek(selector.repoRoot), workspace);
+    assert.equal(fixture.buildStarts(), 1);
+    assert.equal(owner.scheduler.status().builders, 1);
+    assert.equal(trackerStarts(), 1);
+    assert.equal(trackerStops(), 0);
+    assert.deepEqual(leases.released, []);
+
+    fixture.releaseRound();
+    await workspace.firstRoundSettled();
+    assert.ok(owner.store.binding(workspace.workspaceId));
+    await fixture.triggerRetirement();
+    await leases.firstRelease;
+    assert.deepEqual(leases.released, [selector.repoRoot], "the next pressure sample can retire the settled workspace");
+    assert.equal(trackerStops(), 1);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("S2 accepted automatic retirement keeps one tracker and independently ends cancelled and expired waiters", { timeout: 60_000 }, async t => {
+  const fixture = await retirementFixture(t, "memory pressure", { blockTrackerStop: true });
+  const { manager, owner, selector, leases, trackerStarts, trackerStops } = fixture;
+  const abort = new AbortController();
+  try {
+    const { workspace, binding } = await fixture.bind();
+    await fixture.triggerRetirement();
+    await fixture.enteredStop;
+    assert.equal(owner.peek(selector.repoRoot), undefined);
+    assert.equal(trackerStarts(), 1);
+    assert.deepEqual(leases.released, []);
+
+    const cancelled = assert.rejects(manager.withContext(selector, async () => assert.fail("cancelled waiter entered its handler"), {
+      signal: abort.signal,
+      requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 3_000 }
+    }), { code: "CANCELLED" });
+    const expired = assert.rejects(manager.withContext(selector, async () => assert.fail("expired waiter entered its handler"), {
+      requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 50 }
+    }), { code: "DEADLINE_EXCEEDED", message: /runtime\.retire/ });
+    const survivors = Promise.allSettled([1, 2].map(() =>
+      manager.withContext(selector, async context => context.indexView?.snapshotId, {
+        requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 10_000 }
+      })));
+    await retirementTurn();
+    abort.abort();
+    await Promise.all([cancelled, expired]);
+    assert.equal(trackerStarts(), 1, "no replacement starts before the original tracker finishes stopping");
+    assert.deepEqual(leases.released, []);
+    fixture.releaseTrackerStop();
+    assert.deepEqual(await survivors, [1, 2].map(() => ({ status: "fulfilled", value: binding.snapshotId })));
+    assert.notEqual(owner.peek(selector.repoRoot), workspace);
+    assert.equal(trackerStarts(), 2);
+    assert.equal(trackerStops(), 1);
+    assert.deepEqual(leases.released, [selector.repoRoot]);
+  } finally {
+    abort.abort();
+    await fixture.dispose();
+  }
+});
+
+test("S2 failed automatic shutdown keeps the runtime lease and lets the same workspace serve again", { timeout: 60_000 }, async t => {
+  const fixture = await retirementFixture(t, "memory pressure");
+  const { manager, owner, selector, leases, trackerStarts, trackerStops } = fixture;
+  const entered = deferred<void>();
+  const fail = deferred<void>();
+  try {
+    const { workspace, binding } = await fixture.bind();
+    const stop = workspace.stop.bind(workspace);
+    workspace.stop = async () => {
+      workspace.stop = stop;
+      entered.resolve();
+      await fail.promise;
+      throw new Error("injected workspace stop failure");
+    };
+    await fixture.triggerRetirement();
+    await entered.promise;
+    const waiter = manager.withContext(selector, async context => context.indexView?.snapshotId);
+    void waiter.catch(() => undefined);
+    await retirementTurn();
+    assert.deepEqual(leases.released, []);
+    fail.resolve();
+    assert.equal(await waiter, binding.snapshotId);
+    assert.equal(owner.peek(selector.repoRoot), workspace);
+    assert.deepEqual(leases.acquired, [selector.repoRoot]);
+    assert.deepEqual(leases.released, []);
+    assert.equal(trackerStarts(), 1);
+    assert.equal(trackerStops(), 0);
+
+    await fixture.triggerRetirement();
+    await leases.firstRelease;
+    assert.deepEqual(leases.released, [selector.repoRoot]);
+    assert.equal(trackerStops(), 1);
+  } finally {
+    fail.resolve();
+    await fixture.dispose();
+  }
+});
+
+test("S2 an idle TTL retries a failed shutdown without requiring another request", { timeout: 60_000 }, async t => {
+  const fixture = await retirementFixture(t, "idle TTL");
+  const { manager, selector, leases } = fixture;
+  try {
+    const { workspace } = await fixture.bind();
+    const stop = workspace.stop.bind(workspace);
+    const attempts = t.mock.method(workspace, "stop", stop);
+    attempts.mock.mockImplementationOnce(async () => { throw new Error("first stop failed"); });
+    await manager.withContext(selector, async () => t.mock.timers.enable({ apis: ["setTimeout"] }));
+    await fixture.triggerRetirement();
+    assert.equal(attempts.mock.callCount(), 1);
+    assert.deepEqual(leases.released, []);
+    await fixture.triggerRetirement();
+    assert.equal(attempts.mock.callCount(), 2);
+    assert.deepEqual(leases.released, [selector.repoRoot]);
+  } finally {
+    t.mock.timers.reset();
+    await fixture.dispose();
+  }
+});
+
+test("S2 explicit retirement and owner shutdown wait for the running round and release once", { timeout: 60_000 }, async t => {
+  const fixture = await retirementFixture(t, "explicit");
+  const { manager, owner, selector, leases, trackerStarts, trackerStops } = fixture;
+  try {
+    const { workspace } = await fixture.bind();
+    await fixture.pauseRound();
+    const retired = manager.shutdown(selector.repoRoot);
+    void retired.catch(() => undefined);
+    await retirementTurn();
+    assert.equal(owner.peek(selector.repoRoot), undefined, "explicit retirement claims even with a running round");
+    const settled = Promise.allSettled([retired, manager.shutdownAll()]);
+    await retirementTurn();
+    assert.equal(workspace.roundInFlight, true);
+    assert.equal(trackerStarts(), 1);
+    assert.equal(trackerStops(), 0);
+    assert.deepEqual(leases.released, []);
+    fixture.releaseRound();
+    assert.deepEqual(await settled, [{ status: "fulfilled", value: undefined }, { status: "fulfilled", value: undefined }]);
+    assert.equal(trackerStops(), 1);
+    assert.deepEqual(leases.released, [selector.repoRoot]);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+type RetirementFixtureTrigger = "idle TTL" | "capacity" | "memory pressure" | "explicit";
+
+async function retirementFixture(
+  t: TestContext,
+  trigger: RetirementFixtureTrigger,
+  options: { blockFirstBuild?: boolean; blockTrackerStop?: boolean } = {}
+) {
+  const idleTtlMs = 20_000;
+  const pressureIntervalMs = 50;
+  // Workspace round timers are unref'd. Keep this fixture alive while it waits for dispatch.
+  const keepAlive = setInterval(() => undefined, 1_000);
+  const clearKeepAlive = clearInterval;
+  t.after(() => clearKeepAlive(keepAlive));
+  if (trigger === "memory pressure") t.mock.timers.enable({ apis: ["setInterval"] });
+  const { dir, owners } = await ownerFixture(t, "runtime-retirement-");
+  const repoRoot = path.join(dir, "仓库");
+  const nextIdleRoot = path.join(dir, "next-idle");
+  const protectedRoot = path.join(dir, "protected");
+  const overflowRoot = path.join(dir, "overflow");
+  const javaFile = path.join(repoRoot, "src/main/java/demo/Entry.java");
+  mkdirSync(path.dirname(javaFile), { recursive: true });
+  writeFileSync(javaFile, "package demo; public class Entry {}");
+  for (const root of [nextIdleRoot, protectedRoot, overflowRoot]) mkdirSync(root);
+  const previousBase = process.env.JAVA_LSP_CACHE_BASE;
+  const cacheRoot = path.join(dir, "cache");
+  process.env.JAVA_LSP_CACHE_BASE = cacheRoot;
+  t.after(() => {
+    if (previousBase === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+    else process.env.JAVA_LSP_CACHE_BASE = previousBase;
+  });
+
+  const enteredRound = deferred<void>();
+  const finishRound = deferred<void>();
+  const enteredBuild = deferred<boolean>();
+  const enteredStop = deferred<void>();
+  const finishStop = deferred<void>();
+  let blockRound = false;
+  let roundReleased = false;
+  let resumeBuild: (() => void) | undefined;
+  const releaseRound = () => {
+    roundReleased = true;
+    resumeBuild?.();
+    resumeBuild = undefined;
+    finishRound.resolve();
+  };
+  let builds = 0;
+  let starts = 0;
+  let stops = 0;
+  let emitDrop: (() => void) | undefined;
+  const owner = await IndexOwner.open({
+    cacheRoot, roundDelayMs: 5, verifyDelayMs: 60_000, minFreeBytes: 0,
+    startBuild: input => {
+      const attempt = startBuildProcess(input);
+      builds += 1;
+      if (options.blockFirstBuild && builds === 1 && !roundReleased) {
+        // The owner scheduler fixture also pauses the real child before it can complete.
+        const paused = attempt.child.kill("SIGSTOP");
+        if (paused) {
+          resumeBuild = () => { attempt.child.kill("SIGCONT"); };
+          attempt.child.once("close", () => { resumeBuild = undefined; });
+        }
+        enteredBuild.resolve(paused);
+      }
+      return attempt;
+    },
+    trackerSource: () => async onSignal => {
+      const epoch = `retirement-${++starts}`;
+      emitDrop = () => onSignal(FSEVENT_FLAGS.UserDropped, repoRoot);
+      return {
+        epoch, fence: async () => {},
+        async stop() {
+          stops += 1;
+          enteredStop.resolve();
+          if (options.blockTrackerStop) await finishStop.promise;
+        },
+        closed: new Promise<void>(() => undefined)
+      };
+    },
+    faultAt: async point => {
+      if (!blockRound || !point.startsWith("round-")) return;
+      blockRound = false;
+      enteredRound.resolve();
+      await finishRound.promise;
+    }
+  });
+  owners.push(owner);
+
+  let availableMemory = 1;
+  const leases = new RetirementLeaseStore();
+  const manager = new RepoRuntimeManager(fakeResolver(), {
+    index: async () => owner,
+    idleTtlMs: trigger === "idle TTL" ? idleTtlMs : 0,
+    maxRuntimeEntries: trigger === "capacity" ? 3 : 10,
+    pressureIntervalMs: trigger === "memory pressure" ? pressureIntervalMs : 0,
+    freememPressureBytes: 1,
+    freemem: () => availableMemory,
+    isProtectedRepo: root => root === protectedRoot || root === overflowRoot
+  }, fakeContext, recordingOwnership().provider, leases);
+  const selector = { repoRoot };
+  return {
+    manager, owner, selector, nextIdleRoot, protectedRoot, leases, idleTtlMs,
+    enteredBuild: enteredBuild.promise, enteredStop: enteredStop.promise,
+    releaseRound, releaseTrackerStop: finishStop.resolve,
+    buildStarts: () => builds, trackerStarts: () => starts, trackerStops: () => stops,
+    async bind() {
+      await manager.withContext(selector, async () => {});
+      const workspace = owner.peek(repoRoot);
+      assert.ok(workspace);
+      await workspace.firstRoundSettled();
+      const binding = owner.store.binding(workspace.workspaceId);
+      assert.ok(binding);
+      return { workspace, binding };
+    },
+    pauseRound() {
+      blockRound = true;
+      assert.ok(emitDrop);
+      emitDrop();
+      return enteredRound.promise;
+    },
+    async triggerRetirement() {
+      if (trigger === "idle TTL") t.mock.timers.tick(idleTtlMs);
+      if (trigger === "capacity") await manager.contextFor({ repoRoot: overflowRoot });
+      if (trigger === "memory pressure") {
+        availableMemory = 0;
+        t.mock.timers.tick(pressureIntervalMs);
+      }
+      await retirementTurn();
+    },
+    async dispose() {
+      releaseRound();
+      finishStop.resolve();
+      await manager.shutdownAll();
+    }
+  };
+}
+
+class RetirementLeaseStore extends NoopCrossProcessLeaseStore {
+  readonly acquired: string[] = [];
+  readonly released: string[] = [];
+  private readonly first = deferred<void>();
+  readonly firstRelease = this.first.promise;
+
+  override async acquireRuntime(identity?: Parameters<CrossProcessLeaseStore["acquireRuntime"]>[0]): Promise<LeaseHandle> {
+    assert.ok(identity);
+    this.acquired.push(identity.repoRoot);
+    return {
+      ...fakeLeaseHandle(),
+      release: async () => {
+        this.released.push(identity.repoRoot);
+        this.first.resolve();
+      }
+    };
+  }
+}
+
+function retirementTurn(): Promise<void> {
+  return new Promise(resolve => setImmediate(resolve));
+}
+
 test("an owner that fails to open leaves requests NOT_READY instead of failing them", async () => {
-  const sessions = new Map<string, FakeSession>();
-  const manager = managerWith({}, sessions, {}, async () => { throw new Error("owner lock missing"); });
+  const manager = managerWith({}, async () => { throw new Error("owner lock missing"); });
   const request = await manager.withContext({ repoRoot: "/repo-a" }, async (_context, value) => value);
   assert.equal(request.freshnessMode, "WATCHER_NOT_READY");
   assert.equal(request.negativeLookupAllowed, false);
@@ -1014,10 +1145,47 @@ function recordingOwnership(lockPathFor: (repoRoot: string) => string = repoRoot
   return { provider, released };
 }
 
+for (const mode of ["unused", "shared", "adopted", "shutdown-all"] as const) {
+  test(`S5b checkout retirement preserves only ownership in use: ${mode}`, async t => {
+    const base = mkdtempSync(path.join(tmpdir(), "checkout-retirement-"));
+    const previous = process.env.JAVA_LSP_CACHE_BASE;
+    process.env.JAVA_LSP_CACHE_BASE = base;
+    const ownership = recordingOwnership(() => "/shared.lock");
+    const resolver = fakeResolver(false);
+    const manager = new RepoRuntimeManager({
+      async resolve(selector) {
+        const resolved = await resolver.resolve(selector);
+        return { ...resolved, worktree: { ...resolved.worktree, isLinkedWorktree: true } };
+      }
+    }, { index: false, pressureIntervalMs: 0 }, fakeContext, ownership.provider, new NoopCrossProcessLeaseStore());
+    t.after(async () => {
+      try { await manager.shutdownAll(); } finally {
+        if (previous === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+        else process.env.JAVA_LSP_CACHE_BASE = previous;
+        rmSync(base, { recursive: true, force: true });
+      }
+    });
+    const repoRoot = "/未查询";
+    const meta = path.join(repoCacheRoot(repoRoot), "repo-meta.json");
+    if (mode === "shared") await manager.contextFor({ repoRoot: "/live" });
+    await manager.prewarmRepo({ repoRoot }, "workspace-id");
+    assert(manager.retainedRepoRoots().has(repoRoot));
+    assert.equal(existsSync(meta), false);
+    if (mode === "adopted") await manager.contextFor({ repoRoot });
+    if (mode !== "shutdown-all") {
+      await manager.shutdown(repoRoot);
+      assert.deepEqual(ownership.released, mode === "unused" ? ["/shared.lock"] : []);
+    }
+    await manager.shutdownAll();
+    assert.deepEqual(ownership.released, ["/shared.lock"]);
+    assert.equal(existsSync(meta), mode === "adopted");
+  });
+}
+
 test("a runtime creation that fails after taking ownership releases it", async () => {
   const ownership = recordingOwnership();
   const manager = new RepoRuntimeManager(fakeResolver(),
-    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    { index: false, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
     () => { throw new Error("injected runtime factory failure"); },
     ownership.provider, new NoopCrossProcessLeaseStore());
 
@@ -1028,40 +1196,132 @@ test("a runtime creation that fails after taking ownership releases it", async (
   assert.deepEqual(ownership.released, ["/repo-a.lock"]);
 });
 
-test("a runtime creation that fails after taking its runtime lease releases the lease and ownership", async () => {
-  const sessions = new Map<string, FakeSession>();
+test("a failed restart cannot strand ownership from the retained stopped runtime", async t => {
+  const base = mkdtempSync(path.join(tmpdir(), "restart-ownership-"));
+  const previous = process.env.JAVA_LSP_CACHE_BASE;
+  process.env.JAVA_LSP_CACHE_BASE = base;
   const ownership = recordingOwnership();
-  let leaseReleases = 0;
-  class CountingLeaseStore extends NoopCrossProcessLeaseStore {
-    override async acquireRuntime(): Promise<LeaseHandle> {
-      const handle = await super.acquireRuntime();
-      return { ...handle, heartbeat: () => handle.heartbeat(), release: async () => { leaseReleases += 1; } };
-    }
-  }
+  let attempts = 0;
   const manager = new RepoRuntimeManager(fakeResolver(),
-    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
-    resolved => {
-      const context = fakeContext(resolved, sessions);
-      (context.session as unknown as FakeSession).onLifecycleChange = () => { throw new Error("injected subscribe failure"); };
-      return context;
-    },
-    ownership.provider, new CountingLeaseStore());
-
-  await assert.rejects(manager.contextFor({ repoRoot: "/repo-a" }), /injected subscribe failure/);
-  assert.equal(leaseReleases, 1);
-  assert.deepEqual(ownership.released, ["/repo-a.lock"]);
+    { index: false, pressureIntervalMs: 0, maxRetainedStoppedRepos: 1 }, fakeContext, {
+      ...ownership.provider,
+      async acquireAsync(root) {
+        if (++attempts > 1) throw new Error("restart acquisition failed");
+        return ownership.provider.acquire(root);
+      }
+    }, new NoopCrossProcessLeaseStore());
+  t.after(async () => {
+    try { await manager.shutdownAll(); } finally {
+      if (previous === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+      else process.env.JAVA_LSP_CACHE_BASE = previous;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+  await manager.contextFor({ repoRoot: "/restart" });
+  await manager.shutdown("/restart");
+  assert.deepEqual(ownership.released, []);
+  await assert.rejects(manager.contextFor({ repoRoot: "/restart" }), /restart acquisition failed/);
   await manager.shutdownAll();
+  assert.deepEqual(ownership.released, ["/restart.lock"]);
 });
 
+for (const shared of [false, true]) {
+  test(`evicting a stopped runtime releases only an unshared ownership lock (shared=${shared})`, async t => {
+    const base = mkdtempSync(path.join(tmpdir(), "evicted-ownership-"));
+    const previous = process.env.JAVA_LSP_CACHE_BASE;
+    process.env.JAVA_LSP_CACHE_BASE = base;
+    const ownership = recordingOwnership(() => "/evicted.lock");
+    const manager = new RepoRuntimeManager(fakeResolver(),
+      { index: false, pressureIntervalMs: 0, maxRetainedStoppedRepos: 0 },
+      fakeContext, ownership.provider, new NoopCrossProcessLeaseStore());
+    t.after(async () => {
+      try { await manager.shutdownAll(); } finally {
+        if (previous === undefined) delete process.env.JAVA_LSP_CACHE_BASE;
+        else process.env.JAVA_LSP_CACHE_BASE = previous;
+        rmSync(base, { recursive: true, force: true });
+      }
+    });
+
+    await manager.contextFor({ repoRoot: "/evicted" });
+    if (shared) await manager.contextFor({ repoRoot: "/retained" });
+    await manager.shutdown("/evicted");
+    assert.equal(manager.hasRuntime("/evicted"), false);
+    assert.deepEqual(ownership.released, shared ? [] : ["/evicted.lock"]);
+
+    await manager.shutdownAll();
+    assert.deepEqual(ownership.released, ["/evicted.lock"]);
+  });
+}
+
+for (const mode of ["pending", "earlier timeout", "silent provider"] as const) {
+  test(`normal shutdown drains abandoned runtime lease acquisitions: ${mode}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ownership = recordingOwnership();
+    const started = deferred<void>();
+    const lease = deferred<LeaseHandle>();
+    const releaseStarted = deferred<void>();
+    const finishRelease = deferred<void>();
+    let routerDisposed = false;
+    class BlockingLeaseStore extends NoopCrossProcessLeaseStore {
+      override async acquireRuntime(): Promise<LeaseHandle> {
+        started.resolve();
+        return lease.promise;
+      }
+    }
+    const manager = new RepoRuntimeManager(fakeResolver(),
+      { index: false, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+      resolved => {
+        const context = fakeContext(resolved);
+        t.mock.method(context.router, "dispose", () => { routerDisposed = true; });
+        return context;
+      },
+      ownership.provider, new BlockingLeaseStore());
+
+    const timedOut = mode === "earlier timeout";
+    const creating = assert.rejects(manager.contextFor({ repoRoot: "/repo-a" }),
+      { code: timedOut ? "DEADLINE_EXCEEDED" : "CANCELLED" });
+    await started.promise;
+    if (timedOut) {
+      t.mock.timers.tick(5000);
+      await creating;
+    }
+
+    let closed = false;
+    const shutdown = manager.shutdownAll().then(() => { closed = true; });
+    await retirementTurn();
+    assert.equal(closed, false);
+    await creating;
+    assert.deepEqual(ownership.released, ["/repo-a.lock"]);
+    assert.equal(routerDisposed, true);
+    assert.equal(manager.hasRuntime("/repo-a"), false);
+
+    if (mode === "silent provider") {
+      t.mock.timers.tick(1000);
+      await shutdown;
+    }
+    lease.resolve({
+      ...fakeLeaseHandle(),
+      async release() {
+        releaseStarted.resolve();
+        await finishRelease.promise;
+      }
+    });
+    await releaseStarted.promise;
+    await retirementTurn();
+    assert.equal(closed, mode === "silent provider");
+    finishRelease.resolve();
+    await shutdown;
+  });
+}
+
 test("a failed runtime creation keeps an ownership lock that a live runtime shares", async () => {
-  const sessions = new Map<string, FakeSession>();
   // Two selectors that canonicalise to one repository share one lock file.
   const ownership = recordingOwnership(() => "/shared.lock");
   const manager = new RepoRuntimeManager(fakeResolver(),
-    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    { index: false, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
     resolved => {
       if (resolved.repoRoot === "/repo-b") throw new Error("injected runtime factory failure");
-      return fakeContext(resolved, sessions);
+      return fakeContext(resolved);
     },
     ownership.provider, new NoopCrossProcessLeaseStore());
 
@@ -1073,7 +1333,6 @@ test("a failed runtime creation keeps an ownership lock that a live runtime shar
 });
 
 test("runtime creation awaits acquireAsync with singleflight and releases late-acquired ownership on timeout", async () => {
-  const sessions = new Map<string, FakeSession>();
   const released: string[] = [];
   let syncAcquireCalls = 0;
   let asyncAcquireCalls = 0;
@@ -1092,8 +1351,8 @@ test("runtime creation awaits acquireAsync with singleflight and releases late-a
   };
 
   const singleflightManager = new RepoRuntimeManager(fakeResolver(),
-    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
-    resolved => fakeContext(resolved, sessions),
+    { index: false, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    fakeContext,
     provider, new NoopCrossProcessLeaseStore());
   const first = singleflightManager.contextFor({ repoRoot: "/repo-async" });
   const second = singleflightManager.contextFor({ repoRoot: "/repo-async" });
@@ -1115,8 +1374,8 @@ test("runtime creation awaits acquireAsync with singleflight and releases late-a
     }
   };
   const timeoutManager = new RepoRuntimeManager(fakeResolver(),
-    { index: false, maxActiveRepos: 2, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 25 },
-    resolved => fakeContext(resolved, sessions),
+    { index: false, idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 25 },
+    fakeContext,
     slowProvider, new NoopCrossProcessLeaseStore());
   await assert.rejects(timeoutManager.contextFor({ repoRoot: "/repo-timeout" }), /Deadline exceeded during runtime\.ownership/);
   lateLease.resolve({
@@ -1133,11 +1392,13 @@ test("a retry waits for timed-out ownership cleanup before taking the same lock"
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const started = deferred<void>();
   const late = deferred<RepoOwnershipLease>();
+  let acquisitionStarted = false;
   const ownership = recordingOwnership();
   const provider: RepoOwnershipProvider = {
     ...ownership.provider,
     async acquireAsync(root) {
-      if (!started.settled) {
+      if (!acquisitionStarted) {
+        acquisitionStarted = true;
         started.resolve();
         return late.promise;
       }
@@ -1147,7 +1408,7 @@ test("a retry waits for timed-out ownership cleanup before taking the same lock"
   };
   const manager = new RepoRuntimeManager(fakeResolver(),
     { index: false, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
-    resolved => fakeContext(resolved, new Map()), provider, new NoopCrossProcessLeaseStore());
+    fakeContext, provider, new NoopCrossProcessLeaseStore());
   const first = manager.contextFor({ repoRoot: "/retry" });
   await started.promise;
   t.mock.timers.tick(5000);
@@ -1161,8 +1422,9 @@ test("a retry waits for timed-out ownership cleanup before taking the same lock"
   assert.deepEqual(ownership.released, ["/retry.lock", "/retry.lock"]);
 });
 
-for (const mode of ["normal", "forced"]) {
-  test(`${mode} shutdown prevents an outstanding acquisition from registering a new runtime`, async () => {
+for (const mode of ["normal", "normal with silent acquisition", "forced"] as const) {
+  test(`${mode} shutdown handles pending ownership acquisition without registering a runtime`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const started = deferred<void>();
     const late = deferred<RepoOwnershipLease>();
     const ownership = recordingOwnership();
@@ -1175,17 +1437,56 @@ for (const mode of ["normal", "forced"]) {
     };
     const manager = new RepoRuntimeManager(fakeResolver(),
       { index: false, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
-      resolved => fakeContext(resolved, new Map()), provider, new NoopCrossProcessLeaseStore());
-    const creating = manager.contextFor({ repoRoot: "/closing" });
+      fakeContext, provider, new NoopCrossProcessLeaseStore());
+    const creating = assert.rejects(manager.contextFor({ repoRoot: "/closing" }), { code: "CANCELLED" });
     await started.promise;
-    if (mode === "forced") await manager.forceTerminateOwnedJdtls();
-    else await manager.shutdownAll();
+
+    let closed = false;
+    const shutdown = (mode === "forced" ? manager.stopIndexOwner() : manager.shutdownAll()).then(() => { closed = true; });
+    await retirementTurn();
+    assert.equal(closed, mode === "forced");
+    await creating;
+
+    if (mode === "normal with silent acquisition") {
+      t.mock.timers.tick(1000);
+      await shutdown;
+      assert.deepEqual(ownership.released, []);
+    }
     late.resolve(ownership.provider.acquire("/closing"));
-    await assert.rejects(creating, /shutting down/);
+    await shutdown;
+    if (mode !== "normal") await retirementTurn();
     assert.equal(manager.hasRuntime("/closing"), false);
     assert.deepEqual(ownership.released, ["/closing.lock"]);
   });
 }
+
+test("normal shutdown drains earlier timed-out ownership cleanup", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const started = deferred<void>();
+  const late = deferred<RepoOwnershipLease>();
+  const ownership = recordingOwnership();
+  const manager = new RepoRuntimeManager(fakeResolver(),
+    { index: false, pressureIntervalMs: 0, requestTimeoutMs: 5000 },
+    fakeContext, {
+      ...ownership.provider,
+      acquireAsync() {
+        started.resolve();
+        return late.promise;
+      }
+    }, new NoopCrossProcessLeaseStore());
+  const creating = assert.rejects(manager.contextFor({ repoRoot: "/closing" }), { code: "DEADLINE_EXCEEDED" });
+  await started.promise;
+  t.mock.timers.tick(5000);
+  await creating;
+
+  let closed = false;
+  const shutdown = manager.shutdownAll().then(() => { closed = true; });
+  await retirementTurn();
+  assert.equal(closed, false);
+  late.resolve(ownership.provider.acquire("/closing"));
+  await shutdown;
+  assert.deepEqual(ownership.released, ["/closing.lock"]);
+});
 
 async function waitFor(condition: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 200 && !condition(); attempt += 1) {
@@ -1194,65 +1495,7 @@ async function waitFor(condition: () => boolean): Promise<void> {
   assert.equal(condition(), true, "condition never became true");
 }
 
-class FakeSession {
-  state: JdtlsLifecycleState = "NEW";
-  stops = 0;
-  reaps = 0;
-  liveChild = false;
-  reapGate?: Deferred<void>;
-  ensureStartedCalls = 0;
-  startGate?: Deferred<void>;
-  repoChangeError?: Error;
-  boundClock?: GenerationClock;
-  readonly repoChangeBatches: RepoChangeBatch[] = [];
-
-  private readonly listeners = new Set<(state: JdtlsLifecycleState) => void>();
-
-  status(): { state: JdtlsLifecycleState; started: boolean } {
-    return { state: this.state, started: this.state === "READY" };
-  }
-
-  onLifecycleChange(listener: (state: JdtlsLifecycleState) => void): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
-
-  transition(next: JdtlsLifecycleState): void {
-    if (this.state === next) return;
-    this.state = next;
-    for (const listener of [...this.listeners]) listener(next);
-  }
-
-  async ensureStarted(): Promise<void> {
-    this.ensureStartedCalls += 1;
-    this.transition("STARTING");
-    if (this.startGate) await this.startGate.promise;
-    this.transition("READY");
-  }
-
-  async stop(): Promise<void> {
-    this.stops += 1;
-    this.transition("STOPPED");
-  }
-
-  hasLiveChildren(): boolean { return this.liveChild; }
-
-  async reapAbandonedChildren(): Promise<void> {
-    this.reaps += 1;
-    if (this.reapGate) await this.reapGate.promise;
-  }
-
-  bindGenerationClock(clock?: GenerationClock): void {
-    this.boundClock = clock;
-  }
-
-  async applyRepoChangeBatch(batch: RepoChangeBatch): Promise<void> {
-    this.repoChangeBatches.push(batch);
-    if (this.repoChangeError) throw this.repoChangeError;
-  }
-}
-
-function fakeResolver(enabled = true): { resolve(selector: { repoRoot?: string }): Promise<ResolvedRepo> } {
+function fakeResolver(pinned = true): { resolve(selector: { repoRoot?: string }): Promise<ResolvedRepo> } {
   return {
     async resolve(selector) {
       const repoRoot = selector.repoRoot || "/repo";
@@ -1263,12 +1506,7 @@ function fakeResolver(enabled = true): { resolve(selector: { repoRoot?: string }
         rootSource: "explicit",
         aliases: [],
         layoutProfile: "generic-java",
-        lsp: {
-          enabled,
-          matchedBy: enabled ? "direct-root" : "unregistered",
-          configuredRoot: repoRoot,
-          effectiveRepoRoot: repoRoot
-        },
+        pinned,
         worktree: { repoRoot, repoHash, isLinkedWorktree: false }
       };
     }
@@ -1293,87 +1531,25 @@ function fakeLeaseHandle(): LeaseHandle {
 }
 
 function managerWith(
-  options: Partial<{
-    maxActiveRepos: number;
-    maxRuntimeEntries: number;
-    idleTtlMs: number;
-    requestTimeoutMs: number;
-    maxRetainedStoppedRepos: number;
-    pressureIntervalMs: number;
-    freememPressureBytes: number;
-    freemem: () => number;
-  }>,
-  sessions: Map<string, FakeSession>,
-  gates: Record<string, Deferred<void>> = {},
+  options: ConstructorParameters<typeof RepoRuntimeManager>[1],
   index: IndexOwnerSource = false
 ): RepoRuntimeManager {
   return new RepoRuntimeManager(
     fakeResolver(),
     { idleTtlMs: 100000, pressureIntervalMs: 0, requestTimeoutMs: 5000, index, ...options },
-    resolved => fakeContext(resolved, sessions, gates),
+    fakeContext,
     undefined,
     new NoopCrossProcessLeaseStore()
   );
 }
 
-function fakeContext(
-  resolved: ResolvedRepo,
-  sessions: Map<string, FakeSession>,
-  gates: Record<string, Deferred<void>> = {}
-): ManagedToolContext {
-  const session = new FakeSession();
-  session.startGate = gates[resolved.repoRoot];
-  sessions.set(resolved.repoRoot, session);
-  const invalidated: number[] = [];
+function fakeContext(resolved: ResolvedRepo): ManagedToolContext {
   return {
-    repoRoot: resolved.repoRoot,
-    rootSource: resolved.rootSource,
-    repoHash: resolved.repoHash,
-    aliases: resolved.aliases,
-    layoutProfile: resolved.layoutProfile,
-    lsp: resolved.lsp,
-    worktree: resolved.worktree,
-    session: session as never,
+    ...resolved,
     router: {
-      invalidated,
-      clearRgCache() {},
-      onRepoChanged() {},
-      invalidateGeneration(generation: number) { invalidated.push(generation); },
-      async flushSemanticEdgeStore() {},
+      invalidateGeneration() {},
       dispose() {}
     } as never,
     javaIndex: {} as never
-  };
-}
-
-function completeJavaIndexStatus(generation: number): JavaIndexStatus {
-  return {
-    state: "READY",
-    indexedGeneration: generation,
-    files: 1,
-    types: 1,
-    methods: 1,
-    edges: 0,
-    snapshotBytes: 0,
-    pendingForeground: 0,
-    pendingBackground: 0,
-    coverage: [{
-      root: "src/main/java",
-      generation,
-      state: "COMPLETE",
-      discoveredFiles: 1,
-      indexedFiles: 1,
-      failedFiles: 0,
-      recoveredFiles: 0,
-      extractorVersion: "test"
-    }],
-    resourceCoverage: [{
-      root: "src/main/resources",
-      generation,
-      state: "COMPLETE",
-      discoveredFiles: 1,
-      indexedFiles: 1,
-      failedFiles: 0
-    }]
   };
 }

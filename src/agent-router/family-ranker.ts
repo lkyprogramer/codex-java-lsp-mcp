@@ -1,7 +1,7 @@
 // input: Normalized CandidateEvidence (one entry per candidate file, deduplicated signals).
 // output: Family-saturated final score, replacing bare additive scoring.
 // pos: Task 25 production ranking math, consumed by rank-candidates.ts and
-//      the pre-semantic read-plan protection path in index.ts.
+//      the read-plan protection path in index.ts.
 import type { Confidence } from "../agent-types.js";
 import type { CandidateEvidence, EvidenceCompleteness, EvidenceFamily, EvidenceSignal } from "./evidence.js";
 
@@ -21,7 +21,6 @@ export const genericFamilyRankPolicy: FamilyRankPolicy = {
   id: "generic-java",
   baseScore: 1,
   familyCaps: {
-    EXACT_SEMANTIC: 150,
     STATIC_STRUCTURE: 130,
     FRAMEWORK: 120,
     LEXICAL: 70,
@@ -29,7 +28,6 @@ export const genericFamilyRankPolicy: FamilyRankPolicy = {
     SUPPORT: 45
   },
   diversityBonus: {
-    EXACT_SEMANTIC: 8,
     STATIC_STRUCTURE: 10,
     FRAMEWORK: 8,
     LEXICAL: 4,
@@ -93,7 +91,6 @@ export type RankContext = {
 };
 
 const ALL_FAMILIES: readonly EvidenceFamily[] = [
-  "EXACT_SEMANTIC",
   "STATIC_STRUCTURE",
   "FRAMEWORK",
   "LEXICAL",
@@ -110,7 +107,6 @@ export function confidenceLabel(
   signals: readonly EvidenceSignal[],
   familyScores: Partial<Record<EvidenceFamily, number>>
 ): Confidence {
-  const exactSemantic = familyScores.EXACT_SEMANTIC ?? 0;
   // "complete static/framework >= 100": a PARTIAL/UNKNOWN signal that clears
   // 100 only after being discounted by completenessFactor must not qualify -
   // that would mislabel degraded (e.g. timed-out) evidence as high confidence.
@@ -118,7 +114,7 @@ export function confidenceLabel(
     familyHasCompleteEvidence(signals, "STATIC_STRUCTURE") ? familyScores.STATIC_STRUCTURE ?? 0 : 0,
     familyHasCompleteEvidence(signals, "FRAMEWORK") ? familyScores.FRAMEWORK ?? 0 : 0
   );
-  if (exactSemantic >= 80 || completeStaticOrFramework >= 100) {
+  if (completeStaticOrFramework >= 100) {
     return "high";
   }
   // Lexical evidence never enters this sum - "three lexical matches" must not
@@ -134,7 +130,7 @@ export function confidenceLabel(
 
 /**
  * Ranks normalized candidates by family-saturated score. Final ranking and
- * pre-semantic read-plan protection call this shared pure function so policy
+ * read-plan protection call this shared pure function so policy
  * rules cannot affect one path but not the other.
  */
 export function rankCandidates(candidates: readonly CandidateEvidence[], context: RankContext): CandidateEvidence[] {
@@ -186,10 +182,6 @@ export function rankCandidates(candidates: readonly CandidateEvidence[], context
 function rankCompare(left: CandidateEvidence, right: CandidateEvidence): number {
   if (left.finalScore !== right.finalScore) {
     return right.finalScore - left.finalScore;
-  }
-  const exactDelta = (right.familyScores.EXACT_SEMANTIC ?? 0) - (left.familyScores.EXACT_SEMANTIC ?? 0);
-  if (exactDelta !== 0) {
-    return exactDelta;
   }
   const structuralLeft = (left.familyScores.STATIC_STRUCTURE ?? 0) + (left.familyScores.FRAMEWORK ?? 0);
   const structuralRight = (right.familyScores.STATIC_STRUCTURE ?? 0) + (right.familyScores.FRAMEWORK ?? 0);

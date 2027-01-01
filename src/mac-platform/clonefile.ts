@@ -100,11 +100,24 @@ export async function warmFile(file: string): Promise<number> {
   if (!handle) return 0;
   try {
     const size = (await handle.stat()).size;
+    if (!size) return 0;
     let next = 0;
-    await Promise.all(Array.from({ length: WARM_LANES }, async () => {
-      const buffer = Buffer.allocUnsafe(WARM_CHUNK);
-      while (next < size) { const at = next; next += WARM_CHUNK; await handle.read(buffer, 0, WARM_CHUNK, at); }
+    const lanes = Math.min(WARM_LANES, Math.ceil(size / WARM_CHUNK));
+    const reads = await Promise.allSettled(Array.from({ length: lanes }, async () => {
+      const buffer = Buffer.allocUnsafe(Math.min(WARM_CHUNK, size - next));
+      while (next < size) {
+        const at = next;
+        const length = Math.min(size - at, buffer.length);
+        next += length;
+        for (let offset = 0; offset < length;) {
+          const { bytesRead } = await handle.read(buffer, offset, length - offset, at + offset);
+          if (!bytesRead) throw new Error("unexpected EOF warming private database");
+          offset += bytesRead;
+        }
+      }
     }));
+    // Drain all outstanding reads before closing the descriptor, even on failure.
+    for (const read of reads) if (read.status === "rejected") throw read.reason;
   } finally { await handle.close(); }
   return performance.now() - started;
 }

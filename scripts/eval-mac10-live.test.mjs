@@ -303,7 +303,8 @@ test("MAC-10 LIVE chain (fake model): QA credited on received verified source, r
 
 test("index readiness: product sessions wait for a FRESH view before the agent, and a session that cannot report it blocks setup", async t => {
   const calls = [];
-  const states = ["NOT_READY", "STALE", "FRESH"];
+  const statesBeforeReady = ["NOT_READY", "STALE", "FRESH"];
+  const states = [...statesBeforeReady];
   const client = { callTool: async ({ name, arguments: args }) => {
     calls.push([name, args.start === true]);
     const state = name === "java_status" && !args.start ? states.shift() : "NOT_READY";
@@ -311,7 +312,7 @@ test("index readiness: product sessions wait for a FRESH view before the agent, 
   } };
   const session = impactSessionFromClient({ repoRoot: "/repo", client });
   assert.equal(typeof await session.waitIndexFresh({ timeoutMs: 5000, pollMs: 1 }), "number");
-  assert.deepEqual(calls, [["java_status", true], ["java_status", false], ["java_status", false], ["java_status", false]]);
+  assert.deepEqual(calls, statesBeforeReady.map(() => ["java_status", false]));
   const never = impactSessionFromClient({ repoRoot: "/repo", client: { callTool: async () => ({ content: [{ text: '{"indexView":{"state":"NOT_READY"}}' }] }) } });
   await assert.rejects(never.waitIndexFresh({ timeoutMs: 5, pollMs: 1 }), /not FRESH within 5 ms \(state NOT_READY\)/);
 
@@ -324,7 +325,10 @@ test("index readiness: product sessions wait for a FRESH view before the agent, 
   const submit = scripted([toolCall("s", "submit_answer", { file: "x" })]);
   const common = { tasks: [task], gold: new Map([["Q", { answer: { file: "x" }, required_evidence: [] }]]), arms: ["b2"], repoRoots: { c: fixture }, env: {}, chat: submit.chat, indexReadyTimeoutMs: 1000 };
   const ready = await runLiveEvalRun({ ...common, outputDir: path.join(dir, "ready"),
-    openSessionImpl: async () => ({ waitIndexFresh: async () => 42, symbol: async () => ({}), evidence: async () => ({}), outline: async () => ({}), close: async () => {} }) });
+    openSessionImpl: async ({ prewarm }) => {
+      assert.equal(prewarm, true);
+      return { waitIndexFresh: async () => 42, symbol: async () => ({}), evidence: async () => ({}), outline: async () => ({}), close: async () => {} };
+    } });
   assert.deepEqual(ready.runs[0].indexReadyMs, [42]);
   const blind = await runLiveEvalRun({ ...common, outputDir: path.join(dir, "blind"),
     openSessionImpl: async () => ({ symbol: async () => ({}), close: async () => {} }) });

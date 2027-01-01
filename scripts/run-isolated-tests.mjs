@@ -26,12 +26,12 @@ export function createIsolatedTestEnvironment(parentEnvironment = process.env) {
 
   let cleaned = false;
   const environment = { ...parentEnvironment };
-  // These are mutable runtime roots. Never let tests inherit an open stdio
-  // server's JDT workspace/log base, even though streamable_http rejects them.
+  // Keep test state under the private temporary root, including when the shell carries legacy config.
   for (const name of [
     "JAVA_LSP_CACHE_BASE",
     "JAVA_LSP_OWNERSHIP_BASE",
     "JAVA_LSP_PROJECTS_JSON",
+    "JDTLS_BIN",
     "JDTLS_DATA_DIR",
     "JDTLS_LOG_DIR",
     "JAVA_LSP_SERVICE_STATE_ROOT",
@@ -49,8 +49,7 @@ export function createIsolatedTestEnvironment(parentEnvironment = process.env) {
     XDG_CONFIG_HOME: xdgConfig,
     CODEX_HOME: codexHome,
     HOME: home,
-    JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state"),
-    GRADLE_USER_HOME: path.join(root, "service-state", "jdt-gradle-home")
+    JAVA_LSP_SERVICE_STATE_ROOT: path.join(root, "service-state")
   });
 
   return {

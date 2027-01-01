@@ -2,7 +2,7 @@
 
 [索引](../../codex-java-lsp-mcp-index-lifecycle-v2-ai-execution-manual-2026-10-13.md) · [规则](../rules.md) · [合同](../contract.md) · [验证](../verification.md) · 门状态见 [`status.json`](../../../index-lifecycle-v2/mac/status.json)
 
-**范围：** 新owner/scheduler/query pool，`src/application.ts`、`repo-ownership-lease.ts`和builder启动点；正式入口通过MAC-02B launcher。保留有用的JDT孤儿诊断，但不以裸PID清未知进程。
+**范围：** 新owner/scheduler/query pool，`src/application.ts`、`repo-ownership-lease.ts`和builder启动点；正式入口通过MAC-02B launcher。清理前核对受管进程身份。
 
 | 子卡 / 门 | 依赖 | 实施与目标测试（经§5.1定向入口，实际状态见 status.json） | 完成判据 |
 | --- | --- | --- | --- |

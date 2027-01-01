@@ -16,30 +16,6 @@ const CASE_KILL_GRACE_MS = 250;
 
 const REQUIRED_CASES = [
   {
-    id: "concurrent-jdt-start",
-    testFile: "dist/jdtls-session.test.js",
-    testNamePattern: "^concurrent ensureStarted shares one transactional start$",
-    expectedInvariant: "concurrent callers share exactly one transactional JDT start"
-  },
-  {
-    id: "initialize-timeout",
-    testFile: "dist/jdtls-session.test.js",
-    testNamePattern: "^a short caller deadline does not cancel a shared JDT startup$",
-    expectedInvariant: "one initialize caller timing out does not cancel shared startup"
-  },
-  {
-    id: "child-exits-initialize",
-    testFile: "dist/jdtls-session.test.js",
-    testNamePattern: "^failed initialize disposes the attempt and permits a clean retry$",
-    expectedInvariant: "an initialize failure disposes its child and permits a clean retry"
-  },
-  {
-    id: "child-exits-ready",
-    testFile: "dist/jdtls-session.test.js",
-    testNamePattern: "^a READY child that exits marks the session BROKEN and restartable$",
-    expectedInvariant: "a READY child exit marks the session BROKEN and restartable"
-  },
-  {
     id: "rg-partial-timeout",
     testFile: "dist/search/rg-runner.test.js",
     testNamePattern: "^rg timeout returns partial evidence but is not complete$",
@@ -77,22 +53,10 @@ const REQUIRED_CASES = [
     expectedInvariant: "a change whose round is abandoned stays owed for a later round"
   },
   {
-    id: "outside-repo-result",
-    testFile: "dist/semantic-location.test.js",
-    testNamePattern: "^semantic locations outside canonical repo root are rejected$",
-    expectedInvariant: "outside-repository semantic results are rejected"
-  },
-  {
-    id: "semantic-one-waiter-cancel",
-    testFile: "dist/semantic-gateway.test.js",
-    testNamePattern: "^one caller deadline does not cancel another caller sharing backend work$",
-    expectedInvariant: "one cancelled semantic waiter does not cancel shared backend work"
-  },
-  {
-    id: "semantic-all-cancel",
-    testFile: "dist/semantic-gateway.test.js",
-    testNamePattern: "^the last hierarchy waiter returns without post-deadline settlement grace when it aborts the transport$",
-    expectedInvariant: "the final cancelled waiter aborts backend transport, returns at its own deadline, and cannot populate the complete cache"
+    id: "shared-build-waiters",
+    testFile: "dist/java-index/snapshot/query-pool.test.js",
+    testNamePattern: "^caller-timeout-preserves-shared-build$",
+    expectedInvariant: "one deadline and one cancellation leave the shared build running for the remaining waiter"
   }
 ];
 
@@ -106,7 +70,7 @@ async function main() {
   }
 
   const payload = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     manifest: {
       authority: "existing-dist-tests",
       runner: "node --test",

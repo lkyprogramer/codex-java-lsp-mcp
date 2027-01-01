@@ -12,8 +12,7 @@ export function formalTarget() {
     ownership: path.join(cache, ".ownership"),
     plist: path.join(home, "Library/LaunchAgents", label + ".plist"),
     logs: path.join(home, "Library/Logs/codex-java-lsp-ilv2"),
-    projects: path.join(home, ".config/codex-java-lsp/projects.json"),
-    gradleHome: path.join(runtime, "state/jdt-gradle-home")
+    projects: path.join(home, ".config/codex-java-lsp/projects.json")
   };
 }
 

@@ -56,7 +56,6 @@ import { repoCacheRoot } from "./repo-layout.js";
 import { DeadlineBudget } from "./runtime/deadline-budget.js";
 import { createRequestContext, defaultDeadlineMs, MAX_REQUEST_DEADLINE_MS } from "./runtime/request-context.js";
 import type { SourceRange } from "./runtime/source-range.js";
-import { JdtlsSession } from "./jdtls-session.js";
 import { DEFAULT_TOKEN_BUDGET } from "./context-engine/context-planner.js";
 import { toCompactFromContract } from "./context-engine/compact-bridge.js";
 
@@ -119,7 +118,7 @@ const metadata = {
   layoutProfile: cli.layoutProfile,
   warmState: cli.warmState,
   mode: cli.mode,
-  semanticPolicy: effectiveSemanticPolicy(cli),
+  semanticPolicy: cli.semanticPolicy,
   verbosity: cli.verbosity,
   payloadProjections: cli.payloadProjections,
   strategy: cli.strategy,
@@ -166,7 +165,6 @@ const processResources = startBenchmarkProcessResourceObserverFromEnvironment(
   cli.strategy === "impact" ? "PRESENT" : "NOT_PRESENT"
 );
 
-const session = cli.strategy === "impact" && !jinEngine ? new JdtlsSession(cli.repoRoot) : undefined;
 // A benchmark has no runtime coordinator: it runs its own in-process index owner (the production
 // store, scheduler, builder and query pool) and stops it after printing its results.
 const owner = cli.strategy === "impact"
@@ -178,16 +176,10 @@ const frameworkAdapters = cli.excludeFrameworkAdapter
 let snapshot: SnapshotRuntime | undefined;
 if (owner) {
   const startedAt = performance.now();
-  snapshot = await prepareSnapshot(cli, owner, session, frameworkAdapters);
+  snapshot = await prepareSnapshot(cli, owner, frameworkAdapters);
   metadata.prepareJavaIndexMs = performance.now() - startedAt;
   metadata.prepareJavaIndexReconciled = true;
   metadata.prepareJavaIndexStatus = snapshot.status;
-}
-if (session && cli.warmState !== "cold-nolsp") {
-  const startedAt = performance.now();
-  await prepareWarmState(cli, session, scenarios);
-  metadata.prepareWarmMs = performance.now() - startedAt;
-  metadata.prepareWarmPhaseMs = session.drainPhaseMetrics();
 }
 
 const rows = [];
@@ -199,7 +191,7 @@ for (const scenario of scenarios) {
         ? noLspAttempt(cli.repoRoot, scenario)
         : await inRequestView(owner as IndexOwner, snapshot as SnapshotRuntime, cli, budget => jinEngine
           ? jinAttempt((snapshot as SnapshotRuntime).javaIndex, cli, scenario)
-          : impactAttempt((snapshot as SnapshotRuntime).router as AgentRouter, session as JdtlsSession, cli, scenario, budget))
+          : impactAttempt((snapshot as SnapshotRuntime).router as AgentRouter, cli, scenario, budget))
     );
   }
   rows.push({
@@ -216,9 +208,6 @@ console.log(JSON.stringify({
   rows
 }, null, 2));
 
-if (session) {
-  await session.stop();
-}
 snapshot?.router?.dispose();
 if (owner) {
   await owner.stop();
@@ -244,12 +233,7 @@ function parseCli(args: string[], root: string): Cli {
   const warmState = stringArg(values, "warm-state", "cold-nolsp") as WarmState;
   const mode = stringArg(values, "mode", "balanced") as ImpactOptions["mode"];
   const semanticPolicy = stringArg(values, "semantic-policy", "auto") as ImpactOptions["semanticPolicy"];
-  // Match the policy java_impact will actually run under for this warm state,
-  // so the derived deadline equals what a real caller gets. Using the raw
-  // --semantic-policy default (auto) would budget 3000ms while a cold-nolsp
-  // request is forced to fast and budgets 2000ms.
-  const effectivePolicy: "fast" | "auto" | "required" =
-    warmState === "cold-nolsp" ? "fast" : warmState === "warm-required" ? "required" : semanticPolicy;
+  if (warmState !== "cold-nolsp" || !["fast", "auto"].includes(semanticPolicy)) throw new Error("Only static impact benchmarks are supported");
   const repoRoot = stringArg(
     values,
     "repo-root",
@@ -281,7 +265,7 @@ function parseCli(args: string[], root: string): Cli {
     deadlineMs: Math.min(
       MAX_REQUEST_DEADLINE_MS,
       optionalPositiveIntegerArg(values, "deadline-ms")
-        ?? defaultDeadlineMs(mode, effectivePolicy)
+        ?? defaultDeadlineMs(mode, semanticPolicy)
     ),
     // This is startup-only work and is deliberately excluded from steady P95.
     // Large real repositories can legitimately need longer than the old 120s
@@ -336,7 +320,7 @@ async function jinAttempt(javaIndex: RouterJavaIndex, cli: Cli, scenario: Scenar
     ...attemptPayload("impact", quality, rawSearchPayload, readingPayload, elapsedMs, 1, viewReadPlanRangeCount(result) || viewDistinctReadFiles(result).length, result.cost.suppressedRawBytes, 0),
     ...readPlanMetrics(result),
     ...qualityV3,
-    timing: timingPayload(result, {}),
+    timing: timingPayload(result),
     payloadProjection: undefined,
     payloadProjectionElapsedMs: undefined,
     goldenAttribution: undefined,
@@ -346,7 +330,7 @@ async function jinAttempt(javaIndex: RouterJavaIndex, cli: Cli, scenario: Scenar
   };
 }
 
-async function impactAttempt(router: AgentRouter, session: JdtlsSession, cli: Cli, scenario: Scenario,
+async function impactAttempt(router: AgentRouter, cli: Cli, scenario: Scenario,
   budget = DeadlineBudget.fromTimeout(cli.deadlineMs)): Promise<Record<string, unknown>> {
   const startedAt = performance.now();
   let coordinateRangesByAbsolutePath: ReadonlyMap<string, readonly SourceRange[]> = new Map();
@@ -373,7 +357,7 @@ async function impactAttempt(router: AgentRouter, session: JdtlsSession, cli: Cl
     cacheWriteAllowed: true,
     negativeLookupAllowed: false,
     mode: cli.mode,
-    semanticPolicy: effectiveSemanticPolicy(cli),
+    semanticPolicy: cli.semanticPolicy,
     budget
   });
   const canonical = await router.impact(
@@ -381,8 +365,7 @@ async function impactAttempt(router: AgentRouter, session: JdtlsSession, cli: Cl
       anchors: [scenario.anchor],
       mode: cli.mode,
       profile: scenario.anchor.profile,
-      semanticPolicy: effectiveSemanticPolicy(cli),
-      semanticTimeoutMs: effectiveSemanticTimeoutMs(cli),
+      semanticPolicy: cli.semanticPolicy,
       testReadMode: "defer",
       focusModules: scenario.anchor.focusModules || [],
       excludeModules: [],
@@ -438,13 +421,12 @@ async function impactAttempt(router: AgentRouter, session: JdtlsSession, cli: Cl
     taskBlockingHitsPerKiB: kibVisible > 0 ? blockingHitsInReadPlan / kibVisible : 0
   };
   const diagnosticResult = diagnosticCanonical ?? result;
-  const sessionPhaseMs = session.drainPhaseMetrics();
   const attributionContext = productionRanking && diagnosticCanonical && {
     repoRoot: cli.repoRoot,
     mode: cli.mode,
     profile: scenario.anchor.profile,
     semanticUsed: diagnosticCanonical.semantic.used,
-    semanticTimeout: diagnosticCanonical.metrics?.semantic?.timeout === true,
+    semanticTimeout: false,
     coverage: metadata.prepareJavaIndexStatus?.coverage ?? []
   };
   const firstAttempt = {
@@ -454,7 +436,7 @@ async function impactAttempt(router: AgentRouter, session: JdtlsSession, cli: Cl
     ...attemptPayload("impact", quality, rawSearchPayload, readingPayload, elapsedMs, 2, viewReadPlanRangeCount(result) || viewDistinctReadFiles(result).length, result.cost.suppressedRawBytes, 0),
     ...readPlanMetrics(result),
     ...qualityV3,
-    timing: timingPayload(diagnosticResult, sessionPhaseMs),
+    timing: timingPayload(diagnosticResult),
     payloadProjection,
     payloadProjectionElapsedMs,
     // Attribution observes the exact production family rank and read-plan;
@@ -613,29 +595,6 @@ function optionalPositiveIntegerArg(values: Record<string, string | boolean | un
   return parsed;
 }
 
-function effectiveSemanticPolicy(cli: Cli): ImpactOptions["semanticPolicy"] {
-  return cli.warmState === "cold-nolsp" ? "fast" : cli.warmState === "warm-required" ? "required" : cli.semanticPolicy;
-}
-
-function effectiveSemanticTimeoutMs(cli: Cli): number {
-  return cli.warmState === "warm-required" ? 10000 : 1500;
-}
-
-async function prepareWarmState(cli: Cli, session: JdtlsSession, items: Scenario[]): Promise<void> {
-  if (cli.warmState === "cold-nolsp") {
-    return;
-  }
-  await session.ensureStarted();
-  if (cli.warmState === "warm-auto") {
-    await waitForProgressIdle(session, 30000);
-  }
-  if (cli.warmState === "warm-required") {
-    for (const scenario of items) {
-      await session.documentSymbolsWithRetry(path.resolve(cli.repoRoot, scenario.anchor.file), 45000);
-    }
-  }
-}
-
 type SnapshotRuntime = { snapshotId: string; status: JavaIndexStatus; javaIndex: RouterJavaIndex; router?: AgentRouter };
 
 /** The benchmark tree does not change while it runs: no signal after the startup full hash. */
@@ -644,11 +603,11 @@ function staticTrackerSource(): TrackerSourceFactory {
 }
 
 /**
- * Mirrors RepoRuntimeManager's request path without starting JDTLS: the owner's first round
+ * Mirrors RepoRuntimeManager's request path: the owner's first round
  * publishes a verified snapshot, then one runtime (client, router) per snapshot is reused by
  * every request, as RepoRuntimeManager caches it. The build is startup work, reported in metadata.
  */
-async function prepareSnapshot(cli: Cli, owner: IndexOwner, session: JdtlsSession | undefined,
+async function prepareSnapshot(cli: Cli, owner: IndexOwner,
   frameworkAdapters: typeof FRAMEWORK_ADAPTERS): Promise<SnapshotRuntime> {
   const workspace = await owner.workspace(realpathSync(cli.repoRoot));
   const deadline = Date.now() + cli.indexPrepareTimeoutMs;
@@ -665,9 +624,7 @@ async function prepareSnapshot(cli: Cli, owner: IndexOwner, session: JdtlsSessio
     const status = snapshotIndexStatus(await view.snapshotStatus(), view.snapshotId);
     const javaIndex = new RouterJavaIndex(cli.repoRoot, new SnapshotJavaIndexClient(owner, view.snapshotId, cli.repoRoot, status, layout));
     await javaIndex.open(status.indexedGeneration);
-    const router = session
-      ? new AgentRouter(cli.repoRoot, session, javaIndex, undefined, undefined, undefined, undefined, frameworkAdapters)
-      : undefined;
+    const router = new AgentRouter(cli.repoRoot, javaIndex, undefined, undefined, undefined, frameworkAdapters);
     return { snapshotId: view.snapshotId, status, javaIndex, router };
   } });
 }
@@ -686,17 +643,6 @@ function inRequestView(owner: IndexOwner, snapshot: SnapshotRuntime, cli: Cli,
     const result = await withRequestDefaults({ budget }, () => snapshot.javaIndex.withRequestOptions({ budget }, () => attempt(budget)));
     return { ...result, indexView: { state: view.labels.state, snapshotId: view.snapshotId, bindingVersion: view.labels.bindingVersion } };
   } });
-}
-
-async function waitForProgressIdle(session: JdtlsSession, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const status = session.status().progress;
-    if (status.active === 0) {
-      return;
-    }
-    await new Promise(resolve => setTimeout(resolve, 250));
-  }
 }
 
 function readPlanBytes(result: ImpactResult | CompactImpact): number {
@@ -749,21 +695,18 @@ function distinctReadFiles(result: ImpactResult | CompactImpact): string[] {
   return viewDistinctReadFiles(result);
 }
 
-function timingPayload(result: ImpactResult | CompactImpact, sessionPhaseMs: Record<string, number>): Record<string, unknown> {
+function timingPayload(result: ImpactResult | CompactImpact): Record<string, unknown> {
   if (isCompactImpact(result)) {
     return compactRecord({
-      sessionPhaseMs,
       elapsedMs: result.metrics?.elapsedMs
     });
   }
   const metrics = result.metrics;
   return compactRecord({
     phaseMs: metrics?.phaseMs,
-    sessionPhaseMs,
     semantic: metrics?.semantic,
     typeReference: metrics?.typeReference,
     importGraph: metrics?.importGraph,
-    persistedSemantic: metrics?.persistedSemantic,
     javaIndex: metrics?.javaIndex
   });
 }
