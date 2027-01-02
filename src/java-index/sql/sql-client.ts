@@ -9,13 +9,11 @@ import type {
   JavaIndexRequestOptions
 } from "../java-index-client-api.js";
 import type { LocalBuilder, LocalBuilderJob } from "../local-builder.js";
-import { ENTITY_SEARCH_DEFAULT_LIMIT, type EntityHit } from "../entity-search.js";
+import { ENTITY_SEARCH_DEFAULT_LIMIT } from "../entity-search.js";
 import type { DetailedEntitySearchResult, EntitySearchOptions } from "../entity-search.js";
 import type {
   AnchorFacts,
   ContextGraphResult,
-  GraphDigest,
-  GraphReachable,
   IndexedReadRangeRequest, IndexedReadRangeResult,
   IndexedReference,
   JavaFileBundle,
@@ -39,9 +37,6 @@ import { SqlFactsStore } from "./facts-store.js";
 import { SqlKnowledgeGraph } from "./knowledge-graph.js";
 import {
   queryContextGraph as runContextGraph,
-  queryEntitySearch as runEntitySearch,
-  queryGraphDigest as runGraphDigest,
-  queryGraphReachable as runGraphReachable,
   queryReadRanges as runReadRanges,
   type SqlQueryDeps
 } from "./sql-queries.js";
@@ -176,9 +171,6 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
   ): Promise<JavaIndexStatus> {
     return this.runBuilderJob({ kind: "refresh", generation, changed, deleted });
   }
-  async refreshResources(generation: number, paths: string[], _requestOptions?: JavaIndexRequestOptions): Promise<JavaIndexStatus> {
-    return this.runBuilderJob({ kind: "resources", generation, changed: paths, deleted: [] });
-  }
   async ensureFresh(files: string[], generation: number, _requestOptions?: JavaIndexRequestOptions): Promise<void> {
     this.requireSupervisor("ensureFresh");
     this.ensureConn();
@@ -223,9 +215,6 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
     if (requests.length === 0) return [];
     return runReadRanges(this.queryDeps(), requests);
   }
-  async queryGraphDigest(_requestOptions?: JavaIndexRequestOptions): Promise<GraphDigest> {
-    return runGraphDigest(this.queryDeps());
-  }
   async querySearch(task: string, options: EntitySearchOptions = {}, requestOptions?: JavaIndexRequestOptions): Promise<DetailedEntitySearchResult> {
     const deps = this.queryDeps();
     // T07: the parent request deadline (if any) is the default remaining-time
@@ -260,13 +249,6 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
       idleMs: this.connIdleMs
     });
   }
-  async queryGraphReachable(
-    fromRelativePath: string,
-    maxHops: number,
-    _requestOptions?: JavaIndexRequestOptions
-  ): Promise<GraphReachable> {
-    return runGraphReachable(this.queryDeps(), fromRelativePath, maxHops);
-  }
   async queryContextGraph(
     input: Parameters<JavaIndexClientApi["queryContextGraph"]>[0],
     requestOptions?: JavaIndexRequestOptions
@@ -274,9 +256,6 @@ export class SqlJavaIndexClient implements JavaIndexClientApi {
     this.ensureConn();
     this.graph?.prefetch();
     return runContextGraph(this.queryDeps(), input, remainingMsOf(requestOptions));
-  }
-  async queryEntitySearch(task: string, limit = ENTITY_SEARCH_DEFAULT_LIMIT, requestOptions?: JavaIndexRequestOptions): Promise<EntityHit[]> {
-    return runEntitySearch(this.queryDeps(), task, limit, remainingMsOf(requestOptions));
   }
 
   async queryEvidenceSources(file: string, line: number, column: number, requestOptions?: JavaIndexRequestOptions) {

@@ -581,9 +581,9 @@ test("scoped keyset pages neither skip nor repeat rows at a page boundary", () =
   }
 });
 
-// Legacy-path follow-up: search() (queryEntitySearch / the context-graph
-// lexical fallback) keeps its route semantics but is bounded like
-// searchDetailed - the default posting cap and the caller's deadline.
+// Legacy-path follow-up: search() (the context-graph lexical fallback) keeps
+// its route semantics but is bounded like searchDetailed - the default posting
+// cap and the caller's deadline.
 test("legacy search() honors the caller deadline and the default posting cap", () => {
   const db = openIndexDb(":memory:");
   ensureSchema(db);

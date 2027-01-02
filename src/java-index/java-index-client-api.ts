@@ -1,14 +1,11 @@
 import type { DeadlineBudget } from "../runtime/deadline-budget.js";
 import type {
   DetailedEntitySearchResult,
-  EntityHit,
   EntitySearchOptions
 } from "./entity-search.js";
 import type {
   AnchorFacts,
   ContextGraphResult,
-  GraphDigest,
-  GraphReachable,
   IndexedReadRangeRequest, IndexedReadRangeResult,
   IndexedReference,
   JavaFileBundle,
@@ -39,7 +36,6 @@ export type JavaIndexRequestOptions = {
 export type JavaIndexRpcOperation =
   | "OPEN"
   | "REFRESH"
-  | "REFRESH_RESOURCES"
   | "RECONCILE"
   | "QUERY_ANCHOR"
   | "QUERY_TYPE"
@@ -55,9 +51,6 @@ export type JavaIndexRpcOperation =
   | "QUERY_MYBATIS_RESOURCE"
   | "QUERY_MYBATIS_RESOURCES_BY_NAMESPACE"
   | "QUERY_REPOSITORY_FACT_MARKERS"
-  | "QUERY_ENTITY_SEARCH"
-  | "QUERY_GRAPH_DIGEST"
-  | "QUERY_GRAPH_REACHABLE"
   | "QUERY_CONTEXT_GRAPH"
   | "STATUS"
   | "FLUSH"
@@ -118,7 +111,6 @@ export interface JavaIndexClientApi {
     requestOptions?: JavaIndexRequestOptions,
     priority?: JavaIndexRefreshPriority
   ): Promise<JavaIndexStatus>;
-  refreshResources(generation: number, paths: string[], requestOptions?: JavaIndexRequestOptions): Promise<JavaIndexStatus>;
   ensureFresh(files: string[], generation: number, requestOptions?: JavaIndexRequestOptions): Promise<void>;
   reconcile(generation: number, requestOptions?: JavaIndexRequestOptions): Promise<JavaIndexStatus>;
   awaitPrewarmReady(requestOptions?: JavaIndexRequestOptions): Promise<JavaIndexStatus>;
@@ -158,16 +150,10 @@ export interface JavaIndexClientApi {
     namespaces: string[],
     requestOptions?: JavaIndexRequestOptions
   ): Promise<MyBatisResourceByNamespaceBatch>;
-  queryGraphDigest(requestOptions?: JavaIndexRequestOptions): Promise<GraphDigest>;
   /** T07: budgeted, scoped entity search. The result reports an explicit
    *  partial state (truncated + stopReason + work counters) when the work
    *  budget runs out, plus the index generation the scan observed. */
   querySearch(task: string, options?: EntitySearchOptions, requestOptions?: JavaIndexRequestOptions): Promise<DetailedEntitySearchResult>;
-  queryGraphReachable(
-    fromRelativePath: string,
-    maxHops: number,
-    requestOptions?: JavaIndexRequestOptions
-  ): Promise<GraphReachable>;
   queryContextGraph(
     input: {
       fromRelativePath: string;
@@ -190,7 +176,6 @@ export interface JavaIndexClientApi {
     },
     requestOptions?: JavaIndexRequestOptions
   ): Promise<ContextGraphResult>;
-  queryEntitySearch(task: string, limit?: number, requestOptions?: JavaIndexRequestOptions): Promise<EntityHit[]>;
   queryRepositoryFactMarkers(
     importPrefixes: string[],
     annotationPrefixes: string[],

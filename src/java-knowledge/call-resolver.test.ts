@@ -8,7 +8,6 @@ import type { JavaFileBundle, JavaFileFacts, JavaMethodFacts, JavaTypeFacts, Sou
 import { javaEdgeId, javaFileId, javaMethodId, javaTypeId } from "../java-index/stable-id.js";
 import { KnowledgeGraphBuilder } from "./graph-builder.js";
 import { SqlKnowledgeGraph } from "../java-index/sql/knowledge-graph.js";
-import { reachableFiles } from "./graph-walk.js";
 
 function sqlGraph() {
   const db = openIndexDb(":memory:");
@@ -174,17 +173,4 @@ test("removing a call edge leaves no stale CALLS_EXACT", () => {
   builder.replaceFile(cleaned, index.store, 2);
   const callerMethod = [...graph.nodesById.entries()].map(([id]) => id).find(id => id.includes("Caller.java") && id.includes("#run#"))!;
   assert.equal(graph.successors(callerMethod, "CALLS_EXACT").length, 0);
-});
-
-test("undirected walk reaches a callee file in one hop", () => {
-  const caller = typeBundle("Caller", "class", ["run"]);
-  const target = typeBundle("Service", "class", ["save"]);
-  caller.edges = [calls(caller, target)];
-  const index = new MemoryFacts();
-  index.replaceFile(target);
-  index.replaceFile(caller);
-  const graph = sqlGraph();
-  new KnowledgeGraphBuilder(graph).rebuildFromStore(index.store, 1);
-  const reached = reachableFiles(graph, caller.file.relativePath, 3);
-  assert.equal(reached.hops[target.file.relativePath], 1);
 });

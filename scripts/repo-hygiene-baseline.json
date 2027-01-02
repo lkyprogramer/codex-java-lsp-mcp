@@ -185,7 +185,6 @@
   "src/java-knowledge/graph-builder.ts": 224,
   "src/java-knowledge/graph-fragment.ts": 58,
   "src/java-knowledge/graph-reader.ts": 28,
-  "src/java-knowledge/graph-walk.ts": 43,
   "src/java-knowledge/persistence-edge-builder.ts": 165,
   "src/java-knowledge/schema.ts": 50,
   "src/jdt-process-tree.ts": 126,

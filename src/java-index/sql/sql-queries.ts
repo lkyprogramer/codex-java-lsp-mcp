@@ -3,19 +3,16 @@ import { navigateGraph, searchContextGraph } from "../../context-engine/graph-se
 import { shouldLexicalFallback } from "../../context-engine/lexical-fallback.js";
 import { PLANNER_VERSION } from "../../context-engine/context-contract.js";
 import { anchorMethodStartIds, attachAnchorSignatureBundles, planContextQuery } from "../../context-engine/plan-query.js";
-import { reachableFiles } from "../../java-knowledge/graph-walk.js";
 import type { GraphReader } from "../../java-knowledge/graph-reader.js";
 import type { FactsReader } from "../facts-reader.js";
-import {
-  ENTITY_SEARCH_DEFAULT_LIMIT,
-  ENTITY_SEARCH_MAX_LIMIT,
-  type DetailedEntitySearchResult,
-  type EntityHit,
-  type EntitySearchMode,
-  type EntitySearchOptions
+import type {
+  DetailedEntitySearchResult,
+  EntityHit,
+  EntitySearchMode,
+  EntitySearchOptions
 } from "../entity-search.js";
 import type { JavaIndexClientApi } from "../java-index-client-api.js";
-import type { ContextGraphResult, GraphDigest, GraphReachable } from "../index-types.js";
+import type { ContextGraphResult } from "../index-types.js";
 
 export type EntitySearchPort = {
   search(task: string, limit?: number, mode?: EntitySearchMode, options?: { remainingMs?: () => number }): EntityHit[];
@@ -42,34 +39,6 @@ export type ContextGraphInput = Parameters<JavaIndexClientApi["queryContextGraph
 function relativePathOf(deps: SqlQueryDeps, inputPath: string): string {
   const relative = deps.toRelative(inputPath);
   return relative.length > 0 ? relative : inputPath.replaceAll("\\", "/");
-}
-
-export function queryGraphDigest(deps: SqlQueryDeps): GraphDigest {
-  return {
-    digest: deps.graph.digest(),
-    generation: deps.graph.generation,
-    nodes: deps.graph.nodesById.size,
-    edges: deps.graph.edgesById.size
-  };
-}
-
-export function queryGraphReachable(deps: SqlQueryDeps, fromRelativePath: string, maxHops: number): GraphReachable {
-  const relativePath = relativePathOf(deps, fromRelativePath);
-  const hops = Math.min(8, Math.max(0, Math.floor(maxHops)));
-  return reachableFiles(deps.graph, relativePath, hops);
-}
-
-export function queryEntitySearch(
-  deps: SqlQueryDeps,
-  task: string,
-  limit = ENTITY_SEARCH_DEFAULT_LIMIT,
-  remainingMs?: () => number
-): EntityHit[] {
-  const cap = Math.min(
-    ENTITY_SEARCH_MAX_LIMIT,
-    Math.max(1, Number.isFinite(limit) ? Number(limit) : ENTITY_SEARCH_DEFAULT_LIMIT)
-  );
-  return deps.search.search(task, cap, "auto", remainingMs ? { remainingMs } : {});
 }
 
 export function queryContextGraph(deps: SqlQueryDeps, input: ContextGraphInput, remainingMs?: () => number): ContextGraphResult {
