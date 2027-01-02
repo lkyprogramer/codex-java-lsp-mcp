@@ -1054,3 +1054,31 @@ test("build markers inside resource roots and symlinked roots outside content ro
   assert.notEqual(linked.round.layout, pomUpdated.round.layout);
   assert.equal(linked.status, "FRESH");
 });
+
+for (const root of ["src/main/java", "src/main/resources"]) {
+  test(`symlink replacement and restoration invalidate the existing root ${root}`, async t => {
+    const ctx = await setup({}, async repo => {
+      await mkdir(path.join(repo, root), { recursive: true });
+      await writeFile(path.join(repo, root, root.endsWith("java") ? "Sample.java" : "sample.xml"),
+        root.endsWith("java") ? "class Sample {}" : "<mapper namespace='sample'/>");
+    });
+    t.after(() => teardown(ctx));
+    const initial = await cycle(ctx);
+    const original = path.join(ctx.repo, root);
+    const saved = path.join(ctx.base, "原目录");
+    await rename(original, saved);
+    await symlink(saved, original);
+    ctx.source.emit(F.ItemIsSymlink | 0x100, root);
+    assert.ok(ctx.tracker.diagnostics().envThrough > initial.round.cut);
+    const linked = await cycle(ctx, { noop: false });
+    assert.ok(linked.round.layout.symlinkedRoots?.includes(root));
+    assert.notEqual(linked.round.buildKey, initial.round.buildKey);
+    await rm(original);
+    await rename(saved, original);
+    ctx.source.emit(F.ItemIsSymlink | 0x200, root);
+    const restored = await cycle(ctx, { noop: false });
+    assert.equal(restored.round.buildKey, initial.round.buildKey);
+    assert.equal(restored.verification.contentManifestId, initial.verification.contentManifestId);
+    assert.equal(restored.status, "FRESH");
+  });
+}

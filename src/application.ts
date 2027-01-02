@@ -428,7 +428,6 @@ function cacheJanitorIntervalMs(): number {
 
 const DEFAULT_CACHE_JANITOR_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 function parseStaticWorktreeGcMode(raw = process.env.JAVA_LSP_STATIC_WORKTREE_GC): "observe" | "enforce" | undefined {
   if (raw === undefined) {
@@ -447,32 +446,15 @@ function parseStaticWorktreeGcMode(raw = process.env.JAVA_LSP_STATIC_WORKTREE_GC
   return undefined;
 }
 
-function resolveStaticWorktreeIdleMs(
-  rawIdleMs = process.env.JAVA_LSP_STATIC_WORKTREE_IDLE_MS,
-  rawTtlDays = process.env.JAVA_LSP_WORKTREE_CACHE_TTL_DAYS
-): number {
+function resolveStaticWorktreeIdleMs(rawIdleMs = process.env.JAVA_LSP_STATIC_WORKTREE_IDLE_MS): number {
   const trimmedIdleMs = rawIdleMs?.trim();
   if (trimmedIdleMs !== undefined && trimmedIdleMs !== "") {
     const parsed = Number(trimmedIdleMs);
-    if (Number.isInteger(parsed) && Number.isSafeInteger(parsed) && parsed > 0) {
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
       return parsed;
     }
     console.error(
       `[codex-java-lsp] ignoring invalid JAVA_LSP_STATIC_WORKTREE_IDLE_MS=${JSON.stringify(rawIdleMs)}; expected positive integer milliseconds`
-    );
-  }
-  const trimmedTtlDays = rawTtlDays?.trim();
-  if (trimmedTtlDays !== undefined && trimmedTtlDays !== "") {
-    const parsed = Number(trimmedTtlDays);
-    if (parsed === 0) {
-      return WORKTREE_IDLE_MS;
-    }
-    const ms = Math.round(parsed * DAY_MS);
-    if (Number.isFinite(parsed) && parsed > 0 && Number.isSafeInteger(ms) && ms > 0) {
-      return ms;
-    }
-    console.error(
-      `[codex-java-lsp] ignoring invalid JAVA_LSP_WORKTREE_CACHE_TTL_DAYS=${JSON.stringify(rawTtlDays)} for static worktree GC; falling back to ${WORKTREE_IDLE_MS}ms`
     );
   }
   return WORKTREE_IDLE_MS;

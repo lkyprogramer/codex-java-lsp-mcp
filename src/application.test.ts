@@ -539,7 +539,7 @@ test("JavaLspApplication normalizes JAVA_LSP_STATIC_WORKTREE_GC and warns on inv
   assert.match(invalid.warnings[0] ?? "", /\[codex-java-lsp\].*JAVA_LSP_STATIC_WORKTREE_GC/);
 });
 
-test("JavaLspApplication resolves static worktree idleMs with TTL fallback and startup warnings", async t => {
+test("JavaLspApplication resolves static worktree idleMs independently of legacy TTL", async t => {
   const keys = ["JAVA_LSP_STATIC_WORKTREE_GC", "JAVA_LSP_STATIC_WORKTREE_IDLE_MS", "JAVA_LSP_WORKTREE_CACHE_TTL_DAYS"] as const;
   const saved = new Map<string, string | undefined>(keys.map(key => [key, process.env[key]]));
   const logged: string[] = [];
@@ -582,14 +582,14 @@ test("JavaLspApplication resolves static worktree idleMs with TTL fallback and s
   assert.equal(explicit.idleMs, 90_000);
   assert.deepEqual(explicit.warnings, []);
 
-  const invalidIdleFallsBackToTtl = await buildIdle({
+  const invalidIdle = await buildIdle({
     JAVA_LSP_STATIC_WORKTREE_GC: "observe",
     JAVA_LSP_STATIC_WORKTREE_IDLE_MS: "0",
     JAVA_LSP_WORKTREE_CACHE_TTL_DAYS: "3"
   });
-  assert.equal(invalidIdleFallsBackToTtl.idleMs, 3 * 24 * 60 * 60 * 1000);
-  assert.equal(invalidIdleFallsBackToTtl.warnings.length, 1);
-  assert.match(invalidIdleFallsBackToTtl.warnings[0] ?? "", /\[codex-java-lsp\].*JAVA_LSP_STATIC_WORKTREE_IDLE_MS/);
+  assert.equal(invalidIdle.idleMs, WORKTREE_IDLE_MS);
+  assert.equal(invalidIdle.warnings.length, 1);
+  assert.match(invalidIdle.warnings[0] ?? "", /\[codex-java-lsp\].*JAVA_LSP_STATIC_WORKTREE_IDLE_MS/);
 
   const zeroTtlFallsBackToDefault = await buildIdle({
     JAVA_LSP_STATIC_WORKTREE_GC: "enforce",
@@ -598,13 +598,14 @@ test("JavaLspApplication resolves static worktree idleMs with TTL fallback and s
   assert.equal(zeroTtlFallsBackToDefault.idleMs, WORKTREE_IDLE_MS);
   assert.deepEqual(zeroTtlFallsBackToDefault.warnings, []);
 
-  const invalidTtlWarnsAndFallsBack = await buildIdle({
-    JAVA_LSP_STATIC_WORKTREE_GC: "observe",
-    JAVA_LSP_WORKTREE_CACHE_TTL_DAYS: "-1"
-  });
-  assert.equal(invalidTtlWarnsAndFallsBack.idleMs, WORKTREE_IDLE_MS);
-  assert.equal(invalidTtlWarnsAndFallsBack.warnings.length, 1);
-  assert.match(invalidTtlWarnsAndFallsBack.warnings[0] ?? "", /\[codex-java-lsp\].*JAVA_LSP_WORKTREE_CACHE_TTL_DAYS/);
+  for (const ttl of ["0.25", "1", "7", "-1", "invalid"]) {
+    const result = await buildIdle({
+      JAVA_LSP_STATIC_WORKTREE_GC: "enforce",
+      JAVA_LSP_WORKTREE_CACHE_TTL_DAYS: ttl
+    });
+    assert.equal(result.idleMs, WORKTREE_IDLE_MS);
+    assert.deepEqual(result.warnings, []);
+  }
 
   const floatIdleWarnsAndFallsBack = await buildIdle({
     JAVA_LSP_STATIC_WORKTREE_GC: "observe",

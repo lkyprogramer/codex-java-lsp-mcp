@@ -416,18 +416,17 @@ export class WorkspaceTracker {
     if (isMarker) this.envThrough = seq;
     const isDirOrUnknown = Boolean(flags & F.ItemIsDir) || !(flags & (F.ItemIsFile | F.ItemIsSymlink));
     const isSymlink = Boolean(flags & F.ItemIsSymlink);
-    if (isDirOrUnknown) {
-      if (underContentRoot(relative, layout)) this.subtrees.set(relative, seq);
-      else if (!relative.split("/").some(part => IGNORED_DIRECTORY_NAMES.has(part))) {
-        // A module or root directory came, went or moved: the layout is recomputed and walked.
+    if (isSymlink && contentRoots(layout).includes(relative)) {
+      // A link replacing the root itself changes membership, even without a directory event.
+      this.envThrough = this.fullStatThrough = seq;
+    } else if (isDirOrUnknown && underContentRoot(relative, layout)) {
+      this.subtrees.set(relative, seq);
+    } else if (isDirOrUnknown || (isSymlink && !isMember && !underContentRoot(relative, layout))) {
+      if (!relative.split("/").some(part => IGNORED_DIRECTORY_NAMES.has(part))) {
+        // A module or symlinked root came, went or moved outside the current census.
         this.envThrough = seq;
         if (aboveContentRoot(relative, layout)) this.fullStatThrough = seq;
       }
-    } else if (isSymlink && !isMember && !underContentRoot(relative, layout)
-      && !relative.split("/").some(part => IGNORED_DIRECTORY_NAMES.has(part))) {
-      // Symlinked content roots affect layout.symlinkedRoots, layoutFingerprint and buildFingerprint.
-      this.envThrough = seq;
-      if (aboveContentRoot(relative, layout)) this.fullStatThrough = seq;
     } else if (!isMember && !isMarker) this.signalled.ignored += 1;
     return seq;
   }
