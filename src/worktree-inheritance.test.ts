@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import { AliasRegistry } from "./alias-registry.js";
+import type { LeasePurpose } from "./java-index/snapshot/snapshot-store.js";
 import { WorkspaceTracker } from "./java-index/snapshot/workspace-tracker.js";
 import { createGitWorktreeFamily } from "./test-support/git-worktree.test.js";
 import { checkoutPolicy, gitRead } from "./worktree-checkout.js";
-import { checkoutRequest } from "./worktree-inheritance.js";
+import { CheckoutAuthority, checkoutRequest } from "./worktree-inheritance.js";
+import type { WorktreeCheckoutEvent } from "./worktree-prewarm-telemetry.js";
 import { TwigSession } from "./worktree-receipt.js";
 
 test("checkout control messages never nominate a path, a snapshot, or a caller's list of edits", () => {
@@ -179,4 +182,108 @@ test("templates read the committed tree despite dirty, staged, missing and untra
   }
   assert.deepEqual(await readdir(durable), ["receipt.json"]);
   await orphan.close();
+});
+
+test("CheckoutAuthority retries openCache after transient failure and logs/records declined checkouts", async t => {
+  const { primary } = await createGitWorktreeFamily();
+  const base = path.dirname(primary);
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const cacheDir = path.join(base, "managed-cache");
+  await mkdir(cacheDir, { recursive: true });
+  const config = path.join(base, "projects.json");
+  await writeFile(config, JSON.stringify({ aliases: [{ id: "main", root: primary }] }));
+  const registry = new AliasRegistry(config);
+  const { familyHashFromGitFiles } = await import("./worktree-identity.js");
+  const familyHash = familyHashFromGitFiles(primary);
+  assert.ok(familyHash);
+  const commit = await gitRead(primary, "rev-parse", "HEAD");
+  const policy = await checkoutPolicy(primary, path.join(primary, ".git"));
+  const request = { operation: "prepare" as const, familyHash, commit, policy };
+
+  const released: string[] = [];
+  const fakeOwner = {
+    store: {
+      cacheRoot: cacheDir,
+      boundWorkspaces: () => [{
+        root: { canonicalRoot: primary, dev: 1n, ino: 1n, volume: "test" },
+        snapshotId: "snap-1",
+        buildKey: "build-1",
+        contentManifestId: "manifest-1"
+      }],
+      isVerified: (id: string) => id === "snap-1",
+      acquire: (snapshotId: string, purpose: LeasePurpose) => ({
+        snapshotId,
+        purpose,
+        dbPath: path.join(cacheDir, "snap-1.db"),
+        release: () => { released.push(snapshotId); }
+      })
+    },
+    content: async () => ({
+      snapshotId: "snap-1",
+      buildKey: "build-1",
+      contentManifestId: "manifest-1",
+      status: "verified" as const,
+      entries: new Map()
+    })
+  };
+
+  let openAttempts = 0;
+  const events: WorktreeCheckoutEvent[] = [];
+  const warnings: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+  t.after(() => { console.error = originalError; });
+
+  const authority = new CheckoutAuthority(
+    registry,
+    {
+      openedOwner: async () => fakeOwner,
+      prewarmRepo: async () => undefined
+    },
+    {
+      onEvent: event => { events.push(event); },
+      openCache: async () => {
+        openAttempts += 1;
+        if (openAttempts === 1) {
+          throw Object.assign(new Error("transient cache init failure"), { code: "EIO" });
+        }
+        return cacheDir;
+      },
+      twig: {
+        restore: async () => undefined,
+        prepare: async (_cache, directory) => {
+          await mkdir(path.join(directory, "checkout"), { recursive: true });
+          return { matches: async () => true, view: undefined, checked: 0 };
+        },
+        close: async () => undefined
+      }
+    }
+  );
+  t.after(() => authority.close());
+
+  const first = await authority.handle(request);
+  assert.deepEqual(first, { accepted: false, reason: "checkout-unavailable" });
+  assert.equal(openAttempts, 1);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /managed checkout prepare unavailable: EIO: transient cache init failure/);
+  assert.deepEqual(events, [
+    { type: "worktree-checkout", operation: "prepare", outcome: "declined", reason: "checkout-unavailable", errorCode: "EIO" }
+  ]);
+
+  const second = await authority.handle(request);
+  assert.equal(second.accepted, true);
+  assert.equal(openAttempts, 2);
+  assert.ok("ticket" in second && typeof second.ticket === "string");
+
+  const abandoned = await authority.handle({ operation: "abandon", ticket: second.ticket });
+  assert.deepEqual(abandoned, { accepted: false, reason: "abandoned" });
+  assert.equal(released.length, 1);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(events[1], {
+    type: "worktree-checkout",
+    operation: "abandon",
+    outcome: "declined",
+    reason: "abandoned",
+    errorCode: undefined
+  });
 });

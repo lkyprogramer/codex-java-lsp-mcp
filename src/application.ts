@@ -5,7 +5,7 @@ import { CheckoutAuthority } from "./worktree-inheritance.js";
 import { AliasRegistry } from "./alias-registry.js";
 import { worktreeOwnerTelemetrySink } from "./telemetry/worktree-telemetry.js";
 import { registeredWorktree, type WorktreeNotice } from "./worktree-prewarm.js";
-import type { WorktreeNoticeRejection, WorktreePrewarmEvent, WorktreePrewarmRecord } from "./worktree-prewarm-telemetry.js";
+import type { WorktreeCheckoutEvent, WorktreeNoticeRejection, WorktreePrewarmEvent, WorktreePrewarmRecord } from "./worktree-prewarm-telemetry.js";
 import { RepoResolver, type RepoResolverOptions } from "./repo-resolver.js";
 import { RepoRuntimeManager, type IndexOwnerSource } from "./repo-runtime-manager.js";
 import { RepoOwnershipManager, type RepoOwnershipProvider, type RepoOwnerTransport } from "./repo-ownership-lease.js";
@@ -38,6 +38,7 @@ export type JavaLspApplicationOptions = {
   /** The index owner source for the default runtime manager (false disables the index for isolated tests). */
   index?: IndexOwnerSource;
   onWorktreePrewarmEvent?: (event: WorktreePrewarmEvent) => void;
+  onWorktreeCheckoutEvent?: (event: WorktreeCheckoutEvent) => void;
 };
 
 const RECENT_WORKTREE_NOTICES = 4096;
@@ -70,8 +71,8 @@ export class JavaLspApplication {
 
   constructor(options: JavaLspApplicationOptions = {}) {
     this.transportMode = options.transportMode ?? "stdio";
-    this.onWorktreePrewarmEvent = options.onWorktreePrewarmEvent ??
-      (this.transportMode === "streamable_http" ? worktreeOwnerTelemetrySink() : undefined);
+    const telemetrySink = this.transportMode === "streamable_http" ? worktreeOwnerTelemetrySink() : undefined;
+    this.onWorktreePrewarmEvent = options.onWorktreePrewarmEvent ?? telemetrySink;
     this.registry = options.registry ?? new AliasRegistry(options.projectsConfigPath);
     this.resolver = options.resolver ?? new RepoResolver(this.registry, options.resolverOptions ?? {
       cwdFallback: this.transportMode === "streamable_http" ? "reject" : "allow"
@@ -94,7 +95,9 @@ export class JavaLspApplication {
       undefined,
       options.ownership ?? new RepoOwnershipManager({ transport: this.transportMode })
     );
-    this.checkouts = new CheckoutAuthority(this.registry, this.runtimes);
+    this.checkouts = new CheckoutAuthority(this.registry, this.runtimes, {
+      onEvent: options.onWorktreeCheckoutEvent ?? telemetrySink
+    });
     this.cleanup = options.cleanup ?? (cleanupOptions => cleanupStaleWorktreeCachesAsync(cleanupOptions));
     this.cacheJanitorIntervalMs = normalizeCacheJanitorIntervalMs(
       options.cacheJanitorIntervalMs ?? cacheJanitorIntervalMs()

@@ -10,7 +10,7 @@ import { Session } from "node:inspector/promises";
 import path from "node:path";
 import { monitorEventLoopDelay, PerformanceObserver, constants } from "node:perf_hooks";
 import type { BuilderHeartbeat } from "../../index-builder/build-process.js";
-import type { WorktreePrewarmEvent } from "../../worktree-prewarm-telemetry.js";
+import type { WorktreeCheckoutEvent, WorktreePrewarmEvent } from "../../worktree-prewarm-telemetry.js";
 import type { PrepareOutcome } from "../../telemetry/request-diagnostics.js";
 import type { FullBuildReason } from "./publication-history.js";
 import type { SealTimings } from "./seal.js";
@@ -55,6 +55,7 @@ export type WorktreeIndexEvent =
 
 export type OwnerEvent =
   | WorktreePrewarmEvent
+  | WorktreeCheckoutEvent
   | WorktreeIndexEvent
   | ({ type: "round"; workspaceId: string; mode: string; outcome: "noop" | "published" | "failed"; elapsedMs: number; error?: string } & RoundDetail)
   /** One request's freshness prepare: `none` when nothing was owed at entry; `covered` once the entry-time hints are committed. */
