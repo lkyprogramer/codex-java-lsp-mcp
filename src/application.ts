@@ -454,12 +454,11 @@ function resolveStaticWorktreeIdleMs(
   const trimmedIdleMs = rawIdleMs?.trim();
   if (trimmedIdleMs !== undefined && trimmedIdleMs !== "") {
     const parsed = Number(trimmedIdleMs);
-    const rounded = Math.floor(parsed);
-    if (Number.isFinite(parsed) && parsed > 0 && Number.isSafeInteger(rounded) && rounded > 0) {
-      return rounded;
+    if (Number.isInteger(parsed) && Number.isSafeInteger(parsed) && parsed > 0) {
+      return parsed;
     }
     console.error(
-      `[codex-java-lsp] ignoring invalid JAVA_LSP_STATIC_WORKTREE_IDLE_MS=${JSON.stringify(rawIdleMs)}; expected positive milliseconds`
+      `[codex-java-lsp] ignoring invalid JAVA_LSP_STATIC_WORKTREE_IDLE_MS=${JSON.stringify(rawIdleMs)}; expected positive integer milliseconds`
     );
   }
   const trimmedTtlDays = rawTtlDays?.trim();

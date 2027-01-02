@@ -27,41 +27,35 @@ twig_supports() {
   done
 }
 
+launch_notifier() {
+  local destination=$1 identity=$2 script_dir absolute_worktree
+  script_dir=$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit
+  # Preserve any trailing newline in the directory name through command substitution.
+  absolute_worktree=$(CDPATH= cd -P -- "$destination" && printf '%s.' "$PWD") || exit
+  absolute_worktree=${absolute_worktree%.}
+  # Keep Node startup and Git probes below an immediate foreground query on macOS.
+  # Probe the policy before launching: a sandbox may deny it. Never retry a sent notice.
+  if [[ -x /usr/sbin/taskpolicy ]] && /usr/sbin/taskpolicy -c utility /usr/bin/true 2>/dev/null; then
+    exec /usr/sbin/taskpolicy -c utility node "$script_dir/notify-java-worktree.mjs" "$absolute_worktree" "$identity"
+  fi
+  exec node "$script_dir/notify-java-worktree.mjs" "$absolute_worktree" "$identity"
+}
+
 notify_checkout() {
   [[ "${JAVA_LSP_WORKTREE_PREWARM:-}" != 0 ]] || return 0
-  local destination=$1 script_dir absolute_worktree identity
+  local destination=$1 identity
   if [[ "$destination" != /* ]]; then
     destination="./$destination"
   fi
   # Capture the checkout before returning: the path may be reused before the child runs.
   identity=$(stat -L -f '%d:%i' "$destination" 2>/dev/null) ||
     identity=$(stat -L -c '%d:%i' "$destination" 2>/dev/null) || return 0
-  if [[ "${JAVA_LSP_WORKTREE_TRACE:-}" == 1 ]]; then
-    (
-      script_dir=$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit
-      # Preserve any trailing newline in the directory name through command substitution.
-      absolute_worktree=$(CDPATH= cd -P -- "$destination" && printf '%s.' "$PWD") || exit
-      absolute_worktree=${absolute_worktree%.}
-      # Keep Node startup and Git probes below an immediate foreground query on macOS.
-      # Probe the policy before launching: a sandbox may deny it. Never retry a sent notice.
-      if [[ -x /usr/sbin/taskpolicy ]] && /usr/sbin/taskpolicy -c utility /usr/bin/true 2>/dev/null; then
-        exec /usr/sbin/taskpolicy -c utility node "$script_dir/notify-java-worktree.mjs" "$absolute_worktree" "$identity"
-      fi
-      exec node "$script_dir/notify-java-worktree.mjs" "$absolute_worktree" "$identity"
-    ) </dev/null >/dev/null &
+  # Only inherit stderr for background trace output on an interactive TTY; keeping a
+  # piped stderr FD open would block foreground callers until the notifier exits.
+  if [[ "${JAVA_LSP_WORKTREE_TRACE:-}" == 1 && -t 2 ]]; then
+    (launch_notifier "$destination" "$identity") </dev/null >/dev/null &
   else
-    (
-      script_dir=$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit
-      # Preserve any trailing newline in the directory name through command substitution.
-      absolute_worktree=$(CDPATH= cd -P -- "$destination" && printf '%s.' "$PWD") || exit
-      absolute_worktree=${absolute_worktree%.}
-      # Keep Node startup and Git probes below an immediate foreground query on macOS.
-      # Probe the policy before launching: a sandbox may deny it. Never retry a sent notice.
-      if [[ -x /usr/sbin/taskpolicy ]] && /usr/sbin/taskpolicy -c utility /usr/bin/true; then
-        exec /usr/sbin/taskpolicy -c utility node "$script_dir/notify-java-worktree.mjs" "$absolute_worktree" "$identity"
-      fi
-      exec node "$script_dir/notify-java-worktree.mjs" "$absolute_worktree" "$identity"
-    ) </dev/null >/dev/null 2>&1 &
+    (launch_notifier "$destination" "$identity") </dev/null >/dev/null 2>&1 &
   fi
 }
 

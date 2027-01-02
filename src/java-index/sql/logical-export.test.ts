@@ -7,6 +7,7 @@ import test from "node:test";
 import { runSqlColdBuild } from "../../index-builder/cold-build.js";
 import { applyBuilderJob } from "../../index-builder/incremental.js";
 import { close, openIndexDb, type IndexDatabase } from "./driver.js";
+import { checkIndexInvariants } from "./index-invariants.js";
 import { diffLogical, exportLogical, logicalDigest, validateLogicalData, validateLogicalTable } from "./logical-export.js";
 import { ensureSchema } from "./schema.js";
 import { buildSnapshotManifest, parseSnapshotManifest, SNAPSHOT_MANIFEST_FORMAT } from "./snapshot-manifest.js";
@@ -247,6 +248,19 @@ test("dangling references are rejected by SQLite or by the export", async () => 
       assert.throws(() => validateLogicalData(owned), /orphan reference in kg_edge_owner/);
     } finally {
       close(owned);
+    }
+    const mybatis = await build(repo);
+    try {
+      mybatis.exec("PRAGMA foreign_keys=OFF");
+      mybatis.prepare("INSERT INTO mybatis_type_ref(name, path) VALUES ('Order', 'resources/mapper/missing.xml')").run();
+      assert.throws(() => logicalDigest(mybatis), /orphan reference in mybatis_type_ref/);
+      assert.throws(() => validateLogicalTable(mybatis, "mybatis_type_ref"), /orphan reference in mybatis_type_ref\.path/);
+      assert.throws(() => validateLogicalData(mybatis), /orphan reference in mybatis_type_ref\.path/);
+      const report = checkIndexInvariants(mybatis);
+      assert.equal(report.ok, false);
+      assert.ok(report.checks.some(check => check.name === "mybatis.type-ref-has-resource" && check.violations === 1));
+    } finally {
+      close(mybatis);
     }
   });
 });

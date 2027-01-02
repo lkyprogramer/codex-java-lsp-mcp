@@ -1024,3 +1024,33 @@ test("1-file root edit stays on fast path while last-file deletion deactivates J
   assert.deepEqual(xmlDeactivated.verification.deleted, [soloXml]);
   assert.equal(xmlDeactivated.status, "FRESH");
 });
+
+test("build markers inside resource roots and symlinked roots outside content roots invalidate cached inputs", async t => {
+  const ctx = await setup({}, async repo => {
+    await mkdir(path.join(repo, "docs/sql"), { recursive: true });
+    await writeFile(path.join(repo, "docs/sql/pom.xml"), "<project><artifactId>sql</artifactId></project>\n");
+  });
+  t.after(() => teardown(ctx));
+  const initial = await cycle(ctx);
+  assert.equal(initial.status, "FRESH");
+
+  // docs/sql/pom.xml is both a resource-root XML member and a Maven build marker.
+  await writeFile(path.join(ctx.repo, "docs/sql/pom.xml"), "<project><artifactId>sql-v2</artifactId></project>\n");
+  ctx.source.emit(FILE_MODIFIED, "docs/sql/pom.xml");
+  assert.ok(ctx.tracker.diagnostics().envThrough > initial.round.cut, "docs/sql/pom.xml must set envThrough");
+  const pomUpdated = await cycle(ctx, { noop: false });
+  assert.equal(pomUpdated.round.mode, "full-hash");
+  assert.notEqual(pomUpdated.round.buildKey, initial.round.buildKey);
+  assert.equal(pomUpdated.status, "FRESH");
+
+  // Creating a symlinked module/root outside existing content roots must also set envThrough.
+  const external = path.join(ctx.base, "linked-mod");
+  await mkdir(path.join(external, "src/main/java"), { recursive: true });
+  await symlink(external, path.join(ctx.repo, "linked-mod"));
+  ctx.source.emit(F.ItemIsSymlink | 0x100, "linked-mod");
+  assert.ok(ctx.tracker.diagnostics().envThrough > pomUpdated.round.cut, "symlink outside content roots must set envThrough");
+  const linked = await cycle(ctx, { noop: false });
+  assert.equal(linked.round.mode, "full-hash");
+  assert.notEqual(linked.round.layout, pomUpdated.round.layout);
+  assert.equal(linked.status, "FRESH");
+});

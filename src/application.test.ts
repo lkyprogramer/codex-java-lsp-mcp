@@ -605,4 +605,27 @@ test("JavaLspApplication resolves static worktree idleMs with TTL fallback and s
   assert.equal(invalidTtlWarnsAndFallsBack.idleMs, WORKTREE_IDLE_MS);
   assert.equal(invalidTtlWarnsAndFallsBack.warnings.length, 1);
   assert.match(invalidTtlWarnsAndFallsBack.warnings[0] ?? "", /\[codex-java-lsp\].*JAVA_LSP_WORKTREE_CACHE_TTL_DAYS/);
+
+  const floatIdleWarnsAndFallsBack = await buildIdle({
+    JAVA_LSP_STATIC_WORKTREE_GC: "observe",
+    JAVA_LSP_STATIC_WORKTREE_IDLE_MS: "1.9"
+  });
+  assert.equal(floatIdleWarnsAndFallsBack.idleMs, WORKTREE_IDLE_MS);
+  assert.equal(floatIdleWarnsAndFallsBack.warnings.length, 1);
+  assert.match(floatIdleWarnsAndFallsBack.warnings[0] ?? "", /\[codex-java-lsp\].*JAVA_LSP_STATIC_WORKTREE_IDLE_MS/);
+
+  const maxSafeIdle = await buildIdle({
+    JAVA_LSP_STATIC_WORKTREE_GC: "observe",
+    JAVA_LSP_STATIC_WORKTREE_IDLE_MS: String(Number.MAX_SAFE_INTEGER)
+  });
+  assert.equal(maxSafeIdle.idleMs, Number.MAX_SAFE_INTEGER);
+  assert.deepEqual(maxSafeIdle.warnings, []);
+
+  const unsafeIdleWarnsAndFallsBack = await buildIdle({
+    JAVA_LSP_STATIC_WORKTREE_GC: "observe",
+    JAVA_LSP_STATIC_WORKTREE_IDLE_MS: "9007199254740992"
+  });
+  assert.equal(unsafeIdleWarnsAndFallsBack.idleMs, WORKTREE_IDLE_MS);
+  assert.equal(unsafeIdleWarnsAndFallsBack.warnings.length, 1);
+  assert.match(unsafeIdleWarnsAndFallsBack.warnings[0] ?? "", /\[codex-java-lsp\].*JAVA_LSP_STATIC_WORKTREE_IDLE_MS/);
 });

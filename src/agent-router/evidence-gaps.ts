@@ -71,8 +71,10 @@ const LOMBOK_GAPS = new Set<string>([
   EVIDENCE_GAP_DEFINITIONS.LOMBOK_INCOMPLETE.short
 ]);
 
+const PER_FILE_UNCOVERED_GAP_PATTERN = /^(?:Uncovered lines|Anchor lines) .+ in .+; (?:read-range planning did not complete|the plan is partial|read plan partial)\.$/;
 const FILE_ONLY_OR_READ_PLAN_PATTERN = /file-only plan|read-range|read-plan|read plan|shortlist capacity|read file budget|readPlanMaxItems|uncovered lines|uncovered positions/i;
 const PROVIDER_TIMEOUT_OR_FAILURE_PATTERN = /evidence partial|lexical search incomplete|\b(?:timed out|timeout|failed)\b/i;
+const MAX_SUMMARY_PER_FILE_UNCOVERED_GAPS = 3;
 
 export function shortEvidenceGap(gap: string): string {
   return SHORT_GAP_BY_FULL.get(gap) ?? gap;
@@ -92,15 +94,17 @@ function isBoilerplateGap(gap: string): boolean {
 function evidenceGapSeverity(gap: string): number {
   if (isBoilerplateGap(gap)) return 3;
   if (LOMBOK_GAPS.has(gap) || gap.includes("Lombok") || SOURCE_FACT_FALLBACK_GAPS.has(gap)) return 2;
+  if (PER_FILE_UNCOVERED_GAP_PATTERN.test(gap)) return 1;
   if (PROVIDER_TIMEOUT_OR_FAILURE_PATTERN.test(gap)) return 0;
   if (FILE_ONLY_OR_READ_PLAN_PATTERN.test(gap)) return 1;
   return 1;
 }
 
 /**
- * Orders evidence gaps by severity, preserves every operational degradation
- * warning without silent drops, fills remaining slots up to `limit` with
- * boilerplate reminders, and reports how many entries were clipped.
+ * Orders evidence gaps by severity, preserves distinct operational degradation
+ * warnings without silent drops (summarizing excess per-file uncovered-position
+ * notices so file-only fallbacks stay bounded), fills remaining slots up to
+ * `limit` with boilerplate reminders, and reports how many entries were clipped.
  */
 export function selectSummaryEvidenceGaps(
   gaps: readonly string[],
@@ -110,13 +114,37 @@ export function selectSummaryEvidenceGaps(
   const sorted = shortened
     .map((gap, index) => ({ gap, index, severity: evidenceGapSeverity(gap) }))
     .sort((left, right) => left.severity - right.severity || left.index - right.index);
-  const operational = sorted.filter(item => item.severity < 3).map(item => item.gap);
+  const rawOperational = sorted.filter(item => item.severity < 3).map(item => item.gap);
   const boilerplate = sorted.filter(item => item.severity === 3).map(item => item.gap);
+
+  const operational: string[] = [];
+  let perFileUncovered = 0;
+  let collapsedPerFileUncovered = 0;
+  for (const gap of rawOperational) {
+    if (PER_FILE_UNCOVERED_GAP_PATTERN.test(gap)) {
+      perFileUncovered += 1;
+      if (perFileUncovered <= MAX_SUMMARY_PER_FILE_UNCOVERED_GAPS) {
+        operational.push(gap);
+      } else {
+        collapsedPerFileUncovered += 1;
+      }
+    } else {
+      operational.push(gap);
+    }
+  }
+  if (collapsedPerFileUncovered > 0) {
+    operational.push(
+      `Additional files with uncovered positions: ${collapsedPerFileUncovered}. See diagnostic for paths and lines.`
+    );
+  }
+
   const remainingSlots = Math.max(0, limit - operational.length);
-  const visible = [...operational, ...boilerplate.slice(0, remainingSlots)];
+  const visibleBoilerplate = boilerplate.slice(0, remainingSlots);
+  const visible = [...operational, ...visibleBoilerplate];
+  const omitted = collapsedPerFileUncovered + (boilerplate.length - visibleBoilerplate.length);
   return {
     gaps: visible,
-    omitted: shortened.length - visible.length
+    omitted
   };
 }
 

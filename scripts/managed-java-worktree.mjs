@@ -186,9 +186,10 @@ async function main() {
         const location = error.registeredAt ?? registration;
         const reason = error.message || "unknown-error";
         const detail = postRegistrationMessages[reason] ?? "Managed worktree publication stopped after Git registration.";
+        const quotedLocation = `'${String(location).replaceAll("'", "'\\''")}'`;
         console.error(`[java-worktree] creation stopped at ${location} (${reason}): ${detail}`);
         console.error("[java-worktree] inspect registered worktrees with: git worktree list --porcelain");
-        console.error(`[java-worktree] if still registered, remove it with: git worktree remove --force -- ${JSON.stringify(location)}`);
+        console.error(`[java-worktree] if still registered, remove it with: git worktree remove --force -- ${quotedLocation}`);
       }
       process.exitCode = error.status ?? 1;
     } else {

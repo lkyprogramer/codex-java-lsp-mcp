@@ -410,16 +410,25 @@ export class WorkspaceTracker {
     if (relative === "") return seq;
     const layout = this.layout;
     if (!layout) { this.fullHashThrough = seq; return seq; }
-    if (memberKind(relative, layout)) this.pending.set(relative, seq);
-    else if (isBuildMarker(relative)) this.envThrough = seq;
-    if (flags & F.ItemIsDir || !(flags & (F.ItemIsFile | F.ItemIsSymlink))) {
+    const isMember = Boolean(memberKind(relative, layout));
+    const isMarker = isBuildMarker(relative);
+    if (isMember) this.pending.set(relative, seq);
+    if (isMarker) this.envThrough = seq;
+    const isDirOrUnknown = Boolean(flags & F.ItemIsDir) || !(flags & (F.ItemIsFile | F.ItemIsSymlink));
+    const isSymlink = Boolean(flags & F.ItemIsSymlink);
+    if (isDirOrUnknown) {
       if (underContentRoot(relative, layout)) this.subtrees.set(relative, seq);
       else if (!relative.split("/").some(part => IGNORED_DIRECTORY_NAMES.has(part))) {
         // A module or root directory came, went or moved: the layout is recomputed and walked.
         this.envThrough = seq;
         if (aboveContentRoot(relative, layout)) this.fullStatThrough = seq;
       }
-    } else if (!memberKind(relative, layout) && !isBuildMarker(relative)) this.signalled.ignored += 1;
+    } else if (isSymlink && !isMember && !underContentRoot(relative, layout)
+      && !relative.split("/").some(part => IGNORED_DIRECTORY_NAMES.has(part))) {
+      // Symlinked content roots affect layout.symlinkedRoots, layoutFingerprint and buildFingerprint.
+      this.envThrough = seq;
+      if (aboveContentRoot(relative, layout)) this.fullStatThrough = seq;
+    } else if (!isMember && !isMarker) this.signalled.ignored += 1;
     return seq;
   }
 

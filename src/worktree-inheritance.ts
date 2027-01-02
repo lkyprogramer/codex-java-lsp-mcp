@@ -104,7 +104,8 @@ export class CheckoutAuthority {
   private recordDeclined(operation: WorktreeCheckoutOperation, reason: string, errorCode?: string): void {
     try {
       this.onEvent?.({ type: "worktree-checkout", operation, outcome: "declined", reason, errorCode });
-    } catch {
+    } catch (error) {
+      rethrowIfTerminal(error);
       // Telemetry failures must not affect managed checkout decisions.
     }
   }

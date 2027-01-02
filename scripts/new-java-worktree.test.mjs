@@ -220,6 +220,33 @@ test("returns and closes foreground I/O while a failing notifier is still blocke
   assert.deepEqual(await f.notifications(), [[destination]]);
 });
 
+test("returns and closes piped foreground I/O with JAVA_LSP_WORKTREE_TRACE=1 while notifier is blocked", async t => {
+  const f = await fixture(t);
+  const gate = path.join(f.root, "gate-trace");
+  const done = path.join(f.root, "done-trace");
+  await exec("mkfifo", [gate, done]);
+  const release = await open(gate, constants.O_RDWR);
+  const destination = path.join(f.root, "background-trace");
+  try {
+    const result = await f.runDirect([destination], {
+      JAVA_LSP_WORKTREE_TRACE: "1",
+      NOTIFICATION_GATE: gate,
+      NOTIFICATION_DONE: done,
+      NOTIFICATION_STATUS: "31",
+    });
+    assert.equal(result.stdout, "created\n");
+    assert.match(result.stderr, /\[java-worktree\] managed-skipped:/);
+  } finally {
+    try {
+      await release.write("1");
+      await exec("/bin/bash", ["-c", 'read -r line < "$1" && [[ "$line" == done ]]', "test", done], { timeout: 10000 });
+    } finally {
+      await release.close();
+    }
+  }
+  assert.deepEqual(await f.notifications(), [[destination]]);
+});
+
 test("traces managed-skipped and managed fallback reasons when JAVA_LSP_WORKTREE_TRACE=1", async t => {
   const f = await fixture(t);
   const skipped = await f.run(["-b", "skip-branch", path.join(f.root, "skipped"), "HEAD"], {

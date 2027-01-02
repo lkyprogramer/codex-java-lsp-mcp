@@ -77,6 +77,8 @@ export class TwigSession {
     await mkdir(root, { recursive: true, mode: 0o700 });
     if (!await privateEntry(root, true)) throw new Error("unsafe-provider-cache");
     this.durable = root;
+    this.session = undefined;
+    this.pin = "new";
     const file = path.join(root, "receipt.json");
     try {
       if (await privateEntry(file, false)) {

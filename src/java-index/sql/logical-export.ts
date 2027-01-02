@@ -21,7 +21,7 @@ const MOD = 1n << 256n;
 
 type Column = { name: string; type: string; pk: number };
 type ColumnPlan = { name: string; select: string; join?: string; orphan?: string; facts?: boolean };
-type TablePlan = { table: string; columns: string[]; sql: string; references: Array<{ column: string; table: string }>; unsafeIntegerSql?: string; facts: boolean[] };
+type TablePlan = { table: string; columns: string[]; sql: string; references: Array<{ column: string; table: string; targetColumn?: string }>; unsafeIntegerSql?: string; facts: boolean[] };
 
 export type LogicalTableDigest = { rows: number; digest: string };
 export type LogicalDigest = { version: typeof LOGICAL_EXPORT_VERSION; digest: string; tables: Record<string, LogicalTableDigest> };
@@ -54,6 +54,11 @@ const ID_REFERENCES: Record<string, IdReference> = {
     missing: "e_ref.id IS NULL OR e_from.id IS NULL OR e_kind.id IS NULL OR e_to.id IS NULL"
   }
 };
+// Non-surrogate foreign-key columns whose values are already logical keys but still need
+// referential-existence validation during logical export and MAC-12 delta sealing.
+const KEY_REFERENCES: Record<string, { table: string; targetColumn: string }> = {
+  "mybatis_type_ref.path": { table: "mybatis_resource", targetColumn: "path" }
+};
 
 export function logicalTableNames(db: IndexDatabase): string[] {
   return (db.prepare("SELECT name FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>)
@@ -84,6 +89,15 @@ function planTable(db: IndexDatabase, table: string): TablePlan {
     } else if (column.name === "file_id") {
       references.push({ column: column.name, table: "file" });
       plans.push({ name: "file", select: "f_ref.path", join: `LEFT JOIN main.file f_ref ON f_ref.id=${ref}`, orphan: `(${ref} IS NOT NULL AND f_ref.id IS NULL)` });
+    } else if (Object.hasOwn(KEY_REFERENCES, `${table}.${column.name}`)) {
+      const target = KEY_REFERENCES[`${table}.${column.name}`];
+      if (target) {
+        const alias = quote(`k_${column.name}`);
+        const targetCol = quote(target.targetColumn);
+        references.push({ column: column.name, table: target.table, targetColumn: target.targetColumn });
+        plans.push({ name: column.name, select: ref, join: `LEFT JOIN main.${quote(target.table)} ${alias} ON ${alias}.${targetCol}=${ref}`, orphan: `(${ref} IS NOT NULL AND ${alias}.${targetCol} IS NULL)` });
+        scalars.push(ref);
+      }
     } else {
       plans.push({ name: column.name, select: ref, facts: column.name === "facts" });
       if (column.name !== "facts") scalars.push(ref);
@@ -152,9 +166,10 @@ export function validateLogicalTable(db: IndexDatabase, table: string, where?: s
   // for every posting. Every parent table is checked in this same full pass.
   for (const reference of plan.references) {
     const column = quote(reference.column);
+    const targetColumn = quote(reference.targetColumn ?? "id");
     const missing = db.prepare(`SELECT 1 FROM (SELECT DISTINCT t.${column} AS refId FROM main.${quote(table)} t
       WHERE t.${column} IS NOT NULL${scope}) refs
-      WHERE NOT EXISTS (SELECT 1 FROM main.${quote(reference.table)} r WHERE r.id=refs.refId) LIMIT 1`).get();
+      WHERE NOT EXISTS (SELECT 1 FROM main.${quote(reference.table)} r WHERE r.${targetColumn}=refs.refId) LIMIT 1`).get();
     if (missing) throw new Error(`orphan reference in ${table}.${reference.column}`);
   }
   const facts = plan.columns.filter((_name, index) => plan.facts[index]);
