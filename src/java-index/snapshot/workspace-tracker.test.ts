@@ -922,12 +922,11 @@ test("single-file edits reuse cached inputs when envThrough is 0 and re-probe on
   const pomPath = path.join(ctx.repo, "pom.xml");
   await writeFile(pomPath, `${await readFile(pomPath, "utf8")}<!-- un-signaled -->\n`);
   ctx.source.emit(FILE_MODIFIED, serviceRel);
-  const skipped = await dispatch(ctx);
-  assert.equal(skipped.mode, "paths");
-  assert.equal(skipped.layout, first.round.layout);
-  assert.equal(skipped.buildKey, first.round.buildKey, "fast path skips computeInputFingerprints()");
-  assert.equal(skipped.workspaceGeneration, first.round.workspaceGeneration);
-  ctx.tracker.abandon(skipped);
+  const skipped = await cycle(ctx, { noop: true });
+  assert.equal(skipped.round.mode, "paths");
+  assert.equal(skipped.round.layout, first.round.layout);
+  assert.equal(skipped.round.buildKey, first.round.buildKey, "fast path skips computeInputFingerprints()");
+  assert.equal(skipped.round.workspaceGeneration, first.round.workspaceGeneration);
 
   // Once the build-file signal arrives (envThrough > 0), dispatch re-probes and detects the new buildKey.
   ctx.source.emit(FILE_MODIFIED, "pom.xml");
@@ -943,6 +942,31 @@ test("single-file edits reuse cached inputs when envThrough is 0 and re-probe on
   await rename(ctx.repo, `${ctx.repo}.gone`);
   await assert.rejects(ctx.tracker.dispatch({ bindingVersion: env.binding.bindingVersion }),
     error => error instanceof TrackerRootInvalid);
+});
+
+test("an abandoned round invalidates cached inputs so retries observe un-signaled build-file changes", async t => {
+  const ctx = await setup();
+  t.after(() => teardown(ctx));
+  const first = await cycle(ctx);
+  await writeFile(path.join(ctx.repo, serviceRel), `${await readFile(path.join(ctx.repo, serviceRel), "utf8")}// edit\n`);
+  ctx.source.emit(FILE_MODIFIED, serviceRel);
+  const fast = await dispatch(ctx);
+  assert.equal(fast.mode, "paths");
+  assert.equal(fast.buildKey, first.round.buildKey);
+
+  // Simulate a builder refusal after pom.xml changed on disk without an FSEvents signal:
+  // abandoning the round must force the retry dispatch to re-probe inputs() even with envThrough === 0.
+  const pomPath = path.join(ctx.repo, "pom.xml");
+  await writeFile(pomPath, `${await readFile(pomPath, "utf8")}<!-- after dispatch -->\n`);
+  ctx.tracker.abandon(fast);
+  assert.equal(ctx.tracker.diagnostics().envThrough, 0);
+
+  const retry = await cycle(ctx, { noop: false });
+  assert.equal(retry.round.mode, "full-hash");
+  assert.notEqual(retry.round.layout, first.round.layout);
+  assert.notEqual(retry.round.buildKey, first.round.buildKey);
+  assert.equal(retry.round.workspaceGeneration, first.round.workspaceGeneration + 1);
+  assert.equal(retry.status, "FRESH");
 });
 
 test("1-file root edit stays on fast path while last-file deletion deactivates Java and XML roots", async t => {

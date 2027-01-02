@@ -626,7 +626,12 @@ export class WorkspaceTracker {
   /** Abandon a round (job failed or was rejected): nothing is cleared, everything stays owed. */
   abandon(round: TrackerRound): void {
     if (this.deferred?.verification.round === round) this.deferred = undefined;
-    if (this.inFlight === round) this.inFlight = undefined;
+    if (this.inFlight === round) {
+      this.inFlight = undefined;
+      // An abandoned round may have failed because build inputs changed without a native signal;
+      // force the next dispatch to re-probe inputs() instead of reusing the cached snapshot.
+      this.layoutFingerprint = "";
+    }
     if (this.verified === round) this.verified = undefined;
   }
 
