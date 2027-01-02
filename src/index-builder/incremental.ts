@@ -151,17 +151,28 @@ function xmlTypeDependentPaths(
   after: ReadonlyMap<string, string>,
   exclude: ReadonlySet<string>
 ): string[] {
-  const fqns = new Set<string>(), simpleNames = new Set<string>();
-  const add = (key: string, simpleName: string) => { fqns.add(key.slice(0, key.lastIndexOf("|"))); simpleNames.add(simpleName); };
+  const names = new Set<string>();
+  const add = (key: string, simpleName: string): void => {
+    const fqn = key.slice(0, key.lastIndexOf("|"));
+    if (fqn && !fqn.startsWith(LOCAL_DECLARATION)) names.add(fqn);
+    if (simpleName) names.add(simpleName);
+  };
   for (const [key, simpleName] of before) if (!after.has(key)) add(key, simpleName);
   for (const [key, simpleName] of after) if (!before.has(key)) add(key, simpleName);
-  if (fqns.size === 0) return [];
+  if (names.size === 0) return [];
   const namespaces = new Set<string>();
-  for (const row of db.prepare("SELECT path, namespace FROM mybatis_resource WHERE namespace IS NOT NULL").all() as Array<{ path: string; namespace: string }>) {
-    const resource = readMyBatisResource(db, row.path);
-    if (!resource) continue;
-    const names = [...resource.statements.flatMap(statement => [statement.resultType, statement.parameterType]), ...resource.resultMaps.map(map => map.type)];
-    if (names.some(name => name && (fqns.has(name) || simpleNames.has(name.slice(name.lastIndexOf(".") + 1))))) namespaces.add(row.namespace);
+  for (const chunk of bindChunks([...names], 0)) {
+    const statement = chunk.length === 1
+      ? prepareCached(
+        db,
+        "SELECT DISTINCT r.namespace AS namespace FROM mybatis_type_ref t JOIN mybatis_resource r ON r.path=t.path WHERE t.name=? AND r.namespace IS NOT NULL"
+      )
+      : db.prepare(
+        `SELECT DISTINCT r.namespace AS namespace FROM mybatis_type_ref t JOIN mybatis_resource r ON r.path=t.path WHERE t.name IN ${inClause(chunk.length)} AND r.namespace IS NOT NULL`
+      );
+    for (const row of statement.all(...chunk) as Array<{ namespace: string }>) {
+      namespaces.add(row.namespace);
+    }
   }
   const paths = new Set<string>();
   for (const namespace of namespaces) {

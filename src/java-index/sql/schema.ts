@@ -27,7 +27,8 @@ import { forgetPrepared, prepareCached, type IndexDatabase } from "./driver.js";
 // Both experimental v16 layouts lack columns required by the other.
 // v17 rebuilds either one. Declaration positions are 1-based lines and UTF-16 columns.
 // v18 adds receiver_call for indexed receiver-typed call-site dependency lookups.
-export const SCHEMA_VERSION = 18;
+// v19 adds mybatis_type_ref for indexed XML mapper type-reference lookups.
+export const SCHEMA_VERSION = 19;
 
 export const RECEIVER_METHOD_REF_ARITY = -1;
 
@@ -103,6 +104,9 @@ CREATE INDEX receiver_call_file ON receiver_call(file_id);
 CREATE TABLE resource_scan(path TEXT PRIMARY KEY, content_hash TEXT NOT NULL);
 CREATE TABLE mybatis_resource(path TEXT PRIMARY KEY, namespace TEXT, content_hash TEXT, facts BLOB NOT NULL);
 CREATE INDEX mybatis_ns ON mybatis_resource(namespace);
+CREATE TABLE mybatis_type_ref(name TEXT NOT NULL, path TEXT NOT NULL REFERENCES mybatis_resource(path) ON DELETE CASCADE,
+  PRIMARY KEY(name, path)) WITHOUT ROWID;
+CREATE INDEX mybatis_type_ref_path ON mybatis_type_ref(path);
 CREATE TABLE source_root_coverage(root TEXT PRIMARY KEY, state TEXT NOT NULL, generation INTEGER NOT NULL);
 CREATE TABLE kg_node(sym INTEGER PRIMARY KEY REFERENCES sym(id), kind_sym INTEGER NOT NULL, path_sym INTEGER, simple_name TEXT,
   jid_sym INTEGER, generation INTEGER NOT NULL);

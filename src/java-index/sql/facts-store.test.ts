@@ -1261,7 +1261,7 @@ function fullScanFactMarkersOracle(
 }
 
 test("repositoryFactMarkers stays in parity across incremental edits, updates, edge replacements, and deletions", async t => {
-  assert.equal(SCHEMA_VERSION, 18);
+  assert.equal(SCHEMA_VERSION, 19);
   const bundles = await loadResolvedBundles();
   const base = bundles.find(bundle => bundle.types.length > 0 && bundle.methods.length > 0);
   assert.ok(base);
@@ -1273,7 +1273,7 @@ test("repositoryFactMarkers stays in parity across incremental edits, updates, e
     ensureSchema(db);
     assert.equal(
       (db.prepare("SELECT value FROM meta WHERE key='schemaVersion'").get() as { value?: string } | undefined)?.value,
-      "18"
+      "19"
     );
 
     const store = new SqlFactsStore(db);
