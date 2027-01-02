@@ -21,7 +21,6 @@ import { rethrowIfTerminal } from "./runtime/intelligence-error.js";
 import { OWNER_STORE_DIR, repoCacheBase, repoCacheRoot } from "./repo-layout.js";
 import {
   processLivenessAsync,
-  processStartIdentityForPid,
   repoOwnershipBase,
   RepoOwnershipManager,
   type RepoOwnershipProvider,
@@ -117,10 +116,6 @@ export type WorktreeCacheCleanupOptions = {
   /** Test seam; defaults to a real `process.kill(pid, 0)` liveness check. */
   isAlive?: (pid: number) => boolean;
   reportFailure?: (failure: WorktreeCacheCleanupFailure) => void;
-  removeCacheRoot?: (cacheRoot: string) => void;
-};
-
-type WorktreeCacheCleanupAsyncOptions = Omit<WorktreeCacheCleanupOptions, "removeCacheRoot"> & {
   removeCacheRoot?: (cacheRoot: string) => void | Promise<void>;
 };
 
@@ -188,7 +183,7 @@ type PreparedCleanupContext = {
   janitorOwnership: RepoOwnershipProvider;
 };
 
-function prepareCleanupContext(options: WorktreeCacheCleanupAsyncOptions): PreparedCleanupContext {
+function prepareCleanupContext(options: WorktreeCacheCleanupOptions): PreparedCleanupContext {
   const result: WorktreeCacheCleanupResult = {
     scanned: 0,
     removed: 0,
@@ -332,41 +327,8 @@ function isScannableTopLevelEntry(entry: { isDirectory(): boolean; name: string 
     && entry.name !== OWNER_STORE_DIR;
 }
 
-export function cleanupStaleWorktreeCaches(options: WorktreeCacheCleanupOptions = {}): WorktreeCacheCleanupResult {
-  const ctx = prepareCleanupContext(options);
-  if (!ctx.shouldScan) {
-    return ctx.result;
-  }
-
-  const l1Removes: RemovalTarget[] = [];
-  const unpinnedKeep: RemovalTarget[] = [];
-
-  for (const entry of readdirSync(ctx.base, { withFileTypes: true })) {
-    if (!isScannableTopLevelEntry(entry)) {
-      continue;
-    }
-    const candidate = scanCacheEntryPrefix(entry.name, ctx, l1Removes);
-    if (!candidate) {
-      continue;
-    }
-    if (hasActiveJdtls(candidate.cacheRoot, candidate.meta)
-      || hasActiveRuntimeOwner(candidate.meta, ctx.leaseBase, ctx.isAlive)) {
-      ctx.result.skipped += 1;
-      continue;
-    }
-    classifyInactiveCandidate(candidate, ctx.cutoff, l1Removes, unpinnedKeep);
-  }
-
-  const l2Removes = selectUnpinnedOverflow(unpinnedKeep, ctx.unpinnedMaxDirs, ctx.unpinnedMaxBytes);
-  for (const target of [...l1Removes, ...l2Removes]) {
-    removeTarget(target, ctx.result, options, ctx.janitorOwnership, ctx.dryRun);
-  }
-
-  return ctx.result;
-}
-
 export async function cleanupStaleWorktreeCachesAsync(
-  options: WorktreeCacheCleanupAsyncOptions = {}
+  options: WorktreeCacheCleanupOptions = {}
 ): Promise<WorktreeCacheCleanupResult> {
   const ctx = prepareCleanupContext(options);
   if (!ctx.shouldScan) {
@@ -487,93 +449,15 @@ function selectUnpinnedOverflow(
   return evicted;
 }
 
-function removeTarget(
+async function removeTargetAsync(
   target: RemovalTarget,
   result: WorktreeCacheCleanupResult,
   options: WorktreeCacheCleanupOptions,
   janitorOwnership: RepoOwnershipProvider,
   dryRun: boolean
-): void {
-  if (!target.repoRoot) {
-    // Scanned without repo-meta; a runtime may have adopted the directory since (writing its meta).
-    if (readRepoCacheMeta(target.cacheRoot) || containsLegacyEdges(target.cacheRoot)) {
-      result.skipped += 1;
-      return;
-    }
-    if (!dryRun) {
-      try {
-        (options.removeCacheRoot ?? removeCacheRoot)(target.cacheRoot);
-      } catch (error) {
-        result.skipped += 1;
-        result.failures += 1;
-        reportCleanupFailure(options, {
-          phase: "delete",
-          repoRoot: target.cacheRoot,
-          cacheRoot: target.cacheRoot,
-          lockPath: "",
-          error
-        });
-        return;
-      }
-    }
-    result.removed += 1;
-    result.removedDirs.push(target.cacheRoot);
-    return;
-  }
-
-  let lease;
-  try {
-    lease = janitorOwnership.acquire(target.repoRoot);
-  } catch {
-    result.skipped += 1;
-    return;
-  }
-  try {
-    const current = readRepoCacheMeta(target.cacheRoot);
-    const currentRoot = current?.repoRoot ? canonicalPath(current.repoRoot) : undefined;
-    if (currentRoot !== target.repoRoot || containsLegacyEdges(target.cacheRoot)) {
-      result.skipped += 1;
-      return;
-    }
-    if (!dryRun) {
-      (options.removeCacheRoot ?? removeCacheRoot)(target.cacheRoot);
-    }
-    result.removed += 1;
-    result.removedDirs.push(target.cacheRoot);
-  } catch (error) {
-    result.skipped += 1;
-    result.failures += 1;
-    reportCleanupFailure(options, {
-      phase: "delete",
-      repoRoot: target.repoRoot,
-      cacheRoot: target.cacheRoot,
-      lockPath: lease.lockPath,
-      error
-    });
-  } finally {
-    try {
-      lease.release();
-    } catch (error) {
-      result.failures += 1;
-      reportCleanupFailure(options, {
-        phase: "release",
-        repoRoot: target.repoRoot,
-        cacheRoot: target.cacheRoot,
-        lockPath: lease.lockPath,
-        error
-      });
-    }
-  }
-}
-
-async function removeTargetAsync(
-  target: RemovalTarget,
-  result: WorktreeCacheCleanupResult,
-  options: WorktreeCacheCleanupAsyncOptions,
-  janitorOwnership: RepoOwnershipProvider,
-  dryRun: boolean
 ): Promise<void> {
   if (!target.repoRoot) {
+    // Scanned without repo-meta; a runtime may have adopted the directory since (writing its meta).
     if (readRepoCacheMeta(target.cacheRoot) || containsLegacyEdges(target.cacheRoot)) {
       result.skipped += 1;
       return;
@@ -644,10 +528,6 @@ async function removeTargetAsync(
       });
     }
   }
-}
-
-function removeCacheRoot(cacheRoot: string): void {
-  rmSync(cacheRoot, { recursive: true, force: true });
 }
 
 async function removeCacheRootAsync(cacheRoot: string): Promise<void> {
@@ -839,14 +719,6 @@ function directorySizeBytes(root: string): number {
   return total;
 }
 
-function hasActiveJdtls(cacheRoot: string, meta: RepoCacheMeta): boolean {
-  if (meta.jdtlsPid) {
-    const liveness = processLiveness(meta.jdtlsPid, meta.jdtlsProcessStartIdentity);
-    return liveness !== "dead";
-  }
-  return existsSync(path.join(cacheRoot, "workspace", ".metadata", ".lock"));
-}
-
 async function hasActiveJdtlsAsync(cacheRoot: string, meta: RepoCacheMeta): Promise<boolean> {
   if (meta.jdtlsPid) {
     const liveness = await processLivenessAsync(meta.jdtlsPid, meta.jdtlsProcessStartIdentity);
@@ -856,7 +728,7 @@ async function hasActiveJdtlsAsync(cacheRoot: string, meta: RepoCacheMeta): Prom
 }
 
 function reportCleanupFailure(
-  options: WorktreeCacheCleanupAsyncOptions,
+  options: WorktreeCacheCleanupOptions,
   failure: WorktreeCacheCleanupFailure
 ): void {
   try {
@@ -872,20 +744,4 @@ function reportCleanupFailure(
   } catch {
     // Diagnostics are best-effort; cleanup must continue scanning other entries.
   }
-}
-
-function processLiveness(pid: number, expectedIdentity?: string): "alive" | "dead" | "unknown" {
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "dead" : "unknown";
-  }
-  if (!expectedIdentity) {
-    return "unknown";
-  }
-  const currentIdentity = processStartIdentityForPid(pid);
-  if (!currentIdentity) {
-    return "unknown";
-  }
-  return currentIdentity === expectedIdentity ? "alive" : "dead";
 }

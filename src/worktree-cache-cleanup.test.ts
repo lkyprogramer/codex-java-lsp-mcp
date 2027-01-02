@@ -14,7 +14,6 @@ import {
   type RepoOwnershipLease
 } from "./repo-ownership-lease.js";
 import {
-  cleanupStaleWorktreeCaches,
   cleanupStaleWorktreeCachesAsync,
   reclaimDeadRuntimeLeases,
   touchRepoCache,
@@ -23,8 +22,8 @@ import {
 import { repoCacheRoot } from "./repo-layout.js";
 import type { WorktreeIdentity } from "./worktree-identity.js";
 
-test("cleanupStaleWorktreeCaches removes dead paths and expired non-pin roots, including non-worktrees", async () => {
-  const { cleanupStaleWorktreeCaches } = await import("./worktree-cache-cleanup.js");
+test("cleanupStaleWorktreeCachesAsync removes dead paths and expired non-pin roots, including non-worktrees", async () => {
+  const { cleanupStaleWorktreeCachesAsync } = await import("./worktree-cache-cleanup.js");
   const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-cache-"));
   const pinRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-pin-root-"));
   const freshRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-fresh-root-"));
@@ -61,7 +60,7 @@ test("cleanupStaleWorktreeCaches removes dead paths and expired non-pin roots, i
       jdtlsPid: process.pid
     });
 
-    const result = cleanupStaleWorktreeCaches({
+    const result = await cleanupStaleWorktreeCachesAsync({
       cacheBase,
       now,
       protectedRepoRoots: new Set([pinRoot])
@@ -84,8 +83,8 @@ test("cleanupStaleWorktreeCaches removes dead paths and expired non-pin roots, i
   }
 });
 
-test("cleanupStaleWorktreeCaches ignores legacy source-index metadata", async () => {
-  const { cleanupStaleWorktreeCaches } = await import("./worktree-cache-cleanup.js");
+test("cleanupStaleWorktreeCachesAsync ignores legacy source-index metadata", async () => {
+  const { cleanupStaleWorktreeCachesAsync } = await import("./worktree-cache-cleanup.js");
   const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-cache-"));
   const legacyDir = path.join(cacheBase, "legacy-index");
 
@@ -97,7 +96,7 @@ test("cleanupStaleWorktreeCaches ignores legacy source-index metadata", async ()
       updatedAt: "2026-06-18T00:00:00.000Z"
     }));
 
-    const result = cleanupStaleWorktreeCaches({
+    const result = await cleanupStaleWorktreeCachesAsync({
       cacheBase,
       now: Date.parse("2026-06-21T00:00:00.000Z")
     });
@@ -109,7 +108,7 @@ test("cleanupStaleWorktreeCaches ignores legacy source-index metadata", async ()
   }
 });
 
-test("cleanupStaleWorktreeCaches protects retained roots and live cross-process ownership", async t => {
+test("cleanupStaleWorktreeCachesAsync protects retained roots and live cross-process ownership", async t => {
   const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-protected-"));
   const ownershipBase = path.join(cacheBase, ".ownership");
   const retainedRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-retained-root-"));
@@ -136,7 +135,7 @@ test("cleanupStaleWorktreeCaches protects retained roots and live cross-process 
     buildSha: "cleanup-test"
   }).acquire(ownedRoot);
 
-  const protectedResult = cleanupStaleWorktreeCaches({
+  const protectedResult = await cleanupStaleWorktreeCachesAsync({
     cacheBase,
     ownershipBase,
     now,
@@ -147,11 +146,11 @@ test("cleanupStaleWorktreeCaches protects retained roots and live cross-process 
   assert.equal(existsSync(path.join(cacheBase, "owned")), true);
 
   owner.release();
-  const releasedResult = cleanupStaleWorktreeCaches({ cacheBase, ownershipBase, now });
+  const releasedResult = await cleanupStaleWorktreeCachesAsync({ cacheBase, ownershipBase, now });
   assert.equal(releasedResult.removed, 2);
 });
 
-test("cleanupStaleWorktreeCaches honors JAVA_LSP_OWNERSHIP_BASE when cacheBase is explicit", async t => {
+test("cleanupStaleWorktreeCachesAsync honors JAVA_LSP_OWNERSHIP_BASE when cacheBase is explicit", async t => {
   const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-env-owner-cache-"));
   const ownershipBase = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-env-owner-locks-"));
   const repoRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-env-owner-root-"));
@@ -177,16 +176,16 @@ test("cleanupStaleWorktreeCaches honors JAVA_LSP_OWNERSHIP_BASE when cacheBase i
     buildSha: "env-owner-test"
   }).acquire(repoRoot);
 
-  const protectedResult = cleanupStaleWorktreeCaches({ cacheBase, now });
+  const protectedResult = await cleanupStaleWorktreeCachesAsync({ cacheBase, now });
   assert.equal(protectedResult.removed, 0);
   assert.equal(existsSync(path.join(cacheBase, "owned")), true);
 
   owner.release();
-  const releasedResult = cleanupStaleWorktreeCaches({ cacheBase, now });
+  const releasedResult = await cleanupStaleWorktreeCachesAsync({ cacheBase, now });
   assert.equal(releasedResult.removed, 1);
 });
 
-test("cleanupStaleWorktreeCaches does not treat a reused PID as a live JDT without matching identity", async t => {
+test("cleanupStaleWorktreeCachesAsync does not treat a reused PID as a live JDT without matching identity", async t => {
   const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-pid-reuse-"));
   const repoRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-pid-reuse-root-"));
   t.after(() => Promise.all([
@@ -204,11 +203,11 @@ test("cleanupStaleWorktreeCaches does not treat a reused PID as a live JDT witho
   await mkdir(path.join(cacheBase, "stale-reused-pid", "workspace", ".metadata"), { recursive: true });
   await writeFile(path.join(cacheBase, "stale-reused-pid", "workspace", ".metadata", ".lock"), "stale\n");
 
-  const result = cleanupStaleWorktreeCaches({ cacheBase, now });
+  const result = await cleanupStaleWorktreeCachesAsync({ cacheBase, now });
   assert.equal(result.removed, 1);
 });
 
-test("cleanupStaleWorktreeCaches reports delete and ownership release failures", async t => {
+test("cleanupStaleWorktreeCachesAsync reports delete and ownership release failures", async t => {
   const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-failures-"));
   const repoRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-failure-root-"));
   t.after(() => Promise.all([
@@ -239,7 +238,7 @@ test("cleanupStaleWorktreeCaches reports delete and ownership release failures",
     }
   };
 
-  const result = cleanupStaleWorktreeCaches({
+  const result = await cleanupStaleWorktreeCachesAsync({
     cacheBase,
     now,
     ownership: { acquire: () => lease },
@@ -256,7 +255,7 @@ test("cleanupStaleWorktreeCaches reports delete and ownership release failures",
   assert.ok(failures.every(failure => failure.lockPath === lease.lockPath));
 });
 
-test("cleanupStaleWorktreeCaches reclaims a dead owner but fails closed on unreadable ownership", async t => {
+test("cleanupStaleWorktreeCachesAsync reclaims a dead owner but fails closed on unreadable ownership", async t => {
   const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-worktree-owner-state-"));
   const ownershipBase = path.join(cacheBase, ".ownership");
   const deadRoot = await mkdtemp(path.join(tmpdir(), "java-lsp-dead-owner-root-"));
@@ -294,7 +293,7 @@ test("cleanupStaleWorktreeCaches reclaims a dead owner but fails closed on unrea
   await mkdir(unknownManager.lockPath(unknownRoot), { recursive: true });
   await writeFile(path.join(unknownManager.lockPath(unknownRoot), "owner.json"), "not-json\n");
 
-  const result = cleanupStaleWorktreeCaches({ cacheBase, ownershipBase, now });
+  const result = await cleanupStaleWorktreeCachesAsync({ cacheBase, ownershipBase, now });
   assert.equal(result.removed, 1);
   assert.equal(existsSync(path.join(cacheBase, "dead-owner")), false);
   assert.equal(existsSync(path.join(cacheBase, "unknown-owner")), true);
@@ -382,7 +381,7 @@ test("the janitor never recursively deletes the global leases/ base, even though
       updatedAt: new Date(Date.now() - 30 * 86400000).toISOString()
     });
 
-    cleanupStaleWorktreeCaches({ cacheBase, leaseBase });
+    await cleanupStaleWorktreeCachesAsync({ cacheBase, leaseBase });
 
     assert.equal(existsSync(path.join(cacheBase, "stale-worktree")), false, "the stale cache is still removed");
     assert.equal(existsSync(leaseBase), true, "the leases/ base itself is never touched");
@@ -402,7 +401,7 @@ test("the janitor never deletes the telemetry/ directory even when it has no rep
     await writeFile(path.join(telemetry, "impact-20260101.jsonl"), "{}\n");
     const old = new Date(now - 2 * 3600000);
     await utimes(telemetry, old, old);
-    const result = cleanupStaleWorktreeCaches({ cacheBase, now, noMetaGraceMs: 3600000 });
+    const result = await cleanupStaleWorktreeCachesAsync({ cacheBase, now, noMetaGraceMs: 3600000 });
     assert.equal(existsSync(telemetry), true, "telemetry/ must survive L1 no-meta reclaim");
     assert.equal(existsSync(path.join(telemetry, "impact-20260101.jsonl")), true);
     assert.equal(result.removedDirs.includes(telemetry), false);
@@ -422,7 +421,7 @@ test("the janitor never touches the owner snapshot store (mac1/) even when it ha
     await writeFile(binding, "{}\n");
     const old = new Date(now - 7 * 3600000);
     await utimes(store, old, old);
-    const result = cleanupStaleWorktreeCaches({ cacheBase, now, noMetaGraceMs: 3600000 });
+    const result = await cleanupStaleWorktreeCachesAsync({ cacheBase, now, noMetaGraceMs: 3600000 });
     assert.equal(existsSync(binding), true, "mac1/ must survive L1 no-meta reclaim");
     assert.equal(existsSync(path.join(store, "jobs", "j-0123456789abcdef")), true);
     assert.equal(result.removedDirs.includes(store), false);
@@ -469,7 +468,7 @@ async function cacheJanitorFixture(updatedAtDaysAgo: number): Promise<JanitorFix
 }
 
 function cleanupFixture(fixture: JanitorFixture, isAlive?: (pid: number) => boolean) {
-  return cleanupStaleWorktreeCaches({
+  return cleanupStaleWorktreeCachesAsync({
     cacheBase: fixture.cacheBase,
     leaseBase: fixture.leaseBase,
     now: fixture.now,
@@ -489,7 +488,7 @@ test("janitor does not delete a stale-looking cache whose ownerToken matches a l
     const runtimeLease = await fixture.leases.acquireRuntime(fixture.identity);
     await fixture.writeCacheMeta({ ownerPid: process.pid, ownerToken: runtimeLease.owner.ownerToken });
 
-    const result = cleanupFixture(fixture);
+    const result = await cleanupFixture(fixture);
 
     assert.equal(result.removed, 0);
     assert.equal(existsSync(fixture.cacheRoot), true);
@@ -506,7 +505,7 @@ test("janitor removes a stale cache once the runtime lease is released and the r
     await runtimeLease.release();
     await fixture.writeCacheMeta({ ownerPid: 999999, ownerToken: runtimeLease.owner.ownerToken });
 
-    const result = cleanupFixture(fixture, pid => pid === process.pid);
+    const result = await cleanupFixture(fixture, pid => pid === process.pid);
 
     assert.equal(result.removed, 1);
     assert.equal(existsSync(fixture.cacheRoot), false);
@@ -522,7 +521,7 @@ test("a stale ownerToken does not let the same live PID protect a released runti
     await runtimeLease.release();
     await fixture.writeCacheMeta({ ownerPid: process.pid, ownerToken: runtimeLease.owner.ownerToken });
 
-    const result = cleanupFixture(fixture);
+    const result = await cleanupFixture(fixture);
 
     assert.equal(result.removed, 1);
     assert.equal(existsSync(fixture.cacheRoot), false);
@@ -536,7 +535,7 @@ test("a legacy cache with no ownerToken conservatively falls back to a live owne
   try {
     await fixture.writeCacheMeta({ ownerPid: process.pid });
 
-    const result = cleanupFixture(fixture);
+    const result = await cleanupFixture(fixture);
 
     assert.equal(result.removed, 0);
     assert.equal(existsSync(fixture.cacheRoot), true);
@@ -550,7 +549,7 @@ test("a dead ownerPid does not protect a cache once the runtime lease is also go
   try {
     await fixture.writeCacheMeta({ ownerPid: 999999 });
 
-    const result = cleanupFixture(fixture, pid => pid === process.pid);
+    const result = await cleanupFixture(fixture, pid => pid === process.pid);
 
     assert.equal(result.removed, 1);
     assert.equal(existsSync(fixture.cacheRoot), false);
@@ -566,7 +565,7 @@ test("a JDT workspace lock file protects a cache regardless of lease/pid state",
     await mkdir(path.join(fixture.cacheRoot, "workspace", ".metadata"), { recursive: true });
     await writeFile(path.join(fixture.cacheRoot, "workspace", ".metadata", ".lock"), "");
 
-    const result = cleanupFixture(fixture, pid => pid === process.pid);
+    const result = await cleanupFixture(fixture, pid => pid === process.pid);
 
     assert.equal(result.removed, 0);
     assert.equal(existsSync(fixture.cacheRoot), true);
@@ -649,7 +648,7 @@ test("L0 reclaims retired index files even when ttlDays is 0 and the root is pin
     await writeFile(path.join(dir, "index.sqlite"), "sql\n");
     await writeFile(path.join(dir, "java-knowledge-graph.json.gz"), gzipSync(Buffer.from("{}")));
 
-    const result = cleanupStaleWorktreeCaches({
+    const result = await cleanupStaleWorktreeCachesAsync({
       cacheBase,
       ttlDays: 0,
       protectedRepoRoots: new Set([pinRoot])
@@ -690,7 +689,7 @@ test("mtime and updatedAt cannot keep an unpinned cache whose lastRequestAt is m
     await utimes(cacheRoot, fresh, fresh);
     await utimes(path.join(cacheRoot, "workspace", "log.txt"), fresh, fresh);
 
-    const result = cleanupStaleWorktreeCaches({ cacheBase, now });
+    const result = await cleanupStaleWorktreeCachesAsync({ cacheBase, now });
     assert.equal(result.removed, 1);
     assert.equal(existsSync(cacheRoot), false);
   } finally {
@@ -712,7 +711,7 @@ test("no-meta repo-hash directories are removed after the grace window and skipp
     await writeFile(path.join(stale, "source-index.meta.json"), "{}\n");
     const old = new Date(now - 2 * 3600000);
     await utimes(stale, old, old);
-    const duringGrace = cleanupStaleWorktreeCaches({ cacheBase, now, noMetaGraceMs: 3600000 });
+    const duringGrace = await cleanupStaleWorktreeCachesAsync({ cacheBase, now, noMetaGraceMs: 3600000 });
     assert.equal(existsSync(fresh), true);
     assert.equal(existsSync(stale), false, "L0 file deletes must not refresh mtime enough to skip a already-stale no-meta dir");
     assert.equal(duringGrace.removed, 1);
@@ -731,7 +730,7 @@ test("a directory that is neither a repo hash nor carries repo-meta is reported 
     await writeFile(path.join(foreign, "source-index.notes"), "mine\n");
     const old = new Date(now - 30 * 86400000);
     await utimes(foreign, old, old);
-    const result = cleanupStaleWorktreeCaches({ cacheBase, now, noMetaGraceMs: 3600000, ttlDays: 1 });
+    const result = await cleanupStaleWorktreeCachesAsync({ cacheBase, now, noMetaGraceMs: 3600000, ttlDays: 1 });
     assert.equal(existsSync(path.join(foreign, "source-index.notes")), true, "not even the L0 retired-file sweep touches it");
     assert.deepEqual(result.unrecognizedDirs, [foreign]);
     assert.equal(result.removed, 0);
@@ -771,7 +770,7 @@ test("L2 evicts oldest unpinned dirs over the directory cap and never evicts pin
       lastRequestAt: new Date(now - 60000).toISOString()
     });
 
-    const result = cleanupStaleWorktreeCaches({
+    const result = await cleanupStaleWorktreeCachesAsync({
       cacheBase,
       now,
       protectedRepoRoots: new Set([pinRoot]),
@@ -811,7 +810,7 @@ test("L2 byte cap evicts a large unpinned workspace before a small recent one", 
     await writeFile(path.join(cacheBase, "large", "workspace", "blob.bin"), Buffer.alloc(256 * 1024, 1));
     await writeFile(path.join(cacheBase, "small", "tiny.txt"), "x\n");
 
-    const result = cleanupStaleWorktreeCaches({
+    const result = await cleanupStaleWorktreeCachesAsync({
       cacheBase,
       now,
       unpinnedMaxDirs: 0,
@@ -835,7 +834,7 @@ test("dry-run reports removals without deleting directories or retired files", a
   try {
     await writeMeta(cacheBase, "dead", { repoRoot: "/tmp/java-lsp-dry-missing" });
     await writeFile(path.join(cacheBase, "dead", "source-index.meta.json"), "{}\n");
-    const result = cleanupStaleWorktreeCaches({ cacheBase, dryRun: true });
+    const result = await cleanupStaleWorktreeCachesAsync({ cacheBase, dryRun: true });
     assert.equal(result.removed, 1);
     assert.equal(existsSync(path.join(cacheBase, "dead")), true);
     assert.equal(existsSync(path.join(cacheBase, "dead", "source-index.meta.json")), true);
@@ -929,7 +928,7 @@ for (const explicit of [false, true]) {
       cacheBase, ...(explicit ? { leaseBase } : {}),
       protectedRepoRoots: new Set([pinned]), isAlive: (pid: number) => pid === process.pid
     };
-    const preview = cleanupStaleWorktreeCaches({ ...options, dryRun: true });
+    const preview = await cleanupStaleWorktreeCachesAsync({ ...options, dryRun: true });
     assert.deepEqual(preview.removedDirs, [path.join(cacheBase, "stale")]);
     assert.equal(preview.reclaimedLeases, 1);
     assert.ok(existsSync(path.join(leaseBase, dead)));
@@ -946,7 +945,7 @@ for (const explicit of [false, true]) {
   });
 }
 
-test("cleanupStaleWorktreeCaches removes dead runtime lease directories", async () => {
+test("cleanupStaleWorktreeCachesAsync removes dead runtime lease directories", async () => {
   const cacheBase = await mkdtemp(path.join(tmpdir(), "java-lsp-lease-gc-"));
   const leaseBase = path.join(cacheBase, "leases");
   const deadDir = path.join(leaseBase, "runtime", "familydead", "repodead", "token-dead");
@@ -958,7 +957,7 @@ test("cleanupStaleWorktreeCaches removes dead runtime lease directories", async 
     await mkdir(candidateDir, { recursive: true });
     await writeFile(path.join(deadDir, "metadata.json"), JSON.stringify({ pid: 1, ownerToken: "dead" }));
     await writeFile(path.join(liveDir, "metadata.json"), JSON.stringify({ pid: process.pid, ownerToken: "live" }));
-    const result = cleanupStaleWorktreeCaches({
+    const result = await cleanupStaleWorktreeCachesAsync({
       cacheBase,
       leaseBase,
       isAlive: pid => pid === process.pid
@@ -1062,11 +1061,9 @@ test("legacy semantic files survive expiration, quota pressure and missing metad
     }
     await writeFile(path.join(directory, "semantic-edges-v2.json.gz"), "rollback data");
   }
-  for (const clean of [cleanupStaleWorktreeCaches, cleanupStaleWorktreeCachesAsync]) {
-    const result = await clean({ cacheBase, now, noMetaGraceMs: 0, unpinnedMaxBytes: 1 });
-    assert.equal(result.removed, 0);
-    for (const name of entries) {
-      assert.equal(await readFile(path.join(cacheBase, name, "semantic-edges-v2.json.gz"), "utf8"), "rollback data");
-    }
+  const result = await cleanupStaleWorktreeCachesAsync({ cacheBase, now, noMetaGraceMs: 0, unpinnedMaxBytes: 1 });
+  assert.equal(result.removed, 0);
+  for (const name of entries) {
+    assert.equal(await readFile(path.join(cacheBase, name, "semantic-edges-v2.json.gz"), "utf8"), "rollback data");
   }
 });
