@@ -16,7 +16,7 @@ import { diagnosticsSchema, javaDiagnostics } from "./tools/diagnostics.js";
 import { JAVA_IMPACT_TOOL_DESCRIPTION, impactSchema, prepareJavaImpact } from "./tools/impact.js";
 import { javaRuntime, runtimeSchemaFor, type RuntimeArgs } from "./tools/runtime.js";
 import { isDiagnosticDetail } from "./tools/shared.js";
-import { javaStatusFromMemory, statusSchema, summarizeResourceStatus } from "./tools/status.js";
+import { javaStatusFromMemory, JDT_RETIREMENT_NOTE, statusSchema, summarizeResourceStatus } from "./tools/status.js";
 import { experimentalSymbolOpsFromEnvironment, prepareJavaSymbol, STATIC_QUERY_LIMIT_DESCRIPTION, symbolSchemaFor } from "./tools/symbol.js";
 import { logToolFailure } from "./log.js";
 import { noteTelemetryRequest, recordToolInvocation, withTelemetryRequestScope } from "./telemetry/impact-telemetry.js";
@@ -92,7 +92,7 @@ export function createMcpServer(
 
   register(track("java_status"), {
     title: "Java Status",
-    description: "Repo readiness. start=false reads memory only. On NOT_STARTED run the static query; follow retryAfterMs and nextAction during builds. start=true reports permanent JDT retirement.",
+    description: "Server or repo static readiness (memory only). On NOT_STARTED run the static query; follow retryAfterMs and nextAction during builds. start=true adds JDT retirement note.",
     inputSchema: statusSchema
   }, (args, signal) => javaStatusFor(args, signal));
 
@@ -152,23 +152,15 @@ export function createMcpServer(
 
   async function javaStatusFor(args: z.infer<z.ZodObject<typeof statusSchema>>, signal?: AbortSignal): Promise<unknown> {
     const hasSelector = Boolean(args.projectId || args.repoRoot || args.file);
-    if (!hasSelector && !args.start) {
+    if (!hasSelector) {
       noteTelemetryRequest({ scope: "daemon" });
-      if (transportMode === "streamable_http") {
-        return daemonStatus(application, await application.runtimes.indexStatus(), gitSha);
-      }
-      const registry = application.registry.status();
-      return {
-        server: {
-          name: "codex-java-lsp",
-          transport: transportMode,
-          activeRepos: application.runtimes.activeRepos().length
-        },
-        resource: application.runtimes.resourceStatus(),
-        aliases: application.registry.aliases(),
-        activeRepos: application.runtimes.activeRepos(),
-        ...(registry.lastReloadError ? { registry } : {})
-      };
+      return serverStatus(
+        application,
+        transportMode,
+        await application.runtimes.indexStatus(),
+        gitSha,
+        args.start ? JDT_RETIREMENT_NOTE : undefined
+      );
     }
     return application.runtimes.statusOnly(args, async state => ({
       ...javaStatusFromMemory(state, args),
@@ -299,14 +291,20 @@ function raceRequestAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promi
   });
 }
 
-function daemonStatus(application: JavaLspApplication, index: Awaited<ReturnType<JavaLspApplication["runtimes"]["indexStatus"]>>, buildSha: string): Record<string, unknown> {
+function serverStatus(
+  application: JavaLspApplication,
+  transportMode: McpTransportMode,
+  index: Awaited<ReturnType<JavaLspApplication["runtimes"]["indexStatus"]>>,
+  buildSha: string,
+  note?: string
+): Record<string, unknown> {
   const state = application.state();
   const resource = application.runtimes.resourceStatus();
   const registry = application.registry.status();
   return {
     server: {
       name: "codex-java-lsp",
-      transport: "streamable_http",
+      transport: transportMode,
       state: state.state,
       uptimeMs: state.uptimeMs,
       activeRequests: state.activeRequests,
@@ -322,7 +320,8 @@ function daemonStatus(application: JavaLspApplication, index: Awaited<ReturnType
       queued: index.scheduler.queued,
       queryWorkers: index.pool.workers,
       queryCounters: index.poolCounters
-    })
+    }),
+    ...(note ? { note } : {})
   };
 }
 

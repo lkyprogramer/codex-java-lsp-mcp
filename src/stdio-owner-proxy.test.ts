@@ -23,9 +23,11 @@ test("withLocalSelector makes stdio's local context explicit and keeps server-wi
   assert.deepEqual(argsOf(withLocalSelector(toolCall("java_impact", { files: ["a/B.java", "/abs/C.java"] }), cwd)), { files: ["/work/repo/a/B.java", "/abs/C.java"] });
   assert.deepEqual(argsOf(withLocalSelector(toolCall("java_impact", { anchors: [{ file: "D.java", line: 2 }] }), cwd)), { anchors: [{ file: "/work/repo/D.java", line: 2 }] });
   assert.deepEqual(argsOf(withLocalSelector(toolCall("java_impact", { files: [] }), cwd)), { files: [], repoRoot: cwd });
-  // Daemon-wide status and runtime-all stay daemon-wide; a starting status is repo-scoped.
+  // Daemon-wide status (including legacy start=true without selector) and runtime-all stay daemon-wide.
   assert.deepEqual(argsOf(withLocalSelector(toolCall("java_status", {}), cwd)), {});
-  assert.deepEqual(argsOf(withLocalSelector(toolCall("java_status", { start: true }), cwd)), { start: true, repoRoot: cwd });
+  assert.deepEqual(argsOf(withLocalSelector(toolCall("java_status", { start: true }), cwd)), { start: true });
+  assert.deepEqual(argsOf(withLocalSelector(toolCall("java_status", { repoRoot: "sub", start: true }), cwd)), { repoRoot: "/work/repo/sub", start: true });
+  assert.deepEqual(argsOf(withLocalSelector(toolCall("java_status", { file: "src/A.java", start: true }), cwd)), { file: "/work/repo/src/A.java", start: true });
   assert.deepEqual(argsOf(withLocalSelector(toolCall("java_runtime", { all: true }), cwd)), { all: true });
   assert.deepEqual(argsOf(withLocalSelector(toolCall("java_runtime", {}), cwd)), { repoRoot: cwd });
   // Anything that is not a tool call request is relayed untouched.

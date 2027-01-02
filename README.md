@@ -137,7 +137,7 @@ hook 行为：
 
 | 工具 | 行为 |
 | --- | --- |
-| `java_status` | 无仓库选择器时读取 daemon 状态。指定仓库时只读内存中的 workspace view、快照和索引准备状态。`start=true` 返回 `started:false` 和退役说明。用 `detail=summary` 看布局和代次，`detail=diagnostic` 取排障详情。 |
+| `java_status` | 无仓库选择器时在 `streamable_http` 与 `stdio` 上返回统一的 server 状态（`server`、`resource`、`index` 及按需 `registry`），不暴露本地 `aliases` 或路径。指定仓库时只读内存状态，默认 `detail=compact` 返回 `version: 3` 和派生的静态就绪 `state`（`READY`、`PREPARING`、`NOT_STARTED`、`UNAVAILABLE`），普通 `start=false` 不含旧版 `started`/`lsp`。`start=true` 不启动 runtime，附加 JDT 退役说明（带仓库选择器时同时保留退役元数据）。用 `detail=summary` 看布局和代次，`detail=diagnostic` 取排障详情。 |
 | `java_impact` | 用 `symbol`、`file`/`line`/`column` 或 `anchors[]` 生成静态候选与阅读计划。`auto`（默认）和 `fast` 均返回 `semantic.used=false`，原默认期限分别为 3 秒和 2 秒，`minimal` 的 `fast` 为 1.5 秒。`required` 返回 `JDT_REMOVED`。 |
 | `java_symbol` | 默认在提供 `query` 时查询静态声明。`detail=locate` 返回声明位置，`detail=compact` 保留 `symbolId`。`backend=jdt`、`operation=position`、`operation=references` 返回 `JDT_REMOVED`，包含根据文件位置推断 `position` 的旧调用。 |
 | `java_diagnostics` | 参数校验通过后返回 `JDT_REMOVED`。编译诊断可由项目自身的构建流程提供。 |

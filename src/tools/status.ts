@@ -11,15 +11,17 @@ import { indexPreparationStatus, type IndexPreparation } from "../runtime/index-
 import type { ToolContext } from "./context.js";
 import { compact, detailSchema, isDiagnosticDetail } from "./shared.js";
 
-const RETIREMENT_NOTE = "JDT LS is permanently retired. Use java_symbol or java_impact to query the static index.";
+export const JDT_RETIREMENT_NOTE = "JDT LS is permanently retired. Static queries (java_symbol or java_impact) prepare workspaces on demand.";
 const MEMORY_NOTE = "Status reads memory only. Run a static query to prepare an unstarted workspace.";
+
+type StaticStatusState = "READY" | "PREPARING" | "NOT_STARTED" | "UNAVAILABLE";
 
 export const statusSchema = {
   projectId: z.string().min(1).optional(),
   repoRoot: z.string().min(1).optional(),
   file: z.string().min(1).optional(),
   start: z.boolean().default(false).describe("Legacy JDT start flag. No runtime is started."),
-  detail: detailSchema.describe("compact (default, v2), summary (v1), diagnostic.")
+  detail: detailSchema.describe("compact (default, v3), summary, diagnostic.")
 };
 
 export function summarizeResourceStatus(resource: NonNullable<ToolContext["resource"]>): Record<string, unknown> {
@@ -31,9 +33,24 @@ export function summarizeResourceStatus(resource: NonNullable<ToolContext["resou
   };
 }
 
+function deriveStaticStatusState(labels: ViewLabels, indexPreparation?: IndexPreparation): StaticStatusState {
+  if (labels.state === "FRESH" || labels.state === "STALE") return "READY";
+  switch (indexPreparation?.state) {
+    case "BUILDING":
+    case "SCHEDULED":
+    case "RETRYING":
+      return "PREPARING";
+    case "UNAVAILABLE":
+      return "UNAVAILABLE";
+    case "NOT_STARTED":
+    default:
+      return "NOT_STARTED";
+  }
+}
+
 /**
  * java_status(start=false) (contract §2.6): only what this process already holds in memory. An
- * unknown repo is NOT_READY with no runtime; nothing is probed, scanned, read from an index or started.
+ * unknown repo is NOT_STARTED with no runtime; nothing is probed, scanned, read from an index or started.
  */
 export function javaStatusFromMemory(
   state: { resolved: ResolvedRepo; context?: ToolContext; labels: ViewLabels; javaIndex?: JavaIndexStatus; layout?: LayoutContext; indexPreparation?: IndexPreparation },
@@ -41,19 +58,19 @@ export function javaStatusFromMemory(
 ): Record<string, unknown> {
   const { resolved, context } = state;
   const runtime = context ? "ACTIVE" : "NONE";
-  const lsp = { enabled: false, reason: "JDT_REMOVED" };
-  const note = args.start ? RETIREMENT_NOTE : undefined;
+  const derivedState = deriveStaticStatusState(state.labels, state.indexPreparation);
+  const retirement = args.start ? { started: false, lsp: { enabled: false, reason: "JDT_REMOVED" } } : {};
+  const note = args.start ? JDT_RETIREMENT_NOTE : undefined;
   const indexPreparation = state.indexPreparation && indexPreparationStatus(resolved.repoRoot, state.indexPreparation);
   if (args.detail === undefined || args.detail === "compact") {
     const { labels, javaIndex } = state;
     return compact({
-      version: 2,
+      version: 3,
       repoRoot: resolved.repoRoot,
       repoHash: resolved.repoHash,
       runtime,
-      state: "NEW",
-      started: false,
-      lsp,
+      state: derivedState,
+      ...retirement,
       note,
       indexView: compact({ state: labels.state, snapshotId: labels.snapshotId }),
       indexPreparation,
@@ -62,15 +79,14 @@ export function javaStatusFromMemory(
     });
   }
   const full = compact({
-    state: "NEW",
-    started: false,
+    state: derivedState,
+    ...retirement,
     repoRoot: resolved.repoRoot,
     repoHash: resolved.repoHash,
     rootSource: resolved.rootSource,
     aliases: resolved.aliases,
     layoutProfile: resolved.layoutProfile,
     layout: state.layout,
-    lsp,
     runtime,
     indexView: state.labels,
     indexPreparation,
@@ -79,15 +95,14 @@ export function javaStatusFromMemory(
   });
   if (isDiagnosticDetail(args.detail)) return full;
   return compact({
-    state: "NEW",
-    started: false,
+    state: derivedState,
+    ...retirement,
     repoRoot: resolved.repoRoot,
     repoHash: resolved.repoHash,
     rootSource: resolved.rootSource,
     aliases: resolved.aliases,
     layoutProfile: resolved.layoutProfile,
     layout: state.layout && summarizeLayout(state.layout),
-    lsp,
     runtime,
     indexView: summarizeView(state.labels),
     note,

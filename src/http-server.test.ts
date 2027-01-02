@@ -529,11 +529,34 @@ test("two HTTP clients share one static runtime per root and isolate linked work
   assert.equal(daemon.state().state, "ready");
   assert.equal(application.runtimes.activeRepos().length, 2);
 
+  const serverStart = await secondClient.callTool({
+    name: "java_status", arguments: { start: true }
+  });
+  assert.equal(serverStart.isError, undefined);
+  const serverStartJson = toolJson(serverStart);
+  assert.equal((serverStartJson.server as { transport?: string }).transport, "streamable_http");
+  assert.match(String(serverStartJson.note), /permanently retired/);
+  assert.equal("aliases" in serverStartJson, false);
+  assert.equal("activeRepos" in serverStartJson, false);
+
+  const regularStatus = await secondClient.callTool({
+    name: "java_status", arguments: { repoRoot: secondRoot, start: false }
+  });
+  assert.equal(regularStatus.isError, undefined);
+  const regularJson = toolJson(regularStatus);
+  assert.equal(regularJson.version, 3);
+  assert.equal(Object.hasOwn(regularJson, "started"), false);
+  assert.equal(Object.hasOwn(regularJson, "lsp"), false);
+
   const status = await secondClient.callTool({
     name: "java_status", arguments: { repoRoot: secondRoot, start: true }
   });
   assert.equal(status.isError, undefined);
-  assert.equal(toolJson(status).started, false);
+  const statusJson = toolJson(status);
+  assert.equal(statusJson.version, 3);
+  assert.equal(statusJson.state, regularJson.state);
+  assert.equal(statusJson.started, false);
+  assert.match(String(statusJson.note), /permanently retired/);
 });
 
 test("HTTP java_status, /healthz, and /readyz surface active projects.json reload errors without leaking aliases or paths", async t => {

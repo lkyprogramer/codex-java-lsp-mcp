@@ -85,7 +85,7 @@ export function withLocalSelector(message: JSONRPCMessage, cwd: string): JSONRPC
     args.anchors = args.anchors.map(anchor => anchor && typeof anchor === "object" ? { ...anchor, file: absolute((anchor as { file?: unknown }).file) } : anchor);
   }
   const hasFile = args.file !== undefined || (Array.isArray(args.files) && args.files.length > 0) || (Array.isArray(args.anchors) && args.anchors.length > 0);
-  const serverWide = (SELECTOR_FREE_STATUS.has(params.name ?? "") && args.start !== true)
+  const serverWide = SELECTOR_FREE_STATUS.has(params.name ?? "")
     || (params.name === "java_runtime" && args.all === true);
   if (!hasFile && !serverWide) args.repoRoot = cwd;
   return { ...message, params: { ...params, arguments: args } } as JSONRPCMessage;

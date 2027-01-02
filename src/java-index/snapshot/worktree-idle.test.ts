@@ -289,7 +289,9 @@ test("48-hour GC unbinds one real linked worktree and its next static MCP query 
     await owner.sweep();
     assert.ok(owner.store.binding(workspaceId));
     now += 1;
-    assert.equal((await call("java_status", { start: false })).started, false);
+    const statusAfterIdle = await call("java_status", { start: false });
+    assert.equal(statusAfterIdle.state, "READY");
+    assert.equal(Object.hasOwn(statusAfterIdle, "started"), false);
     await writeFile(config, "{ invalid");
     await registry.reloadIfChanged();
     assert.ok(registry.status().lastReloadError);

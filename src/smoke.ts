@@ -21,6 +21,7 @@ type OwnerDaemonModule = { startOwnerDaemon(options: {
 
 const projectDir = path.resolve(import.meta.dirname, "..");
 const expectedTools = ["java_diagnostics", "java_impact", "java_runtime", "java_status", "java_symbol"];
+const VALID_STATUS_STATES = new Set(["READY", "PREPARING", "NOT_STARTED", "UNAVAILABLE"]);
 const serverJs = path.join(projectDir, "dist", "server.js");
 
 const { startOwnerDaemon } = await import(pathToFileURL(path.join(projectDir, "scripts", "owner-daemon.mjs")).href) as OwnerDaemonModule;
@@ -57,12 +58,28 @@ try {
   if (status.isError) {
     throw new Error(`java_status smoke failed: ${JSON.stringify(status.content)}`);
   }
+  const statusPayload = toolPayload(status);
+  if (statusPayload.version !== 3 || !VALID_STATUS_STATES.has(String(statusPayload.state))
+    || "started" in statusPayload || "lsp" in statusPayload) {
+    throw new Error(`java_status v3 smoke failed: ${JSON.stringify(status.content)}`);
+  }
+  const serverStart = await client.callTool({ name: "java_status", arguments: { start: true } });
+  if (serverStart.isError) {
+    throw new Error(`java_status selector-free start=true smoke failed: ${JSON.stringify(serverStart.content)}`);
+  }
+  const serverStartPayload = toolPayload(serverStart);
+  if (!serverStartPayload.server || !/permanently retired/.test(String(serverStartPayload.note))) {
+    throw new Error(`java_status selector-free start=true smoke failed: ${JSON.stringify(serverStart.content)}`);
+  }
   const retiredStart = await client.callTool({ name: "java_status", arguments: { repoRoot, start: true } });
   if (retiredStart.isError) {
     throw new Error(`java_status start=true smoke failed: ${JSON.stringify(retiredStart.content)}`);
   }
   const startPayload = toolPayload(retiredStart);
-  if (startPayload.started !== false || !/permanently retired/.test(String(startPayload.note))) {
+  const startLsp = startPayload.lsp as { enabled?: unknown; reason?: unknown } | undefined;
+  if (startPayload.version !== 3 || !VALID_STATUS_STATES.has(String(startPayload.state))
+    || startPayload.started !== false || startLsp?.reason !== "JDT_REMOVED"
+    || !/permanently retired/.test(String(startPayload.note))) {
     throw new Error(`java_status start=true smoke failed: ${JSON.stringify(retiredStart.content)}`);
   }
   const shutdown = await client.callTool({ name: "java_runtime", arguments: { repoRoot, action: "shutdown" } });

@@ -291,7 +291,9 @@ test("K25: static queries use the real MCP protocol with zero JDT launches", { t
   await fixture(t, async ({ call, query, launched }) => {
     assert.equal((await query({ query: "demo.WordService", searchMode: "exact" })).exact, "match");
     const status = await call("java_status", { detail: "diagnostic", start: false });
-    assert.equal(status.started, false);
+    assert.equal(status.state, "READY");
+    assert.equal(Object.hasOwn(status, "started"), false);
+    assert.equal(Object.hasOwn(status, "lsp"), false);
     assert.equal(status.javaIndex.state, "READY");
     assert.equal(existsSync(launched), false, "the forbidden JDT executable must never run");
   });

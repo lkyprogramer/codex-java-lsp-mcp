@@ -1104,7 +1104,10 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
         const statusCompact = await client.callTool({ name: "java_status", arguments: { repoRoot: root, start: false, detail: "compact" } });
         assert.equal(statusCompact.isError, undefined, toolText(statusCompact));
         const statusCompactJson = toolJson(statusCompact) as Record<string, unknown>;
-        assert.equal(statusCompactJson.version, 2);
+        assert.equal(statusCompactJson.version, 3);
+        assert.equal(statusCompactJson.state, "UNAVAILABLE");
+        assert.equal(Object.hasOwn(statusCompactJson, "started"), false, "java_status(start=false) must omit legacy started");
+        assert.equal(Object.hasOwn(statusCompactJson, "lsp"), false, "java_status(start=false) must omit legacy lsp");
         assert.equal(Object.hasOwn(statusCompactJson, "resource"), false, "java_status(start=false, detail=compact) must omit resource");
 
         // Retired calls are classified before a workspace can be created.
@@ -1147,12 +1150,25 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
         }
         assert.equal(runtimes.activeRepos().length, 0);
 
+        const serverStart = await client.callTool({ name: "java_status", arguments: { start: true } });
+        assert.equal(serverStart.isError, undefined, toolText(serverStart));
+        const serverStartJson = toolJson(serverStart);
+        assert.equal(serverStartJson.server.transport, transportMode);
+        assert.match(String(serverStartJson.note), /permanently retired/);
+        assert.equal("aliases" in serverStartJson, false);
+        assert.equal("activeRepos" in serverStartJson, false);
+        assert.equal(runtimes.activeRepos().length, 0);
+
         const start = await client.callTool({ name: "java_status", arguments: { repoRoot: root, start: true } });
         assert.equal(start.isError, undefined);
-        assert.equal(toolJson(start).started, false);
-        assert.deepEqual(toolJson(start).indexView, statusCompactJson.indexView);
-        assert.deepEqual(toolJson(start).indexPreparation, statusCompactJson.indexPreparation);
-        assert.match(String(toolJson(start).note), /permanently retired/);
+        const startJson = toolJson(start);
+        assert.equal(startJson.version, 3);
+        assert.equal(startJson.state, statusCompactJson.state);
+        assert.equal(startJson.started, false);
+        assert.deepEqual(startJson.lsp, { enabled: false, reason: "JDT_REMOVED" });
+        assert.deepEqual(startJson.indexView, statusCompactJson.indexView);
+        assert.deepEqual(startJson.indexPreparation, statusCompactJson.indexPreparation);
+        assert.match(String(startJson.note), /permanently retired/);
         assert.equal(runtimes.activeRepos().length, 0);
 
         for (const [name, args] of [
@@ -1185,6 +1201,66 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("stdio and streamable_http no-selector java_status share identical top-level schema without leaking aliases or paths", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-status-parity-"));
+  const secretRoot = path.join(root, "secret-repo");
+  const configPath = path.join(root, "projects.json");
+  await writeFile(configPath, JSON.stringify({ aliases: [{ id: "secret-alias", root: secretRoot, lspEnabled: false }] }));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const payloads: Record<McpTransportMode, Record<string, unknown>> = {} as Record<McpTransportMode, Record<string, unknown>>;
+  const startPayloads: Record<McpTransportMode, Record<string, unknown>> = {} as Record<McpTransportMode, Record<string, unknown>>;
+
+  for (const transportMode of ["stdio", "streamable_http"] as const) {
+    const owner = await IndexOwner.open({ cacheRoot: path.join(root, `cache-${transportMode}`), gc: false });
+    const application = new JavaLspApplication({
+      transportMode,
+      projectsConfigPath: configPath,
+      cacheJanitorIntervalMs: 0,
+      index: async () => owner,
+      cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] })
+    });
+    t.mock.method(application.runtimes, "indexStatus", async () => owner.status());
+    await application.initialize();
+    const session = await connect(application, `parity-${transportMode}`, { transportMode });
+    try {
+      const status = await session.client.callTool({ name: "java_status", arguments: {} });
+      assert.equal(status.isError, undefined, toolText(status));
+      const json = toolJson(status);
+      payloads[transportMode] = json;
+      assert.equal(json.server.transport, transportMode);
+      assert.equal(typeof json.server.buildSha, "string");
+      assert.equal(typeof json.server.state, "string");
+      assert.equal(typeof json.server.uptimeMs, "number");
+      assert.equal(typeof json.server.activeRequests, "number");
+      assert.equal(json.server.runtimeCount, 0);
+      assert.equal("aliases" in json, false);
+      assert.equal("activeRepos" in json, false);
+      assert.equal("registry" in json, false);
+      assert.equal(JSON.stringify(json).includes(secretRoot), false);
+      assert.equal(JSON.stringify(json).includes("secret-alias"), false);
+
+      const withStart = await session.client.callTool({ name: "java_status", arguments: { start: true } });
+      assert.equal(withStart.isError, undefined, toolText(withStart));
+      const startJson = toolJson(withStart);
+      startPayloads[transportMode] = startJson;
+      assert.equal(startJson.server.transport, transportMode);
+      assert.match(String(startJson.note), /permanently retired/);
+      assert.equal("aliases" in startJson, false);
+      assert.equal("activeRepos" in startJson, false);
+    } finally {
+      await session.client.close();
+      await application.close();
+      await owner.stop();
+    }
+  }
+
+  assert.deepEqual(Object.keys(payloads.stdio).sort(), Object.keys(payloads.streamable_http).sort());
+  assert.deepEqual(Object.keys(payloads.stdio).sort(), ["index", "resource", "server"]);
+  assert.deepEqual(Object.keys(startPayloads.stdio).sort(), Object.keys(startPayloads.streamable_http).sort());
+  assert.deepEqual(Object.keys(startPayloads.stdio).sort(), ["index", "note", "resource", "server"]);
 });
 
 test("stdio java_status attaches registry status only when a reload error is active", async t => {

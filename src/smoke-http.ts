@@ -22,6 +22,47 @@ const expectedTools = [
   "java_symbol"
 ];
 
+const VALID_STATUS_STATES = new Set(["READY", "PREPARING", "NOT_STARTED", "UNAVAILABLE"]);
+
+function assertServerStatus(result: unknown, expectRetirementNote: boolean, expectedBuildSha?: string): {
+  server?: { transport?: string; buildSha?: string; state?: string };
+} {
+  const res = result as { isError?: boolean };
+  if (res.isError) throw new Error(`java_status failed: ${toolText(result)}`);
+  const payload = JSON.parse(toolText(result)) as {
+    server?: { transport?: string; buildSha?: string; state?: string };
+    note?: unknown;
+  };
+  if (payload.server?.transport !== "streamable_http") {
+    throw new Error(`Unexpected MCP transport: ${payload.server?.transport ?? "missing"}`);
+  }
+  if (expectedBuildSha && payload.server?.buildSha !== expectedBuildSha) {
+    throw new Error(`Unexpected daemon build SHA: ${payload.server?.buildSha ?? "missing"}`);
+  }
+  if (expectRetirementNote && !/permanently retired/.test(String(payload.note))) {
+    throw new Error(`Expected selector-free java_status(start=true) retirement note: ${toolText(result)}`);
+  }
+  return payload;
+}
+
+function assertRepoStatus(result: unknown, start: boolean): void {
+  const res = result as { isError?: boolean };
+  if (res.isError) throw new Error(`repo-scoped java_status failed: ${toolText(result)}`);
+  const payload = JSON.parse(toolText(result)) as {
+    version?: unknown; state?: unknown; started?: unknown; lsp?: { reason?: unknown }; note?: unknown;
+  };
+  if (payload.version !== 3 || !VALID_STATUS_STATES.has(String(payload.state))) {
+    throw new Error(`Expected repo-scoped java_status v3 state: ${toolText(result)}`);
+  }
+  if (start) {
+    if (payload.started !== false || payload.lsp?.reason !== "JDT_REMOVED" || !/permanently retired/.test(String(payload.note))) {
+      throw new Error(`Expected repo-scoped java_status(start=true) retirement metadata: ${toolText(result)}`);
+    }
+  } else if ("started" in payload || "lsp" in payload) {
+    throw new Error(`Expected repo-scoped java_status(start=false) to omit legacy started/lsp: ${toolText(result)}`);
+  }
+}
+
 async function main(): Promise<void> {
   const options = parseSmokeArguments(process.argv.slice(2));
   assertLoopbackUrl(options.url);
@@ -33,33 +74,23 @@ async function main(): Promise<void> {
     if (JSON.stringify(tools) !== JSON.stringify(expectedTools)) {
       throw new Error(`Unexpected HTTP MCP tool list: ${tools.join(", ")}`);
     }
-    const status = await client.callTool({ name: "java_status", arguments: {} });
-    if (status.isError) {
-      throw new Error(`java_status failed: ${toolText(status)}`);
-    }
-    const payload = JSON.parse(toolText(status)) as {
-      server?: { transport?: string; buildSha?: string; state?: string };
-    };
-    if (payload.server?.transport !== "streamable_http") {
-      throw new Error(`Unexpected MCP transport: ${payload.server?.transport ?? "missing"}`);
-    }
-    if (options.expectedBuildSha && payload.server?.buildSha !== options.expectedBuildSha) {
-      throw new Error(`Unexpected daemon build SHA: ${payload.server?.buildSha ?? "missing"}`);
-    }
+    const payload = assertServerStatus(
+      await client.callTool({ name: "java_status", arguments: {} }),
+      false,
+      options.expectedBuildSha
+    );
+    assertServerStatus(
+      await client.callTool({ name: "java_status", arguments: { start: true } }),
+      true,
+      options.expectedBuildSha
+    );
     const selector = options.repoRoot ? { repoRoot: options.repoRoot } :
       options.projectId ? { projectId: options.projectId } : undefined;
     if (selector) {
-      const projectStatus = await client.callTool({
-        name: "java_status",
-        arguments: { ...selector, start: options.start }
-      });
-      if (projectStatus.isError) {
-        throw new Error(`repo-scoped java_status failed: ${toolText(projectStatus)}`);
-      }
-      const projectPayload = JSON.parse(toolText(projectStatus)) as { started?: unknown; note?: unknown };
-      if (projectPayload.started !== false || (options.start && !/permanently retired/.test(String(projectPayload.note)))) {
-        throw new Error("Expected repo-scoped java_status to report started=false.");
-      }
+      assertRepoStatus(
+        await client.callTool({ name: "java_status", arguments: { ...selector, start: options.start } }),
+        options.start
+      );
     }
     const retired = await client.callTool({
       name: "java_runtime",
