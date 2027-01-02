@@ -108,6 +108,11 @@ test("impact schema describes static behavior and the retired required policy", 
   assert.equal(impactSchema.semanticPolicy.description, IMPACT_SEMANTIC_POLICY_DESCRIPTION);
   assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /static index facts/);
   assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /Verify call sites in source/);
+  assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /planDegraded/);
+  assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /semantic\.completion/);
+  assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /PARTIAL_TIMEOUT/);
+  assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /PARTIAL_LIMIT/);
+  assert.match(IMPACT_DETAIL_DESCRIPTION, /omittedUnresolved/);
   const parsed = z.object(impactSchema).parse({
     file: "src/main/java/demo/Demo.java",
     line: 1,

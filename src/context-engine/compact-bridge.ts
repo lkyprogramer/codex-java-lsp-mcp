@@ -45,6 +45,7 @@ export function toCompactFromContract(contract: ContextContract, elapsedMs: numb
     },
     contexts,
     unresolved: contract.unresolved.map(item => item.role).slice(0, 3),
+    planDegraded: false,
     cost: { resultBytes: 0, readBytes: 0, estimatedTokens: 0, suppressedRawBytes: 0 },
     freshness: {
       coverage: contract.coverage === "COMPLETE" ? "COMPLETE" : "PARTIAL",
