@@ -20,7 +20,7 @@ type OwnerDaemonModule = { startOwnerDaemon(options: {
 }): Promise<OwnerDaemon> };
 
 const projectDir = path.resolve(import.meta.dirname, "..");
-const expectedTools = ["java_diagnostics", "java_impact", "java_runtime", "java_status", "java_symbol"];
+const expectedTools = ["java_impact", "java_status", "java_symbol"];
 const serverJs = path.join(projectDir, "dist", "server.js");
 
 const { startOwnerDaemon } = await import(pathToFileURL(path.join(projectDir, "scripts", "owner-daemon.mjs")).href) as OwnerDaemonModule;

@@ -63,29 +63,84 @@ export function experimentalSymbolOpsFromEnvironment(env: NodeJS.ProcessEnv = pr
 }
 
 /**
- * The registered java_symbol input. With the switch off (default) outline/evidence are not in the
- * operation enum and nearLine is not a field, so a hidden operation fails input validation before
- * the handler. The handler itself is unchanged.
+ * Advertised tools/list input schema for java_symbol.
+ * Default mode advertises only active query parameters; experimental mode adds outline/evidence and
+ * their active fields. Retired JDT fields are omitted from tools/list in both modes.
  */
-export function symbolSchemaFor(experimentalOps: boolean): typeof symbolSchema {
-  if (experimentalOps) return symbolSchema;
-  const { nearLine: _nearLine, ...shape } = symbolSchema;
-  // Registration-only narrowing: the handler accepts the wider type, the wire only the narrower one.
+export function symbolAdvertisedSchemaFor(experimentalOps: boolean): z.ZodRawShape {
+  const base = {
+    projectId: symbolSchema.projectId,
+    repoRoot: symbolSchema.repoRoot,
+    operation: experimentalOps
+      ? z.enum(["query", "evidence", "outline"]).optional().describe("Defaults to query when query is provided.")
+      : z.enum(["query"]).optional().describe("Defaults to query."),
+    query: symbolSchema.query,
+    limit: z.number().int().positive().max(DISCOVERY_MAX_LIMIT).optional()
+      .describe(experimentalOps
+        ? `1..${DISCOVERY_MAX_LIMIT} for static query/outline (default ${DISCOVERY_DEFAULT_LIMIT}).`
+        : `1..${DISCOVERY_MAX_LIMIT} for static query (default ${DISCOVERY_DEFAULT_LIMIT}).`),
+    module: symbolSchema.module,
+    sourceSet: symbolSchema.sourceSet,
+    searchMode: symbolSchema.searchMode,
+    terms: symbolSchema.terms,
+    preview: symbolSchema.preview,
+    detail: symbolSchema.detail
+  };
+  if (!experimentalOps) return base;
   return {
-    ...shape,
-    operation: z.enum(["query", "position", "references"]).optional().describe("Defaults to query when query is provided. Position and references are retired."),
-    limit: z.number().int().positive().max(SYMBOL_LIMIT_MAX).optional()
-      .describe(`1..${DISCOVERY_MAX_LIMIT} for static query (default ${DISCOVERY_DEFAULT_LIMIT}); 1..${SYMBOL_LIMIT_MAX} accepted for legacy requests.`),
+    ...base,
     symbolId: z.string().min(1).max(4096).optional()
-      .describe("Legacy position and references selector. Use this ID with java_impact symbol.")
-  } as unknown as typeof symbolSchema;
+      .describe("A declaration.symbolId from an earlier query for operation=evidence."),
+    file: symbolSchema.file,
+    line: symbolSchema.line,
+    nearLine: symbolSchema.nearLine,
+    column: symbolSchema.column
+  };
+}
+
+const defaultCallSymbolSchema = z.object({
+  projectId: symbolSchema.projectId,
+  repoRoot: symbolSchema.repoRoot,
+  operation: z.enum(["query", "position", "references"]).optional(),
+  query: symbolSchema.query,
+  symbolId: symbolSchema.symbolId,
+  file: symbolSchema.file,
+  line: symbolSchema.line,
+  column: symbolSchema.column,
+  limit: symbolSchema.limit,
+  semanticTimeoutMs: symbolSchema.semanticTimeoutMs,
+  includeDeclaration: symbolSchema.includeDeclaration,
+  positionsPerFile: symbolSchema.positionsPerFile,
+  module: symbolSchema.module,
+  layer: symbolSchema.layer,
+  sourceSet: symbolSchema.sourceSet,
+  backend: symbolSchema.backend,
+  searchMode: symbolSchema.searchMode,
+  terms: symbolSchema.terms,
+  preview: symbolSchema.preview,
+  detail: symbolSchema.detail
+});
+
+const experimentalCallSymbolSchema = z.object(symbolSchema);
+
+/**
+ * Call-time validation schema for java_symbol. With the switch off (default) outline/evidence are
+ * not in the operation enum and nearLine is not a field, so hidden experimental operations fail
+ * input validation before the handler while legacy JDT calls still reach retirement handlers.
+ */
+export function symbolCallSchemaFor(experimentalOps: boolean): typeof experimentalCallSymbolSchema | typeof defaultCallSymbolSchema {
+  return experimentalOps ? experimentalCallSymbolSchema : defaultCallSymbolSchema;
 }
 
 type SymbolArgs = z.infer<z.ZodObject<typeof symbolSchema>>;
 type SymbolRequest = Pick<RequestContext, "budget"> & Partial<Pick<RequestContext, "negativeLookupAllowed">>;
 
 /** Resolve and validate the route before the runtime manager can start preparing an index. */
-export function prepareJavaSymbol(args: SymbolArgs): (context: ToolContext, request?: SymbolRequest) => Promise<unknown> {
+export function prepareJavaSymbol(
+  args: SymbolArgs,
+  options: { experimentalSymbolOps?: boolean } = {}
+): (context: ToolContext, request?: SymbolRequest) => Promise<unknown> {
+  const experimentalSymbolOps = options.experimentalSymbolOps ?? false;
   const operation = args.operation ?? (args.query ? "query" : "position");
   if (args.detail === "locate" && (operation !== "query" || args.backend === "jdt")) {
     throw new JavaIntelligenceError("INVALID_INPUT", 'detail=locate is only supported for static operation=query; use detail="compact", "summary", or "diagnostic" instead.');
@@ -98,9 +153,9 @@ export function prepareJavaSymbol(args: SymbolArgs): (context: ToolContext, requ
   if (args.nearLine !== undefined) {
     throw new JavaIntelligenceError("INVALID_INPUT", "nearLine belongs to operation=outline only.");
   }
-  if (args.symbolId !== undefined) validateSymbolIdArg(args, operation);
+  if (args.symbolId !== undefined) validateSymbolIdArg(args, operation, experimentalSymbolOps);
   if (operation === "query") {
-    const query = validateQueryArgs(args);
+    const query = validateQueryArgs(args, experimentalSymbolOps);
     return (context, request) => javaSymbolQuery(context, args, query, request);
   }
   if (args.symbolId === undefined && (!args.file || !args.line || !args.column)) {
@@ -117,7 +172,7 @@ export function prepareJavaSymbol(args: SymbolArgs): (context: ToolContext, requ
   return (context, request) => javaSymbolEvidence(context, args, request);
 }
 
-function validateQueryArgs(args: SymbolArgs): string {
+function validateQueryArgs(args: SymbolArgs, experimentalSymbolOps: boolean): string {
   const query = args.query;
   if (!query) {
     throw new JavaIntelligenceError("INVALID_INPUT", `java_symbol operation=query requires query. ${SYMBOL_QUERY_EXAMPLE}`);
@@ -130,8 +185,9 @@ function validateQueryArgs(args: SymbolArgs): string {
     throw retiredSymbolRequest();
   }
   if (args.line !== undefined || args.column !== undefined) {
-    throw new JavaIntelligenceError("INVALID_INPUT",
-      `line and column are for operation=evidence. Omit them from a text query. ${SYMBOL_QUERY_EXAMPLE}`);
+    throw new JavaIntelligenceError("INVALID_INPUT", experimentalSymbolOps
+      ? `line and column are for operation=evidence. Omit them from a text query. ${SYMBOL_QUERY_EXAMPLE}`
+      : `line and column are not supported for operation=query. Omit them from a text query, or use java_impact for file/line/column analysis. ${SYMBOL_QUERY_EXAMPLE}`);
   }
   if (args.layer !== undefined) {
     throw new JavaIntelligenceError("INVALID_INPUT", "java_symbol operation=query scopes by module and sourceSet only.");
@@ -139,10 +195,11 @@ function validateQueryArgs(args: SymbolArgs): string {
   return query;
 }
 
-function validateSymbolIdArg(args: SymbolArgs, operation: "query" | "evidence" | "position" | "references"): void {
+function validateSymbolIdArg(args: SymbolArgs, operation: "query" | "evidence" | "position" | "references", experimentalSymbolOps: boolean): void {
   if (operation === "query" || args.file !== undefined || args.line !== undefined || args.column !== undefined) {
-    throw new JavaIntelligenceError("INVALID_INPUT",
-      'symbolId replaces file/line/column for evidence and legacy position/references. Example when enabled: {"operation":"evidence","symbolId":"jsym:mac1:..."}.');
+    throw new JavaIntelligenceError("INVALID_INPUT", experimentalSymbolOps
+      ? 'symbolId replaces file/line/column for evidence and legacy position/references. Example when enabled: {"operation":"evidence","symbolId":"jsym:mac1:..."}.'
+      : 'symbolId is not supported for operation=query or with file/line/column. Use {"operation":"query","query":"OrderService#create"} or pass symbolId to java_impact symbol.');
   }
   if (!args.symbolId || !isSymbolIdLike(args.symbolId)) {
     throw new JavaIntelligenceError("INVALID_INPUT", 'symbolId takes an id from java_symbol results; to look a name up use {"operation":"query","query":"OrderService#create"}.');

@@ -22,6 +22,14 @@ export const statusSchema = {
   detail: detailSchema.describe("compact (default, v2), summary (v1), diagnostic.")
 };
 
+/** Advertised tools/list input schema: omits the legacy JDT `start` flag while call-time validation still accepts it. */
+export const statusAdvertisedSchema = {
+  projectId: statusSchema.projectId,
+  repoRoot: statusSchema.repoRoot,
+  file: statusSchema.file,
+  detail: statusSchema.detail
+};
+
 export function summarizeResourceStatus(resource: NonNullable<ToolContext["resource"]>): Record<string, unknown> {
   return {
     maxRuntimeEntries: resource.maxRuntimeEntries,

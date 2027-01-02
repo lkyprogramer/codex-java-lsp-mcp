@@ -13,23 +13,27 @@ import { JavaIntelligenceError, type JavaIntelligenceErrorCode } from "./runtime
 import { IndexNotReadyError, withIndexReadiness } from "./runtime/index-readiness.js";
 import type { RequestContext } from "./runtime/request-context.js";
 import { diagnosticsSchema, javaDiagnostics } from "./tools/diagnostics.js";
-import { JAVA_IMPACT_TOOL_DESCRIPTION, impactSchema, prepareJavaImpact } from "./tools/impact.js";
+import { JAVA_IMPACT_TOOL_DESCRIPTION, impactAdvertisedSchema, impactSchema, prepareJavaImpact } from "./tools/impact.js";
 import { javaRuntime, runtimeSchemaFor, type RuntimeArgs } from "./tools/runtime.js";
 import { isDiagnosticDetail } from "./tools/shared.js";
-import { javaStatusFromMemory, statusSchema, summarizeResourceStatus } from "./tools/status.js";
-import { experimentalSymbolOpsFromEnvironment, prepareJavaSymbol, STATIC_QUERY_LIMIT_DESCRIPTION, symbolSchemaFor } from "./tools/symbol.js";
+import { javaStatusFromMemory, statusAdvertisedSchema, statusSchema, summarizeResourceStatus } from "./tools/status.js";
+import {
+  experimentalSymbolOpsFromEnvironment,
+  prepareJavaSymbol,
+  STATIC_QUERY_LIMIT_DESCRIPTION,
+  symbolAdvertisedSchemaFor,
+  symbolCallSchemaFor
+} from "./tools/symbol.js";
 import { logToolFailure } from "./log.js";
 import { noteTelemetryRequest, recordToolInvocation, withTelemetryRequestScope } from "./telemetry/impact-telemetry.js";
 
 export type McpTransportMode = "stdio" | "streamable_http";
 
-/** Public MCP tool surface. java_impact is the current compact chain. The legacy java_context handler was removed in M3 T12 (single main line). */
+/** Public MCP tool surface advertised in tools/list. Retired JDT tools stay callable via hidden shims. */
 export const PUBLIC_JAVA_TOOLS = [
   "java_status",
   "java_impact",
-  "java_symbol",
-  "java_diagnostics",
-  "java_runtime"
+  "java_symbol"
 ] as const;
 
 export type PublicJavaTool = (typeof PUBLIC_JAVA_TOOLS)[number];
@@ -41,19 +45,12 @@ export type McpServerFactoryOptions = {
 };
 
 const SYMBOL_DESCRIPTION_HEAD = "operation=query: static discovery over the on-disk index. " + STATIC_QUERY_LIMIT_DESCRIPTION + ". Use code words, terms, module/sourceSet, or Owner#method(Type,...). searchMode=exact excludes fuzzy/table fallback. preview=head|window|none. detail=compact keeps symbolId for follow-ups, locate omits IDs. Both use v2: fileIndex indexes files from zero; same-file evidence inherits path/hash. PARTIAL or NOT_READY cannot prove absence. ";
-const SYMBOL_DESCRIPTION_EXPERIMENTAL = "operation=evidence (explicit): hash-verified source units for a located Java type/method (file/line/column or symbolId): its declaration (whole method, or head plus a window around the line when large) and linked MyBatis XML, max 8 units/80 lines/16000 bytes; complete describes a source unit, not task coverage; no JDT. operation=outline: file (+ optional nearLine, limit 1..20 default 8) returns type/constructor/method/field declarations with public identities, line ranges and compact signatures. Selects nearest to nearLine, then returns in source order. detail=diagnostic adds preparation time and omission counts; no JDT. ";
-const SYMBOL_DESCRIPTION_TAIL = "backend=jdt and operations position and references are retired. Use java_impact for static candidates.";
+const SYMBOL_DESCRIPTION_EXPERIMENTAL = "operation=evidence (explicit): hash-verified source units for a located Java type/method (file/line/column or symbolId): its declaration (whole method, or head plus a window around the line when large) and linked MyBatis XML, max 8 units/80 lines/16000 bytes; complete describes a source unit, not task coverage. operation=outline: file (+ optional nearLine, limit 1..20 default 8) returns type/constructor/method/field declarations with public identities, line ranges and compact signatures. Selects nearest to nearLine, then returns in source order. detail=diagnostic adds preparation time and omission counts. ";
+const SYMBOL_DESCRIPTION_TAIL = "Use java_impact for static candidates.";
 
 /** java_symbol tools/list text: outline/evidence are described only when they are registered. */
 export function javaSymbolDescription(experimentalOps: boolean): string {
   return SYMBOL_DESCRIPTION_HEAD + (experimentalOps ? SYMBOL_DESCRIPTION_EXPERIMENTAL : "") + SYMBOL_DESCRIPTION_TAIL;
-}
-
-/** java_runtime tools/list text: omits all=true on streamable_http where global shutdown is disallowed. */
-export function javaRuntimeDescription(transportMode: McpTransportMode): string {
-  return transportMode === "streamable_http"
-    ? "Legacy restart, shutdown and clearCache controls are retired."
-    : "Legacy restart, shutdown (including all=true) and clearCache controls are retired.";
 }
 
 type ToolResult = {
@@ -92,16 +89,18 @@ export function createMcpServer(
 
   register(track("java_status"), {
     title: "Java Status",
-    description: "Repo readiness. start=false reads memory only. On NOT_STARTED run the static query; follow retryAfterMs and nextAction during builds. start=true reports permanent JDT retirement.",
-    inputSchema: statusSchema
+    description: "Repo readiness from memory only. On NOT_STARTED run the static query; follow retryAfterMs and nextAction during builds.",
+    inputSchema: statusAdvertisedSchema,
+    callSchema: statusSchema
   }, (args, signal) => javaStatusFor(args, signal));
 
   register(track("java_impact"), {
     title: "Java Impact",
     description: JAVA_IMPACT_TOOL_DESCRIPTION,
-    // Omit legacy `anchorRole` and `verbosity` from tools/list properties while allowing them
-    // through to readLegacyProfile / readLegacyAnchorRoles / readLegacyVerbosity in javaImpact.
-    inputSchema: z.looseObject(impactSchema)
+    // Omit legacy `anchorRole`, `verbosity`, and `semanticPolicy="required"` from tools/list
+    // while allowing them through call-time validation to compatibility handlers in javaImpact.
+    inputSchema: impactAdvertisedSchema,
+    callSchema: z.looseObject(impactSchema)
   }, async (args, signal) => {
     const handler = await validateRetiredSelector(args, () => prepareJavaImpact(args));
     return withContext(args, handler, {
@@ -118,31 +117,28 @@ export function createMcpServer(
   register(track("java_symbol"), {
     title: "Java Symbol",
     description: javaSymbolDescription(experimentalSymbolOps),
-    inputSchema: symbolSchemaFor(experimentalSymbolOps)
+    inputSchema: symbolAdvertisedSchemaFor(experimentalSymbolOps),
+    callSchema: symbolCallSchemaFor(experimentalSymbolOps)
   }, async (args, signal) => {
-    const handler = await validateRetiredSelector(args, () => prepareJavaSymbol(args));
+    const handler = await validateRetiredSelector(args, () => prepareJavaSymbol(args, { experimentalSymbolOps }));
     return withContext(args, handler, {
       requestOptions: { mode: "balanced", semanticPolicy: "auto", deadlineMs: 15000 },
       signal
     });
   });
 
-  register(track("java_diagnostics"), {
-    title: "Java Diagnostics",
-    description: "JDT diagnostics are retired. Use your project's build for compiler diagnostics.",
-    inputSchema: diagnosticsSchema
-  }, async args => {
+  // Hidden call-time shims for retired JDT tools: omitted from tools/list while still validating
+  // selectors and returning JDT_REMOVED (and transport-specific guards) on direct tools/call.
+  registerHidden("java_diagnostics", diagnosticsSchema, async args => {
     await application.resolver.validateSelector(args);
     return javaDiagnostics();
   });
 
-  register(track("java_runtime"), {
-    title: "Java Runtime",
-    description: javaRuntimeDescription(transportMode),
-    // On streamable_http, omit `all` from tools/list properties while allowing legacy `all: true`
-    // through to the defensive guard in runtimeFor.
-    inputSchema: transportMode === "streamable_http" ? z.looseObject(runtimeSchemaFor(false)) : runtimeSchemaFor(true)
-  }, async args => runtimeFor(args));
+  registerHidden(
+    "java_runtime",
+    transportMode === "streamable_http" ? z.looseObject(runtimeSchemaFor(false)) : runtimeSchemaFor(true),
+    async args => runtimeFor(args)
+  );
 
   if (registered.join("\0") !== PUBLIC_JAVA_TOOLS.join("\0")) {
     throw new Error(`MCP registration drifted from PUBLIC_JAVA_TOOLS: ${registered.join(",")}`);
@@ -217,17 +213,38 @@ export function createMcpServer(
       { ...options, observeStaticRead: true });
   }
 
-  function register<T extends z.ZodRawShape>(
+  function register<A extends z.ZodRawShape, C extends z.ZodRawShape>(
     name: string,
-    config: { title: string; description: string; inputSchema: T | z.ZodObject<T> },
-    handler: (args: z.infer<z.ZodObject<T>>, signal?: AbortSignal) => Promise<unknown>
+    config: { title: string; description: string; inputSchema: A | z.ZodObject<A>; callSchema: C | z.ZodObject<C> },
+    handler: (args: z.infer<z.ZodObject<C>>, signal?: AbortSignal) => Promise<unknown>
   ): void {
-    const callback = (args: unknown, extra: { signal?: AbortSignal }): Promise<ToolResult> =>
+    const callback = makeToolCallback(name, handler);
+    const { callSchema, ...advertisedConfig } = config;
+    server.registerTool(name, advertisedConfig as any, callback as any);
+    const schema = callSchema instanceof z.ZodObject ? callSchema : z.object(callSchema);
+    toolHandlers.set(name, { schema, callback });
+  }
+
+  function registerHidden<C extends z.ZodRawShape>(
+    name: string,
+    callSchema: C | z.ZodObject<C>,
+    handler: (args: z.infer<z.ZodObject<C>>, signal?: AbortSignal) => Promise<unknown>
+  ): void {
+    const callback = makeToolCallback(name, handler);
+    const schema = callSchema instanceof z.ZodObject ? callSchema : z.object(callSchema);
+    toolHandlers.set(name, { schema, callback });
+  }
+
+  function makeToolCallback<T>(
+    name: string,
+    handler: (args: T, signal?: AbortSignal) => Promise<unknown>
+  ): (args: unknown, extra: { signal?: AbortSignal }) => Promise<ToolResult> {
+    return (args: unknown, extra: { signal?: AbortSignal }): Promise<ToolResult> =>
       withTelemetryRequestScope(async () => {
         const started = performance.now();
         try {
           // Drain tracks the underlying work. Telemetry ends when the caller receives a result or cancellation.
-          const operation = application.runRequest(() => handler(args as z.infer<z.ZodObject<T>>, extra.signal));
+          const operation = application.runRequest(() => handler(args as T, extra.signal));
           void operation.catch(() => undefined);
           const value = await raceRequestAbort(operation, extra.signal);
           const endedAt = performance.now();
@@ -256,9 +273,6 @@ export function createMcpServer(
           return errorResult(error);
         }
       });
-    server.registerTool(name, config as any, callback as any);
-    const schema = config.inputSchema instanceof z.ZodObject ? config.inputSchema : z.object(config.inputSchema);
-    toolHandlers.set(name, { schema, callback });
   }
 }
 

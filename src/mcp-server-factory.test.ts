@@ -11,7 +11,7 @@ import { JavaLspApplication } from "./application.js";
 import { readFileSync } from "node:fs";
 import type { ImpactOptions, ImpactResult } from "./agent-types.js";
 import { JAVA_IMPACT_TOOL_DESCRIPTION } from "./tools/impact.js";
-import { createMcpServer, javaRuntimeDescription, javaSymbolDescription, PUBLIC_JAVA_TOOLS, type McpTransportMode } from "./mcp-server-factory.js";
+import { createMcpServer, javaSymbolDescription, PUBLIC_JAVA_TOOLS, type McpTransportMode } from "./mcp-server-factory.js";
 import { experimentalSymbolOpsFromEnvironment } from "./tools/symbol.js";
 import { AliasRegistry } from "./alias-registry.js";
 import { RepoResolver } from "./repo-resolver.js";
@@ -26,12 +26,14 @@ import { deferred } from "./test-support/deferred.test.js";
 
 const expectedTools = [...PUBLIC_JAVA_TOOLS].sort();
 
-test("PUBLIC_JAVA_TOOLS drops java_context after L1 kill and keeps java_impact", () => {
+test("PUBLIC_JAVA_TOOLS advertises only active tools and omits retired JDT tools", () => {
   const names: string[] = [...PUBLIC_JAVA_TOOLS];
   assert.deepEqual([...PUBLIC_JAVA_TOOLS].sort(), expectedTools);
   assert.equal(names.includes("java_context"), false);
+  assert.equal(names.includes("java_diagnostics"), false);
+  assert.equal(names.includes("java_runtime"), false);
   assert.equal(PUBLIC_JAVA_TOOLS.includes("java_impact"), true);
-  assert.equal(PUBLIC_JAVA_TOOLS.length, 5);
+  assert.equal(PUBLIC_JAVA_TOOLS.length, 3);
 });
 
 test("production MCP factory, java_impact, and java_context do not read JAVA_LSP_ENGINE", () => {
@@ -72,20 +74,21 @@ test("java_impact tools/list describes static evidence and the compatibility pol
     assert.match(instructions, /classpath:/);
     assert.match(instructions, /incoming callers.*owner type.*call expressions.*overload/);
     assert.match(status?.description ?? "", /NOT_STARTED.*static query/);
+    assert.doesNotMatch(status?.description ?? "", /start=|JDT/);
+    assert.equal(Object.hasOwn(status?.inputSchema?.properties ?? {}, "start"), false, "java_status omits legacy start from tools/list");
     const impact = listed.tools.find(tool => tool.name === "java_impact");
     const symbol = listed.tools.find(tool => tool.name === "java_symbol");
     assert.equal(impact?.description, JAVA_IMPACT_TOOL_DESCRIPTION);
     assert.match(impact?.description ?? "", /static index facts/);
     assert.match(symbol?.description ?? "", /static discovery over the on-disk index/);
-    assert.match(symbol?.description ?? "", /backend=jdt/);
-    // MAC-13: every input the descriptions teach exists in the schema.
+    assert.doesNotMatch(symbol?.description ?? "", /backend=jdt|JDT/);
     assert.match(impact?.description ?? "", /symbol/);
     assert.ok(impact?.inputSchema?.properties?.symbol, "java_impact schema has symbol");
-    assert.match(symbol?.description ?? "", /symbolId/);
-    assert.ok(symbol?.inputSchema?.properties?.symbolId, "java_symbol schema has symbolId");
-    const policy = JSON.stringify(impact?.inputSchema?.properties?.semanticPolicy ?? {});
-    assert.match(policy, /required is retired/);
-    assert.match(policy, /semantic\.used=false/);
+    assert.equal(Object.hasOwn(symbol?.inputSchema?.properties ?? {}, "symbolId"), false, "java_symbol omits symbolId in default mode");
+    const policy = impact?.inputSchema?.properties?.semanticPolicy as { enum?: string[]; description?: string } | undefined;
+    assert.deepEqual(policy?.enum, ["auto", "fast"]);
+    assert.doesNotMatch(policy?.description ?? "", /required/);
+    assert.match(policy?.description ?? "", /semantic\.used=false/);
   } finally {
     await session.client.close();
     await application.close();
@@ -193,22 +196,44 @@ test("java_symbol hides outline/evidence by default and exposes them only behind
   };
   try {
     const off = await symbolTool(false);
-    const offOps = (off.tool?.inputSchema?.properties?.operation as { enum?: string[] } | undefined)?.enum;
-    assert.deepEqual(offOps, ["query", "position", "references"]);
-    assert.equal(off.tool?.inputSchema?.properties?.nearLine, undefined);
+    const offProps = (off.tool?.inputSchema?.properties ?? {}) as Record<string, { enum?: string[]; maximum?: number }>;
+    const offOps = offProps.operation?.enum;
+    assert.deepEqual(offOps, ["query"]);
+    assert.equal(offProps.limit?.maximum, 20);
+    for (const omitted of ["backend", "semanticTimeoutMs", "includeDeclaration", "positionsPerFile", "layer", "file", "line", "column", "nearLine", "symbolId"]) {
+      assert.equal(Object.hasOwn(offProps, omitted), false, `default java_symbol must omit ${omitted} from tools/list`);
+    }
     assert.equal(off.tool?.description, javaSymbolDescription(false));
-    assert.doesNotMatch(off.tool?.description ?? "", /operation=(outline|evidence)/);
-    assert.doesNotMatch(JSON.stringify(off.tool?.inputSchema ?? {}), /outline|evidence\/references/);
+    assert.doesNotMatch(off.tool?.description ?? "", /operation=(outline|evidence)|backend=jdt|JDT/);
+    assert.doesNotMatch(JSON.stringify(off.tool?.inputSchema ?? {}), /outline|evidence|position|references|backend/);
     for (const operation of ["outline", "evidence"]) {
       const rejected = await off.client.callTool({ name: "java_symbol", arguments: { repoRoot: root, operation, file: "A.java", line: 1, column: 1 } });
       assert.equal(rejected.isError, true, `${operation} is not callable while hidden`);
       assert.match(toolText(rejected), /Input validation error/, `${operation} is rejected by the registered schema, not by the handler`);
     }
+    for (const invalidArgs of [
+      { repoRoot: root, query: "Demo", line: 1, column: 2 },
+      { repoRoot: root, query: "Demo", symbolId: "jsym:mac1:demo" },
+      { repoRoot: root, file: "A.java", line: 1, column: 2, symbolId: "jsym:mac1:demo" }
+    ]) {
+      const rejected = await off.client.callTool({ name: "java_symbol", arguments: invalidArgs });
+      assert.equal(rejected.isError, true);
+      assert.deepEqual(rejected._meta, { errorCode: "INVALID_INPUT" });
+      assert.doesNotMatch(toolText(rejected), /operation=evidence|operation":"evidence/);
+    }
     const on = await symbolTool(true);
-    const onOps = (on.tool?.inputSchema?.properties?.operation as { enum?: string[] } | undefined)?.enum;
-    assert.deepEqual(onOps, ["query", "position", "references", "evidence", "outline"]);
-    assert.ok(on.tool?.inputSchema?.properties?.nearLine, "nearLine is registered with outline");
+    const onProps = (on.tool?.inputSchema?.properties ?? {}) as Record<string, { enum?: string[]; maximum?: number }>;
+    const onOps = onProps.operation?.enum;
+    assert.deepEqual(onOps, ["query", "evidence", "outline"]);
+    assert.equal(onProps.limit?.maximum, 20);
+    for (const active of ["file", "line", "column", "nearLine", "symbolId"]) {
+      assert.ok(onProps[active], `experimental java_symbol must advertise ${active}`);
+    }
+    for (const retired of ["backend", "semanticTimeoutMs", "includeDeclaration", "positionsPerFile", "layer"]) {
+      assert.equal(Object.hasOwn(onProps, retired), false, `experimental java_symbol must omit retired ${retired}`);
+    }
     assert.equal(on.tool?.description, javaSymbolDescription(true));
+    assert.doesNotMatch(on.tool?.description ?? "", /JDT|backend=jdt/);
     assert.match(on.tool?.description ?? "", /operation=evidence \(explicit\)[\s\S]*operation=outline/);
   } finally {
     await application.close();
@@ -1055,22 +1080,19 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
         }
 
         const byName = new Map(listed.tools.map(tool => [tool.name, tool]));
-        const runtime = byName.get("java_runtime");
-        assert.ok(runtime, "java_runtime must be registered");
-        assert.equal(runtime.description, javaRuntimeDescription(transportMode));
-        const runtimeProps = runtime.inputSchema.properties as Record<string, { description?: string }>;
+        assert.equal(byName.has("java_diagnostics"), false, "java_diagnostics must be omitted from tools/list");
+        assert.equal(byName.has("java_runtime"), false, "java_runtime must be omitted from tools/list");
         if (transportMode === "streamable_http") {
-          assert.equal(Object.hasOwn(runtimeProps, "all"), false);
-          assert.doesNotMatch(runtime.description ?? "", /all=true/);
+          const shutdownAll = await client.callTool({ name: "java_runtime", arguments: { action: "shutdown", all: true } });
+          assert.equal(shutdownAll.isError, true, toolText(shutdownAll));
+          assert.deepEqual(shutdownAll._meta, { errorCode: "INVALID_INPUT" });
         } else {
-          assert.equal(Object.hasOwn(runtimeProps, "all"), true);
-          assert.match(runtime.description ?? "", /all=true/);
           const shutdownAll = await client.callTool({ name: "java_runtime", arguments: { action: "shutdown", all: true } });
           assert.equal(shutdownAll.isError, true, toolText(shutdownAll));
           assert.deepEqual(shutdownAll._meta, { errorCode: "JDT_REMOVED" });
         }
 
-        for (const name of ["java_status", "java_impact", "java_diagnostics", "java_runtime", "java_symbol"] as const) {
+        for (const name of ["java_status", "java_impact", "java_symbol"] as const) {
           const tool = byName.get(name);
           assert.ok(tool, `${name} must be registered`);
           const props = tool.inputSchema.properties as Record<string, { description?: string; enum?: string[] }>;
@@ -1082,8 +1104,10 @@ test("MCP schema contracts align with runtime behavior across stdio and streamab
 
         const symbol = byName.get("java_symbol");
         assert.ok(symbol, "java_symbol must be registered");
-        const symbolProps = symbol.inputSchema.properties as Record<string, { description?: string; enum?: string[] }>;
-        assert.match(symbolProps.limit?.description ?? "", /1\.\.20[\s\S]*1\.\.300/);
+        const symbolProps = symbol.inputSchema.properties as Record<string, { description?: string; enum?: string[]; maximum?: number }>;
+        assert.equal(symbolProps.limit?.maximum, 20);
+        assert.match(symbolProps.limit?.description ?? "", /1\.\.20/);
+        assert.doesNotMatch(symbolProps.limit?.description ?? "", /1\.\.300/);
         assert.ok(symbolProps.detail?.enum?.includes("locate"), "java_symbol.detail must still expose locate");
 
         const impact = byName.get("java_impact");

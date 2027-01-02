@@ -15,9 +15,7 @@ type SmokeArguments = {
 };
 
 const expectedTools = [
-  "java_diagnostics",
   "java_impact",
-  "java_runtime",
   "java_status",
   "java_symbol"
 ];

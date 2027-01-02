@@ -22,9 +22,7 @@ import {
 import { deferred } from "./test-support/deferred.test.js";
 
 const EXPECTED_TOOLS = [
-  "java_diagnostics",
   "java_impact",
-  "java_runtime",
   "java_status",
   "java_symbol"
 ];

@@ -25,13 +25,37 @@ test("symbol admission preserves scope validation before reporting a retired bac
   assert.doesNotThrow(() => prepareJavaSymbol(parse({ module: "." })));
 });
 
-test("static symbol admission rejects position arguments on a text query but keeps file-based repo selection", () => {
+test("static symbol admission rejects position arguments on a text query and gates operation=evidence hints on experimentalSymbolOps", () => {
   const schema = z.object(symbolSchema);
   const query = { query: "支付", file: "src/支付.java" };
   assert.doesNotThrow(() => prepareJavaSymbol(schema.parse(query)));
   for (const operation of [undefined, "query"] as const) {
-    assert.throws(() => prepareJavaSymbol(schema.parse({ ...query, operation, line: 3, column: 4 })), {
+    assert.throws(() => prepareJavaSymbol(schema.parse({ ...query, operation, line: 3, column: 4 })), error => {
+      assert.equal((error as { code?: string }).code, "INVALID_INPUT");
+      const message = error instanceof Error ? error.message : String(error);
+      assert.match(message, /line and column/);
+      assert.doesNotMatch(message, /operation=evidence/);
+      assert.match(message, /operation=query|java_impact/);
+      return true;
+    });
+    assert.throws(() => prepareJavaSymbol(schema.parse({ ...query, operation, line: 3, column: 4 }), { experimentalSymbolOps: true }), {
       code: "INVALID_INPUT", message: /line and column.*operation=evidence/
+    });
+  }
+  for (const invalid of [
+    { operation: "query", query: "支付", symbolId: "jsym:mac1:demo" },
+    { file: "src/支付.java", line: 3, column: 4, symbolId: "jsym:mac1:demo" }
+  ]) {
+    assert.throws(() => prepareJavaSymbol(schema.parse(invalid)), error => {
+      assert.equal((error as { code?: string }).code, "INVALID_INPUT");
+      const message = error instanceof Error ? error.message : String(error);
+      assert.match(message, /symbolId/);
+      assert.doesNotMatch(message, /operation=evidence/);
+      assert.match(message, /operation=query|java_impact/);
+      return true;
+    });
+    assert.throws(() => prepareJavaSymbol(schema.parse(invalid), { experimentalSymbolOps: true }), {
+      code: "INVALID_INPUT", message: /symbolId.*operation":"evidence/
     });
   }
 });

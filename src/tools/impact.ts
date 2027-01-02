@@ -25,7 +25,7 @@ export const JAVA_IMPACT_TOOL_DESCRIPTION =
   "Build a Java impact plan from static index facts, text search and framework evidence. Use symbol (a declaration.symbolId or Type#method), file/line/column, or anchors[]. AMBIGUOUS returns candidates. indexView.state reports FRESH, STALE or NOT_READY. Verify call sites in source. Generated code and dynamic dispatch may be incomplete.";
 
 export const IMPACT_SEMANTIC_POLICY_DESCRIPTION =
-  "auto (default) and fast use static candidates with semantic.used=false. required is retired.";
+  "auto (default) and fast use static candidates with semantic.used=false.";
 export const IMPACT_SYMBOL_DESCRIPTION =
   "Instead of file/line/column: a symbolId from java_symbol, or a name (FQN, Type#method, Type#method(ParamType, ...)). An ambiguous name returns candidates, never a guess.";
 export const IMPACT_TARGET_EXAMPLE =
@@ -65,6 +65,13 @@ export const impactSchema = {
   taskKeywords: z.array(z.string().min(1)).max(20).default([]),
   crossModulePolicy: z.enum(["auto", "focused", "all"]).default("auto"),
   detail: detailSchema.describe(IMPACT_DETAIL_DESCRIPTION)
+};
+
+/** Advertised tools/list input schema: narrows semanticPolicy to active static modes while call-time validation still accepts legacy `required`. */
+export const impactAdvertisedSchema = {
+  ...impactSchema,
+  semanticPolicy: z.enum(["auto", "fast"]).default("auto")
+    .describe(IMPACT_SEMANTIC_POLICY_DESCRIPTION)
 };
 
 type ImpactArgs = z.input<z.ZodObject<typeof impactSchema>> & {

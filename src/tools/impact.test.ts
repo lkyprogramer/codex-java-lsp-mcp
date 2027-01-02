@@ -7,6 +7,7 @@ import {
   IMPACT_READ_PLAN_MAX_ITEMS_ERROR,
   IMPACT_SEMANTIC_POLICY_DESCRIPTION,
   JAVA_IMPACT_TOOL_DESCRIPTION,
+  impactAdvertisedSchema,
   impactSchema,
   javaImpact
 } from "./impact.js";
@@ -101,11 +102,16 @@ test("impact exposes exactly one timeout control", () => {
   assert.equal(Object.hasOwn(impactSchema, "semanticTimeoutMs"), false);
 });
 
-test("impact schema describes static behavior and the retired required policy", () => {
+test("impact schema describes static behavior and narrows advertised semanticPolicy to auto and fast", () => {
   assert.match(IMPACT_SEMANTIC_POLICY_DESCRIPTION, /auto.*fast.*static/);
   assert.match(IMPACT_SEMANTIC_POLICY_DESCRIPTION, /semantic\.used=false/);
-  assert.match(IMPACT_SEMANTIC_POLICY_DESCRIPTION, /required is retired/);
+  assert.doesNotMatch(IMPACT_SEMANTIC_POLICY_DESCRIPTION, /required/);
   assert.equal(impactSchema.semanticPolicy.description, IMPACT_SEMANTIC_POLICY_DESCRIPTION);
+  assert.equal(impactAdvertisedSchema.semanticPolicy.description, IMPACT_SEMANTIC_POLICY_DESCRIPTION);
+  assert.equal(z.object(impactAdvertisedSchema).safeParse({ symbol: "Demo", semanticPolicy: "auto" }).success, true);
+  assert.equal(z.object(impactAdvertisedSchema).safeParse({ symbol: "Demo", semanticPolicy: "fast" }).success, true);
+  assert.equal(z.object(impactAdvertisedSchema).safeParse({ symbol: "Demo", semanticPolicy: "required" }).success, false);
+  assert.equal(z.object(impactSchema).safeParse({ symbol: "Demo", semanticPolicy: "required" }).success, true);
   assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /static index facts/);
   assert.match(JAVA_IMPACT_TOOL_DESCRIPTION, /Verify call sites in source/);
   const parsed = z.object(impactSchema).parse({

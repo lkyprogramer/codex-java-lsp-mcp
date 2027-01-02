@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { z } from "zod";
-import { javaStatusFromMemory, statusSchema } from "./status.js";
+import { javaStatusFromMemory, statusAdvertisedSchema, statusSchema } from "./status.js";
 import type { ResolvedRepo } from "../repo-resolver.js";
 
 test("status summary and diagnostics expose cold-index preparation without probing the repo", () => {
@@ -53,6 +53,12 @@ test("status summary and diagnostics expose cold-index preparation without probi
   );
   assert.equal(Object.hasOwn(explicitSummary, "version"), false);
   assert.equal(explicitSummary.rootSource, "explicit");
+});
+
+test("statusAdvertisedSchema omits legacy start while statusSchema preserves it for call-time compatibility", () => {
+  assert.equal(Object.hasOwn(statusAdvertisedSchema, "start"), false);
+  assert.equal(Object.hasOwn(statusSchema, "start"), true);
+  assert.equal(z.object(statusSchema).parse({ start: true }).start, true);
 });
 
 test("start=true reports permanent retirement and the same in-memory index state", () => {
