@@ -4,7 +4,7 @@
 // for previews (R08), resource XML reconcile memory and MyBatis module
 // visibility (R08).
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -14,7 +14,7 @@ import { SqlEntitySearch } from "../sql/entity-search.js";
 import { SqlFactsStore } from "../sql/facts-store.js";
 import { readEntityRecords } from "../sql/entity-tokens.js";
 import { runSqlColdBuild } from "../../index-builder/cold-build.js";
-import { applyBuilderJob, changedResources } from "../../index-builder/incremental.js";
+import { applyBuilderJob, captureJavaDelta, changedResources } from "../../index-builder/incremental.js";
 import { probeLayout } from "../../layout-probe.js";
 import { JAVA_FACTS_REVISION } from "../build-fingerprint.js";
 import { searchEntitiesDetailed } from "../../test-support/entity-search-oracle.js";
@@ -234,6 +234,72 @@ test("R08 review: reconcile skips unchanged XML by size+mtime, restamps mtime-on
   } finally {
     close(db);
     await cleanup(dir, root);
+  }
+});
+
+test("delta capture: Java FAILED fast-path, mtime restamp, size mismatch, and symlinked repoRoot canonicalization", async () => {
+  const mapperRel = "src/main/java/demo/OrderMapper.java";
+  const xmlRel = "src/main/resources/mapper/OrderMapper.xml";
+  const { root, write } = await repo({
+    "pom.xml": "<project><artifactId>x</artifactId></project>\n",
+    [mapperRel]: MAPPER,
+    [xmlRel]: MAPPER_XML
+  });
+  const symlinkDir = await mkdtemp(path.join(tmpdir(), "review-fixes-link-"));
+  const symlinkRoot = path.join(symlinkDir, "linked-repo");
+  await symlink(root, symlinkRoot, "dir");
+  const { db, dir } = await cold(root);
+  try {
+    const mapperAbs = path.join(root, mapperRel);
+    // Clean state after cold build: no changes, no deletions, no restamps.
+    const clean = await captureJavaDelta(db, root, probeLayout(root));
+    assert.deepEqual({ changed: clean.changed, deleted: clean.deleted, stamps: clean.stamps, captures: clean.captures.size }, {
+      changed: [],
+      deleted: [],
+      stamps: [],
+      captures: 0
+    });
+
+    // 1. mtime-only change restamps without reparsing or capturing as changed.
+    const later = new Date(Date.now() + 60_000);
+    await utimes(mapperAbs, later, later);
+    const restamped = await captureJavaDelta(db, root, probeLayout(root));
+    assert.deepEqual(restamped.changed, []);
+    assert.deepEqual(restamped.stamps.map(stamp => stamp.path), [mapperRel]);
+    assert.equal(restamped.captures.size, 0);
+
+    // 2. Canonical-root resolution: symlinked repoRoot works for both Java and resource capture.
+    await utimes(path.join(root, xmlRel), later, later);
+    const linkedJava = await captureJavaDelta(db, symlinkRoot, probeLayout(symlinkRoot));
+    assert.deepEqual(linkedJava.changed, []);
+    assert.deepEqual(linkedJava.stamps.map(stamp => stamp.path), [mapperRel]);
+    const linkedXml = await changedResources(db, symlinkRoot, probeLayout(symlinkRoot));
+    assert.deepEqual(linkedXml.changed, []);
+    assert.deepEqual(linkedXml.stamps.map(stamp => stamp.path), [xmlRel]);
+
+    // 3. Size mismatch forces reparse with captured bytes even when content hash matches.
+    db.prepare("UPDATE file SET size = size + 1 WHERE path = ?").run(mapperRel);
+    const sizeMismatch = await captureJavaDelta(db, root, probeLayout(root));
+    assert.deepEqual(sizeMismatch.changed, [mapperAbs]);
+    assert.deepEqual([...sizeMismatch.captures.keys()], [mapperAbs]);
+    assert.deepEqual(sizeMismatch.stamps, []);
+    db.prepare("UPDATE file SET size = size - 1 WHERE path = ?").run(mapperRel);
+
+    // 4. FAILED fast-path and new file fast-path skip captureSourceWithin (captures stays empty).
+    db.prepare("UPDATE file SET parse_state = 'FAILED' WHERE path = ?").run(mapperRel);
+    const addedAbs = await write("src/main/java/demo/Added.java", "package demo;\npublic class Added {}\n");
+    const fastPath = await captureJavaDelta(db, root, probeLayout(root));
+    assert.deepEqual([...fastPath.changed].sort(), [addedAbs, mapperAbs].sort());
+    assert.equal(fastPath.captures.size, 0, "new and FAILED Java files bypass stat and captureSourceWithin");
+    assert.deepEqual(fastPath.stamps, []);
+
+    const reconcile = await applyBuilderJob({ repoRoot: root, db, job: { id: 1, kind: "reconcile", generation: 2 } });
+    assert.ok(reconcile.ok, reconcile.error);
+    const parseStateRow = db.prepare("SELECT parse_state AS parseState FROM file WHERE path = ?").get(mapperRel) as { parseState: string } | undefined;
+    assert.equal(parseStateRow?.parseState, "COMPLETE");
+  } finally {
+    close(db);
+    await cleanup(dir, root, symlinkDir);
   }
 });
 
