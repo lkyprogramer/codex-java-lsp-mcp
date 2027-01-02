@@ -319,7 +319,9 @@ const TEXT_BLOB_ALLOW = new Set([
   // v15: prefix-indexed import/annotation qualified names for repositoryFactMarkers.
   "fact_marker.qualified_name",
   // v18: indexed receiver-typed call-site method names for receiverCallerPaths.
-  "receiver_call.name"
+  "receiver_call.name",
+  // v19: indexed XML mapper type-reference names for xmlTypeDependentPaths.
+  "mybatis_type_ref.name", "mybatis_type_ref.path"
 ]);
 
 test("schema v5 has no facts on reconstructable tables and no extra TEXT/BLOB columns", () => {
