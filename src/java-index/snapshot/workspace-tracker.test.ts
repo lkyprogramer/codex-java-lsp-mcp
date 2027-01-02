@@ -902,3 +902,101 @@ test("a small path edit never enumerates the shared manifest during verification
   assert.deepEqual(verified.changed, [mapperRel]);
   assert.equal(values.mock.callCount(), 0, "a changed path must not force a flat digest");
 });
+
+test("single-file edits reuse cached inputs when envThrough is 0 and re-probe on build-file signals", async t => {
+  const ctx = await setup();
+  t.after(() => teardown(ctx));
+  const first = await cycle(ctx);
+  await writeFile(path.join(ctx.repo, serviceRel), `${await readFile(path.join(ctx.repo, serviceRel), "utf8")}// edit\n`);
+  ctx.source.emit(FILE_MODIFIED, serviceRel);
+  const fast = await cycle(ctx, { noop: false });
+  assert.equal(fast.round.mode, "paths");
+  assert.equal(fast.round.layout, first.round.layout, "fast path reuses the cached LayoutContext without re-probing");
+  assert.equal(fast.round.buildKey, first.round.buildKey);
+  assert.equal(fast.round.layoutFingerprint, first.round.layoutFingerprint);
+  assert.equal(fast.round.workspaceGeneration, first.round.workspaceGeneration);
+  assert.deepEqual(fast.verification.changed, [serviceRel]);
+  assert.equal(fast.status, "FRESH");
+
+  // Modify pom.xml without signaling it: a fast-path dispatch must skip computeInputFingerprints() and keep the cached buildKey.
+  const pomPath = path.join(ctx.repo, "pom.xml");
+  await writeFile(pomPath, `${await readFile(pomPath, "utf8")}<!-- un-signaled -->\n`);
+  ctx.source.emit(FILE_MODIFIED, serviceRel);
+  const skipped = await dispatch(ctx);
+  assert.equal(skipped.mode, "paths");
+  assert.equal(skipped.layout, first.round.layout);
+  assert.equal(skipped.buildKey, first.round.buildKey, "fast path skips computeInputFingerprints()");
+  assert.equal(skipped.workspaceGeneration, first.round.workspaceGeneration);
+  ctx.tracker.abandon(skipped);
+
+  // Once the build-file signal arrives (envThrough > 0), dispatch re-probes and detects the new buildKey.
+  ctx.source.emit(FILE_MODIFIED, "pom.xml");
+  const env = await cycle(ctx, { noop: false });
+  assert.equal(env.round.mode, "full-hash");
+  assert.notEqual(env.round.layout, first.round.layout);
+  assert.notEqual(env.round.buildKey, first.round.buildKey);
+  assert.equal(env.round.workspaceGeneration, first.round.workspaceGeneration + 1);
+  assert.equal(env.status, "FRESH");
+
+  // Fast path still checks root identity via checkRoot() and raises TrackerRootInvalid when the root is gone.
+  ctx.source.emit(FILE_MODIFIED, serviceRel);
+  await rename(ctx.repo, `${ctx.repo}.gone`);
+  await assert.rejects(ctx.tracker.dispatch({ bindingVersion: env.binding.bindingVersion }),
+    error => error instanceof TrackerRootInvalid);
+});
+
+test("1-file root edit stays on fast path while last-file deletion deactivates Java and XML roots", async t => {
+  const soloJava = "solo/src/main/java/Solo.java";
+  const soloXml = "docs/sql/SoloMapper.xml";
+  const ctx = await setup({}, async repo => {
+    await mkdir(path.dirname(path.join(repo, soloJava)), { recursive: true });
+    await writeFile(path.join(repo, soloJava), "public class Solo {}\n");
+    await mkdir(path.dirname(path.join(repo, soloXml)), { recursive: true });
+    await writeFile(path.join(repo, soloXml), '<mapper namespace="Solo"><select id="q">select 1</select></mapper>\n');
+  });
+  t.after(() => teardown(ctx));
+  const initial = await cycle(ctx);
+  assert.equal(initial.status, "FRESH");
+
+  // Editing the sole Java file in a 1-file root stays on the fast path after confirming the file still exists.
+  await writeFile(path.join(ctx.repo, soloJava), "public class Solo { int v; }\n");
+  ctx.source.emit(FILE_MODIFIED, soloJava);
+  const edited = await cycle(ctx, { noop: false });
+  assert.equal(edited.round.mode, "paths");
+  assert.equal(edited.round.layout, initial.round.layout, "editing a 1-file root stays on the fast path");
+  assert.equal(edited.round.buildKey, initial.round.buildKey);
+  assert.equal(edited.round.layoutFingerprint, initial.round.layoutFingerprint);
+  assert.equal(edited.round.workspaceGeneration, initial.round.workspaceGeneration);
+  assert.deepEqual(edited.verification.changed, [soloJava]);
+
+  // Deleting the sole Java file triggers inputs(), updates buildKey & layoutFingerprint, and runs full-hash.
+  await rm(path.join(ctx.repo, soloJava));
+  ctx.source.emit(FILE_MODIFIED, soloJava);
+  const javaDeactivated = await cycle(ctx, { noop: false });
+  assert.equal(javaDeactivated.round.mode, "full-hash");
+  assert.notEqual(javaDeactivated.round.buildKey, edited.round.buildKey);
+  assert.notEqual(javaDeactivated.round.layoutFingerprint, edited.round.layoutFingerprint);
+  assert.equal(javaDeactivated.round.workspaceGeneration, edited.round.workspaceGeneration + 1);
+  assert.deepEqual(javaDeactivated.verification.deleted, [soloJava]);
+
+  // Re-adding a Java file to the now-empty root reactivates it via inputs() and full-hash.
+  await writeFile(path.join(ctx.repo, soloJava), "public class Solo {}\n");
+  ctx.source.emit(FILE_MODIFIED, soloJava);
+  const javaReactivated = await cycle(ctx, { noop: false });
+  assert.equal(javaReactivated.round.mode, "full-hash");
+  assert.notEqual(javaReactivated.round.buildKey, javaDeactivated.round.buildKey);
+  assert.notEqual(javaReactivated.round.layoutFingerprint, javaDeactivated.round.layoutFingerprint);
+  assert.equal(javaReactivated.round.workspaceGeneration, javaDeactivated.round.workspaceGeneration + 1);
+  assert.deepEqual(javaReactivated.verification.changed, [soloJava]);
+
+  // Deleting the sole XML file in an active resource root triggers inputs() and deactivates the root.
+  await rm(path.join(ctx.repo, soloXml));
+  ctx.source.emit(FILE_MODIFIED, soloXml);
+  const xmlDeactivated = await cycle(ctx, { noop: false });
+  assert.equal(xmlDeactivated.round.mode, "full-hash");
+  assert.notEqual(xmlDeactivated.round.buildKey, javaReactivated.round.buildKey);
+  assert.notEqual(xmlDeactivated.round.layoutFingerprint, javaReactivated.round.layoutFingerprint);
+  assert.equal(xmlDeactivated.round.workspaceGeneration, javaReactivated.round.workspaceGeneration + 1);
+  assert.deepEqual(xmlDeactivated.verification.deleted, [soloXml]);
+  assert.equal(xmlDeactivated.status, "FRESH");
+});
