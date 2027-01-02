@@ -40,20 +40,37 @@ export async function worktreeEndpoint() {
   return { url, worktreeToken };
 }
 
+const trace = message => {
+  if (process.env.JAVA_LSP_WORKTREE_TRACE === "1") console.error("[java-worktree] " + message);
+};
+
 export async function notifyWorktree(root, identity) {
-  if (!root || !path.isAbsolute(root)) return false;
+  if (!root || !path.isAbsolute(root)) {
+    trace("notify-failed: invalid-root");
+    return false;
+  }
   const endpoint = await worktreeEndpoint();
-  if (!endpoint) return false;
+  if (!endpoint) {
+    trace("notify-failed: owner-endpoint-unavailable");
+    return false;
+  }
   const { url, worktreeToken } = endpoint;
   const notice = await worktreeNotice(root, identity);
-  if (!notice) return false;
+  if (!notice) {
+    trace("notify-failed: ineligible-worktree");
+    return false;
+  }
   const response = await fetch(new URL("/internal/worktree-ready", url), {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(3000),
     headers: { "content-type": "application/json", authorization: "Bearer " + worktreeToken },
     body: JSON.stringify(notice)
   });
   await response.body?.cancel();
-  return response.status === 202;
+  if (response.status !== 202) {
+    trace("notify-failed: status-" + response.status);
+    return false;
+  }
+  return true;
 }
 
 if (process.argv[1] && process.argv[3] && import.meta.filename === path.resolve(process.argv[1])) {
@@ -61,6 +78,9 @@ if (process.argv[1] && process.argv[3] && import.meta.filename === path.resolve(
   // This one-shot timer belongs only to the detached CLI. The owner and Git never wait for it.
   const foregroundGraceMs = 250;
   setTimeout(() => {
-    void notifyWorktree(process.argv[2], process.argv[3]).catch(() => false);
+    void notifyWorktree(process.argv[2], process.argv[3]).catch(error => {
+      trace("notify-failed: " + (error?.code ?? error?.message ?? String(error)));
+      return false;
+    });
   }, foregroundGraceMs);
 }

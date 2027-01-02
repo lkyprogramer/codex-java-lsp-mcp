@@ -57,3 +57,32 @@ test("JAVA_LSP_TELEMETRY=0 disables worktree production telemetry", () => {
   const record = worktreeOwnerTelemetrySink({ JAVA_LSP_TELEMETRY: "0" }, { record: uncalled, flush: uncalled });
   assert.equal(record, undefined);
 });
+
+test("worktree production telemetry records declined worktree-checkout events with operation, reason, and errorCode", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "worktree-checkout-telemetry-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = { JAVA_LSP_TELEMETRY_DIR: dir };
+  const sink = createImpactTelemetry({ env, series: "worktree", now: () => new Date("2026-12-30T00:00:00Z"), flushEveryMs: 0 });
+  const record = worktreeOwnerTelemetrySink(env, sink);
+  assert.ok(record);
+
+  const declinedEvents: OwnerEvent[] = [
+    { type: "worktree-checkout", operation: "prepare", outcome: "declined", reason: "no-verified-base" },
+    { type: "worktree-checkout", operation: "prepare", outcome: "declined", reason: "checkout-unavailable", errorCode: "EACCES" }
+  ];
+  for (const event of declinedEvents) {
+    const withUnapprovedFields = { ...event, repoRoot: "/private/project", token: "private-token" };
+    record(withUnapprovedFields);
+  }
+  sink.flush();
+
+  const text = await readFile(path.join(dir, "worktree-20261230.jsonl"), "utf8");
+  assert.doesNotMatch(text, /private/);
+  const rows = text.trimEnd().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(({ at, pid, ownerStartedAt, ...row }) => {
+    assert.equal(pid, process.pid);
+    assert.equal(ownerStartedAt, performance.timeOrigin);
+    assert.ok(Number.isFinite(at));
+    return row;
+  }), declinedEvents);
+});

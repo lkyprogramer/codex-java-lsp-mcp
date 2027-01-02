@@ -63,6 +63,10 @@ function worktreeTelemetryRow(event: OwnerEvent): Record<string, unknown> | unde
       const { type, workspaceId, trackerEpoch, captureId, outcome, actualBuildMode, kind, boundAt, elapsedMs } = event;
       return { type, workspaceId, trackerEpoch, captureId, outcome, actualBuildMode, kind, boundAt, elapsedMs };
     }
+    case "worktree-checkout": {
+      const { type, operation, outcome, reason, errorCode } = event;
+      return { type, operation, outcome, reason, errorCode };
+    }
     default:
       return undefined;
   }
