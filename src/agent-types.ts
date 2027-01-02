@@ -254,6 +254,7 @@ export type ImpactResultV6 = {
   target: ImpactTargetV6;
   freshness: ImpactFreshnessV6;
   semantic: ImpactSemanticV6;
+  planDegraded?: boolean;
   files: ImpactFileV6[];
   readPlan: ReadPlanItemV6[];
   evidenceGaps: string[];

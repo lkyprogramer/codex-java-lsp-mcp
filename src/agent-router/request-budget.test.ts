@@ -268,7 +268,8 @@ test("legacy auto policy runs the static plan and keeps the finalization reserve
   assert.equal(structureDeadlines.length, priorStructure);
   assert.deepEqual(rangeDeadlines, [600, 350]);
   assert.ok("contexts" in short);
-  assert.deepEqual(short.semantic, { used: false, completion: "COMPLETE" });
+  assert.deepEqual(short.semantic, { used: false, completion: "PARTIAL_TIMEOUT" });
+  assert.equal(short.planDegraded, true);
   assert.ok(short.contexts.some(item => item.spans.length > 0));
   assert.ok(short.unresolved.some(gap => /framework.*partial/i.test(gap)), "optional work must leave a visible gap");
   assert.equal(shortDetail.planDegraded, true, "the deadline left framework evidence incomplete");

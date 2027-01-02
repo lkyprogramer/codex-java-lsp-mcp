@@ -202,3 +202,73 @@ test("complete compact and standard wire responses are counted as impact plans",
   const unrelated = buildImpactDetail({ args: {}, value: { version: 1 }, elapsedMs: 1, error: false });
   assert.equal(unrelated.resultKind, undefined);
 });
+
+test("summary prioritizes timeout and file-only warnings ahead of Lombok and boilerplate and reports omittedUnresolved", () => {
+  const input = v6();
+  input.semantic.completion = "PARTIAL_TIMEOUT";
+  input.planDegraded = true;
+  input.evidenceGaps = [
+    "Run Gradle compile/test before claiming behavior.",
+    "Framework wiring (e.g. Spring injection/call paths) is covered by JavaIndex facts where resolvable; use rg/runtime evidence for SQL/XML/YAML, logs, external config, and DB state.",
+    "Review persistence/config evidence in the returned files (role=config or framework) before changing behavior.",
+    "Tests are returned as lower-priority candidates; use testReadMode=priority when verification planning is the main task.",
+    "Static analysis may miss Lombok-generated members on types in scope. Verify with a build before assuming a member is absent.",
+    "Optional read-range query exceeded its deadline; returning a file-only plan.",
+    "framework evidence partial; time reserved for the read plan."
+  ];
+
+  const summary = toCompactImpact(input, "standard");
+
+  assert.equal(summary.semantic.completion, "PARTIAL_TIMEOUT");
+  assert.equal(summary.semantic.used, false);
+  assert.equal(summary.planDegraded, true);
+  assert.deepEqual(summary.unresolved, [
+    "framework evidence partial; time reserved for the read plan.",
+    "Optional read-range query exceeded its deadline; returning a file-only plan.",
+    "Static analysis may miss Lombok-generated members."
+  ]);
+  assert.equal(summary.omittedUnresolved, 4);
+  assert.equal(summary.cost.resultBytes, Buffer.byteLength(JSON.stringify(summary), "utf8"));
+});
+
+test("summary preserves all operational warnings without silent drops and omits omittedUnresolved when nothing is clipped", () => {
+  const clean = v6();
+  clean.evidenceGaps = [
+    "Run Gradle compile/test before claiming behavior.",
+    "Framework wiring (e.g. Spring injection/call paths) is covered by JavaIndex facts where resolvable; use rg/runtime evidence for SQL/XML/YAML, logs, external config, and DB state."
+  ];
+  const cleanSummary = toCompactImpact(clean, "standard");
+  assert.equal(cleanSummary.semantic.completion, "COMPLETE");
+  assert.equal(cleanSummary.planDegraded, false);
+  assert.equal(Object.hasOwn(cleanSummary, "omittedUnresolved"), false);
+  assert.equal(cleanSummary.unresolved.length, 2);
+
+  const cleanCompact = toCompactImpact({ ...clean, evidenceGaps: [] }, "compact");
+  assert.deepEqual(cleanCompact.unresolved, []);
+  assert.equal(Object.hasOwn(cleanCompact, "omittedUnresolved"), false);
+  assert.equal(cleanCompact.planDegraded, false);
+
+  const overloaded = v6();
+  overloaded.semantic.completion = "FAILED";
+  overloaded.planDegraded = true;
+  overloaded.evidenceGaps = [
+    "Run Gradle compile/test before claiming behavior.",
+    "Static analysis may miss Lombok-generated members on types in scope. Verify with a build before assuming a member is absent.",
+    "Some source facts used the degraded fallback because JavaIndex facts were unavailable.",
+    "Optional read-range query skipped to preserve the request time reserve; returning a file-only plan.",
+    "lexical search incomplete (FAILED). Verify matches in source.",
+    "framework evidence partial; time reserved for the read plan."
+  ];
+  const summary = toCompactImpact(overloaded, "standard");
+  assert.equal(summary.semantic.completion, "FAILED");
+  assert.equal(summary.planDegraded, true);
+  assert.deepEqual(summary.unresolved, [
+    "lexical search incomplete (FAILED). Verify matches in source.",
+    "framework evidence partial; time reserved for the read plan.",
+    "Optional read-range query skipped to preserve the request time reserve; returning a file-only plan.",
+    "Static analysis may miss Lombok-generated members.",
+    "Some source facts used fallback evidence."
+  ]);
+  assert.equal(summary.omittedUnresolved, 1);
+  assert.equal(summary.cost.resultBytes, Buffer.byteLength(JSON.stringify(summary), "utf8"));
+});
