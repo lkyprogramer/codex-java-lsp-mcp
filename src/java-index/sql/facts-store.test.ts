@@ -1495,3 +1495,378 @@ test("repositoryFactMarkers stays in parity across incremental edits, updates, e
     close(db);
   }
 });
+
+test("SqlFactsStore.implementerIds matches implementers across empty, single, multi, duplicate, orphan, and non-ASCII edges", async t => {
+  const bundles = await loadResolvedBundles();
+  const db = openIndexDb(":memory:");
+  try {
+    const store = fill(db, bundles);
+    const allTypeIds = [...store.iterTypes()].map(type => type.typeId);
+    for (const parentId of allTypeIds) {
+      assert.deepEqual(
+        sorted(store.implementerIds(parentId)),
+        sorted(store.implementers(parentId, Number.POSITIVE_INFINITY).map(type => type.typeId)),
+        `fixture parity: ${parentId}`
+      );
+    }
+
+    // Missing parent symbol returns empty array and clears mutable LRU.
+    assert.deepEqual(store.implementerIds("type:missing.DoesNotExist"), []);
+
+    // Synthetic parents covering 0, 1, multiple, duplicate EXTENDS/IMPLEMENTS, orphan from_sym, and non-ASCII IDs.
+    const range = { start: { line: 1, column: 1 }, end: { line: 2, column: 1 } };
+    const makeSimpleTypeBundle = (
+      relativePath: string,
+      typeId: string,
+      simpleName: string,
+      fqn: string,
+      edges: JavaFileBundle["edges"]
+    ): JavaFileBundle => ({
+      file: {
+        fileId: javaFileId(relativePath),
+        relativePath,
+        sourceRoot: "src/main/java",
+        module: "root",
+        sourceSet: "main",
+        packageName: "demo",
+        imports: [],
+        topLevelTypeIds: [typeId],
+        allTypeIds: [typeId],
+        contentHash: `hash-${simpleName}`,
+        size: 64,
+        parseState: "COMPLETE",
+        parseErrorCount: 0,
+        generation: 1
+      },
+      types: [{
+        typeId,
+        fqn,
+        simpleName,
+        kind: "class",
+        fileId: javaFileId(relativePath),
+        range,
+        modifiers: ["public"],
+        annotations: [],
+        typeParameters: [],
+        extends: [],
+        implements: [],
+        permits: [],
+        fieldIds: [],
+        methodIds: [],
+        confidence: 1
+      }],
+      fields: [],
+      methods: [],
+      edges
+    });
+
+    const zeroParent = "type:v2:src/main/java/demo/ZeroParent.java#demo.ZeroParent";
+    const singleParent = "type:v2:src/main/java/demo/SingleParent.java#demo.SingleParent";
+    const multiParent = "type:v2:src/main/java/demo/MultiParent.java#demo.MultiParent";
+    const singleImpl = "type:v2:src/main/java/demo/SingleImpl.java#demo.SingleImpl";
+    const dupImpl = "type:v2:src/main/java/demo/DupImpl.java#demo.DupImpl";
+    const nonAsciiImpl = "type:v2:src/main/java/demo/实现类.java#demo.实现类";
+    const orphanImpl = "type:v2:src/main/java/demo/Orphan.java#demo.Orphan";
+
+    writeBundle(db, makeSimpleTypeBundle("src/main/java/demo/ZeroParent.java", zeroParent, "ZeroParent", "demo.ZeroParent", []));
+    writeBundle(db, makeSimpleTypeBundle("src/main/java/demo/SingleParent.java", singleParent, "SingleParent", "demo.SingleParent", []));
+    writeBundle(db, makeSimpleTypeBundle("src/main/java/demo/MultiParent.java", multiParent, "MultiParent", "demo.MultiParent", []));
+    writeBundle(db, makeSimpleTypeBundle("src/main/java/demo/SingleImpl.java", singleImpl, "SingleImpl", "demo.SingleImpl", [
+      {
+        edgeId: "e:single",
+        fromId: singleImpl,
+        toId: singleParent,
+        kind: "IMPLEMENTS",
+        confidence: 1,
+        range,
+        sourceFile: "src/main/java/demo/SingleImpl.java",
+        generation: 1,
+        resolution: { kind: "AST_EXPLICIT" }
+      }
+    ]));
+    writeBundle(db, makeSimpleTypeBundle("src/main/java/demo/DupImpl.java", dupImpl, "DupImpl", "demo.DupImpl", [
+      {
+        edgeId: "e:dup1",
+        fromId: dupImpl,
+        toId: multiParent,
+        kind: "IMPLEMENTS",
+        confidence: 1,
+        range: { start: { line: 1, column: 1 }, end: { line: 1, column: 10 } },
+        sourceFile: "src/main/java/demo/DupImpl.java",
+        generation: 1,
+        resolution: { kind: "AST_EXPLICIT" }
+      },
+      {
+        edgeId: "e:dup2",
+        fromId: dupImpl,
+        toId: multiParent,
+        kind: "IMPLEMENTS",
+        confidence: 1,
+        range: { start: { line: 2, column: 1 }, end: { line: 2, column: 10 } },
+        sourceFile: "src/main/java/demo/DupImpl.java",
+        generation: 1,
+        resolution: { kind: "AST_EXPLICIT" }
+      },
+      {
+        edgeId: "e:dup3",
+        fromId: dupImpl,
+        toId: multiParent,
+        kind: "EXTENDS",
+        confidence: 1,
+        range: { start: { line: 3, column: 1 }, end: { line: 3, column: 10 } },
+        sourceFile: "src/main/java/demo/DupImpl.java",
+        generation: 1,
+        resolution: { kind: "AST_EXPLICIT" }
+      },
+      {
+        // Edge whose from_sym is not present in type table; must be excluded like implementers().
+        edgeId: "e:orphan",
+        fromId: orphanImpl,
+        toId: multiParent,
+        kind: "IMPLEMENTS",
+        confidence: 1,
+        range: { start: { line: 4, column: 1 }, end: { line: 4, column: 10 } },
+        sourceFile: "src/main/java/demo/DupImpl.java",
+        generation: 1,
+        resolution: { kind: "AST_EXPLICIT" }
+      }
+    ]));
+    writeBundle(db, makeSimpleTypeBundle("src/main/java/demo/实现类.java", nonAsciiImpl, "实现类", "demo.实现类", [
+      {
+        edgeId: "e:nonascii",
+        fromId: nonAsciiImpl,
+        toId: multiParent,
+        kind: "EXTENDS",
+        confidence: 1,
+        range,
+        sourceFile: "src/main/java/demo/实现类.java",
+        generation: 1,
+        resolution: { kind: "AST_EXPLICIT" }
+      }
+    ]));
+
+    for (const parentId of [zeroParent, singleParent, multiParent]) {
+      const expected = store.implementers(parentId, Number.POSITIVE_INFINITY).map(type => type.typeId);
+      const actual = store.implementerIds(parentId);
+      assert.equal(actual.length, new Set(actual).size, `implementerIds must be distinct for ${parentId}`);
+      assert.deepEqual(sorted(actual), sorted(expected), `implementerIds must match implementers for ${parentId}`);
+    }
+    assert.deepEqual(store.implementerIds(zeroParent), []);
+    assert.deepEqual(store.implementerIds(singleParent), [singleImpl]);
+    assert.deepEqual(sorted(store.implementerIds(multiParent)), sorted([dupImpl, nonAsciiImpl]));
+
+    // Verify factsAreImmutable cache semantics for both hit and miss.
+    const immutable = new SqlFactsStore(db, { factsAreImmutable: true });
+    const immutableClear = t.mock.method(immutable, "clearRequestCache");
+    const prewarmed = immutable.typesById.get(multiParent);
+    assert.ok(prewarmed);
+    immutable.implementerIds(multiParent);
+    immutable.implementerIds("type:missing.DoesNotExist");
+    assert.equal(immutableClear.mock.callCount(), 0);
+    assert.equal(immutable.typesById.get(multiParent), prewarmed);
+
+    const mutableClear = t.mock.method(store, "clearRequestCache");
+    store.implementerIds(multiParent);
+    store.implementerIds("type:missing.DoesNotExist");
+    assert.equal(mutableClear.mock.callCount(), 2);
+
+    // Corrupt type.facts and file.facts blobs to prove implementerIds never inflates them.
+    db.exec("UPDATE type SET facts=x'00'; UPDATE file SET facts=x'00'");
+    assert.deepEqual(sorted(store.implementerIds(multiParent)), sorted([dupImpl, nonAsciiImpl]));
+  } finally {
+    t.mock.restoreAll();
+    close(db);
+  }
+});
+
+test("SqlFactsStore.implementerIds returns empty when database has no IMPLEMENTS or EXTENDS symbols", () => {
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    internSym(db, "type:v2:src/main/java/demo/Empty.java#demo.Empty");
+    const store = new SqlFactsStore(db);
+    assert.deepEqual(store.implementerIds("type:v2:src/main/java/demo/Empty.java#demo.Empty"), []);
+  } finally {
+    close(db);
+  }
+});
+
+test("dispatchDependents matches across MAX_DISPATCH rank boundary without reading type.facts", () => {
+  const db = openIndexDb(":memory:");
+  try {
+    ensureSchema(db);
+    const range = { start: { line: 1, column: 1 }, end: { line: 5, column: 1 } };
+    const parentPath = "src/main/java/demo/Parent.java";
+    const parentId = `type:v2:${parentPath}#demo.Parent`;
+    const parentMethodId = `method:v3:${parentId}#run()`;
+    const callerPath = "src/main/java/demo/Caller.java";
+    const callerTypeId = `type:v2:${callerPath}#demo.Caller`;
+    const callerMethodId = `method:v3:${callerTypeId}#call()`;
+
+    const makeBundle = (
+      relativePath: string,
+      typeId: string,
+      simpleName: string,
+      methodId: string | undefined,
+      methodName: string | undefined,
+      edges: JavaFileBundle["edges"]
+    ): JavaFileBundle => ({
+      file: {
+        fileId: javaFileId(relativePath),
+        relativePath,
+        sourceRoot: "src/main/java",
+        module: "root",
+        sourceSet: "main",
+        packageName: "demo",
+        imports: [],
+        topLevelTypeIds: [typeId],
+        allTypeIds: [typeId],
+        contentHash: `hash-${simpleName}`,
+        size: 64,
+        parseState: "COMPLETE",
+        parseErrorCount: 0,
+        generation: 1
+      },
+      types: [{
+        typeId,
+        fqn: `demo.${simpleName}`,
+        simpleName,
+        kind: "class",
+        fileId: javaFileId(relativePath),
+        range,
+        modifiers: ["public"],
+        annotations: [],
+        typeParameters: [],
+        extends: [],
+        implements: [],
+        permits: [],
+        fieldIds: [],
+        methodIds: methodId ? [methodId] : [],
+        confidence: 1
+      }],
+      fields: [],
+      methods: methodId && methodName ? [{
+        methodId,
+        ownerTypeId: typeId,
+        name: methodName,
+        constructor: false,
+        signatureKey: `${methodName}()`,
+        range,
+        modifiers: ["public"],
+        annotations: [],
+        typeParameters: [],
+        parameters: [],
+        throws: [],
+        callSites: [],
+        localTypes: []
+      }] : [],
+      edges
+    });
+
+    writeBundle(db, makeBundle(parentPath, parentId, "Parent", parentMethodId, "run", []));
+    writeBundle(db, makeBundle(callerPath, callerTypeId, "Caller", callerMethodId, "call", [
+      {
+        edgeId: "e:call-parent",
+        fromId: callerMethodId,
+        toId: parentMethodId,
+        kind: "CALLS",
+        confidence: 1,
+        range,
+        sourceFile: callerPath,
+        generation: 1,
+        resolution: { kind: "DECLARED_RECEIVER_NAME_ARITY" }
+      }
+    ]));
+
+    // Create 20 implementers (00..19) so rank 15 is inside MAX_DISPATCH (16) and rank 16 is outside.
+    // Give impl 00 duplicate IMPLEMENTS + EXTENDS edges to verify DISTINCT prevents rank skew.
+    const implIds: string[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      const idx = String(i).padStart(2, "0");
+      const rel = `src/main/java/demo/Impl${idx}.java`;
+      const id = `type:v2:${rel}#demo.Impl${idx}`;
+      implIds.push(id);
+      const edges: JavaFileBundle["edges"] = [{
+        edgeId: `e:impl:${idx}`,
+        fromId: id,
+        toId: parentId,
+        kind: "IMPLEMENTS",
+        confidence: 1,
+        range,
+        sourceFile: rel,
+        generation: 1,
+        resolution: { kind: "AST_EXPLICIT" }
+      }];
+      if (i === 0) {
+        edges.push({
+          edgeId: `e:ext:${idx}`,
+          fromId: id,
+          toId: parentId,
+          kind: "EXTENDS",
+          confidence: 1,
+          range: { start: { line: 2, column: 1 }, end: { line: 2, column: 5 } },
+          sourceFile: rel,
+          generation: 1,
+          resolution: { kind: "AST_EXPLICIT" }
+        });
+      }
+      writeBundle(db, makeBundle(rel, id, `Impl${idx}`, undefined, undefined, edges));
+    }
+
+    // Verify EXPLAIN QUERY PLAN for implementerIds avoids file and json_each.
+    const planRows = db.prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT DISTINCT s.text AS id
+       FROM edge e
+       JOIN type t ON t.sym=e.from_sym
+       JOIN sym s ON s.id=t.sym
+       WHERE e.to_sym=? AND e.kind_sym IN (?, ?)`
+    ).all(internSym(db, parentId), internSym(db, "IMPLEMENTS"), internSym(db, "EXTENDS")) as Array<{ detail?: string }>;
+    const planText = planRows.map(row => row.detail ?? "").join("\n");
+    assert.ok(!planText.includes("file"), `query plan must not touch file table:\n${planText}`);
+    assert.ok(!planText.includes("json_each"), `query plan must not use json_each:\n${planText}`);
+    assert.ok(planText.includes("edge_to_kind"), `query plan must use edge_to_kind index:\n${planText}`);
+
+    const makeChange = (typeId: string, before: string[], after: string[]) => [new Map([[typeId, {
+      star: false,
+      names: new Set(["run"]),
+      dispatchStar: false,
+      dispatchNames: new Set(["run"]),
+      lookupKeys: new Set<string>(),
+      parentsBefore: new Set(before),
+      parentsAfter: new Set(after)
+    }]])];
+
+    const rank15Id = implIds[15];
+    const rank16Id = implIds[16];
+    const leftTopId = "type:v2:src/main/java/demo/Impl00a.java#demo.Impl00a";
+    const leftOutId = "type:v2:src/main/java/demo/Impl99.java#demo.Impl99";
+    assert.ok(rank15Id && rank16Id);
+
+    const runScenarios = () => ({
+      rank15Kept: sorted(dispatchDependents(db, makeChange(rank15Id, [parentId], [parentId]), new Set())),
+      rank16Kept: sorted(dispatchDependents(db, makeChange(rank16Id, [parentId], [parentId]), new Set())),
+      rank15Joined: sorted(dispatchDependents(db, makeChange(rank15Id, [], [parentId]), new Set())),
+      rank16Joined: sorted(dispatchDependents(db, makeChange(rank16Id, [], [parentId]), new Set())),
+      leftTop: sorted(dispatchDependents(db, makeChange(leftTopId, [parentId], []), new Set())),
+      leftOut: sorted(dispatchDependents(db, makeChange(leftOutId, [parentId], []), new Set()))
+    });
+
+    const beforeCorrupt = runScenarios();
+    assert.deepEqual(beforeCorrupt, {
+      rank15Kept: [callerPath],
+      rank16Kept: [],
+      rank15Joined: [callerPath],
+      rank16Joined: [],
+      leftTop: [callerPath],
+      leftOut: []
+    });
+
+    // Corrupt every type.facts blob to prove dispatchDependents never decompresses type.facts.
+    db.exec("UPDATE type SET facts=x'00'");
+    const afterCorrupt = runScenarios();
+    assert.deepEqual(afterCorrupt, beforeCorrupt);
+  } finally {
+    close(db);
+  }
+});

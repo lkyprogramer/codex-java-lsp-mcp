@@ -410,7 +410,7 @@ export function dispatchDependents(db: IndexDatabase, changes: ReadonlyArray<Map
   const implementerSets = (parent: string) => {
     let found = sets.get(parent);
     if (!found) {
-      const after = store.implementers(parent, Number.POSITIVE_INFINITY).map(type => type.typeId);
+      const after = store.implementerIds(parent);
       const joiners = joined.get(parent) ?? new Set<string>();
       found = { before: [...after.filter(typeId => !joiners.has(typeId)), ...(left.get(parent) ?? [])], after };
       sets.set(parent, found);
