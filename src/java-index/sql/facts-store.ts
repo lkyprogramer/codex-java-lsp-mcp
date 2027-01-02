@@ -403,6 +403,26 @@ export class SqlFactsStore {
     return results;
   }
 
+  implementerIds(typeId: string): string[] {
+    const toSym = symId(this.db, typeId);
+    const kindIds = this.existingSymIds(["IMPLEMENTS", "EXTENDS"]);
+    if (toSym === undefined || kindIds.length === 0) {
+      this.clearIfMutable();
+      return [];
+    }
+    const sql = `SELECT DISTINCT s.text AS id
+      FROM edge e
+      JOIN type t ON t.sym=e.from_sym
+      JOIN sym s ON s.id=t.sym
+      WHERE e.to_sym=? AND e.kind_sym IN ${inClause(kindIds.length)}`;
+    const ids = prepareCached(this.db, sql)
+      .all(toSym, ...kindIds)
+      .map(row => row.id)
+      .filter((id): id is string => typeof id === "string");
+    this.clearIfMutable();
+    return ids;
+  }
+
   callers(methodId: string, limit = 80, callSitesOnly = false): IndexedReference[] {
     return callSitesOnly
       ? this.boundedCallSites(methodId, limit)
