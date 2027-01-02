@@ -7,8 +7,12 @@ import type { SnapshotStore } from "./snapshot-store.js";
 
 export const WORKTREE_IDLE_MS = 48 * 60 * 60 * 1000;
 
-type Clock = { now?: () => number; wallNow?: () => number };
+type WorktreeIdleOptions = { now?: () => number; wallNow?: () => number; idleMs?: number };
 type Observation = { observedAt: number; lastAccessAt?: number; idleSince: number; dirty: boolean };
+
+function resolveIdleMs(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : WORKTREE_IDLE_MS;
+}
 
 async function timestamps(file: string): Promise<Record<string, unknown>> {
   try {
@@ -27,16 +31,19 @@ function validTime(value: unknown, now: number): value is number {
 
 /** Persist wall times across clean restarts. Elapsed time in a running owner is monotonic. */
 export class WorktreeIdle {
+  readonly idleMs: number;
   private readonly entries = new Map<string, Observation>();
   private constructor(
-    private readonly store: SnapshotStore, private readonly clock: Clock,
+    private readonly store: SnapshotStore, private readonly clock: WorktreeIdleOptions,
     private readonly checkpoint: string, private readonly floor: number
-  ) {}
+  ) {
+    this.idleMs = resolveIdleMs(clock.idleMs);
+  }
 
   private now(): number { return this.clock.now?.() ?? performance.now(); }
   private wall(): number { return this.clock.wallNow?.() ?? Date.now(); }
 
-  static async open(store: SnapshotStore, clock: Clock | undefined, assertOwner?: () => void): Promise<WorktreeIdle | undefined> {
+  static async open(store: SnapshotStore, clock: WorktreeIdleOptions | undefined, assertOwner?: () => void): Promise<WorktreeIdle | undefined> {
     const checkpoint = path.join(store.layout.root, "idle-checkpoint.json");
     const present = await lstat(checkpoint).catch(error => {
       if (error.code !== "ENOENT") throw error;
@@ -76,7 +83,7 @@ export class WorktreeIdle {
 
   expired(id: string): boolean {
     const entry = this.entries.get(id);
-    return !!entry && !entry.dirty && this.now() - entry.idleSince >= WORKTREE_IDLE_MS;
+    return !!entry && !entry.dirty && this.now() - entry.idleSince >= this.idleMs;
   }
 
   forget(id: string): void { this.entries.delete(id); }

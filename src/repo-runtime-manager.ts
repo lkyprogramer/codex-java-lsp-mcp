@@ -604,6 +604,11 @@ export class RepoRuntimeManager {
     return this.ownerError ? { unavailable: this.ownerError } : undefined;
   }
 
+  /** Synchronous worktree-idle status when the owner is already open; never opens the owner. */
+  get worktreeIdleStatus(): ReturnType<IndexOwner["status"]>["worktreeIdle"] {
+    return this.owner?.status().worktreeIdle;
+  }
+
   activeRepos() {
     return [...this.runtimes.values()].map(entry => ({
       repoRoot: entry.context.repoRoot,

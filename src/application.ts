@@ -16,6 +16,7 @@ import {
   type WorktreeCacheCleanupResult
 } from "./worktree-cache-cleanup.js";
 import { DeadlineBudget } from "./runtime/deadline-budget.js";
+import { WORKTREE_IDLE_MS } from "./java-index/snapshot/worktree-idle.js";
 
 
 export type JavaLspApplicationState = "created" | "ready" | "draining" | "closed";
@@ -75,14 +76,19 @@ export class JavaLspApplication {
     this.resolver = options.resolver ?? new RepoResolver(this.registry, options.resolverOptions ?? {
       cwdFallback: this.transportMode === "streamable_http" ? "reject" : "allow"
     });
-    const idleMode = process.env.JAVA_LSP_STATIC_WORKTREE_GC;
+    const idleMode = parseStaticWorktreeGcMode();
+    const worktreeIdle = idleMode
+      ? {
+        mode: idleMode,
+        idleMs: resolveStaticWorktreeIdleMs(),
+        isUnpinned: (root: string) => this.registry.isUnpinnedForReclaim(root)
+      }
+      : undefined;
     this.runtimes = options.runtimes ?? new RepoRuntimeManager(
       this.resolver,
       {
         isProtectedRepo: root => this.pinnedRepoRoots().has(canonicalPath(root)),
-        ...(idleMode === "observe" || idleMode === "enforce" ? { worktreeIdle: {
-          mode: idleMode, isUnpinned: (root: string) => this.registry.isUnpinnedForReclaim(root)
-        } } : {}),
+        ...(worktreeIdle ? { worktreeIdle } : {}),
         ...(options.index !== undefined ? { index: options.index } : {})
       },
       undefined,
@@ -419,6 +425,56 @@ function cacheJanitorIntervalMs(): number {
 
 const DEFAULT_CACHE_JANITOR_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function parseStaticWorktreeGcMode(raw = process.env.JAVA_LSP_STATIC_WORKTREE_GC): "observe" | "enforce" | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "" || normalized === "off") {
+    return undefined;
+  }
+  if (normalized === "observe" || normalized === "enforce") {
+    return normalized;
+  }
+  console.error(
+    `[codex-java-lsp] ignoring invalid JAVA_LSP_STATIC_WORKTREE_GC=${JSON.stringify(raw)}; expected "observe", "enforce", or "off"`
+  );
+  return undefined;
+}
+
+function resolveStaticWorktreeIdleMs(
+  rawIdleMs = process.env.JAVA_LSP_STATIC_WORKTREE_IDLE_MS,
+  rawTtlDays = process.env.JAVA_LSP_WORKTREE_CACHE_TTL_DAYS
+): number {
+  const trimmedIdleMs = rawIdleMs?.trim();
+  if (trimmedIdleMs !== undefined && trimmedIdleMs !== "") {
+    const parsed = Number(trimmedIdleMs);
+    const rounded = Math.floor(parsed);
+    if (Number.isFinite(parsed) && parsed > 0 && Number.isSafeInteger(rounded) && rounded > 0) {
+      return rounded;
+    }
+    console.error(
+      `[codex-java-lsp] ignoring invalid JAVA_LSP_STATIC_WORKTREE_IDLE_MS=${JSON.stringify(rawIdleMs)}; expected positive milliseconds`
+    );
+  }
+  const trimmedTtlDays = rawTtlDays?.trim();
+  if (trimmedTtlDays !== undefined && trimmedTtlDays !== "") {
+    const parsed = Number(trimmedTtlDays);
+    if (parsed === 0) {
+      return WORKTREE_IDLE_MS;
+    }
+    const ms = Math.round(parsed * DAY_MS);
+    if (Number.isFinite(parsed) && parsed > 0 && Number.isSafeInteger(ms) && ms > 0) {
+      return ms;
+    }
+    console.error(
+      `[codex-java-lsp] ignoring invalid JAVA_LSP_WORKTREE_CACHE_TTL_DAYS=${JSON.stringify(rawTtlDays)} for static worktree GC; falling back to ${WORKTREE_IDLE_MS}ms`
+    );
+  }
+  return WORKTREE_IDLE_MS;
+}
 
 function normalizeCacheJanitorIntervalMs(value: number): number {
   return Number.isFinite(value) && value >= 0 && value <= MAX_TIMER_DELAY_MS

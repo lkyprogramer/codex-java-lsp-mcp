@@ -345,3 +345,39 @@ test("48-hour GC unbinds one real linked worktree and its next static MCP query 
     await reopened.stop();
   }
 });
+
+test("WorktreeIdle respects custom idleMs and IndexOwner.status reports it", async t => {
+  const { dir, owners } = await ownerFixture(t, "ilv2-worktree-custom-idle-");
+  const { store } = await SnapshotStore.open(path.join(dir, "store"));
+  let monotonic = 1_000;
+  let wall = 1_800_000_000_000;
+  const customIdleMs = 60_000;
+  const idle = await WorktreeIdle.open(store, { idleMs: customIdleMs, now: () => monotonic, wallNow: () => wall });
+  assert.ok(idle);
+  assert.equal(idle.idleMs, customIdleMs);
+  await idle.observe("ws-custom");
+  assert.equal(idle.expired("ws-custom"), false);
+  monotonic += customIdleMs - 1;
+  wall += customIdleMs - 1;
+  assert.equal(idle.expired("ws-custom"), false);
+  monotonic += 1;
+  wall += 1;
+  assert.equal(idle.expired("ws-custom"), true);
+  await idle.close();
+
+  const owner = await IndexOwner.open({
+    cacheRoot: path.join(dir, "owner-cache"),
+    gc: false,
+    worktreeIdle: { mode: "observe", idleMs: customIdleMs, isUnpinned: () => true }
+  });
+  owners.push(owner);
+  assert.deepEqual(owner.status().worktreeIdle, { mode: "observe", idleMs: customIdleMs, lastSweep: [] });
+
+  const defaultOwner = await IndexOwner.open({
+    cacheRoot: path.join(dir, "owner-default-cache"),
+    gc: false,
+    worktreeIdle: { mode: "enforce", isUnpinned: () => true }
+  });
+  owners.push(defaultOwner);
+  assert.deepEqual(defaultOwner.status().worktreeIdle, { mode: "enforce", idleMs: WORKTREE_IDLE_MS, lastSweep: [] });
+});

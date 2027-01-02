@@ -618,6 +618,56 @@ test("HTTP java_status, /healthz, and /readyz surface active projects.json reloa
   }
 });
 
+test("health endpoints omit worktreeIdle without opening owner and expose it when available", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-http-worktree-idle-"));
+  const projectsConfigPath = path.join(root, "projects.json");
+  await writeFile(projectsConfigPath, JSON.stringify({ aliases: [] }));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  let ownerOpens = 0;
+  const application = new JavaLspApplication({
+    transportMode: "streamable_http",
+    projectsConfigPath,
+    resolverOptions: { cwdFallback: "reject" },
+    cacheJanitorIntervalMs: 0,
+    index: async () => {
+      ownerOpens += 1;
+      throw new Error("health probe must not open IndexOwner");
+    },
+    cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] })
+  });
+  const daemon = new JavaLspHttpServer({
+    application,
+    port: 0,
+    reportError: () => undefined
+  });
+  const address = await daemon.start();
+  t.after(() => daemon.shutdown().catch(() => undefined));
+
+  for (const endpoint of ["/healthz", "/readyz"]) {
+    const response = await fetch(`${origin(address)}${endpoint}`);
+    assert.equal(response.status, 200);
+    const payload = await response.json() as Record<string, unknown>;
+    assert.equal("worktreeIdle" in payload, false, `${endpoint} should omit worktreeIdle before owner open`);
+  }
+  assert.equal(ownerOpens, 0, "health probes must not trigger owner startup");
+
+  const expectedWorktreeIdle = {
+    mode: "observe" as const,
+    idleMs: 120_000,
+    lastSweep: [{ workspaceId: "ws-observe", outcome: "eligible" }]
+  };
+  t.mock.getter(application.runtimes, "worktreeIdleStatus", () => expectedWorktreeIdle);
+
+  for (const endpoint of ["/healthz", "/readyz"]) {
+    const response = await fetch(`${origin(address)}${endpoint}`);
+    assert.equal(response.status, 200);
+    const payload = await response.json() as { worktreeIdle?: unknown };
+    assert.deepEqual(payload.worktreeIdle, expectedWorktreeIdle);
+  }
+  assert.equal(ownerOpens, 0);
+});
+
 async function createApplicationFixture(t: test.TestContext): Promise<{
   root: string;
   application: JavaLspApplication;

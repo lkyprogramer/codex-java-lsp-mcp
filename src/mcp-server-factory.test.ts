@@ -1226,6 +1226,58 @@ test("stdio java_status attaches registry status only when a reload error is act
   }
 });
 
+test("streamable_http java_status exposes index.worktreeIdle when present and omits it when absent", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "java-lsp-status-worktree-idle-"));
+  const configPath = path.join(root, "projects.json");
+  await writeFile(configPath, JSON.stringify({ aliases: [] }));
+  const application = new JavaLspApplication({
+    transportMode: "streamable_http",
+    projectsConfigPath: configPath,
+    resolverOptions: { cwdFallback: "reject" },
+    index: false,
+    cacheJanitorIntervalMs: 0,
+    cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] })
+  });
+  const baseIndex = {
+    workspaces: [],
+    scheduler: { stopped: false, admitted: true, builders: 0, full: 0, parserTokens: 0, queued: 0, reapOverdue: 0, jobs: [] },
+    pool: { admitted: true, workers: 0, queued: 0, acquiring: 0, running: 0, leases: 0, reaping: 0, reapOverdue: 0, pids: [] },
+    poolCounters: { queueFull: 0, runKills: 0 },
+    verifier: { pending: [], current: undefined },
+    superseded: 0,
+    gcCycleMs: 30_000
+  };
+  let mockIndex: Awaited<ReturnType<JavaLspApplication["runtimes"]["indexStatus"]>> = {
+    ...baseIndex,
+    worktreeIdle: {
+      mode: "observe",
+      idleMs: 90_000,
+      lastSweep: [{ workspaceId: "ws-observe-1", outcome: "eligible" }]
+    }
+  };
+  t.mock.method(application.runtimes, "indexStatus", async () => mockIndex);
+  await application.initialize();
+  const session = await connect(application, "http-worktree-idle-status");
+  try {
+    const withIdle = toolJson(await session.client.callTool({ name: "java_status", arguments: {} }));
+    const indexWithIdle = withIdle.index as Record<string, unknown>;
+    assert.deepEqual(indexWithIdle.worktreeIdle, {
+      mode: "observe",
+      idleMs: 90_000,
+      lastSweep: [{ workspaceId: "ws-observe-1", outcome: "eligible" }]
+    });
+
+    mockIndex = baseIndex;
+    const withoutIdle = toolJson(await session.client.callTool({ name: "java_status", arguments: {} }));
+    const indexWithoutIdle = withoutIdle.index as Record<string, unknown>;
+    assert.equal("worktreeIdle" in indexWithoutIdle, false);
+  } finally {
+    await session.client.close();
+    await application.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 async function connect(
   application: JavaLspApplication,
   name: string,
