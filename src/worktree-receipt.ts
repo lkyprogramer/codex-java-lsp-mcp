@@ -14,10 +14,10 @@ import { executeMacNativeProcess } from "./mac-platform/native-exec.js";
 import { rethrowIfTerminal } from "./runtime/intelligence-error.js";
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
-const receipt = z.object({
+const receipt = z.strictObject({
   version: z.literal(1), tree: z.string().regex(/^[a-f0-9]{40}$/), seal: digest, digest, pin: digest,
   checked: z.number().int().min(0).max(100_000)
-}).strict();
+});
 
 async function provider() {
   const candidate = process.env.JAVA_LSP_ISOLATED_VALIDATION === "1" && process.env.TEST_TWIG;
@@ -53,9 +53,9 @@ export async function removePrivateCheckout(root: string) {
 }
 
 const sessionName = /^twig-session-[a-zA-Z0-9]{6}$/;
-const checkpoint = z.object({
+const checkpoint = z.strictObject({
   version: z.literal(1), session: z.string().regex(sessionName), pin: digest, mask: z.number().int()
-}).strict();
+});
 
 async function privateEntry(file: string, directory: boolean) {
   const info = await lstat(file);

@@ -17,14 +17,14 @@ import { registeredWorktree, worktreeNoticeSchema } from "./worktree-prewarm.js"
 import { removePrivateCheckout, TwigSession } from "./worktree-receipt.js";
 
 const ticket = z.string().regex(/^[a-f0-9]{64}$/);
-const prepare = z.object({
+const prepare = z.strictObject({
   operation: z.literal("prepare"), familyHash: worktreeNoticeSchema.shape.familyHash,
   commit: z.string().regex(/^[a-f0-9]{40}$/), policy: ticket
-}).strict();
+});
 export const checkoutRequest = z.discriminatedUnion("operation", [
-  prepare, z.object({ operation: z.literal("arm"), ticket, notice: worktreeNoticeSchema }).strict(),
-  z.object({ operation: z.literal("claim"), ticket, notice: worktreeNoticeSchema }).strict(),
-  z.object({ operation: z.literal("abandon"), ticket }).strict()
+  prepare, z.strictObject({ operation: z.literal("arm"), ticket, notice: worktreeNoticeSchema }),
+  z.strictObject({ operation: z.literal("claim"), ticket, notice: worktreeNoticeSchema }),
+  z.strictObject({ operation: z.literal("abandon"), ticket })
 ]);
 type Prepare = z.infer<typeof prepare>;
 type Guard = { target: string; slot: string; changed: boolean; source?: TrackerSource };
