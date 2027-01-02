@@ -48,14 +48,17 @@ export async function readMacNativeIdentity(directory = nativeDirectory): Promis
   return identity;
 }
 
+const REBUILD_HINT = "run `npm run build` to rebuild the macOS native helper for the current Node runtime";
+const APFS_HINT = "move the index cache to an APFS volume to enable copy-on-write delta clones";
+
 async function verifyMacNativeIdentity(directory: string): Promise<MacNativeIdentity> {
   const manifest = JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8")) as MacNativeIdentity;
-  if (manifest.schema !== "ilv2-mac-native-build/v1" || manifest.protocol !== MAC_NATIVE_PROTOCOL || manifest.arch !== process.arch || manifest.binary !== "ilv2-mac") throw new Error("native identity mismatch");
+  if (manifest.schema !== "ilv2-mac-native-build/v1" || manifest.protocol !== MAC_NATIVE_PROTOCOL || manifest.arch !== process.arch || manifest.binary !== "ilv2-mac") throw new Error(`native identity mismatch; ${REBUILD_HINT}`);
   if (manifest.runtime.execPath !== process.execPath || manifest.runtime.nodeSha256 !== sha256(await readFile(process.execPath)) ||
-      JSON.stringify(Object.entries(manifest.runtime.versions).sort()) !== JSON.stringify(Object.entries(process.versions).sort())) throw new Error("native runtime mismatch");
-  if (sha256(await readFile(path.join(directory, manifest.binary))) !== manifest.binarySha256) throw new Error("native binary digest mismatch");
+      JSON.stringify(Object.entries(manifest.runtime.versions).sort()) !== JSON.stringify(Object.entries(process.versions).sort())) throw new Error(`native runtime mismatch; ${REBUILD_HINT}`);
+  if (sha256(await readFile(path.join(directory, manifest.binary))) !== manifest.binarySha256) throw new Error(`native binary digest mismatch; ${REBUILD_HINT}`);
   const capability = JSON.parse((await execute(path.join(directory, manifest.binary), ["capability", directory], { timeout: 5000, maxBuffer: 64 * 1024 })).stdout);
-  if (capability.protocol !== MAC_NATIVE_PROTOCOL || capability.arch !== process.arch) throw new Error("native architecture/protocol mismatch");
+  if (capability.protocol !== MAC_NATIVE_PROTOCOL || capability.arch !== process.arch) throw new Error(`native architecture/protocol mismatch; ${REBUILD_HINT}`);
   return manifest;
 }
 
@@ -66,7 +69,13 @@ export async function callMacNative(args: string[], directory = nativeDirectory)
   catch (error) {
     const output = (error as { stdout?: string }).stdout;
     if (output) {
-      try { const failure = JSON.parse(output); if (failure.protocol === MAC_NATIVE_PROTOCOL && failure.kind === "error") throw new Error(`native ${failure.code} (errno ${failure.errno})`); }
+      try {
+        const failure = JSON.parse(output);
+        if (failure.protocol === MAC_NATIVE_PROTOCOL && failure.kind === "error") {
+          const hint = failure.code === "APFS_REQUIRED" ? `; ${APFS_HINT}` : "";
+          throw new Error(`native ${failure.code} (errno ${failure.errno})${hint}`);
+        }
+      }
       catch (parsedError) { if (parsedError instanceof Error && parsedError.message.startsWith("native ")) throw parsedError; }
     }
     throw new Error("native execution failed", { cause: error });

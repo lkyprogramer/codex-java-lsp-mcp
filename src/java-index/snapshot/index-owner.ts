@@ -605,8 +605,8 @@ export class WorkspaceIndex {
   private readonly listeners = new Set<(event: PublishEvent) => void>();
   private readonly settled = new Set<() => void>();
   private lastError?: string;
-  /** The last delta ran out its job deadline: the next round is a full. */
-  private fullNext?: "delta-deadline" | "verification-failed";
+  /** The last delta ran out its job deadline or failed to clone its base: the next round is a full. */
+  private fullNext?: "delta-deadline" | "clone-failed" | "verification-failed";
   private rounds = 0;
   private lastRound?: { outcome: string; at: number; elapsedMs: number };
   /** Consecutive rounds that failed or published a census the tracker did not verify; 0 after a clean round. */
@@ -814,6 +814,7 @@ export class WorkspaceIndex {
     let seed: SeedBase | undefined;
     const probe = new SeedProbe(store);
     let hint: BuildHint | undefined;
+    let cloning = false;
     const detail: RoundDetail = {};
     const timings: NonNullable<RoundDetail["timings"]> = {};
     const timed = async <T>(name: Exclude<keyof typeof timings, "seal">, work: () => Promise<T>): Promise<T> => {
@@ -926,8 +927,14 @@ export class WorkspaceIndex {
       try {
         if (cloned && !seed) {
           const baseLease = store.acquire(cloned, "base");
+          cloning = true;
           try { await timed("cloneMs", () => store.cloneBase(baseLease, job)); } finally { baseLease.release(); }
-        } else if (cloned) await timed("cloneMs", () => store.cloneBase(seed!.lease, job));
+          cloning = false;
+        } else if (cloned) {
+          cloning = true;
+          await timed("cloneMs", () => store.cloneBase(seed!.lease, job));
+          cloning = false;
+        }
         seed?.lease.release();
         seed = undefined;
         this.prepared = { job, baseId: cloned, buildKey: round.buildKey, ...(buildInputsMoved ? { buildInputsMoved: true } : {}) };
@@ -978,7 +985,10 @@ export class WorkspaceIndex {
       }
     } catch (error) {
       // Nothing is cleared: the old binding keeps serving, every hint stays owed.
-      if (hint?.kind === "delta" && error instanceof Error && /deadline exceeded/.test(error.message)) this.fullNext = "delta-deadline";
+      if (hint?.kind === "delta") {
+        if (cloning) this.fullNext = "clone-failed";
+        else if (error instanceof Error && /deadline exceeded/.test(error.message)) this.fullNext = "delta-deadline";
+      }
       this.tracker.abandon(round);
       store.track(this.workspaceId, this.tracker.trackedState());
       this.finish("failed", mode, started, error, detail, round.workMark);

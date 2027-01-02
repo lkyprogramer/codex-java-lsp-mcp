@@ -529,6 +529,34 @@ test("a delta that ran out its job deadline is followed by a full, not by the sa
   assert.equal(history[1]?.fullReason, "delta-deadline");
 });
 
+test("a delta whose base clone fails is followed by a full build with fullReason clone-failed", async t => {
+  const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
+  const main = await repo(dir, "main");
+  const ctx = await openOwner(owners, path.join(dir, "cache"));
+  const first = await bound(ctx, main);
+  const cloneBase = t.mock.method(ctx.owner.store, "cloneBase", async () => {
+    throw new Error("native APFS_REQUIRED (errno 45); move the index cache to an APFS volume to enable copy-on-write delta clones");
+  });
+  await addMethod(main, "afterCloneFailure");
+  ctx.sources.emit(main, serviceRel);
+  const second = await until(() => {
+    const binding = ctx.owner.store.binding(first.workspace.workspaceId);
+    return binding && binding.snapshotId !== first.binding.snapshotId
+      && first.workspace.trackerStatus() === "FRESH" && !first.workspace.status().roundInFlight ? binding : undefined;
+  }, "main publishes via full build after failed delta clone");
+  assert.equal(cloneBase.mock.callCount(), 1, "the fallback full build must not retry cloneBase");
+  assert.deepEqual(ctx.jobsFor(main).map(job => job.kind), ["full", "full"]);
+  const workspaceRounds = rounds(ctx, first.workspace.workspaceId).filter(round => round.kind !== "noop");
+  assert.deepEqual(workspaceRounds.map(round => [round.kind, round.outcome]),
+    [["full", "published"], ["delta", "failed"], ["full", "published"]]);
+  assert.match(workspaceRounds[1]?.error ?? "", /APFS_REQUIRED.*APFS/);
+  const history = await publications(ctx.owner);
+  assert.equal(history.length, 2);
+  assert.equal(history[1]?.snapshotId, second.snapshotId);
+  assert.equal(history[1]?.fullReason, "clone-failed");
+  assert.equal(history[1]?.cloneBaseSnapshotId, undefined);
+});
+
 test("publication history reports a full builder that escalated after cloning the comparison base", async t => {
   const { dir, owners } = await ownerFixture(t, "ilv2-owner-seed-");
   const main = await repo(dir, "main");
