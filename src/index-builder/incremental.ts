@@ -30,14 +30,16 @@ import type { MyBatisMapperResourceFacts } from "../java-index/mybatis-types.js"
 import { JavaNameResolver } from "../java-index/name-resolver.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../java-index/builder/parse-cache.js";
 import { bindChunks, inClause, prepareCached, withTransaction, withAsyncTransaction, indexDbPath, isMemoryPath, type IndexDatabase } from "../java-index/sql/driver.js";
-import { replaceEntitiesForPath, withEntitySearchDelta } from "../java-index/sql/entity-tokens.js";
+import { replaceEntitiesForPath, withEntitySearchDeltaBatch } from "../java-index/sql/entity-tokens.js";
 import {
   commitSearchDocStats,
   deleteSearchDocumentsForPath,
   rebuildSearchDocDf,
   myBatisBindingFilter,
   replaceSearchDocuments,
-  replaceSearchDocumentsForSource
+  replaceSearchDocumentsForSource,
+  withSearchDocDeltaBatch,
+  type SearchDocDelta
 } from "../java-index/sql/search-docs.js";
 import { buildMyBatisSearchDocuments, buildSearchDocuments, type SearchDocument } from "../discovery/search-document.js";
 import { SqlFactsStore } from "../java-index/sql/facts-store.js";
@@ -328,26 +330,34 @@ function rewriteGraphAndEntities(
     if (documents || !bundle) documented.set(relativePath, bundle);
   }
   graph.flushMeta();
-  withEntitySearchDelta(db,[...deleted,...documented.keys()],()=>{
-  for (const relativePath of deleted) {
-    replaceEntitiesForPath(db, relativePath, []);
-    deleteSearchDocumentsForPath(db, relativePath);
-  }
-  const namespaces = new Set<string>();
-  for (const bundle of documented.values()) {
-    for (const type of bundle?.types ?? []) if (type.fqn) namespaces.add(type.fqn);
-  }
-  const resources = readMyBatisResourcesByNamespace(db, namespaces);
-  const bindsMyBatis = myBatisBindingFilter(db);
-  for (const [relativePath, bundle] of documented) {
-    if (!bundle) {
-      replaceEntitiesForPath(db, relativePath, []);
-      continue;
-    }
-    replaceEntitiesForPath(db, relativePath, recordsFromBundle(bundle));
-    // Same-transaction document update keeps text and facts on one hash.
-    replaceSearchDocuments(db, bundle.file.relativePath, buildSearchDocuments({ bundle, myBatisResources: resources, bindsMyBatis }));
-  }
+  withEntitySearchDeltaBatch(db, entityDelta => {
+    withSearchDocDeltaBatch(db, docDelta => {
+      for (const relativePath of deleted) {
+        replaceEntitiesForPath(db, relativePath, [], entityDelta);
+        deleteSearchDocumentsForPath(db, relativePath, docDelta);
+      }
+      const namespaces = new Set<string>();
+      for (const bundle of documented.values()) {
+        for (const type of bundle?.types ?? []) if (type.fqn) namespaces.add(type.fqn);
+      }
+      const resources = readMyBatisResourcesByNamespace(db, namespaces);
+      const bindsMyBatis = myBatisBindingFilter(db);
+      for (const [relativePath, bundle] of documented) {
+        if (!bundle) {
+          replaceEntitiesForPath(db, relativePath, [], entityDelta);
+          continue;
+        }
+        replaceEntitiesForPath(db, relativePath, recordsFromBundle(bundle), entityDelta);
+        // Same-transaction document update keeps text and facts on one hash.
+        replaceSearchDocuments(
+          db,
+          bundle.file.relativePath,
+          buildSearchDocuments({ bundle, myBatisResources: resources, bindsMyBatis }),
+          false,
+          docDelta
+        );
+      }
+    });
   });
   return { graphFiles, documentFiles: documented.size };
 }
@@ -582,11 +592,19 @@ function rebindChangedNamespaces(db: IndexDatabase, before: ReadonlyMap<string, 
   const fqns = new Set<string>();
   for (const key of before.keys()) if (!after.has(key)) fqns.add(key.slice(0, key.lastIndexOf("|")));
   for (const key of after.keys()) if (!before.has(key)) fqns.add(key.slice(0, key.lastIndexOf("|")));
+  if (fqns.size === 0) return;
+  const paths: string[] = [];
   for (const fqn of fqns) {
     for (const row of prepareCached(db, "SELECT path FROM mybatis_resource WHERE namespace=?").all(fqn) as Array<{ path: string }>) {
-      replaceResourceDocuments(db, row.path, readMyBatisResource(db, row.path));
+      paths.push(row.path);
     }
   }
+  if (paths.length === 0) return;
+  withSearchDocDeltaBatch(db, docDelta => {
+    for (const resourcePath of paths) {
+      replaceResourceDocuments(db, resourcePath, readMyBatisResource(db, resourcePath), docDelta);
+    }
+  });
 }
 
 async function applyRefresh(
@@ -665,7 +683,12 @@ function resyncNamespace(db: IndexDatabase, generation: number, namespace: strin
  * new ones bind to every Java declaration of the (new) namespace, each with
  * the XML path/hash/range as source.
  */
-function replaceResourceDocuments(db: IndexDatabase, relativePath: string, resource: MyBatisMapperResourceFacts | undefined): void {
+function replaceResourceDocuments(
+  db: IndexDatabase,
+  relativePath: string,
+  resource: MyBatisMapperResourceFacts | undefined,
+  docDelta?: SearchDocDelta
+): void {
   const documents: Array<{ ownerPath: string; document: SearchDocument }> = [];
   if (resource?.namespace) {
     const store = new SqlFactsStore(db);
@@ -679,7 +702,7 @@ function replaceResourceDocuments(db: IndexDatabase, relativePath: string, resou
       }
     }
   }
-  replaceSearchDocumentsForSource(db, relativePath, documents);
+  replaceSearchDocumentsForSource(db, relativePath, documents, docDelta);
 }
 
 async function applyResources(
@@ -757,8 +780,12 @@ async function applyResources(
     // namespace resync below is what replaces or drops them.
     let affected=0;
     for (const namespace of namespaces) affected+=resyncNamespace(db, generation, namespace);
-    for (const relativePath of deletePaths) replaceResourceDocuments(db, relativePath, undefined);
-    for (const write of writes) replaceResourceDocuments(db, write.relativePath, write.facts);
+    if (deletePaths.length > 0 || writes.length > 0) {
+      withSearchDocDeltaBatch(db, docDelta => {
+        for (const relativePath of deletePaths) replaceResourceDocuments(db, relativePath, undefined, docDelta);
+        for (const write of writes) replaceResourceDocuments(db, write.relativePath, write.facts, docDelta);
+      });
+    }
     if (options.stages) {options.stages.graphSearch.files+=affected;options.stages.graphSearch.elapsedMs+=performance.now()-graphStarted;}
     if (options.publish !== false) finishIndex(db, generation, coverageRoots(layout));
   });
