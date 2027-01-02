@@ -66,14 +66,15 @@ JDT LS、项目 JDK、私有 Gradle 与 Lombok javaagent 的启动变量已退�
 | `JAVA_LSP_CACHE_BASE` | 覆盖统一 cache base；安装器默认 `~/Library/Caches/codex-java-lsp-ilv2`，canonical 路径绑定 native owner。 |
 | `JAVA_LSP_OWNERSHIP_BASE` | 覆盖 canonical-root 跨进程 ownership 目录；主要用于隔离 canary/测试，生产默认位于用户 cache。 |
 | `JAVA_LSP_CACHE_JANITOR_INTERVAL_MS` | cache janitor 周期；默认 `21600000`（6 小时），设为 `0` 关闭周期执行。L0 格式回收在 TTL=0 时仍会跑。 |
-| `JAVA_LSP_STATIC_WORKTREE_GC` | 默认关闭。`observe` 记录闲置 workspace 解绑候选，`enforce` 执行到期解绑。 |
-| `JAVA_LSP_WORKTREE_CACHE_TTL_DAYS` | 非 pin 目录按 `lastRequestAt` 过期删除的天数；默认 `2`。`0` 关闭 TTL 删除，仍做死路径 / L0 / L2。配置中被 pin 的规范根受保护。 |
+| `JAVA_LSP_STATIC_WORKTREE_GC` | 默认关闭。支持 `observe`（记录闲置 workspace 解绑候选）、`enforce`（执行到期解绑）、`off` 或留空（关闭），忽略首尾空白且大小写不敏感；非法值会在启动时输出 `[codex-java-lsp]` 告警并保持关闭。 |
+| `JAVA_LSP_STATIC_WORKTREE_IDLE_MS` | 静态 worktree GC 的闲置超时毫秒数（正整数）。未设置或非法（输出 `[codex-java-lsp]` 启动告警）时回退到正的 `JAVA_LSP_WORKTREE_CACHE_TTL_DAYS`（换算为毫秒），当该值为 `0`、未设置或非法时回退到默认 `172800000`（48 小时）。 |
+| `JAVA_LSP_WORKTREE_CACHE_TTL_DAYS` | 非 pin 目录按 `lastRequestAt` 过期删除的天数；默认 `2`。`0` 关闭 TTL 删除（静态 worktree GC 此时回退到 48 小时默认窗口，不会立即解绑），仍做死路径 / L0 / L2。配置中被 pin 的规范根受保护。 |
 | `JAVA_LSP_CACHE_UNPINNED_MAX_DIRS` | 非 pin hash 目录数硬顶，默认 `48`；`0` 关闭。超出按 `lastRequestAt` LRU 驱逐。 |
 | `JAVA_LSP_CACHE_UNPINNED_MAX_BYTES` | 非 pin 目录合计体积硬顶，默认 `6 GiB`；`0` 关闭。 |
 
 ## 缓存维护
 
-静态索引按 worktree 绑定回收。启用 `enforce` 后，未固定的 linked worktree 连续 48 小时没有前台静态读取才会解绑。正常重启延续计时，首次升级、异常退出、跟踪曾关闭或记录无效时重新计时。旧 schema 绑定在重建前返回 `NOT_READY`，也可按闲置规则解绑。共享快照等最后一个引用和租约释放后才可删除。该规则不删除 Git 工作树。上表的目录数、字节和 TTL 限制针对仓库哈希目录，不限制 `mac1` 快照。
+静态索引按 worktree 绑定回收。启用 `observe` 或 `enforce` 后，可通过无参 `java_status` 的 `index.worktreeIdle` 或 HTTP `/healthz`、`/readyz` 的 `worktreeIdle` 字段查看当前 `mode`、`idleMs` 和最近一次扫描结果 `lastSweep`（仅在静态索引 owner 已打开时返回）。启用 `enforce` 后，未固定的 linked worktree 连续超过闲置窗口（默认 48 小时，可通过 `JAVA_LSP_STATIC_WORKTREE_IDLE_MS` 或正的 `JAVA_LSP_WORKTREE_CACHE_TTL_DAYS` 调整）没有前台静态读取才会解绑。正常重启延续计时，首次升级、异常退出、跟踪曾关闭或记录无效时重新计时。旧 schema 绑定在重建前返回 `NOT_READY`，也可按闲置规则解绑。共享快照等最后一个引用和租约释放后才可删除。该规则不删除 Git 工作树。上表的目录数、字节和 TTL 限制针对仓库哈希目录，不限制 `mac1` 快照。
 
 生产 cache 不要 `rm -rf` cache base，也不要手删其中的 snapshot、job 或 WAL 文件：snapshot 由 owner 的 GC 按绑定和租约回收。janitor 只处理按 hash 命名或带 `repoRoot` meta 的仓库目录，拒绝把 `/`、`$HOME` 及其祖先、`~/Library`、`~/Library/Caches` 当作 cache base。一次性收割（默认 dry-run）：
 
