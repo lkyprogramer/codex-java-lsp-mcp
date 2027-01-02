@@ -77,3 +77,17 @@ test("recovery distinguishes a seed check from queued and running builds without
     assert.deepEqual(describeIndexPreparation({ ...status, roundInFlight: false }), { state: "SCHEDULED" });
   }
 });
+
+test("quarantine summary is surfaced on IndexPreparation and IndexNotReadyError with recovery guidance", () => {
+  const quarantine = { reason: "verification_failed" as const, message: "corrupt sqlite", snapshotId: "s-corrupt-01" };
+  const prep = describeIndexPreparation({ roundInFlight: true, phase: "full" }, undefined, quarantine);
+  assert.deepEqual(prep, { state: "BUILDING", phase: "full", quarantine });
+  const error = new IndexNotReadyError("/repos/试卷", prep, new JavaIntelligenceError("INDEX_PARTIAL", "not ready"));
+  assert.deepEqual(error.recovery.quarantine, quarantine);
+  assert.deepEqual(error.recovery.preparation.quarantine, quarantine);
+  assert.match(error.recovery.instructions, /Prior snapshot s-corrupt-01 was quarantined \(verification_failed: corrupt sqlite\)/);
+  assert.match(error.recovery.instructions, /rg -n -F/);
+
+  const unstarted = describeIndexPreparation(undefined, undefined, { reason: "manifest_mismatch", message: "buildKey differs" });
+  assert.deepEqual(unstarted, { state: "NOT_STARTED", quarantine: { reason: "manifest_mismatch", message: "buildKey differs" } });
+});

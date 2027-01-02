@@ -73,3 +73,22 @@ test("start=true reports permanent retirement and the same in-memory index state
     assert.doesNotMatch(JSON.stringify(result), /enableHint|register-alias/);
   }
 });
+
+test("javaStatusFromMemory surfaces optional quarantine summary across all detail levels", () => {
+  const repoRoot = "/repos/试卷 quarantine";
+  const resolved: ResolvedRepo = {
+    repoRoot, repoHash: "q1", rootSource: "explicit", aliases: [], layoutProfile: "generic-java",
+    pinned: true, worktree: { repoRoot, repoHash: "q1", isLinkedWorktree: false }
+  };
+  const quarantine = { reason: "verification_failed" as const, message: "checksum mismatch", snapshotId: "s-bad-123" };
+  for (const detail of [undefined, "compact", "summary", "diagnostic"] as const) {
+    const result = javaStatusFromMemory(
+      { resolved, labels: { state: "NOT_READY" }, indexPreparation: { state: "BUILDING", phase: "full", quarantine } },
+      { start: false, detail }
+    );
+    assert.deepEqual(result.quarantine, quarantine);
+    const prep = result.indexPreparation as { quarantine?: unknown; instructions?: string };
+    assert.deepEqual(prep.quarantine, quarantine);
+    assert.match(String(prep.instructions), /quarantined \(verification_failed: checksum mismatch\)/);
+  }
+});

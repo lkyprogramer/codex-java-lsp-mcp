@@ -7,7 +7,7 @@
 //      owner's GC runs one sweep at open (recovery of a dead incarnation) and then every cycle.
 import type { PrepareOutcome } from "../../telemetry/request-diagnostics.js";
 import type { ChildProcess } from "node:child_process";
-import { stat, statfs } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { builderJobFor, DeltaBuilder, type BuildStart } from "../../index-builder/build-process.js";
 import { BuildScheduler, DELTA_INPUT_LIMIT, eligibleJavaBatch, type BuildAttempt, type BuildHint, type BuildSelection } from "../../index-builder/build-scheduler.js";
@@ -31,6 +31,7 @@ import { SnapshotContents, type SnapshotContent } from "./seed-content.js";
 export { MAX_SEED_CANDIDATES } from "./seed-content.js";
 import { SeedProbe } from "./seed-digest.js";
 import { SnapshotStore, type BuildJob, type LeasePurpose, type SnapshotLease, type SweepReport } from "./snapshot-store.js";
+import { logStartupQuarantine, reclaimQuarantinedWorkspaces, summarizeQuarantine, summarizeStartupRecovery, volumeFreeBytes, type StartupRecoverySummary } from "./quarantine.js";
 import type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
 export type { RoundDetail, OwnerEvent } from "./owner-telemetry.js";
 import { SnapshotVerifier } from "./snapshot-verifier.js";
@@ -94,6 +95,7 @@ export type IndexOwnerOptions = {
   verifyDelayMs?: number;
   /** No build starts while the cache volume has less free space than this (default MIN_FREE_BYTES; 0 disables). */
   minFreeBytes?: number;
+  quarantineRetentionMs?: number; now?: () => number; freeBytes?: (directory: string) => Promise<number | undefined>;
   worktreeIdle?: {
     mode: "observe" | "enforce";
     /** A fresh, exact-path decision. Unknown config must return false. */
@@ -160,14 +162,6 @@ const INTERNAL_QUERY_MS = 60_000;
 /** A leased sibling snapshot used as a candidate base; the caller releases the lease. */
 type SeedBase = { snapshotId: string; status: SnapshotIndexStatus; lease: SnapshotLease; verification: TrackerVerification };
 
-/** Bytes an unprivileged writer may still use on the volume holding `directory`; undefined if unknown. */
-async function freeBytes(directory: string): Promise<number | undefined> {
-  try {
-    const info = await statfs(directory);
-    return Number(info.bavail) * Number(info.bsize);
-  } catch { return undefined; }
-}
-
 /** Query errors only a damaged database file explains (SQLITE_CORRUPT, SQLITE_NOTADB and their messages). */
 const SQLITE_DAMAGE = /SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database/i;
 
@@ -182,6 +176,7 @@ export class IndexOwner {
   readonly scheduler: BuildScheduler;
   readonly pool: QueryPool<unknown>;
   readonly verifier: SnapshotVerifier;
+  private readonly startupRecovery: StartupRecoverySummary;
   private readonly workspaces = new Map<string, WorkspaceIndex>();
   private readonly starting = new Map<string, Promise<WorkspaceIndex>>();
   private readonly retiring = new Map<string, Promise<void>>();
@@ -197,8 +192,9 @@ export class IndexOwner {
   private sweeping?: Promise<SweepReport | undefined>;
   private stopped = false;
 
-  private constructor(store: SnapshotStore, readonly options: IndexOwnerOptions) {
+  private constructor(store: SnapshotStore, readonly options: IndexOwnerOptions, startupRecovery: StartupRecoverySummary) {
     this.store = store;
+    this.startupRecovery = startupRecovery;
     this.startBuild = options.startBuild ?? this.deltaBuilder.start.bind(this.deltaBuilder);
     this.scheduler = new BuildScheduler({
       admitted: () => !this.deltaBuilder.draining && (options.admitted?.() ?? true),
@@ -223,11 +219,12 @@ export class IndexOwner {
   }
 
   static async open(options: IndexOwnerOptions): Promise<IndexOwner> {
-    const { store } = await SnapshotStore.open(options.cacheRoot, { assertOwner: options.assertOwner, faultAt: options.faultAt,
-      renumberedGraceMs: options.renumberedGraceMs ?? RENUMBERED_GRACE_MS });
+    const { store, recovery } = await SnapshotStore.open(options.cacheRoot, { assertOwner: options.assertOwner, faultAt: options.faultAt,
+      renumberedGraceMs: options.renumberedGraceMs ?? RENUMBERED_GRACE_MS, quarantineRetentionMs: options.quarantineRetentionMs, now: options.now ?? options.worktreeIdle?.wallNow });
+    const startupRecovery = summarizeStartupRecovery(recovery); logStartupQuarantine(startupRecovery);
     const idle = options.gc === false ? undefined : await WorktreeIdle.open(store, options.worktreeIdle, options.assertOwner);
     options.restored?.();
-    const owner = new IndexOwner(store, options);
+    const owner = new IndexOwner(store, options, startupRecovery);
     owner.idle = idle;
     // Recovery: what a dead incarnation left (jobs, unbound snapshots, tmp) goes in the first cycle.
     if (options.gc !== false) void owner.sweep();
@@ -480,18 +477,28 @@ export class IndexOwner {
   async hasDiskHeadroom(bytes: number): Promise<boolean> {
     const configured = this.options.minFreeBytes ?? MIN_FREE_BYTES;
     if (configured <= 0) return true;
-    return (await freeBytes(this.store.cacheRoot) ?? Infinity) >= Math.max(configured, bytes);
+    return (await (this.options.freeBytes ?? volumeFreeBytes)(this.store.cacheRoot) ?? Infinity) >= Math.max(configured, bytes);
   }
 
   async ensureDiskHeadroom(expectedBytes = 0): Promise<void> {
     const configured = this.options.minFreeBytes ?? MIN_FREE_BYTES;
     if (configured <= 0) return;
     const floor = Math.max(configured, expectedBytes);
-    if ((await freeBytes(this.store.cacheRoot) ?? Infinity) >= floor) return;
+    const probe = () => (this.options.freeBytes ?? volumeFreeBytes)(this.store.cacheRoot);
+    if ((await probe() ?? Infinity) >= floor) return;
     for (const snapshotId of this.store.releaseRetained()) this.superseded.add(snapshotId);
     await this.reclaim();
-    const free = await freeBytes(this.store.cacheRoot) ?? Infinity;
+    if ((await probe() ?? Infinity) < floor) { await this.reclaimQuarantines(true); await this.reclaim(); }
+    const free = await probe() ?? Infinity;
     if (free < floor) throw new Error(`insufficient disk space: ${free} bytes free on the index cache volume, ${floor} required`);
+  }
+
+  private reclaimQuarantines(force: boolean): Promise<string[]> {
+    return reclaimQuarantinedWorkspaces({ candidates: this.store.reclaimableQuarantines({ ignoreTtl: force }), stopped: () => this.stopped,
+      roundInFlight: root => Boolean(this.workspaces.get(root)?.roundInFlight), hasTracker: root => this.workspaces.has(root),
+      retireAndReclaim: (root, action) => this.claimRetirement(root, async () => { await this.stopWorkspace(root); await action(); }),
+      reclaim: workspaceId => this.store.reclaimQuarantined(workspaceId, { force }),
+      onReclaimed: record => { this.idle?.forget(record.workspaceId); if (record.snapshotId) this.superseded.add(record.snapshotId); } });
   }
 
   /** Fast path for superseded snapshots (a lease just went); the periodic sweep covers every other object. */
@@ -521,8 +528,9 @@ export class IndexOwner {
       if (this.stopped || (this.options.admitted && !this.options.admitted())) return undefined;
       try {
         const expired = await this.sweepIdleWorktrees();
+        const expiredQuarantines = await this.reclaimQuarantines(false);
         const report = await this.store.sweep();
-        report.workspaces.unshift(...expired);
+        report.workspaces.unshift(...expired, ...expiredQuarantines);
         for (const snapshotId of report.snapshots) {
           this.superseded.delete(snapshotId);
           this.contents.forget(snapshotId);
@@ -554,7 +562,8 @@ export class IndexOwner {
 
   status() {
     return { workspaces: this.list().map(workspace => workspace.status()), scheduler: this.scheduler.status(), pool: this.pool.status(), poolCounters: this.pool.counters(),
-      verifier: this.verifier.status(), superseded: this.superseded.size, gcCycleMs: this.options.gcCycleMs ?? GC_CYCLE_MS,
+      verifier: this.verifier.status(), quarantined: this.store.quarantinedWorkspaces(), startupRecovery: this.startupRecovery,
+      superseded: this.superseded.size, gcCycleMs: this.options.gcCycleMs ?? GC_CYCLE_MS,
       ...(this.options.worktreeIdle ? { worktreeIdle: { mode: this.options.worktreeIdle.mode, lastSweep: [...this.idleResults] } } : {}) };
   }
 
@@ -692,9 +701,11 @@ export class WorkspaceIndex {
 
   status() {
     const binding = this.owner.store.binding(this.workspaceId);
+    const quarantine = binding ? undefined : summarizeQuarantine(this.owner.store.quarantineOf(this.workspaceId));
     return { workspaceId: this.workspaceId, canonicalRoot: this.canonicalRoot, tracker: this.tracker.status(), view: this.viewState(binding),
       snapshotId: binding?.snapshotId, bindingVersion: binding?.bindingVersion, coveredThroughSeq: binding?.coveredThroughSeq,
       ...(binding ? { verified: this.owner.store.isVerified(binding.snapshotId) } : {}),
+      ...(quarantine ? { quarantine } : {}),
       roundInFlight: this.schedule.running, ...(this.schedule.running ? { phase: this.preparationPhase() } : {}), rounds: this.rounds, lastRound: this.lastRound, ...(this.lastError ? { lastError: this.lastError } : {}),
       ...(this.setbacks ? { setbacks: this.setbacks, retryInMs: this.schedule.retryInMs } : {}) };
   }
@@ -821,6 +832,7 @@ export class WorkspaceIndex {
       try { return await work(); } finally { timings[name] = performance.now() - at; detail.timings = timings; }
     };
     const bound = store.binding(this.workspaceId);
+    const quarantinedBefore = bound ? undefined : store.quarantineOf(this.workspaceId)?.snapshotId;
     try {
       this.roundPreparation.dispatched = true;
       if (!bound) this.firstBindingCanReuse = this.initial.probe(round, probe, this.roundPreparation, Boolean(resumed));
@@ -866,6 +878,7 @@ export class WorkspaceIndex {
             ...(bound ? { previousSnapshotId: bound.snapshotId } : {}), indexedGeneration: seed.status.indexedGeneration,
             changed: bound ? againstOwn.changed : [], deleted: bound ? againstOwn.deleted : [], buildKeyChanged: keyChanged });
           if (bound) this.owner.supersede(bound.snapshotId, switched ? { workspaceId: this.workspaceId, buildKey: bound.buildKey } : undefined);
+          else if (quarantinedBefore && quarantinedBefore !== binding.snapshotId) this.owner.supersede(quarantinedBefore);
         }
         return;
       }
@@ -970,7 +983,7 @@ export class WorkspaceIndex {
           buildKeyChanged: keyChanged });
         if (bound && bound.snapshotId !== binding.snapshotId) {
           this.owner.supersede(bound.snapshotId, switched ? { workspaceId: this.workspaceId, buildKey: bound.buildKey } : undefined);
-        }
+        } else if (quarantinedBefore && quarantinedBefore !== binding.snapshotId) this.owner.supersede(quarantinedBefore);
       } finally {
         this.prepared = undefined;
         if (job.state !== "FINISHED") store.finishJob(job);

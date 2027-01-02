@@ -28,6 +28,13 @@ export type SnapshotVerifierOptions = {
   onSettled?: () => void;
 };
 
+type VerificationFailure = {
+  snapshotId: string;
+  error: string;
+  quarantined: string[];
+  at: number;
+};
+
 export const VERIFY_DELAY_MS = 2_000;
 /** Let a burst of edits settle before reading the whole replacement database. */
 export const VERIFY_REPLACEMENT_DELAY_MS = 30_000;
@@ -40,9 +47,11 @@ export const VERIFY_MAX_WAIT_MS = 60_000;
  * VERIFIED shortens the lineage of what was cloned from it, FAILED quarantines those clones.
  */
 export const VERIFY_MAX_ABORTS = 3;
+const MAX_RECENT_FAILURES = 20;
 
 export class SnapshotVerifier {
   private readonly pending = new Map<string, { due: number; deadline: number }>();
+  private readonly failures: VerificationFailure[] = [];
   private current?: { snapshotId: string; controller: AbortController; done: Promise<void> };
   private timer?: NodeJS.Timeout;
   private stopped = false;
@@ -80,7 +89,11 @@ export class SnapshotVerifier {
   }
 
   status() {
-    return { pending: [...this.pending.keys()], current: this.current?.snapshotId };
+    return {
+      pending: [...this.pending.keys()],
+      current: this.current?.snapshotId,
+      ...(this.failures.length > 0 ? { recentFailures: this.failures.map(entry => ({ ...entry, quarantined: [...entry.quarantined] })) } : {})
+    };
   }
 
   /** No new check starts; a running one stops at its next table and its readers exit before this resolves. */
@@ -128,6 +141,8 @@ export class SnapshotVerifier {
           this.aborts = 0;
           if (result.result === "VERIFIED") this.emit({ type: "verification", snapshotId, outcome: "verified", elapsedMs });
           else {
+            this.failures.push({ snapshotId, error: result.error, quarantined: [...result.quarantined], at: Date.now() });
+            if (this.failures.length > MAX_RECENT_FAILURES) this.failures.shift();
             this.emit({ type: "verification", snapshotId, outcome: "failed", elapsedMs, error: result.error, quarantined: result.quarantined });
             if (result.quarantined.length) this.options.onFailed?.(result.quarantined);
           }

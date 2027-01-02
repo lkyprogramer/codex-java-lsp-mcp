@@ -18,6 +18,7 @@ import {
 import type { JavaIndexStatus } from "./java-index/index-types.js";
 import { RouterJavaIndex } from "./agent-router/java-index-router.js";
 import { IndexOwner, type IndexOwnerOptions, type PublishEvent } from "./java-index/snapshot/index-owner.js";
+import { summarizeQuarantine } from "./java-index/snapshot/quarantine.js";
 import {
   NotReadyJavaIndexClient,
   snapshotIndexStatus,
@@ -475,8 +476,12 @@ export class RepoRuntimeManager {
         const runtime = await this.snapshotRuntime(entry, view, layoutProfile);
         if (!runtime) {
           assertRequestOpen(budget, signal, view);
+          const quarantine = summarizeQuarantine(
+            (workspace ? owner.store?.quarantineOf?.(workspace.workspaceId) : undefined)
+            ?? owner.store?.quarantineForRoot?.(entry.context.repoRoot)
+          );
           return handler({ ...entry.context, layoutProfile, layout: entry.shared.layout, indexView: view.labels,
-            ...(view.labels.state === "NOT_READY" ? { indexPreparation: describeIndexPreparation(workspace?.status()) } : {}) }, view);
+            ...(view.labels.state === "NOT_READY" ? { indexPreparation: describeIndexPreparation(workspace?.status(), undefined, quarantine) } : {}) }, view);
         }
         runtime.lastUsedAt = Date.now();
         try {

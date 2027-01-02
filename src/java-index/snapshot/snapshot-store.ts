@@ -15,6 +15,7 @@ import { cloneSealedDatabase } from "../../mac-platform/clonefile.js";
 import { SCHEMA_VERSION } from "../sql/schema.js";
 import type { SnapshotManifest } from "../sql/snapshot-manifest.js";
 import { BINDING_FILE, BINDING_FORMAT, readBinding, removeStaleBindingTmp, sameRoot, workspaceDir, writeBinding, type RootIdentity, type WorkspaceBinding } from "./binding.js";
+import { DEFAULT_QUARANTINE_RETENTION_MS, type InvalidBindingEntry, type QuarantineReason, type QuarantineRecord } from "./quarantine.js";
 import { SeedDigests } from "./seed-digest.js";
 import { recordSnapshotPublication, type PublicationDetails } from "./publication-history.js";
 import { assertId, DB_FILE, mac1Layout, MANIFEST_FILE, newSnapshotId, readSealedManifest, readVerification, sealJobDatabase, syncDir, verificationEntries,
@@ -74,7 +75,12 @@ export type BuildJob = {
 };
 
 export type ReclaimTarget = { snapshotId: string } | { jobId: string } | { workspaceId: string };
-type QuarantinedBinding = WorkspaceBinding & { incompatibleSchema?: boolean };
+type QuarantinedEntry = {
+  binding?: WorkspaceBinding;
+  reason: QuarantineReason;
+  message: string;
+  quarantinedAt: number;
+};
 type ExpiredBinding = { binding: WorkspaceBinding; stillEligible: () => boolean };
 /**
  * `tracked`: a running tracker serves the binding's root; `root-live` / `root-unconfirmed`: the root still is, or may be, that workspace;
@@ -93,7 +99,7 @@ export type VerifyResult = { result: "VERIFIED" } | { result: "FAILED"; error: s
 export type RecoveryReport = {
   bindings: Array<{ workspaceId: string; snapshotId: string; bindingVersion: number }>;
   /** bindingVersion is the CAS base the replacing publish must carry (absent when the file did not parse). */
-  invalidBindings: Array<{ workspaceId: string; error: string; bindingVersion?: number }>;
+  invalidBindings: InvalidBindingEntry[];
   removedBindingTmp: string[];
   unboundSnapshots: string[];
   staleJobs: string[];
@@ -118,14 +124,18 @@ export type SnapshotStoreOptions = {
    * A replaced checkout (another inode) or a missing root is reclaimed as before. Default 0.
    */
   renumberedGraceMs?: number;
+  /** Retention window before failed-verification and damaged-manifest quarantines are reclaimed on live roots. */
+  quarantineRetentionMs?: number;
+  /** Clock seam (wall ms) for quarantine timestamps and TTL expiration. */
+  now?: () => number;
 };
 
 export class SnapshotStore {
   readonly layout: Mac1Layout;
   private readonly digests: SeedDigests;
   private readonly bindings = new Map<string, WorkspaceBinding>();
-  /** Bindings that failed verification: not served; their snapshot is not reclaimed and their version not reused until rebound. */
-  private readonly quarantined = new Map<string, QuarantinedBinding>();
+  /** Bindings that failed verification or recovery: not served; their version stays the CAS base until rebound or reclaimed. */
+  private readonly quarantined = new Map<string, QuarantinedEntry>();
   private readonly tracked = new Map<string, TrackedWorkspace>();
   private readonly leases = new Map<string, Set<SnapshotLease>>();
   private readonly reclaiming = new Set<string>();
@@ -162,6 +172,32 @@ export class SnapshotStore {
     this.renumberedUntil = performance.now() + (options.renumberedGraceMs ?? 0);
   }
 
+  private now(): number {
+    return this.options.now?.() ?? Date.now();
+  }
+
+  private quarantineRetentionMs(): number {
+    return this.options.quarantineRetentionMs ?? DEFAULT_QUARANTINE_RETENTION_MS;
+  }
+
+  private toQuarantineRecord(workspaceId: string, entry: QuarantinedEntry): QuarantineRecord {
+    return {
+      workspaceId,
+      ...(entry.binding ? {
+        canonicalRoot: entry.binding.root.canonicalRoot,
+        snapshotId: entry.binding.snapshotId,
+        bindingVersion: entry.binding.bindingVersion
+      } : {}),
+      reason: entry.reason,
+      message: entry.message,
+      quarantinedAt: entry.quarantinedAt
+    };
+  }
+
+  private isQuarantineExpired(entry: QuarantinedEntry): boolean {
+    return this.now() - entry.quarantinedAt >= this.quarantineRetentionMs();
+  }
+
   /** Open the store and recover: tmp bindings are dropped, every binding is verified against its manifest. */
   static async open(cacheRoot: string, options: SnapshotStoreOptions = {}): Promise<{ store: SnapshotStore; recovery: RecoveryReport }> {
     const store = new SnapshotStore(cacheRoot, options);
@@ -184,35 +220,50 @@ export class SnapshotStore {
       catch { /* unreadable: not verified; the verifier writes a new one */ }
     }
     for (const workspaceId of await objects(layout.workspaces)) {
-      let named: QuarantinedBinding | undefined;
-      try {
-        recovery.removedBindingTmp.push(...(await removeStaleBindingTmp(layout, workspaceId)).map(name => `${workspaceId}/${name}`));
-        const binding = await readBinding(layout, workspaceId);
-        if (!binding) continue;
-        named = binding;
-        const manifest = await readSealedManifest(layout, binding.snapshotId);
-        if (manifest.contentManifestId !== binding.contentManifestId || manifest.buildKey !== binding.buildKey) throw new Error("binding does not match its snapshot manifest");
-        if (store.verdicts.get(binding.snapshotId)?.result === "FAILED") throw new Error(`snapshot ${binding.snapshotId} failed verification`);
-        // A request can read a STALE binding before the tracker checks its build key.
-        // Quarantine incompatible SQL layouts while preserving the binding version for replacement.
-        if (manifest.schemaVersion !== SCHEMA_VERSION) {
-          named = { ...binding, incompatibleSchema: true };
-          throw new Error(`incompatible snapshot schema ${manifest.schemaVersion}, expected ${SCHEMA_VERSION}`);
-        }
-        store.bindings.set(workspaceId, binding);
-        recovery.bindings.push({ workspaceId, snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion });
-      } catch (error) {
-        // Not served: NOT_READY until a new verified publish replaces it.
-        recovery.invalidBindings.push({ workspaceId, error: error instanceof Error ? error.message : String(error), ...(named ? { bindingVersion: named.bindingVersion } : {}) });
-        if (named) store.quarantined.set(workspaceId, named);
-      }
+      await store.recoverWorkspace(workspaceId, recovery);
     }
-    const bound = new Set([...store.bindings.values()].map(binding => binding.snapshotId).concat([...store.quarantined.values()].map(entry => entry.snapshotId)));
+    const bound = new Set([...store.bindings.values()].map(binding => binding.snapshotId));
+    for (const entry of store.quarantined.values()) if (entry.binding) bound.add(entry.binding.snapshotId);
     recovery.unboundSnapshots = (await objects(layout.snapshots)).filter(name => !bound.has(name));
     recovery.staleJobs = await objects(layout.jobs);
     recovery.unverified = store.unverifiedBound();
     recovery.ignored.sort();
     return { store, recovery };
+  }
+
+  private async recoverWorkspace(workspaceId: string, recovery: RecoveryReport): Promise<void> {
+    let binding: WorkspaceBinding | undefined;
+    let reason: QuarantineReason = "unreadable_binding";
+    try {
+      recovery.removedBindingTmp.push(...(await removeStaleBindingTmp(this.layout, workspaceId)).map(name => `${workspaceId}/${name}`));
+      binding = await readBinding(this.layout, workspaceId);
+      if (!binding) return;
+      reason = "manifest_mismatch";
+      const manifest = await readSealedManifest(this.layout, binding.snapshotId);
+      if (manifest.contentManifestId !== binding.contentManifestId || manifest.buildKey !== binding.buildKey) {
+        throw new Error("binding does not match its snapshot manifest");
+      }
+      const verdict = this.verdicts.get(binding.snapshotId);
+      if (verdict?.result === "FAILED") {
+        reason = "verification_failed";
+        throw new Error(`snapshot ${binding.snapshotId} failed verification: ${verdict.error}`);
+      }
+      if (manifest.schemaVersion !== SCHEMA_VERSION) {
+        reason = "incompatible_schema";
+        throw new Error(`incompatible snapshot schema ${manifest.schemaVersion}, expected ${SCHEMA_VERSION}`);
+      }
+      this.bindings.set(workspaceId, binding);
+      recovery.bindings.push({ workspaceId, snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      recovery.invalidBindings.push({
+        workspaceId,
+        reason,
+        error: message,
+        ...(binding ? { snapshotId: binding.snapshotId, bindingVersion: binding.bindingVersion } : {})
+      });
+      this.quarantined.set(workspaceId, { binding, reason, message, quarantinedAt: this.now() });
+    }
   }
 
   // ------------------------------------------------------------ state and leases
@@ -237,15 +288,54 @@ export class SnapshotStore {
     return [...this.bindings.values()];
   }
 
-  /** Only valid bindings with an obsolete SQL layout may join normal idle GC.
-   * Failed verification and damaged manifests remain quarantined. */
+  /** Valid bindings and quarantined bindings with a known root participate in idle observation GC. */
   idleBindings(): WorkspaceBinding[] {
-    return [...this.bindings.values(), ...[...this.quarantined.values()].filter(entry => entry.incompatibleSchema)];
+    const quarantined: WorkspaceBinding[] = [];
+    for (const entry of this.quarantined.values()) if (entry.binding) quarantined.push(entry.binding);
+    return [...this.bindings.values(), ...quarantined];
   }
 
   private idleBinding(id: string): WorkspaceBinding | undefined {
-    const old = this.quarantined.get(id);
-    return old?.incompatibleSchema ? old : this.bindings.get(id);
+    return this.bindings.get(id) ?? this.quarantined.get(id)?.binding;
+  }
+
+  /** Active quarantined bindings with structured diagnostic metadata, sorted by workspaceId. */
+  quarantinedWorkspaces(): QuarantineRecord[] {
+    return [...this.quarantined.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([workspaceId, entry]) => this.toQuarantineRecord(workspaceId, entry));
+  }
+
+  /** Quarantine metadata for one workspace, if currently quarantined. */
+  quarantineOf(workspaceId: string): QuarantineRecord | undefined {
+    const entry = this.quarantined.get(workspaceId);
+    return entry ? this.toQuarantineRecord(workspaceId, entry) : undefined;
+  }
+
+  /** Memory-only lookup for an unstarted workspace's quarantined binding by canonical root. */
+  quarantineForRoot(canonicalRoot: string): QuarantineRecord | undefined {
+    let best: QuarantineRecord | undefined;
+    for (const [workspaceId, entry] of this.quarantined) {
+      if (entry.binding?.root.canonicalRoot !== canonicalRoot) continue;
+      const record = this.toQuarantineRecord(workspaceId, entry);
+      if (!best || record.quarantinedAt > best.quarantinedAt
+        || (record.quarantinedAt === best.quarantinedAt && (record.bindingVersion ?? 0) > (best.bindingVersion ?? 0))) {
+        best = record;
+      }
+    }
+    return best;
+  }
+
+  /** Quarantined bindings with a known root that are eligible for TTL or disk-pressure reclamation. */
+  reclaimableQuarantines(options: { ignoreTtl?: boolean } = {}): QuarantineRecord[] {
+    const records: QuarantineRecord[] = [];
+    for (const [workspaceId, entry] of this.quarantined) {
+      if (!entry.binding) continue;
+      if (options.ignoreTtl || ((entry.reason === "verification_failed" || entry.reason === "manifest_mismatch") && this.isQuarantineExpired(entry))) {
+        records.push(this.toQuarantineRecord(workspaceId, entry));
+      }
+    }
+    return records.sort((left, right) => left.quarantinedAt - right.quarantinedAt || left.workspaceId.localeCompare(right.workspaceId));
   }
 
   writeIdleObservation(workspaceId: string, observation: { observedAt: number; lastAccessAt?: number }): Promise<void> {
@@ -323,7 +413,7 @@ export class SnapshotStore {
 
   /** The bindingVersion a plan dispatched now must carry: the served binding's, else a quarantined one's, else 0. */
   bindingVersionOf(workspaceId: string): number {
-    return this.bindings.get(workspaceId)?.bindingVersion ?? this.quarantined.get(workspaceId)?.bindingVersion ?? 0;
+    return this.bindings.get(workspaceId)?.bindingVersion ?? this.quarantined.get(workspaceId)?.binding?.bindingVersion ?? 0;
   }
 
   /** The snapshot's background verdict, if any. */
@@ -575,11 +665,12 @@ export class SnapshotStore {
         // Eagerly: an open job or unverified snapshot built on it stays failed after it is reclaimed.
         for (const node of [...this.bases.keys()]) if (this.failed(node)) this.tainted.add(node);
         const quarantined: string[] = [];
+        const quarantinedAt = this.now();
         for (const [workspaceId, binding] of this.bindings) {
           if (!this.failed(binding.snapshotId)) continue;
           // Not served from now on; its version stays the CAS base of the replacing publish.
           this.bindings.delete(workspaceId);
-          this.quarantined.set(workspaceId, binding);
+          this.quarantined.set(workspaceId, { binding, reason: "verification_failed", message: verdict.error, quarantinedAt });
           quarantined.push(workspaceId);
         }
         return { result: "FAILED" as const, error: verdict.error, quarantined: quarantined.sort() };
@@ -676,7 +767,8 @@ export class SnapshotStore {
       assertId("snapshotId", snapshotId);
       const dir = path.join(this.layout.snapshots, snapshotId);
       if (!existsSync(dir)) return { reclaimed: false, reason: "missing" };
-      if ([...this.bindings.values()].some(binding => binding.snapshotId === snapshotId) || [...this.quarantined.values()].some(entry => entry.snapshotId === snapshotId)
+      if ([...this.bindings.values()].some(binding => binding.snapshotId === snapshotId)
+        || [...this.quarantined.values()].some(entry => entry.binding?.snapshotId === snapshotId)
         || [...this.pendingUnlinks.values()].includes(snapshotId)) return { reclaimed: false, reason: "bound" };
       if (this.retained.has(snapshotId)) {
         // A seed that has since failed verification is not kept for reuse.
@@ -702,6 +794,18 @@ export class SnapshotStore {
   /** Caller holds the owner-side workspace retirement claim; the final check runs at the commit boundary. */
   reclaimExpired(candidate: ExpiredBinding): Promise<ReclaimResult> {
     return this.serial(() => this.reclaimWorkspace(candidate.binding.workspaceId, candidate));
+  }
+
+  /** Reclaim one expired (or disk-pressured with force=true) quarantined workspace binding. */
+  reclaimQuarantined(workspaceId: string, options: { force?: boolean } = {}): Promise<ReclaimResult> {
+    return this.serial(() => {
+      const entry = this.quarantined.get(workspaceId);
+      if (!entry?.binding) return Promise.resolve({ reclaimed: false as const, reason: "missing" as const });
+      if (!options.force && !((entry.reason === "verification_failed" || entry.reason === "manifest_mismatch") && this.isQuarantineExpired(entry))) {
+        return Promise.resolve({ reclaimed: false as const, reason: "root-live" as const });
+      }
+      return this.reclaimWorkspace(workspaceId, undefined, { forceQuarantine: true });
+    });
   }
 
   /**
@@ -756,10 +860,11 @@ export class SnapshotStore {
     await syncDir(this.layout.verified);
   }
 
-  private async reclaimWorkspace(workspaceId: string, expired?: ExpiredBinding): Promise<ReclaimResult> {
+  private async reclaimWorkspace(workspaceId: string, expired?: ExpiredBinding, options?: { forceQuarantine?: boolean }): Promise<ReclaimResult> {
     const dir = workspaceDir(this.layout, workspaceId);
     if (!existsSync(dir)) return { reclaimed: false, reason: "missing" };
-    const binding = this.bindings.get(workspaceId) ?? this.quarantined.get(workspaceId);
+    const quarantined = this.quarantined.get(workspaceId);
+    const binding = this.bindings.get(workspaceId) ?? quarantined?.binding;
     const tracked = this.tracked.get(workspaceId);
     // A binding the running tracker still serves, or a first publish under way, is the tracker's.
     if (tracked && (!binding || sameRoot(tracked.root, binding.root))) return { reclaimed: false, reason: "tracked" };
@@ -773,7 +878,11 @@ export class SnapshotStore {
       }
     } else if (binding) {
       const state = await rootState(binding.root);
-      if (state !== "gone") return { reclaimed: false, reason: state === "live" ? "root-live" : "root-unconfirmed" };
+      const allowExpiredQuarantine = Boolean(quarantined?.binding) && state === "live" && (
+        Boolean(options?.forceQuarantine)
+        || ((quarantined?.reason === "verification_failed" || quarantined?.reason === "manifest_mismatch") && this.isQuarantineExpired(quarantined))
+      );
+      if (state !== "gone" && !allowExpiredQuarantine) return { reclaimed: false, reason: state === "live" ? "root-live" : "root-unconfirmed" };
       // A quarantined binding is never a seed candidate: keeping it would only delay its reclaim.
       if (this.bindings.has(workspaceId) && performance.now() < this.renumberedUntil && await renumbered(binding.root)) {
         return { reclaimed: false, reason: "root-renumbered" };

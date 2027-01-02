@@ -44,6 +44,7 @@ export function javaStatusFromMemory(
   const lsp = { enabled: false, reason: "JDT_REMOVED" };
   const note = args.start ? RETIREMENT_NOTE : undefined;
   const indexPreparation = state.indexPreparation && indexPreparationStatus(resolved.repoRoot, state.indexPreparation);
+  const quarantine = state.indexPreparation?.quarantine;
   if (args.detail === undefined || args.detail === "compact") {
     const { labels, javaIndex } = state;
     return compact({
@@ -57,6 +58,7 @@ export function javaStatusFromMemory(
       note,
       indexView: compact({ state: labels.state, snapshotId: labels.snapshotId }),
       indexPreparation,
+      quarantine,
       javaIndex: javaIndex && compact({ state: javaIndex.state, files: javaIndex.files,
         coverage: summarizeCoverage(javaIndex), pendingBackground: javaIndex.pendingBackground })
     });
@@ -74,6 +76,7 @@ export function javaStatusFromMemory(
     runtime,
     indexView: state.labels,
     indexPreparation,
+    quarantine,
     javaIndex: state.javaIndex,
     note: note ?? MEMORY_NOTE
   });
@@ -92,6 +95,7 @@ export function javaStatusFromMemory(
     indexView: summarizeView(state.labels),
     note,
     indexPreparation,
+    quarantine,
     javaIndex: state.javaIndex && summarizeJavaIndex(state.javaIndex)
   });
 }

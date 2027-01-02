@@ -321,7 +321,10 @@ function daemonStatus(application: JavaLspApplication, index: Awaited<ReturnType
       builders: index.scheduler.builders,
       queued: index.scheduler.queued,
       queryWorkers: index.pool.workers,
-      queryCounters: index.poolCounters
+      queryCounters: index.poolCounters,
+      verifier: index.verifier,
+      quarantined: index.quarantined,
+      startupRecovery: index.startupRecovery
     })
   };
 }
