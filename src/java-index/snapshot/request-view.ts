@@ -9,15 +9,13 @@ import type { LayoutContext } from "../../layout-probe.js";
 import type { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { noteTelemetryRequest } from "../../telemetry/impact-telemetry.js";
 import { JavaIntelligenceError } from "../../runtime/intelligence-error.js";
-import type { DetailedEntitySearchResult, EntityHit, EntitySearchOptions } from "../entity-search.js";
+import type { DetailedEntitySearchResult, EntitySearchOptions } from "../entity-search.js";
 import { ENTITY_SEARCH_DEFAULT_LIMIT } from "../entity-search.js";
 import type { EvidenceSourcesResult, JavaIndexClientApi, JavaIndexRequestOptions } from "../java-index-client-api.js";
 import { deriveJavaSourceLayout } from "../java-index-file-parse.js";
 import type {
   AnchorFacts,
   ContextGraphResult,
-  GraphDigest,
-  GraphReachable,
   IndexedReadRangeRequest, IndexedReadRangeResult,
   IndexedReference,
   JavaFileBundle,
@@ -313,7 +311,6 @@ export class SnapshotJavaIndexClient implements JavaIndexClientApi {
   async status(): Promise<JavaIndexStatus> { return this.snapshot; }
   localStatus(): JavaIndexStatus { return this.snapshot; }
   async refresh(): Promise<JavaIndexStatus> { return this.snapshot; }
-  async refreshResources(): Promise<JavaIndexStatus> { return this.snapshot; }
   async ensureFresh(): Promise<void> {}
   async reconcile(): Promise<JavaIndexStatus> { return this.snapshot; }
   async awaitPrewarmReady(): Promise<JavaIndexStatus> { return this.snapshot; }
@@ -419,9 +416,6 @@ export class SnapshotJavaIndexClient implements JavaIndexClientApi {
     if (namespaces.length === 0) return [];
     return this.run({ op: "myBatisResourcesByNamespace", args: { namespaces } }, options);
   }
-  async queryGraphDigest(options?: JavaIndexRequestOptions): Promise<GraphDigest> {
-    return this.run({ op: "graphDigest", args: {} }, options);
-  }
   async querySearch(task: string, search: EntitySearchOptions = {}, options?: JavaIndexRequestOptions): Promise<DetailedEntitySearchResult> {
     // A caller's own work budget may only shorten the request deadline, never extend it.
     const remaining = search.budget?.remainingMs?.();
@@ -433,15 +427,9 @@ export class SnapshotJavaIndexClient implements JavaIndexClientApi {
       ...(search.tableOnMiss ? { tableOnMiss: true } : {}),
       ...(search.scope ? { scope: search.scope } : {}), ...(search.budget?.maxPostings !== undefined ? { maxPostings: search.budget.maxPostings } : {}) } }, options);
   }
-  async queryGraphReachable(fromRelativePath: string, maxHops: number, options?: JavaIndexRequestOptions): Promise<GraphReachable> {
-    return this.run({ op: "graphReachable", args: { relativePath: this.toRelative(fromRelativePath) ?? fromRelativePath.replaceAll("\\", "/"), maxHops } }, options);
-  }
   async queryContextGraph(input: Parameters<JavaIndexClientApi["queryContextGraph"]>[0], options?: JavaIndexRequestOptions): Promise<ContextGraphResult> {
     const fromRelativePath = this.toRelative(input.fromRelativePath) ?? input.fromRelativePath.replaceAll("\\", "/");
     return this.run({ op: "contextGraph", args: { input: { ...input, fromRelativePath } } }, options);
-  }
-  async queryEntitySearch(task: string, limit = ENTITY_SEARCH_DEFAULT_LIMIT, options?: JavaIndexRequestOptions): Promise<EntityHit[]> {
-    return this.run({ op: "entitySearch", args: { task, limit } }, options);
   }
   async resolveSymbolIds(workspaceId: string, symbolIds: string[], options?: JavaIndexRequestOptions): Promise<SymbolResolution[]> {
     return symbolIds.length === 0 ? [] : this.run({ op: "resolveSymbols", args: { workspaceId, symbolIds } }, options);
@@ -468,7 +456,6 @@ export class NotReadyJavaIndexClient implements JavaIndexClientApi {
   async status(): Promise<JavaIndexStatus> { return this.current; }
   localStatus(): JavaIndexStatus { return this.current; }
   async refresh(): Promise<JavaIndexStatus> { return this.current; }
-  async refreshResources(): Promise<JavaIndexStatus> { return this.current; }
   async ensureFresh(): Promise<void> {}
   async reconcile(): Promise<JavaIndexStatus> { return this.current; }
   async awaitPrewarmReady(): Promise<JavaIndexStatus> { return this.refuse(); }
@@ -488,10 +475,7 @@ export class NotReadyJavaIndexClient implements JavaIndexClientApi {
   async queryReadRanges(): Promise<IndexedReadRangeResult[]> { return this.refuse(); }
   async queryMyBatisResource(): Promise<MyBatisMapperResourceFacts | undefined> { return this.refuse(); }
   async queryMyBatisResourcesByNamespace(): Promise<MyBatisResourceByNamespaceBatch> { return this.refuse(); }
-  async queryGraphDigest(): Promise<GraphDigest> { return this.refuse(); }
   async querySearch(): Promise<DetailedEntitySearchResult> { return this.refuse(); }
-  async queryGraphReachable(): Promise<GraphReachable> { return this.refuse(); }
   async queryContextGraph(): Promise<ContextGraphResult> { return this.refuse(); }
-  async queryEntitySearch(): Promise<EntityHit[]> { return this.refuse(); }
   async queryRepositoryFactMarkers(): Promise<{ importPrefixFound: boolean; annotationPrefixFound: boolean }> { return this.refuse(); }
 }

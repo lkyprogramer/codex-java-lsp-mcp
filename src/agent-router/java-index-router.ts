@@ -12,12 +12,9 @@ import { DeadlineBudget } from "../runtime/deadline-budget.js";
 import { JavaIntelligenceError, rethrowIfTerminal } from "../runtime/intelligence-error.js";
 import { RgRunner } from "../search/rg-runner.js";
 import type { JavaIndexClientApi, JavaIndexOpenOptions, JavaIndexRequestOptions } from "../java-index/java-index-client-api.js";
-import { ENTITY_SEARCH_DEFAULT_LIMIT, type EntityHit } from "../java-index/entity-search.js";
 import type {
   AnchorFacts,
   ContextGraphResult,
-  GraphDigest,
-  GraphReachable,
   IndexedReadRangeRequest, IndexedReadRangeResult,
   IndexedReference,
   JavaFileBundle,
@@ -171,7 +168,6 @@ export interface RouterIndex {
     generation?: number;
     repoHash?: string;
   }): Promise<ContextGraphResult>;
-  queryEntitySearch?(task: string, limit?: number): Promise<EntityHit[]>;
 }
 
 type RequestQueryMemo = {
@@ -399,16 +395,6 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
     );
   }
 
-  async queryGraphDigest(): Promise<GraphDigest> {
-    await this.ensureOpened(this.generation);
-    return this.client.queryGraphDigest(this.currentRequestOptions());
-  }
-
-  async queryGraphReachable(fromRelativePath: string, maxHops: number): Promise<GraphReachable> {
-    await this.ensureOpened(this.generation);
-    return this.client.queryGraphReachable(fromRelativePath, maxHops, this.currentRequestOptions());
-  }
-
   async queryContextGraph(input: {
     fromRelativePath: string;
     intent: string;
@@ -430,11 +416,6 @@ export class RouterJavaIndex implements JavaIndexView, RouterIndex, FrameworkInd
   }): Promise<ContextGraphResult> {
     await this.ensureOpened(this.generation);
     return this.client.queryContextGraph(input, this.currentRequestOptions());
-  }
-
-  async queryEntitySearch(task: string, limit = ENTITY_SEARCH_DEFAULT_LIMIT): Promise<EntityHit[]> {
-    await this.ensureOpened(this.generation);
-    return this.client.queryEntitySearch(task, limit, this.currentRequestOptions());
   }
 
   async queryCallers(methodId: string, limit: number, callSitesOnly?: boolean) {

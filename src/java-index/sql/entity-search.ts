@@ -677,11 +677,11 @@ export class SqlEntitySearch {
   constructor(private readonly db: IndexDatabase) {}
 
   /**
-   * Legacy ranked search (queryEntitySearch, the context-graph lexical
-   * fallback). Its route semantics stay as they are (an exact miss falls
-   * through to BM25), but the work is bounded like searchDetailed: the default
-   * posting cap and, when given, the caller's deadline. A bounded scan simply
-   * returns what it ranked; this API has no partial flag.
+   * Legacy ranked search (used by the context-graph lexical fallback). Its
+   * route semantics stay as they are (an exact miss falls through to BM25),
+   * but the work is bounded like searchDetailed: the default posting cap and,
+   * when given, the caller's deadline. A bounded scan simply returns what it
+   * ranked; this API has no partial flag.
    */
   search(
     task: string,

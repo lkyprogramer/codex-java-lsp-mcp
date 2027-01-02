@@ -10,7 +10,7 @@ import path from "node:path";
 import { readIndexCounts, readMeta, readSourceRootCounts } from "../../index-builder/progress.js";
 import { DELTA_DEPTH_META, EXTRACTOR_VERSION_META, LAYOUT_FINGERPRINT_META } from "../build-fingerprint.js";
 import { schemaVersionsMatch } from "../sql/schema.js";
-import type { DetailedEntitySearchResult, EntityHit, EntitySearchMode, EntitySearchScope } from "../entity-search.js";
+import type { DetailedEntitySearchResult, EntitySearchMode, EntitySearchScope } from "../entity-search.js";
 import {
   bundleToFrameworkFileFacts,
   MAX_DECLARATION_IDS_PER_CALL,
@@ -26,8 +26,6 @@ import { resolvedPathWithinRepo } from "../java-index-file-parse.js";
 import type {
   AnchorFacts,
   ContextGraphResult,
-  GraphDigest,
-  GraphReachable,
   IndexedReadRangeRequest, IndexedReadRangeResult,
   IndexedReference,
   JavaFieldFacts,
@@ -49,9 +47,6 @@ import { SqlFactsStore } from "../sql/facts-store.js";
 import { SqlKnowledgeGraph } from "../sql/knowledge-graph.js";
 import {
   queryContextGraph,
-  queryEntitySearch,
-  queryGraphDigest,
-  queryGraphReachable,
   type ContextGraphInput,
   type SqlQueryDeps
 } from "../sql/sql-queries.js";
@@ -88,10 +83,7 @@ export type QueryOps = {
   readRanges: { args: { repoRoot: string; requests: ReadRangeRequest[] }; result: IndexedReadRangeResult[] };
   myBatisResource: { args: { relativePath: string }; result: MyBatisMapperResourceFacts | undefined };
   myBatisResourcesByNamespace: { args: { namespaces: string[] }; result: MyBatisResourceByNamespaceBatch };
-  graphDigest: { args: Record<string, never>; result: GraphDigest };
-  graphReachable: { args: { relativePath: string; maxHops: number }; result: GraphReachable };
   contextGraph: { args: { input: ContextGraphInput }; result: ContextGraphResult };
-  entitySearch: { args: { task: string; limit: number }; result: EntityHit[] };
   search: { args: { task: string; limit: number; mode: EntitySearchMode; scope?: EntitySearchScope; tableOnMiss?: boolean; maxPostings?: number }; result: DetailedEntitySearchResult };
   repositoryFactMarkers: { args: { importPrefixes: string[]; annotationPrefixes: string[] }; result: { importPrefixFound: boolean; annotationPrefixFound: boolean } };
   evidenceSources: { args: { relativePath: string; line: number; column: number }; result: EvidenceSourcesResult };
@@ -302,13 +294,10 @@ const OPS: Impl = {
     const resource = conn.store.myBatisResourceForNamespace(namespace);
     return resource ? { namespace, resource } : { namespace };
   }),
-  graphDigest: conn => queryGraphDigest(conn.deps()),
-  graphReachable: (conn, { relativePath, maxHops }) => queryGraphReachable(conn.deps(), relativePath, maxHops),
   contextGraph: (conn, { input }, remainingMs) => {
     conn.graph.prefetch();
     return queryContextGraph(conn.deps(), input, remainingMs);
   },
-  entitySearch: (conn, { task, limit }, remainingMs) => queryEntitySearch(conn.deps(), task, limit, remainingMs),
   search: (conn, { task, limit, mode, scope, tableOnMiss, maxPostings }, remainingMs) =>
     conn.search.searchDetailed(task, limit, mode, { scope, tableOnMiss, budget: { maxPostings, remainingMs } }),
   repositoryFactMarkers: (conn, { importPrefixes, annotationPrefixes }) => conn.store.repositoryFactMarkers(importPrefixes, annotationPrefixes),

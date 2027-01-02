@@ -1075,11 +1075,6 @@
       "count": 1
     }
   },
-  "src/java-knowledge/graph-walk.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
   "src/java-knowledge/persistence-edge-builder.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 3
