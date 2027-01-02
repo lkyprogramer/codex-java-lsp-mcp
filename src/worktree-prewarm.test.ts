@@ -84,6 +84,7 @@ test("S5b notification requires matching checkout identity, live registration, c
   for (const slot of ["", "..", "/etc", "x/y", "x\\y", "x".repeat(256)]) {
     assert.equal(worktreeNoticeSchema.safeParse({ ...notice, slot }).success, false);
   }
+  assert.equal(worktreeNoticeSchema.safeParse({ ...notice, extra: "unexpected" }).success, false);
   assert.equal(worktreeNoticeSchema.safeParse({ ...notice, slot: "汉".repeat(255) }).success, true);
   const config = path.join(primary, "projects.json");
   const registry = new AliasRegistry(config);

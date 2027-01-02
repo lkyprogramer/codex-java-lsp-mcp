@@ -15,6 +15,15 @@ test("checkout control messages never nominate a path, a snapshot, or a caller's
     assert.equal(checkoutRequest.safeParse({ ...valid, ...invalid }).success, false);
   }
   assert.equal(checkoutRequest.safeParse({ operation: "abandon", ticket: "a".repeat(65) }).success, false);
+  const ticket = "a".repeat(64);
+  const notice = { familyHash: "a".repeat(12), slot: "wt-1", workspaceId: "w-" + "b".repeat(40) };
+  for (const operation of ["arm", "claim"] as const) {
+    assert.ok(checkoutRequest.safeParse({ operation, ticket, notice }).success);
+    assert.equal(checkoutRequest.safeParse({ operation, ticket, notice, extra: true }).success, false);
+    assert.equal(checkoutRequest.safeParse({ operation, ticket, notice: { ...notice, extra: true } }).success, false);
+  }
+  assert.ok(checkoutRequest.safeParse({ operation: "abandon", ticket }).success);
+  assert.equal(checkoutRequest.safeParse({ operation: "abandon", ticket, extra: true }).success, false);
 });
 
 test("private clone matches the donor census and refuses same-size writes, additional files and modified templates", async t => {

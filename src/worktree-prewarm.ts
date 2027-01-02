@@ -7,11 +7,11 @@ import { rootIdentityOf, workspaceIdFor } from "./java-index/snapshot/workspace-
 import { rethrowIfTerminal } from "./runtime/intelligence-error.js";
 import { familyHashFromGitFiles, hasCheckedOutJava, isVerifiedLinkedWorktree, resolveWorktreeIdentity } from "./worktree-identity.js";
 
-export const worktreeNoticeSchema = z.object({
+export const worktreeNoticeSchema = z.strictObject({
   familyHash: z.string().regex(/^[a-f0-9]{12}$/),
   slot: z.string().min(1).max(255).regex(/^[^/\\\x00-\x1f]+$/u).refine(name => name !== "." && name !== ".."),
   workspaceId: z.string().regex(/^w-[a-f0-9]{40}$/)
-}).strict();
+});
 
 export type WorktreeNotice = z.infer<typeof worktreeNoticeSchema>;
 
