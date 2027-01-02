@@ -772,6 +772,63 @@ type IndexedFileRow = {
   parseState: string | null;
 };
 
+type DiscoveredDeltaFile = {
+  absolutePath: string;
+  relativePath: string;
+};
+
+type DeltaCaptureResult = {
+  changed: string[];
+  deleted: string[];
+  stamps: StatRow[];
+  captures: Map<string, SourceCapture>;
+  discoveredFiles: number;
+};
+
+type DeltaCaptureOptions<TFile extends DiscoveredDeltaFile> = {
+  repoRoot: string;
+  discovered: readonly TFile[];
+  stats: ReadonlyMap<string, StatRow>;
+  known: Iterable<string>;
+  previousHash: (relativePath: string) => string | undefined;
+  skipCapture?: (relativePath: string) => boolean;
+  sizeMatches?: (relativePath: string, infoSize: bigint) => boolean;
+};
+
+async function captureDelta<TFile extends DiscoveredDeltaFile>(
+  options: DeltaCaptureOptions<TFile>
+): Promise<DeltaCaptureResult> {
+  const canonicalRoot = await realpath(options.repoRoot);
+  const observations = await mapPool(options.discovered, CAPTURE_IO_CONCURRENCY, async file => {
+    const { absolutePath, relativePath } = file;
+    if (options.skipCapture?.(relativePath)) return { changed: absolutePath };
+    const previous = options.previousHash(relativePath);
+    const info = await stat(absolutePath, { bigint: true });
+    const stamp = options.stats.get(relativePath);
+    // The stamp only stands in for hashing when it vouches for the hash the facts hold.
+    if (previous && stamp?.contentHash === previous && statUnchanged(stamp, info)) return {};
+    // git worktree add rewrites mtimes; an identical hash is restamped, not reparsed.
+    const capture = await captureSourceWithin(canonicalRoot, absolutePath);
+    const sizeMatches = options.sizeMatches ? options.sizeMatches(relativePath, info.size) : true;
+    if (previous !== undefined && sizeMatches && capture.contentHash === previous) {
+      return capture.observed ? { stamp: { path: relativePath, contentHash: previous, ...capture.observed } } : {};
+    }
+    return { changed: absolutePath, capture };
+  });
+  const captures = new Map<string, SourceCapture>();
+  const changed: string[] = [];
+  const stamps: StatRow[] = [];
+  for (const observation of observations) {
+    if (observation.stamp) stamps.push(observation.stamp);
+    if (!observation.changed) continue;
+    changed.push(observation.changed);
+    if (observation.capture) captures.set(observation.changed, observation.capture);
+  }
+  const seen = new Set(options.discovered.map(file => file.relativePath));
+  const deleted = [...options.known].filter(relativePath => !seen.has(relativePath));
+  return { changed, deleted, stamps, captures, discoveredFiles: seen.size };
+}
+
 /**
  * R08/K21: reconcile also covers resource XML. A worktree whose XML differs
  * from the copied sibling DB while every Java hash matches must still replace
@@ -794,33 +851,14 @@ export async function changedResources(
     ...scanned.keys(),
     ...(prepareCached(db, "SELECT path FROM mybatis_resource").all() as Array<{ path: string }>).map(row => row.path)
   ]);
-  const root = await realpath(repoRoot);
   const discovered = await discoverMyBatisResourceFiles(repoRoot, layout);
-  const observations = await mapPool(discovered, CAPTURE_IO_CONCURRENCY, async file => {
-    const { absolutePath, relativePath } = file;
-    const previous = scanned.get(relativePath);
-    const info = await stat(absolutePath, { bigint: true });
-    const stamp = stats.get(relativePath);
-    if (previous && stamp?.contentHash === previous && statUnchanged(stamp, info)) return {};
-    const capture = await captureSourceWithin(root, absolutePath);
-    if (previous === capture.contentHash) {
-      return capture.observed ? { stamp: { path: relativePath, contentHash: previous, ...capture.observed } } : {};
-    }
-    return { changed: absolutePath, capture };
+  return captureDelta({
+    repoRoot,
+    discovered,
+    stats,
+    known,
+    previousHash: relativePath => scanned.get(relativePath)
   });
-  const captures = new Map<string, SourceCapture>();
-  const changed: string[] = [];
-  const stamps: StatRow[] = [];
-  for (const observation of observations) {
-    if (observation.stamp) stamps.push(observation.stamp);
-    if (observation.changed && observation.capture) {
-      changed.push(observation.changed);
-      captures.set(observation.changed, observation.capture);
-    }
-  }
-  const seen = new Set(discovered.map(file => file.relativePath));
-  const deleted = [...known].filter(relativePath => !seen.has(relativePath));
-  return { changed, deleted, stamps, captures, discoveredFiles:seen.size };
 }
 
 async function applyReconcile(db: IndexDatabase, repoRoot: string, generation: number, stages?: PipelineMetrics, parallelism?: number): Promise<void> {
@@ -843,7 +881,7 @@ async function applyReconcile(db: IndexDatabase, repoRoot: string, generation: n
 }
 
 type JavaDeltaCapture = { discovered: Awaited<ReturnType<typeof discoverJavaFiles>>; changed:string[];deleted:string[];stamps:StatRow[];captures:Map<string,SourceCapture> };
-async function captureJavaDelta(db:IndexDatabase,repoRoot:string,layout:LayoutContext):Promise<JavaDeltaCapture> {
+export async function captureJavaDelta(db:IndexDatabase,repoRoot:string,layout:LayoutContext):Promise<JavaDeltaCapture> {
   const discovered = await discoverJavaFiles(repoRoot, layout);
   const indexed = new Map(
     (prepareCached(
@@ -852,33 +890,19 @@ async function captureJavaDelta(db:IndexDatabase,repoRoot:string,layout:LayoutCo
     ).all() as IndexedFileRow[]).map(row => [row.path, row])
   );
   const stats = readStats(db, "java");
-  const observations = await mapPool(discovered, CAPTURE_IO_CONCURRENCY, async file => {
-    const { absolutePath, relativePath } = file;
-    const previous = indexed.get(relativePath);
-    if (!previous || previous.parseState === "FAILED") return { changed: absolutePath };
-    const info = await stat(absolutePath, { bigint: true });
-    const stamp = stats.get(relativePath);
-    // The stamp only stands in for hashing when it vouches for the hash the facts hold.
-    if (stamp?.contentHash === previous.contentHash && statUnchanged(stamp, info)) return {};
-    // git worktree add rewrites mtimes; an identical hash is restamped, not reparsed.
-    const capture = await captureSourceWithin(repoRoot, absolutePath);
-    if (Number(previous.size) === Number(info.size) && capture.contentHash === previous.contentHash) {
-      return capture.observed ? { stamp: { path: relativePath, contentHash: previous.contentHash, ...capture.observed } } : {};
-    }
-    return { changed: absolutePath, capture };
+  const { changed, deleted, stamps, captures } = await captureDelta({
+    repoRoot,
+    discovered,
+    stats,
+    known: indexed.keys(),
+    previousHash: relativePath => indexed.get(relativePath)?.contentHash,
+    skipCapture: relativePath => {
+      const previous = indexed.get(relativePath);
+      return !previous || previous.parseState === "FAILED";
+    },
+    sizeMatches: (relativePath, infoSize) => Number(indexed.get(relativePath)?.size) === Number(infoSize)
   });
-  const captures = new Map<string, SourceCapture>();
-  const changed: string[] = [];
-  const stamps: StatRow[] = [];
-  for (const observation of observations) {
-    if (observation.stamp) stamps.push(observation.stamp);
-    if (!observation.changed) continue;
-    changed.push(observation.changed);
-    if (observation.capture) captures.set(observation.changed, observation.capture);
-  }
-  const seen = new Set(discovered.map(file => file.relativePath));
-  const deleted = [...indexed.keys()].filter(relativePath => !seen.has(relativePath));
-  return {discovered,changed,deleted,stamps,captures};
+  return { discovered, changed, deleted, stamps, captures };
 }
 
 async function applyJavaReconcile(
