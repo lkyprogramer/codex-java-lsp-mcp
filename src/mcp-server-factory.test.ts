@@ -302,7 +302,7 @@ test("cold-index errors carry actionable recovery and preserve the code; uncoded
     assert.equal(symbolRecovery.repoRoot, repoRoot);
     assert.equal(symbolRecovery.preparation.state, "UNAVAILABLE");
     assert.equal(symbolRecovery.retryable, false);
-    assert.deepEqual(symbolRecovery.nextAction, { tool: "java_status", arguments: { repoRoot, start: false } });
+    assert.equal("nextAction" in symbolRecovery, false);
     assert.deepEqual(symbol._meta, { errorCode: "INDEX_PARTIAL" });
 
     const impact = await client.callTool({ name: "java_impact", arguments: { projectId: "sample", symbol: "demo.Sample" } });

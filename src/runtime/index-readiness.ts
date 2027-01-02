@@ -90,7 +90,7 @@ export function indexPreparationStatus(repoRoot: string, preparation: IndexPrepa
   instructions: string; retryAfterMs?: number; nextAction?: ReturnType<typeof indexStatusCheck>;
 } {
   if (preparation.state === "NOT_STARTED") {
-    return { ...preparation, instructions: "Run the intended static query now with this repoRoot: java_symbol (operation=query, backend=static) or java_impact (semanticPolicy=fast). Polling java_status(start=false) does not start indexing." };
+    return { ...preparation, instructions: "Run the intended static query now with this repoRoot: java_symbol (operation=query) or java_impact. Polling java_status(start=false) does not start indexing." };
   }
   if (preparation.state === "UNAVAILABLE") {
     return { ...preparation, instructions: "The static index owner is unavailable. Inspect lastError and use native search while diagnosing it." };
@@ -110,7 +110,7 @@ export class IndexNotReadyError extends JavaIntelligenceError {
     preparation: IndexPreparation;
     retryable: boolean;
     retryAfterMs?: number;
-    nextAction: ReturnType<typeof indexStatusCheck>;
+    nextAction?: ReturnType<typeof indexStatusCheck>;
     instructions: string;
   };
 
@@ -121,7 +121,7 @@ export class IndexNotReadyError extends JavaIntelligenceError {
       status: "INDEX_NOT_READY", repoRoot, indexView: { state: "NOT_READY" }, preparation,
       retryable: advice.retryAfterMs !== undefined,
       ...(advice.retryAfterMs !== undefined ? { retryAfterMs: advice.retryAfterMs } : {}),
-      nextAction: advice.nextAction ?? indexStatusCheck(repoRoot), instructions: advice.instructions
+      ...(advice.nextAction !== undefined ? { nextAction: advice.nextAction } : {}), instructions: advice.instructions
     };
   }
 }
