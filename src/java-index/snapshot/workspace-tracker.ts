@@ -416,8 +416,7 @@ export class WorkspaceTracker {
     if (isMarker) this.envThrough = seq;
     const isDirOrUnknown = Boolean(flags & F.ItemIsDir) || !(flags & (F.ItemIsFile | F.ItemIsSymlink));
     const isSymlink = Boolean(flags & F.ItemIsSymlink);
-    if (isSymlink && contentRoots(layout).includes(relative)) {
-      // A link replacing the root itself changes membership, even without a directory event.
+    if (rootLinkChanged(relative, layout, isSymlink)) {
       this.envThrough = this.fullStatThrough = seq;
     } else if (isDirOrUnknown && underContentRoot(relative, layout)) {
       this.subtrees.set(relative, seq);
@@ -958,6 +957,10 @@ function memberRootKey(relative: string, layout: LayoutContext): string | undefi
 
 function contentRoots(layout: LayoutContext): string[] {
   return [...layout.sourceRoots.map(root => root.relativePath), ...layout.resourceRoots];
+}
+function rootLinkChanged(relative: string, layout: LayoutContext, isSymlink: boolean): boolean {
+  // A restored root is absent from the census and can be nested inside another content root.
+  return (isSymlink && contentRoots(layout).includes(relative)) || layout.symlinkedRoots?.includes(relative) === true;
 }
 function underContentRoot(relative: string, layout: LayoutContext): boolean {
   return contentRoots(layout).some(root => relative === root || relative.startsWith(`${root}/`));

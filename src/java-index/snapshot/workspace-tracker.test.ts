@@ -1055,7 +1055,7 @@ test("build markers inside resource roots and symlinked roots outside content ro
   assert.equal(linked.status, "FRESH");
 });
 
-for (const root of ["src/main/java", "src/main/resources"]) {
+for (const root of ["src/main/java", "src/main/resources", "docs/sql/src/main/java"]) {
   test(`symlink replacement and restoration invalidate the existing root ${root}`, async t => {
     const ctx = await setup({}, async repo => {
       await mkdir(path.join(repo, root), { recursive: true });
