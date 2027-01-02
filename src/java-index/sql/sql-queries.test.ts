@@ -105,9 +105,7 @@ async function openPair(): Promise<{ sql: SqlJavaIndexClient; heap: SqlJavaIndex
 test("SqlJavaIndexClient graph/entity RPCs match a real forked JavaIndexClient on java-index-v2", async () => {
   const { sql, heap } = await openPair();
   try {
-    assert.deepEqual(dropVolatile(await sql.queryGraphDigest()), dropVolatile(await heap.queryGraphDigest()));
     const from = "src/main/java/demo/PaymentGateway.java";
-    assert.deepEqual(jsonClone(await sql.queryGraphReachable(from, 3)), jsonClone(await heap.queryGraphReachable(from, 3)));
     assert.deepEqual(
       jsonClone(await sql.queryContextGraph({
         fromRelativePath: from,
@@ -131,7 +129,6 @@ test("SqlJavaIndexClient graph/entity RPCs match a real forked JavaIndexClient o
       const relative = row.anchor?.file;
       if (!relative) continue;
       const task = [row.name, ...(row.anchor?.taskKeywords ?? [])].filter(Boolean).join(" ");
-      assert.deepEqual(jsonClone(await sql.queryEntitySearch(task)), jsonClone(await heap.queryEntitySearch(task)), task);
       for (const intent of ["IMPLEMENTATION_CHANGE", "PERSISTENCE_FLOW"] as const) {
         const input: ContextGraphInput = {
           fromRelativePath: relative,

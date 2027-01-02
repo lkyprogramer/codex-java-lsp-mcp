@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { deferred } from "./test-support/deferred.test.js";
 import { JavaLspApplication } from "./application.js";
+import { WORKTREE_IDLE_MS } from "./java-index/snapshot/worktree-idle.js";
 import { repoHash } from "./path-utils.js";
 
 test("JavaLspApplication initialize opens the runtime lease store", async () => {
@@ -479,4 +480,153 @@ test("JavaLspApplication logs periodic cache janitor tick failures and keeps the
   assert.equal(cleanupCalls, 2, "interval must remain active after a logged tick failure");
 
   await application.close();
+});
+
+test("JavaLspApplication normalizes JAVA_LSP_STATIC_WORKTREE_GC and warns on invalid values", async t => {
+  const keys = ["JAVA_LSP_STATIC_WORKTREE_GC", "JAVA_LSP_STATIC_WORKTREE_IDLE_MS", "JAVA_LSP_WORKTREE_CACHE_TTL_DAYS"] as const;
+  const saved = new Map<string, string | undefined>(keys.map(key => [key, process.env[key]]));
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  t.after(() => {
+    console.error = originalError;
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const buildConfig = async (env: Partial<Record<(typeof keys)[number], string>>) => {
+    logged.length = 0;
+    for (const key of keys) {
+      if (env[key] === undefined) delete process.env[key];
+      else process.env[key] = env[key];
+    }
+    const app = new JavaLspApplication({
+      index: false,
+      cacheJanitorIntervalMs: 0,
+      cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] })
+    });
+    const runtimeOptions = Reflect.get(app.runtimes, "options") as {
+      worktreeIdle?: { mode: "observe" | "enforce"; idleMs?: number };
+    };
+    const worktreeIdle = runtimeOptions.worktreeIdle;
+    await app.close();
+    return { worktreeIdle, warnings: [...logged] };
+  };
+
+  const observed = await buildConfig({ JAVA_LSP_STATIC_WORKTREE_GC: "  OBSERVE \t" });
+  assert.equal(observed.worktreeIdle?.mode, "observe");
+  assert.equal(observed.worktreeIdle?.idleMs, WORKTREE_IDLE_MS);
+  assert.deepEqual(observed.warnings, []);
+
+  const enforced = await buildConfig({ JAVA_LSP_STATIC_WORKTREE_GC: "EnForce" });
+  assert.equal(enforced.worktreeIdle?.mode, "enforce");
+  assert.equal(enforced.worktreeIdle?.idleMs, WORKTREE_IDLE_MS);
+  assert.deepEqual(enforced.warnings, []);
+
+  for (const disabledValue of ["", "   ", "off", " OFF "]) {
+    const disabled = await buildConfig({ JAVA_LSP_STATIC_WORKTREE_GC: disabledValue });
+    assert.equal(disabled.worktreeIdle, undefined);
+    assert.deepEqual(disabled.warnings, []);
+  }
+
+  const invalid = await buildConfig({ JAVA_LSP_STATIC_WORKTREE_GC: "true" });
+  assert.equal(invalid.worktreeIdle, undefined);
+  assert.equal(invalid.warnings.length, 1);
+  assert.match(invalid.warnings[0] ?? "", /\[codex-java-lsp\].*JAVA_LSP_STATIC_WORKTREE_GC/);
+});
+
+test("JavaLspApplication resolves static worktree idleMs independently of legacy TTL", async t => {
+  const keys = ["JAVA_LSP_STATIC_WORKTREE_GC", "JAVA_LSP_STATIC_WORKTREE_IDLE_MS", "JAVA_LSP_WORKTREE_CACHE_TTL_DAYS"] as const;
+  const saved = new Map<string, string | undefined>(keys.map(key => [key, process.env[key]]));
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  t.after(() => {
+    console.error = originalError;
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const buildIdle = async (env: Partial<Record<(typeof keys)[number], string>>) => {
+    logged.length = 0;
+    for (const key of keys) {
+      if (env[key] === undefined) delete process.env[key];
+      else process.env[key] = env[key];
+    }
+    const app = new JavaLspApplication({
+      index: false,
+      cacheJanitorIntervalMs: 0,
+      cleanup: () => ({ scanned: 0, removed: 0, skipped: 0, failures: 0, removedDirs: [] })
+    });
+    const runtimeOptions = Reflect.get(app.runtimes, "options") as {
+      worktreeIdle?: { mode: "observe" | "enforce"; idleMs?: number };
+    };
+    const idleMs = runtimeOptions.worktreeIdle?.idleMs;
+    await app.close();
+    return { idleMs, warnings: [...logged] };
+  };
+
+  const explicit = await buildIdle({
+    JAVA_LSP_STATIC_WORKTREE_GC: "observe",
+    JAVA_LSP_STATIC_WORKTREE_IDLE_MS: " 90000 ",
+    JAVA_LSP_WORKTREE_CACHE_TTL_DAYS: "5"
+  });
+  assert.equal(explicit.idleMs, 90_000);
+  assert.deepEqual(explicit.warnings, []);
+
+  const invalidIdle = await buildIdle({
+    JAVA_LSP_STATIC_WORKTREE_GC: "observe",
+    JAVA_LSP_STATIC_WORKTREE_IDLE_MS: "0",
+    JAVA_LSP_WORKTREE_CACHE_TTL_DAYS: "3"
+  });
+  assert.equal(invalidIdle.idleMs, WORKTREE_IDLE_MS);
+  assert.equal(invalidIdle.warnings.length, 1);
+  assert.match(invalidIdle.warnings[0] ?? "", /\[codex-java-lsp\].*JAVA_LSP_STATIC_WORKTREE_IDLE_MS/);
+
+  const zeroTtlFallsBackToDefault = await buildIdle({
+    JAVA_LSP_STATIC_WORKTREE_GC: "enforce",
+    JAVA_LSP_WORKTREE_CACHE_TTL_DAYS: "0"
+  });
+  assert.equal(zeroTtlFallsBackToDefault.idleMs, WORKTREE_IDLE_MS);
+  assert.deepEqual(zeroTtlFallsBackToDefault.warnings, []);
+
+  for (const ttl of ["0.25", "1", "7", "-1", "invalid"]) {
+    const result = await buildIdle({
+      JAVA_LSP_STATIC_WORKTREE_GC: "enforce",
+      JAVA_LSP_WORKTREE_CACHE_TTL_DAYS: ttl
+    });
+    assert.equal(result.idleMs, WORKTREE_IDLE_MS);
+    assert.deepEqual(result.warnings, []);
+  }
+
+  const floatIdleWarnsAndFallsBack = await buildIdle({
+    JAVA_LSP_STATIC_WORKTREE_GC: "observe",
+    JAVA_LSP_STATIC_WORKTREE_IDLE_MS: "1.9"
+  });
+  assert.equal(floatIdleWarnsAndFallsBack.idleMs, WORKTREE_IDLE_MS);
+  assert.equal(floatIdleWarnsAndFallsBack.warnings.length, 1);
+  assert.match(floatIdleWarnsAndFallsBack.warnings[0] ?? "", /\[codex-java-lsp\].*JAVA_LSP_STATIC_WORKTREE_IDLE_MS/);
+
+  const maxSafeIdle = await buildIdle({
+    JAVA_LSP_STATIC_WORKTREE_GC: "observe",
+    JAVA_LSP_STATIC_WORKTREE_IDLE_MS: String(Number.MAX_SAFE_INTEGER)
+  });
+  assert.equal(maxSafeIdle.idleMs, Number.MAX_SAFE_INTEGER);
+  assert.deepEqual(maxSafeIdle.warnings, []);
+
+  const unsafeIdleWarnsAndFallsBack = await buildIdle({
+    JAVA_LSP_STATIC_WORKTREE_GC: "observe",
+    JAVA_LSP_STATIC_WORKTREE_IDLE_MS: "9007199254740992"
+  });
+  assert.equal(unsafeIdleWarnsAndFallsBack.idleMs, WORKTREE_IDLE_MS);
+  assert.equal(unsafeIdleWarnsAndFallsBack.warnings.length, 1);
+  assert.match(unsafeIdleWarnsAndFallsBack.warnings[0] ?? "", /\[codex-java-lsp\].*JAVA_LSP_STATIC_WORKTREE_IDLE_MS/);
 });

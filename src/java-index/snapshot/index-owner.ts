@@ -14,7 +14,7 @@ import { BuildScheduler, DELTA_INPUT_LIMIT, eligibleJavaBatch, type BuildAttempt
 import { DeadlineBudget } from "../../runtime/deadline-budget.js";
 import { JavaIntelligenceError, rethrowIfTerminal } from "../../runtime/intelligence-error.js";
 import { beginPrepareObservation } from "../../telemetry/impact-telemetry.js";
-import { WorktreeIdle } from "./worktree-idle.js";
+import { WorktreeIdle, WORKTREE_IDLE_MS } from "./worktree-idle.js";
 import { isLinkedWorktreeRoot } from "../../worktree-identity.js";
 import { computeExtractorVersion } from "../build-fingerprint.js";
 import type { ContentEntry } from "../sql/snapshot-manifest.js";
@@ -96,6 +96,8 @@ export type IndexOwnerOptions = {
   minFreeBytes?: number;
   worktreeIdle?: {
     mode: "observe" | "enforce";
+    /** Idle window before an unpinned linked worktree expires (default WORKTREE_IDLE_MS). */
+    idleMs?: number;
     /** A fresh, exact-path decision. Unknown config must return false. */
     isUnpinned: (canonicalRoot: string) => boolean;
     /** Test seam for the idle clock, not the request budget. */
@@ -553,9 +555,14 @@ export class IndexOwner {
   readonly startBuild: (input: BuildStart) => BuildAttempt;
 
   status() {
+    const worktreeIdle = this.options.worktreeIdle;
+    const idleMs = this.idle?.idleMs ?? (
+      typeof worktreeIdle?.idleMs === "number" && Number.isFinite(worktreeIdle.idleMs) && worktreeIdle.idleMs > 0
+        ? worktreeIdle.idleMs : WORKTREE_IDLE_MS
+    );
     return { workspaces: this.list().map(workspace => workspace.status()), scheduler: this.scheduler.status(), pool: this.pool.status(), poolCounters: this.pool.counters(),
       verifier: this.verifier.status(), superseded: this.superseded.size, gcCycleMs: this.options.gcCycleMs ?? GC_CYCLE_MS,
-      ...(this.options.worktreeIdle ? { worktreeIdle: { mode: this.options.worktreeIdle.mode, lastSweep: [...this.idleResults] } } : {}) };
+      ...(worktreeIdle ? { worktreeIdle: { mode: worktreeIdle.mode, idleMs, lastSweep: [...this.idleResults] } } : {}) };
   }
 
   async stop(): Promise<void> {

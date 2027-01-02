@@ -257,6 +257,7 @@ export class JavaLspHttpServer {
     const ok = readiness ? ready : healthy;
     const build = readRuntimeBuild();
     const registryStatus = this.application.registry.status();
+    const worktreeIdle = this.application.runtimes.worktreeIdleStatus;
     response.status(ok ? 200 : 503).json({
       status: ok ? "ok" : readiness ? "not_ready" : "unhealthy",
       state: snapshot.state,
@@ -264,6 +265,7 @@ export class JavaLspHttpServer {
       uptimeMs: snapshot.uptimeMs,
       buildSha: build.gitSha,
       ...(this.instanceId ? { instanceId: this.instanceId } : {}),
+      ...(worktreeIdle ? { worktreeIdle } : {}),
       ...(registryStatus.lastReloadError ? {
         configReloadError: true,
         ...(registryStatus.lastReloadErrorAt ? { lastReloadErrorAt: registryStatus.lastReloadErrorAt } : {})

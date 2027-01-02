@@ -219,3 +219,92 @@ test("returns and closes foreground I/O while a failing notifier is still blocke
   }
   assert.deepEqual(await f.notifications(), [[destination]]);
 });
+
+test("returns and closes piped foreground I/O with JAVA_LSP_WORKTREE_TRACE=1 while notifier is blocked", async t => {
+  const f = await fixture(t);
+  const gate = path.join(f.root, "gate-trace");
+  const done = path.join(f.root, "done-trace");
+  await exec("mkfifo", [gate, done]);
+  const release = await open(gate, constants.O_RDWR);
+  const destination = path.join(f.root, "background-trace");
+  try {
+    const result = await f.runDirect([destination], {
+      JAVA_LSP_WORKTREE_TRACE: "1",
+      NOTIFICATION_GATE: gate,
+      NOTIFICATION_DONE: done,
+      NOTIFICATION_STATUS: "31",
+    });
+    assert.equal(result.stdout, "created\n");
+    assert.match(result.stderr, /\[java-worktree\] managed-skipped:/);
+  } finally {
+    try {
+      await release.write("1");
+      await exec("/bin/bash", ["-c", 'read -r line < "$1" && [[ "$line" == done ]]', "test", done], { timeout: 10000 });
+    } finally {
+      await release.close();
+    }
+  }
+  assert.deepEqual(await f.notifications(), [[destination]]);
+});
+
+test("traces managed-skipped and managed fallback reasons when JAVA_LSP_WORKTREE_TRACE=1", async t => {
+  const f = await fixture(t);
+  const skipped = await f.run(["-b", "skip-branch", path.join(f.root, "skipped"), "HEAD"], {
+    JAVA_LSP_WORKTREE_TRACE: "1",
+    JAVA_LSP_WORKTREE_INHERIT: "0"
+  });
+  assert.equal(skipped.stdout, "created\n");
+  assert.match(skipped.stderr, /\[java-worktree\] managed-skipped: inherit-disabled/);
+
+  const managedHelper = path.join(f.root, "调用脚本", "managed-java-worktree.mjs");
+  const fakeSwVers = path.join(f.root, "bin", "sw_vers");
+  await writeFile(fakeSwVers, "#!/bin/bash\nexit 0\n", { mode: 0o755 });
+  await writeFile(managedHelper, `
+if (process.env.JAVA_LSP_WORKTREE_TRACE === "1") console.error("[java-worktree] no-verified-base");
+console.log("fallback");
+`);
+  const fallback = await f.run(["-b", "fb-branch", path.join(f.root, "fallback-target"), "HEAD"], {
+    JAVA_LSP_WORKTREE_TRACE: "1",
+    JAVA_LSP_ISOLATED_VALIDATION: "1",
+    JAVA_LSP_TEST_SW_VERS: fakeSwVers
+  });
+  assert.equal(fallback.stdout, "created\n");
+  assert.match(fallback.stderr, /\[java-worktree\] no-verified-base/);
+  assert.match(fallback.stderr, /\[java-worktree\] fallback: using git twig new/);
+});
+
+test("notify-java-worktree.mjs traces failure reasons to stderr when JAVA_LSP_WORKTREE_TRACE=1", async t => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "java-worktree-notify-trace-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const notifier = path.join(import.meta.dirname, "notify-java-worktree.mjs");
+  const cacheDir = path.join(root, "empty-cache");
+  await mkdir(cacheDir);
+  const target = path.join(root, "worktree");
+  await mkdir(target);
+
+  const missingEndpoint = await exec(process.execPath, [notifier, target, "1:1"], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: root,
+      JAVA_LSP_CACHE_BASE: cacheDir,
+      JAVA_LSP_WORKTREE_TRACE: "1"
+    },
+    timeout: 10000
+  });
+  assert.equal(missingEndpoint.stdout, "");
+  assert.match(missingEndpoint.stderr, /\[java-worktree\] notify-failed: ENOENT/);
+
+  const invalidEndpointFile = path.join(cacheDir, "owner-endpoint.json");
+  await writeFile(invalidEndpointFile, JSON.stringify({ url: "not-a-url", worktreeToken: "short" }), { mode: 0o600 });
+  const invalidEndpoint = await exec(process.execPath, [notifier, target, "1:1"], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: root,
+      JAVA_LSP_CACHE_BASE: cacheDir,
+      JAVA_LSP_WORKTREE_TRACE: "1"
+    },
+    timeout: 10000
+  });
+  assert.equal(invalidEndpoint.stdout, "");
+  assert.match(invalidEndpoint.stderr, /\[java-worktree\] notify-failed: owner-endpoint-unavailable/);
+});

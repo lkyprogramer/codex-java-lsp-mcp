@@ -5,10 +5,30 @@ import { link, lstat, mkdtemp, readFile, realpath, rename, rm, rmdir, unlink } f
 import path from "node:path";
 import { worktreeEndpoint } from "./notify-java-worktree.mjs";
 
-const binary = path.resolve(import.meta.dirname, "../dist/native/ilv2-mac");
+const binary = process.env.JAVA_LSP_ISOLATED_VALIDATION === "1" && process.env.JAVA_LSP_TEST_NATIVE_BIN
+  ? process.env.JAVA_LSP_TEST_NATIVE_BIN
+  : path.resolve(import.meta.dirname, "../dist/native/ilv2-mac");
 const [creator, ...args] = process.argv.slice(2);
 const trace = reason => {
   if (process.env.JAVA_LSP_WORKTREE_TRACE === "1") console.error("[java-worktree] " + reason);
+};
+const fallback = reason => {
+  trace(reason);
+  return undefined;
+};
+const postRegistrationMessages = {
+  "checkout-changed":
+    "The registered worktree HEAD or Git checkout policy changed during staging.",
+  "unexpected-registration":
+    "Git registered the worktree outside the expected repository worktrees directory.",
+  "checkout-exchange-failed":
+    "Failed to swap the staged APFS clone into the registered worktree directory.",
+  "tree-or-destination-changed":
+    "The staged worktree tree, HEAD, or destination path changed before final move.",
+  "destination-occupied":
+    "The target destination path already exists, so the staged worktree was not moved over it.",
+  "destination-identity-changed":
+    "The moved worktree no longer matches the expected checkout identity or Git worktree registration."
 };
 async function absent(file) {
   try { await lstat(file); return false; } catch (error) {
@@ -32,44 +52,53 @@ function git(cwd, argv) {
 
 async function prepare() {
   const flags = args[0] === "-b" ? 2 : ["--detach", "-d"].includes(args[0]) ? 1 : 0;
-  if (!flags || !["twig", "worktree", "twig-v1"].includes(creator)) return;
+  if (!flags || !["twig", "worktree", "twig-v1"].includes(creator)) return fallback("unsupported-arguments");
   const position = flags + Number(args[flags] === "--");
   const destination = args[position], ref = args[position + 1] ?? "HEAD";
   if (!destination || destination.startsWith("-") || args.length > position + 2 ||
-      !/^[\p{L}\p{N}_./-]+$/u.test(ref) || ref.startsWith("-") || /[\r\n]/.test(destination)) return;
+      !/^[\p{L}\p{N}_./-]+$/u.test(ref) || ref.startsWith("-") || /[\r\n]/.test(destination)) {
+    return fallback("invalid-destination-or-ref");
+  }
   const endpoint = await worktreeEndpoint();
-  if (!endpoint) return;
+  if (!endpoint) return fallback("owner-endpoint-unavailable");
   const [{ checkoutPolicy, gitRead }, { resolveWorktreeIdentity }, { worktreeNotice }] = await Promise.all([
     import("../dist/worktree-checkout.js"), import("../dist/worktree-identity.js"), import("../dist/worktree-prewarm.js")
   ]);
   const source = process.cwd();
   const identity = await resolveWorktreeIdentity(source);
-  if (!identity.gitCommonDir || identity.gitTopLevel !== source || identity.isLinkedWorktree) return;
+  if (!identity.gitCommonDir || identity.gitTopLevel !== source || identity.isLinkedWorktree) {
+    return fallback("not-primary-worktree");
+  }
   const target = path.resolve(destination);
   const parent = path.dirname(target);
   if (await realpath(parent) !== parent || !await absent(target) ||
-      (await lstat(parent)).dev !== (await lstat(source)).dev || target.startsWith(source + "/")) return;
+      (await lstat(parent)).dev !== (await lstat(source)).dev || target.startsWith(source + "/")) {
+    return fallback("ineligible-target-path");
+  }
   const probe = spawnSync(binary, ["capability", parent], { timeout: 3000, encoding: "utf8" });
-  if (probe.status !== 0) return;
+  if (probe.status !== 0) return fallback("native-capability-probe-failed");
   const capability = JSON.parse(probe.stdout);
-  if (capability.apfs !== true || capability.exchangeCheckout !== true) return;
+  if (capability.apfs !== true || capability.exchangeCheckout !== true) return fallback("unsupported-filesystem");
   const [commit, policy] = await Promise.all([
     gitRead(source, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"),
     checkoutPolicy(source, identity.gitCommonDir)
   ]);
   const result = await request(endpoint, { operation: "prepare", familyHash: identity.familyHash, commit, policy }, 30000);
-  if (!result.accepted) { trace(result.reason); return; }
+  if (!result.accepted) return fallback(result.reason ?? "daemon-declined");
   const { ticket, directory, tree } = result;
   if (Number.isInteger(result.checked)) trace("twig checked=" + result.checked);
   if (!/^[a-f0-9]{64}$/.test(ticket) || !/^[a-f0-9]{40}$/.test(tree) || !path.isAbsolute(directory) ||
-      !/^checkout-stage-[A-Za-z0-9]{6}$/.test(path.basename(directory))) return;
+      !/^checkout-stage-[A-Za-z0-9]{6}$/.test(path.basename(directory))) {
+    return fallback("invalid-prepare-response");
+  }
   return { endpoint, ticket, directory, tree, commit, source, target, parent, ref, policy, common: identity.gitCommonDir,
     flags: args.slice(0, flags), gitRead, checkoutPolicy, worktreeNotice };
 }
 
-async function publish(plan, scratch, registration) {
+async function publish(plan, stage, registration) {
   const { source, target, common, gitRead, checkoutPolicy, policy, commit, tree } = plan;
-  const clone = path.join(scratch, "checkout");
+  const clone = path.join(stage, "checkout");
+  const stagedIndex = path.join(stage, "index");
   const [head, actualPolicy, gitDir] = await Promise.all([
     gitRead(registration, "rev-parse", "HEAD"), checkoutPolicy(registration, common),
     gitRead(registration, "rev-parse", "--absolute-git-dir")
@@ -80,9 +109,9 @@ async function publish(plan, scratch, registration) {
   }
   const index = path.join(gitDir, "index");
   const lock = index + ".lock";
-  await link(path.join(scratch, "index"), lock);
+  await link(stagedIndex, lock);
   try { await link(lock, index); } finally { await unlink(lock); }
-  await unlink(path.join(scratch, "index"));
+  await unlink(stagedIndex);
   // Preserve the cloned root inode and all descendant ctimes. Git owns both registration and move.
   const marker = path.join(clone, ".git");
   await link(path.join(registration, ".git"), marker);
@@ -112,16 +141,16 @@ async function publish(plan, scratch, registration) {
 }
 
 async function main() {
-  let plan, scratch, registration, attempted = false, registered = false, published = false, consumed = false;
+  let plan, scratch, stage, registration, attempted = false, registered = false, published = false, consumed = false;
   try {
     plan = await prepare();
     if (!plan) return console.log("fallback");
     const { directory, source, target, parent, ref, flags, gitRead, common, policy, checkoutPolicy } = plan;
     scratch = await mkdtemp(path.join(parent, ".java-worktree-"));
     registration = path.join(scratch, path.basename(target));
-    if (["index", "checkout"].includes(path.basename(target).toLowerCase())) throw new Error("reserved-slot");
-    await rename(path.join(directory, "checkout"), path.join(scratch, "checkout"));
-    await rename(path.join(directory, "index"), path.join(scratch, "index"));
+    stage = await mkdtemp(path.join(scratch, ".stage-"));
+    await rename(path.join(directory, "checkout"), path.join(stage, "checkout"));
+    await rename(path.join(directory, "index"), path.join(stage, "index"));
     const [head, actualPolicy] = await Promise.all([
       gitRead(source, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"), checkoutPolicy(source, common)
     ]);
@@ -141,7 +170,7 @@ async function main() {
     attempted = true;
     git(source, [...command, "--no-checkout", ...flags, registration, ref]);
     registered = true;
-    const notice = await publish(plan, scratch, registration);
+    const notice = await publish(plan, stage, registration);
     published = true;
     if (!notice) throw new Error("guard-unavailable");
     const reply = await request(plan.endpoint, { operation: "claim", ticket: plan.ticket, notice }, 5000);
@@ -153,18 +182,26 @@ async function main() {
       trace(error.code ?? error.message);
       console.log("fallback");
     } else if (!published) {
-      if (registered) console.error("[java-worktree] creation stopped at " + (error.registeredAt ?? registration) + " (" + error.message + ")");
+      if (registered) {
+        const location = error.registeredAt ?? registration;
+        const reason = error.message || "unknown-error";
+        const detail = postRegistrationMessages[reason] ?? "Managed worktree publication stopped after Git registration.";
+        const quotedLocation = `'${String(location).replaceAll("'", "'\\''")}'`;
+        console.error(`[java-worktree] creation stopped at ${location} (${reason}): ${detail}`);
+        console.error("[java-worktree] inspect registered worktrees with: git worktree list --porcelain");
+        console.error(`[java-worktree] if still registered, remove it with: git worktree remove --force -- ${quotedLocation}`);
+      }
       process.exitCode = error.status ?? 1;
     } else {
       console.error("[java-worktree] checkout complete, owner handover unavailable");
     }
   } finally {
     if (plan && !consumed) await request(plan.endpoint, { operation: "abandon", ticket: plan.ticket }, 1000).catch(() => undefined);
-    if (scratch && !registered) {
-      // Git may have left a registration even on failure. Only retire the two private artifacts.
-      await rm(path.join(scratch, "checkout"), { recursive: true, force: true });
-      await rm(path.join(scratch, "index"), { force: true });
+    if (stage && !registered) {
+      // Git may have left a registration even on failure. Only retire the private staging directory.
+      await rm(stage, { recursive: true, force: true });
     }
+    if (stage) await rmdir(stage).catch(() => undefined);
     if (scratch) await rmdir(scratch).catch(() => undefined);
   }
 }

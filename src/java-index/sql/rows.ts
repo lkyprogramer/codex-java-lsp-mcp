@@ -956,13 +956,53 @@ function lookupMemberFacts<T>(db: IndexDatabase, table: "type" | "field" | "meth
   return row ? decodeFacts<T>(row.facts) : undefined;
 }
 
+function collectMyBatisTypeRefs(resource: MyBatisMapperResourceFacts): Set<string> {
+  const names = new Set<string>();
+  const add = (raw: string | undefined): void => {
+    if (!raw) return;
+    names.add(raw);
+    const simple = raw.slice(raw.lastIndexOf(".") + 1);
+    if (simple) names.add(simple);
+  };
+  for (const statement of resource.statements) {
+    add(statement.resultType);
+    add(statement.parameterType);
+  }
+  for (const map of resource.resultMaps) {
+    add(map.type);
+  }
+  return names;
+}
+
+function syncMyBatisTypeRefs(db: IndexDatabase, path: string, resource: MyBatisMapperResourceFacts): void {
+  const wanted = collectMyBatisTypeRefs(resource);
+  const existing = prepareCached(
+    db,
+    "SELECT name FROM mybatis_type_ref WHERE path=?"
+  ).all(path) as Array<{ name: string }>;
+  if (existing.length > 0) {
+    const remove = prepareCached(db, "DELETE FROM mybatis_type_ref WHERE name=? AND path=?");
+    for (const row of existing) {
+      if (!wanted.delete(row.name)) remove.run(row.name, path);
+    }
+  }
+  if (wanted.size === 0) return;
+  const insert = prepareCached(db, "INSERT OR IGNORE INTO mybatis_type_ref(name, path) VALUES (?, ?)");
+  for (const name of wanted) {
+    insert.run(name, path);
+  }
+}
+
 export function writeMyBatisResource(db: IndexDatabase, resource: MyBatisMapperResourceFacts): void {
   const row = myBatisRow(resource);
-  prepareCached(
-    db,
-    `INSERT INTO mybatis_resource(path, namespace, content_hash, facts) VALUES (?, ?, ?, ?)
-     ON CONFLICT(path) DO UPDATE SET namespace=excluded.namespace, content_hash=excluded.content_hash, facts=excluded.facts`
-  ).run(row.path, row.namespace, row.contentHash, encodeFacts(row.facts));
+  runInWriteTx(db, () => {
+    prepareCached(
+      db,
+      `INSERT INTO mybatis_resource(path, namespace, content_hash, facts) VALUES (?, ?, ?, ?)
+       ON CONFLICT(path) DO UPDATE SET namespace=excluded.namespace, content_hash=excluded.content_hash, facts=excluded.facts`
+    ).run(row.path, row.namespace, row.contentHash, encodeFacts(row.facts));
+    syncMyBatisTypeRefs(db, row.path, resource);
+  });
 }
 
 export function readMyBatisResource(db: IndexDatabase, path: string): MyBatisMapperResourceFacts | undefined {

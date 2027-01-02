@@ -22,7 +22,7 @@ export const IMPACT_READ_PLAN_MAX_ITEMS_ERROR =
 
 /** Agent-facing tools/list text. Does not change java_impact result bytes. */
 export const JAVA_IMPACT_TOOL_DESCRIPTION =
-  "Build a Java impact plan from static index facts, text search and framework evidence. Use symbol (a declaration.symbolId or Type#method), file/line/column, or anchors[]. AMBIGUOUS returns candidates. indexView.state reports FRESH, STALE or NOT_READY. Verify call sites in source. Generated code and dynamic dispatch may be incomplete.";
+  "Build a Java impact plan from static index facts, text search and framework evidence. Use symbol (a declaration.symbolId or Type#method), file/line/column, or anchors[]. AMBIGUOUS returns candidates. indexView.state reports FRESH, STALE or NOT_READY. Check planDegraded and semantic.completion (COMPLETE, PARTIAL_TIMEOUT, PARTIAL_LIMIT, FAILED). Verify call sites in source. Generated code and dynamic dispatch may be incomplete.";
 
 export const IMPACT_SEMANTIC_POLICY_DESCRIPTION =
   "auto (default) and fast use static candidates with semantic.used=false. required is retired.";
@@ -36,7 +36,7 @@ const impactProfileSchema = z.enum(IMPACT_PROFILES);
 const legacyVerbositySchema = z.enum(["compact", "standard", "diagnostic"]);
 
 export const IMPACT_DETAIL_DESCRIPTION =
-  "compact (default), summary, diagnostic. Spans {s:startLine,e:endLine,b:estimatedBytes}; roles TGT=target,COL=collaborator,IMP=implementation,REF=reference,CFG=config,FW=framework,REL=related. Empty spans=no read range.";
+  "compact (default), summary, diagnostic. Spans {s:startLine,e:endLine,b:estimatedBytes}; roles TGT=target,COL=collaborator,IMP=implementation,REF=reference,CFG=config,FW=framework,REL=related. Empty spans=no read range. Summary keeps operational warnings first and sets omittedUnresolved if clipped.";
 
 export const impactSchema = {
   projectId: z.string().min(1).optional(),

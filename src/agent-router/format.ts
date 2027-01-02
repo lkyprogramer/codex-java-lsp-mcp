@@ -7,9 +7,10 @@ import type {
   ReadPlanItem,
   ResolvedAnchor
 } from "../agent-types.js";
+import type { Completion } from "../runtime/completion.js";
 import { unique } from "./candidate-helpers.js";
 import type { ImportGraphMetrics } from "./candidate-collectors.js";
-import { EVIDENCE_GAP_DEFINITIONS, shortEvidenceGap } from "./evidence-gaps.js";
+import { selectSummaryEvidenceGaps, shortEvidenceGap } from "./evidence-gaps.js";
 import { toCompactImpact, type CompactImpact } from "./output-compact.js";
 import { buildImpactFileV6, buildImpactTargetV6, withConvergedCostV6 } from "./output-v6.js";
 import type { RgExecutionResult } from "./rg-execution.js";
@@ -24,6 +25,8 @@ type BuildImpactResultInput = {
   readonly readPlan: { readonly items: readonly ReadPlanItem[]; readonly selectedPaths: readonly string[] };
   readonly rgExecution: RgExecutionResult;
   readonly suppressed: Record<string, number>;
+  readonly completion?: Completion;
+  readonly planDegraded?: boolean;
   readonly evidenceGaps: string[];
   readonly compactPositionGaps: ReadonlyMap<string, string | null>;
   readonly freshness: ImpactFreshnessV6;
@@ -52,6 +55,9 @@ export function buildImpactResult(input: BuildImpactResultInput): ImpactResult |
   const generatedCode = framework?.generatedCode as Record<string, unknown> | undefined;
   const generatedSemantics = generatedCode?.semantics as "OK" | "INCOMPLETE" | "NOT_DETECTED" | undefined;
 
+  const completion = input.completion ?? "COMPLETE";
+  const planDegraded = input.planDegraded ?? (completion !== "COMPLETE");
+
   const payload: ImpactResult = {
     version: 6,
     target: buildImpactTargetV6(input.anchors[0]!),
@@ -59,9 +65,10 @@ export function buildImpactResult(input: BuildImpactResultInput): ImpactResult |
     semantic: {
       policy: input.options.semanticPolicy,
       used: false,
-      completion: "COMPLETE",
+      completion,
       readiness: "DISABLED"
     },
+    planDegraded,
     files: formattedFiles,
     readPlan,
     evidenceGaps: unique(input.evidenceGaps),
@@ -100,8 +107,6 @@ export function buildImpactResult(input: BuildImpactResultInput): ImpactResult |
     }
     if (summarized > 0) gaps.push(`Unselected candidates with uncovered positions: ${summarized}. See diagnostic for paths and lines.`);
     payload.evidenceGaps = gaps;
-  } else {
-    payload.evidenceGaps = publicEvidenceGaps(payload.evidenceGaps, 3);
   }
   return toCompactImpact(payload, verbosity);
 }
@@ -138,9 +143,7 @@ export function applyVerbosity(payload: ImpactResult, verbosity: ImpactVerbosity
 }
 
 function publicEvidenceGaps(gaps: string[], limit: number): string[] {
-  const preserved = gaps.filter(isLombokCompletenessGap);
-  const ordinary = gaps.filter(gap => !isLombokCompletenessGap(gap));
-  return [...preserved, ...ordinary].slice(0, limit).map(shortEvidenceGap);
+  return selectSummaryEvidenceGaps(gaps, limit).gaps;
 }
 
 /**
@@ -155,8 +158,4 @@ export function projectImpactResultV6(
   const payload = structuredClone(canonicalDiagnostic) as ImpactResult;
   applyVerbosity(payload, verbosity);
   return withConvergedCostV6(payload, payload.cost.readBytes, payload.cost.suppressedRawBytes);
-}
-
-function isLombokCompletenessGap(gap: string): boolean {
-  return gap === EVIDENCE_GAP_DEFINITIONS.LOMBOK_INCOMPLETE.full || gap === EVIDENCE_GAP_DEFINITIONS.LOMBOK_INCOMPLETE.short;
 }

@@ -33,6 +33,13 @@ export function queryReadPlanCallers(input: ReadPlanRequest, files: readonly Can
   return withReadPlanOptions(input, input.budget, () => callerPositionsByPath(files, input.javaIndex, callerMethodIds));
 }
 
+const READ_RANGE_RESERVE_GAP = "Optional read-range query skipped to preserve the request time reserve; returning a file-only plan.";
+const READ_RANGE_DEADLINE_GAP = "Optional read-range query exceeded its deadline; returning a file-only plan.";
+
+export function isReadRangeTimeoutGap(gap: string): boolean {
+  return gap === READ_RANGE_RESERVE_GAP || gap === READ_RANGE_DEADLINE_GAP;
+}
+
 export async function queryReadPlanRanges(input: ReadPlanRequest, requests: IndexedReadRangeRequest[]): Promise<{
   rangeResults: IndexedReadRangeResult[];
   rangeGap?: string;
@@ -41,7 +48,7 @@ export async function queryReadPlanRanges(input: ReadPlanRequest, requests: Inde
   if (requests.length === 0) return { rangeResults: [] };
   const rangeBudget = input.budget?.forStage(Number.MAX_SAFE_INTEGER, READ_PLAN_RETURN_RESERVE_MS);
   if (rangeBudget?.expired()) {
-    return { rangeResults: [], rangeGap: "Optional read-range query skipped to preserve the request time reserve; returning a file-only plan." };
+    return { rangeResults: [], rangeGap: READ_RANGE_RESERVE_GAP };
   }
   if (rangeBudget && !input.javaIndex.withRequestOptions) {
     return { rangeResults: [], rangeGap: "Optional read-range query could not use a separate deadline; returning a file-only plan." };
@@ -58,6 +65,6 @@ export async function queryReadPlanRanges(input: ReadPlanRequest, requests: Inde
     if (!rangeBudget?.ownsExpiry(error)) throw error;
     // Only the range query's own deadline permits a partial plan while the request remains live.
     checkReadPlanRequest(input);
-    return { rangeResults: [], rangeGap: "Optional read-range query exceeded its deadline; returning a file-only plan." };
+    return { rangeResults: [], rangeGap: READ_RANGE_DEADLINE_GAP };
   }
 }

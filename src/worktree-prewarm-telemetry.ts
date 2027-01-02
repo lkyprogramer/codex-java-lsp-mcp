@@ -20,6 +20,16 @@ export type WorktreePrewarmEvent = {
   attemptId: number;
 } & WorktreePrewarmRecord;
 
+export type WorktreeCheckoutOperation = "prepare" | "arm" | "claim" | "abandon";
+
+export type WorktreeCheckoutEvent = {
+  type: "worktree-checkout";
+  operation: WorktreeCheckoutOperation;
+  outcome: "declined";
+  reason: string;
+  errorCode?: string;
+};
+
 /** A notice has a transport decision and a separate runtime admission and completion. */
 export type WorktreePrewarmAttempt = {
   inherit?: import("./java-index/snapshot/workspace-tracker.js").InheritCheckout;

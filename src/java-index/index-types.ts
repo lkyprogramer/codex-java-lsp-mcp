@@ -256,18 +256,6 @@ export type JavaIndexWorktreeIdentity = {
 
 export type JavaIndexRefreshPriority = "ACTIVE_ANCHOR";
 
-export type GraphDigest = {
-  digest: string;
-  generation: number;
-  nodes: number;
-  edges: number;
-};
-
-export type GraphReachable = {
-  files: string[];
-  hops: Record<string, number>;
-};
-
 export type ContextGraphResult = {
   resolvedIntent: string;
   coverage: "COMPLETE" | "PARTIAL";

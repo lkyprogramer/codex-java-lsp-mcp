@@ -5,7 +5,7 @@ import { CheckoutAuthority } from "./worktree-inheritance.js";
 import { AliasRegistry } from "./alias-registry.js";
 import { worktreeOwnerTelemetrySink } from "./telemetry/worktree-telemetry.js";
 import { registeredWorktree, type WorktreeNotice } from "./worktree-prewarm.js";
-import type { WorktreeNoticeRejection, WorktreePrewarmEvent, WorktreePrewarmRecord } from "./worktree-prewarm-telemetry.js";
+import type { WorktreeCheckoutEvent, WorktreeNoticeRejection, WorktreePrewarmEvent, WorktreePrewarmRecord } from "./worktree-prewarm-telemetry.js";
 import { RepoResolver, type RepoResolverOptions } from "./repo-resolver.js";
 import { RepoRuntimeManager, type IndexOwnerSource } from "./repo-runtime-manager.js";
 import { RepoOwnershipManager, type RepoOwnershipProvider, type RepoOwnerTransport } from "./repo-ownership-lease.js";
@@ -16,6 +16,7 @@ import {
   type WorktreeCacheCleanupResult
 } from "./worktree-cache-cleanup.js";
 import { DeadlineBudget } from "./runtime/deadline-budget.js";
+import { WORKTREE_IDLE_MS } from "./java-index/snapshot/worktree-idle.js";
 
 
 export type JavaLspApplicationState = "created" | "ready" | "draining" | "closed";
@@ -37,6 +38,7 @@ export type JavaLspApplicationOptions = {
   /** The index owner source for the default runtime manager (false disables the index for isolated tests). */
   index?: IndexOwnerSource;
   onWorktreePrewarmEvent?: (event: WorktreePrewarmEvent) => void;
+  onWorktreeCheckoutEvent?: (event: WorktreeCheckoutEvent) => void;
 };
 
 const RECENT_WORKTREE_NOTICES = 4096;
@@ -69,26 +71,33 @@ export class JavaLspApplication {
 
   constructor(options: JavaLspApplicationOptions = {}) {
     this.transportMode = options.transportMode ?? "stdio";
-    this.onWorktreePrewarmEvent = options.onWorktreePrewarmEvent ??
-      (this.transportMode === "streamable_http" ? worktreeOwnerTelemetrySink() : undefined);
+    const telemetrySink = this.transportMode === "streamable_http" ? worktreeOwnerTelemetrySink() : undefined;
+    this.onWorktreePrewarmEvent = options.onWorktreePrewarmEvent ?? telemetrySink;
     this.registry = options.registry ?? new AliasRegistry(options.projectsConfigPath);
     this.resolver = options.resolver ?? new RepoResolver(this.registry, options.resolverOptions ?? {
       cwdFallback: this.transportMode === "streamable_http" ? "reject" : "allow"
     });
-    const idleMode = process.env.JAVA_LSP_STATIC_WORKTREE_GC;
+    const idleMode = parseStaticWorktreeGcMode();
+    const worktreeIdle = idleMode
+      ? {
+        mode: idleMode,
+        idleMs: resolveStaticWorktreeIdleMs(),
+        isUnpinned: (root: string) => this.registry.isUnpinnedForReclaim(root)
+      }
+      : undefined;
     this.runtimes = options.runtimes ?? new RepoRuntimeManager(
       this.resolver,
       {
         isProtectedRepo: root => this.pinnedRepoRoots().has(canonicalPath(root)),
-        ...(idleMode === "observe" || idleMode === "enforce" ? { worktreeIdle: {
-          mode: idleMode, isUnpinned: (root: string) => this.registry.isUnpinnedForReclaim(root)
-        } } : {}),
+        ...(worktreeIdle ? { worktreeIdle } : {}),
         ...(options.index !== undefined ? { index: options.index } : {})
       },
       undefined,
       options.ownership ?? new RepoOwnershipManager({ transport: this.transportMode })
     );
-    this.checkouts = new CheckoutAuthority(this.registry, this.runtimes);
+    this.checkouts = new CheckoutAuthority(this.registry, this.runtimes, {
+      onEvent: options.onWorktreeCheckoutEvent ?? telemetrySink
+    });
     this.cleanup = options.cleanup ?? (cleanupOptions => cleanupStaleWorktreeCachesAsync(cleanupOptions));
     this.cacheJanitorIntervalMs = normalizeCacheJanitorIntervalMs(
       options.cacheJanitorIntervalMs ?? cacheJanitorIntervalMs()
@@ -419,6 +428,37 @@ function cacheJanitorIntervalMs(): number {
 
 const DEFAULT_CACHE_JANITOR_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+function parseStaticWorktreeGcMode(raw = process.env.JAVA_LSP_STATIC_WORKTREE_GC): "observe" | "enforce" | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "" || normalized === "off") {
+    return undefined;
+  }
+  if (normalized === "observe" || normalized === "enforce") {
+    return normalized;
+  }
+  console.error(
+    `[codex-java-lsp] ignoring invalid JAVA_LSP_STATIC_WORKTREE_GC=${JSON.stringify(raw)}; expected "observe", "enforce", or "off"`
+  );
+  return undefined;
+}
+
+function resolveStaticWorktreeIdleMs(rawIdleMs = process.env.JAVA_LSP_STATIC_WORKTREE_IDLE_MS): number {
+  const trimmedIdleMs = rawIdleMs?.trim();
+  if (trimmedIdleMs !== undefined && trimmedIdleMs !== "") {
+    const parsed = Number(trimmedIdleMs);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return parsed;
+    }
+    console.error(
+      `[codex-java-lsp] ignoring invalid JAVA_LSP_STATIC_WORKTREE_IDLE_MS=${JSON.stringify(rawIdleMs)}; expected positive integer milliseconds`
+    );
+  }
+  return WORKTREE_IDLE_MS;
+}
 
 function normalizeCacheJanitorIntervalMs(value: number): number {
   return Number.isFinite(value) && value >= 0 && value <= MAX_TIMER_DELAY_MS

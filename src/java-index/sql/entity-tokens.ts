@@ -69,16 +69,107 @@ function fieldTf(db: IndexDatabase, field: number, tokens: readonly string[], in
   }
 }
 
+export interface EntitySearchDelta {
+  count: number;
+  identifier: number;
+  chunk: number;
+  postings: Map<string, { field: number; token: number; delta: number }>;
+}
+
+function createEntitySearchDelta(): EntitySearchDelta {
+  return { count: 0, identifier: 0, chunk: 0, postings: new Map() };
+}
+
+function addEntityPostingDelta(delta: EntitySearchDelta, field: number, token: number, change: number): void {
+  const key = `${field}:${token}`;
+  const existing = delta.postings.get(key);
+  const next = (existing?.delta ?? 0) + change;
+  if (next === 0) delta.postings.delete(key);
+  else if (existing) existing.delta = next;
+  else delta.postings.set(key, { field, token, delta: next });
+}
+
+function flushEntitySearchDelta(db: IndexDatabase, delta: EntitySearchDelta): void {
+  const readDf = prepareCached(db, "SELECT df FROM entity_df WHERE field=? AND token_sym=?");
+  const deleteDf = prepareCached(db, "DELETE FROM entity_df WHERE field=? AND token_sym=?");
+  const upsertDf = prepareCached(
+    db,
+    "INSERT INTO entity_df(field, token_sym, df) VALUES (?, ?, ?) ON CONFLICT(field, token_sym) DO UPDATE SET df=excluded.df"
+  );
+  for (const entry of delta.postings.values()) {
+    if (entry.delta === 0) continue;
+    const row = readDf.get(entry.field, entry.token) as { df: number } | undefined;
+    const previous = row?.df ?? 0;
+    const df = previous + entry.delta;
+    if (!Number.isSafeInteger(df) || df < 0) throw new Error("inconsistent entity posting DF");
+    if (df === 0) deleteDf.run(entry.field, entry.token);
+    else upsertDf.run(entry.field, entry.token, df);
+  }
+  const readMeta = prepareCached(db, "SELECT value FROM meta WHERE key=?");
+  const updateMeta = prepareCached(db, "UPDATE meta SET value=? WHERE key=? AND value<>?");
+  for (const field of ["identifier", "chunk"] as const) {
+    const key = ENTITY_STATS_KEYS[field];
+    const row = readMeta.get(key) as { value: string } | undefined;
+    if (!row) {
+      commitEntityStats(db);
+      break;
+    }
+    const [countText, totalText] = row.value.split(":");
+    const count = Number(countText);
+    const total = Number(totalText);
+    if (!Number.isFinite(count) || !Number.isFinite(total)) {
+      commitEntityStats(db);
+      break;
+    }
+    const nextValue = `${count + delta.count}:${total + delta[field]}`;
+    if (nextValue !== row.value) updateMeta.run(nextValue, key, nextValue);
+  }
+}
+
+/**
+ * Accumulates entity DF and corpus stat deltas during one pass per declaration
+ * and flushes entity_df and meta once at the end of the transaction.
+ */
+export function withEntitySearchDeltaBatch(db: IndexDatabase, write: (delta: EntitySearchDelta) => void): void {
+  runInWriteTx(db, () => {
+    const delta = createEntitySearchDelta();
+    write(delta);
+    flushEntitySearchDelta(db, delta);
+  });
+}
+
+function entityRowMatches(
+  row: Record<string, unknown>,
+  record: EntityRecord,
+  pathSym: number | null
+): boolean {
+  return row.kind === record.kind
+    && row.fqn === record.fqn
+    && row.simpleName === record.simpleName
+    && (row.pathSym == null ? null : Number(row.pathSym)) === pathSym
+    && (row.ownerSym == null ? null : Number(row.ownerSym)) === pathSym
+    && Number(row.identLen) === record.identifierTokens.length
+    && Number(row.chunkLen) === record.chunkTokens.length;
+}
+
 /**
  * Makes the entities owned by one file exactly `records`, writing only
  * differences (rows and postings), so an edit that leaves a declaration's
  * tokens alone does not touch its posting pages. DF and the corpus stats are
- * the caller's (withEntitySearchDelta).
+ * the caller's (withEntitySearchDeltaBatch or withEntitySearchDelta).
  */
-export function replaceEntitiesForPath(db: IndexDatabase, relativePath: string, records: readonly EntityRecord[]): void {
+export function replaceEntitiesForPath(
+  db: IndexDatabase,
+  relativePath: string,
+  records: readonly EntityRecord[],
+  delta?: EntitySearchDelta
+): void {
   runInWriteTx(db, () => {
     const ownerSym = internSym(db, relativePath);
-    const stale = new Set((prepareCached(db, "SELECT sym FROM entity WHERE owner_sym=?").all(ownerSym) as Array<{ sym: number }>).map(row => Number(row.sym)));
+    const stale = new Map<number, { identLen: number; chunkLen: number }>();
+    for (const row of prepareCached(db, "SELECT sym, ident_len AS identLen, chunk_len AS chunkLen FROM entity WHERE owner_sym=?").all(ownerSym) as Array<{ sym: number; identLen: number; chunkLen: number }>) {
+      stale.set(Number(row.sym), { identLen: Number(row.identLen), chunkLen: Number(row.chunkLen) });
+    }
     const latest = new Map<string, EntityRecord>();
     for (const record of records) latest.set(record.entityId, record);
     const readRow = prepareCached(db, "SELECT kind, fqn, simple_name AS simpleName, path_sym AS pathSym, owner_sym AS ownerSym, ident_len AS identLen, chunk_len AS chunkLen FROM entity WHERE sym=?");
@@ -101,29 +192,63 @@ export function replaceEntitiesForPath(db: IndexDatabase, relativePath: string, 
       const pathSym = internSymNullable(db, record.relativePath);
       const row = readRow.get(entitySym) as Record<string, unknown> | undefined;
       // Entity ids are path-qualified; one owned elsewhere would leave the
-      // delta's df/stats snapshot (withEntitySearchDelta) counting it twice.
+      // delta's df/stats snapshot counting it twice.
       if (row?.ownerSym != null && Number(row.ownerSym) !== ownerSym) throw new Error(`entity ${record.entityId} is owned by another path`);
-      const same = row !== undefined && row.kind === record.kind && row.fqn === record.fqn && row.simpleName === record.simpleName
-        && (row.pathSym == null ? null : Number(row.pathSym)) === pathSym && (row.ownerSym == null ? null : Number(row.ownerSym)) === pathSym
-        && Number(row.identLen) === record.identifierTokens.length && Number(row.chunkLen) === record.chunkTokens.length;
-      if (!same) {
-        upsert.run(entitySym, record.kind, record.fqn, record.simpleName, record.simpleName.toLowerCase(), pathSym, pathSym,
-          record.identifierTokens.length, record.chunkTokens.length);
-      }
       const wanted = new Map<string, { field: number; token: number; tf: number }>();
       fieldTf(db, FIELD_IDENTIFIER, record.identifierTokens, wanted);
       fieldTf(db, FIELD_CHUNK, record.chunkTokens, wanted);
+      if (row === undefined) {
+        upsert.run(entitySym, record.kind, record.fqn, record.simpleName, record.simpleName.toLowerCase(), pathSym, pathSym,
+          record.identifierTokens.length, record.chunkTokens.length);
+        if (delta) {
+          delta.count += 1;
+          delta.identifier += record.identifierTokens.length;
+          delta.chunk += record.chunkTokens.length;
+        }
+        for (const next of wanted.values()) {
+          insertToken.run(entitySym, next.field, next.token, next.tf);
+          if (delta) addEntityPostingDelta(delta, next.field, next.token, 1);
+        }
+        continue;
+      }
+      if (!entityRowMatches(row, record, pathSym)) {
+        upsert.run(entitySym, record.kind, record.fqn, record.simpleName, record.simpleName.toLowerCase(), pathSym, pathSym,
+          record.identifierTokens.length, record.chunkTokens.length);
+      }
+      if (delta) {
+        delta.identifier += record.identifierTokens.length - Number(row.identLen);
+        delta.chunk += record.chunkTokens.length - Number(row.chunkLen);
+      }
       for (const stored of readTokens.all(entitySym) as Array<{ field: number; token: number; tf: number }>) {
-        const key = `${Number(stored.field)}:${Number(stored.token)}`;
+        const field = Number(stored.field);
+        const token = Number(stored.token);
+        const key = `${field}:${token}`;
         const next = wanted.get(key);
-        if (!next) deleteToken.run(entitySym, stored.field, stored.token);
-        else if (next.tf !== Number(stored.tf)) updateToken.run(next.tf, entitySym, stored.field, stored.token);
+        if (!next) {
+          deleteToken.run(entitySym, field, token);
+          if (delta) addEntityPostingDelta(delta, field, token, -1);
+        } else if (next.tf !== Number(stored.tf)) {
+          updateToken.run(next.tf, entitySym, field, token);
+        }
         wanted.delete(key);
       }
-      for (const next of wanted.values()) insertToken.run(entitySym, next.field, next.token, next.tf);
+      for (const next of wanted.values()) {
+        insertToken.run(entitySym, next.field, next.token, next.tf);
+        if (delta) addEntityPostingDelta(delta, next.field, next.token, 1);
+      }
     }
     const deleteEntity = prepareCached(db, "DELETE FROM entity WHERE sym=?");
-    for (const sym of stale) deleteEntity.run(sym);
+    for (const [sym, old] of stale) {
+      if (delta) {
+        delta.count -= 1;
+        delta.identifier -= old.identLen;
+        delta.chunk -= old.chunkLen;
+        for (const stored of readTokens.all(sym) as Array<{ field: number; token: number }>) {
+          addEntityPostingDelta(delta, Number(stored.field), Number(stored.token), -1);
+        }
+      }
+      deleteEntity.run(sym);
+    }
   });
 }
 

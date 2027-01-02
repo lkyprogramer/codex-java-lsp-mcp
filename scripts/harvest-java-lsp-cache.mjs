@@ -53,7 +53,7 @@ export async function loadPinRoots(projectsJson, distRoot = path.join(projectRoo
 
 export async function harvestJavaLspCache(options = {}) {
   const distRoot = options.distRoot ?? path.join(projectRoot, "dist");
-  const [{ cleanupStaleWorktreeCaches }, { repoCacheBase }] = await Promise.all([
+  const [{ cleanupStaleWorktreeCachesAsync }, { repoCacheBase }] = await Promise.all([
     import(pathToFileURL(path.join(distRoot, "worktree-cache-cleanup.js")).href),
     import(pathToFileURL(path.join(distRoot, "repo-layout.js")).href)
   ]);
@@ -64,7 +64,7 @@ export async function harvestJavaLspCache(options = {}) {
   }
   const protectedRepoRoots = options.protectedRepoRoots
     ?? await loadPinRoots(options.projectsJson, distRoot);
-  const result = cleanupStaleWorktreeCaches({
+  const result = await cleanupStaleWorktreeCachesAsync({
     cacheBase,
     dryRun: options.dryRun !== false,
     protectedRepoRoots

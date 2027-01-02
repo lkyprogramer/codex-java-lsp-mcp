@@ -199,7 +199,7 @@ test("a line-shift-only delta rewrites no graph row, entity, posting or type-nam
  const writes=recordWrites(db);
  const result=await applyBuilderJob({repoRoot:repo,db,job:{kind:"refresh",changed:["src/main/java/A.java"]}});assert.equal(result.ok,true,result.error);
  const tables=changed(writes);
- for(const table of ["kg_node","kg_node_owner","kg_edge","kg_edge_owner","entity","entity_token","entity_df","search_doc_token","search_doc_df","type_ref_name","fact_marker","receiver_call"]) assert.equal(tables[table],undefined,`${table}: ${JSON.stringify(tables)}`);
+ for(const table of ["kg_node","kg_node_owner","kg_edge","kg_edge_owner","entity","entity_token","entity_df","search_doc_token","search_doc_df","type_ref_name","fact_marker","receiver_call","mybatis_type_ref"]) assert.equal(tables[table],undefined,`${table}: ${JSON.stringify(tables)}`);
  assert.ok(tables.file && tables.search_doc,"the moved ranges are still written");
  assertIndexInvariants(db);
  const full=openIndexDb(":memory:");ensureSchema(full);try{await runSqlColdBuild({repoRoot:repo,db:full});assert.equal(logicalDigest(db).digest,logicalDigest(full).digest);}finally{close(full);}
@@ -916,5 +916,131 @@ test("delta seal covers an unchanged caller when its receiver becomes resolvable
   } finally {
     close(db);
     await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("mybatis_type_ref uses PRIMARY KEY search, matches XML-only type deltas, cleans up orphans, and never scans unrelated mapper blobs", async () => {
+  const repo = await mkdtemp(path.join(tmpdir(), "pipeline-mybatis-type-ref-"));
+  const db = openIndexDb(":memory:");
+  ensureSchema(db);
+  const java = (rel: string) => `src/main/java/${rel}.java`;
+  const res = (name: string) => `src/main/resources/${name}.xml`;
+  const write = async (rel: string, text: string) => {
+    await mkdir(path.dirname(path.join(repo, rel)), { recursive: true });
+    await writeFile(path.join(repo, rel), text);
+  };
+  const assertMatchesFull = async () => {
+    assertIndexInvariants(db);
+    const oracle = openIndexDb(":memory:");
+    try {
+      ensureSchema(oracle);
+      await runSqlColdBuild({ repoRoot: repo, db: oracle });
+      assertIndexInvariants(oracle);
+      assert.equal(logicalDigest(db).digest, logicalDigest(oracle).digest, JSON.stringify(diffLogical(exportLogical(db), exportLogical(oracle))));
+    } finally { close(oracle); }
+  };
+  try {
+    // Verify EXPLAIN QUERY PLAN uses PRIMARY KEY on mybatis_type_ref with zero table scans.
+    for (const [sql, params] of [
+      ["SELECT DISTINCT r.namespace AS namespace FROM mybatis_type_ref t JOIN mybatis_resource r ON r.path=t.path WHERE t.name=? AND r.namespace IS NOT NULL", ["demo.Dto"]],
+      ["SELECT DISTINCT r.namespace AS namespace FROM mybatis_type_ref t JOIN mybatis_resource r ON r.path=t.path WHERE t.name IN (?,?) AND r.namespace IS NOT NULL", ["demo.Dto", "Dto"]]
+    ] as const) {
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail?: string }>;
+      assert.ok(
+        plan.some(row => typeof row.detail === "string" && row.detail.includes("SEARCH t USING PRIMARY KEY")),
+        `expected PRIMARY KEY search for ${sql}, got ${JSON.stringify(plan)}`
+      );
+      assert.equal(
+        plan.some(row => typeof row.detail === "string" && row.detail.includes("SCAN ")),
+        false,
+        `unexpected table scan for ${sql}: ${JSON.stringify(plan)}`
+      );
+    }
+
+    await write(java("demo/Mapper"), "package demo; interface Mapper { Object find(Object arg); }");
+    await write(java("demo/OtherMapper"), "package demo; interface OtherMapper { Object other(); }");
+    await write(java("demo/Dto"), "package demo; public class Dto {}");
+    await write(java("demo/Param"), "package demo; public class Param {}");
+    await write(java("demo/Row"), "package demo; public class Row {}");
+    await write(res("Mapper"), [
+      '<mapper namespace="demo.Mapper">',
+      '  <resultMap id="rowMap" type="Row"/>',
+      '  <select id="find" parameterType="demo.Param" resultType="demo.Dto">select 1</select>',
+      '</mapper>'
+    ].join("\n"));
+    await write(res("OtherMapper"), '<mapper namespace="demo.OtherMapper"><select id="other" resultType="demo.UnrelatedTarget">select 1</select></mapper>');
+    await runSqlColdBuild({ repoRoot: repo, db });
+
+    // Confirm mybatis_type_ref stores both raw names and trailing simple names.
+    const refs = db.prepare("SELECT name FROM mybatis_type_ref WHERE path=? ORDER BY name").all(res("Mapper")) as Array<{ name: string }>;
+    assert.deepEqual(refs.map(r => r.name), ["Dto", "Param", "Row", "demo.Dto", "demo.Param"]);
+
+    // Verify deltaScopes includes mybatis_type_ref alongside mybatis_resource.
+    const { deltaScopes } = await import("../java-index/snapshot/seal-worker.js");
+    const scopes = deltaScopes(db);
+    assert.equal(scopes.has("mybatis_type_ref"), true);
+    assert.equal(scopes.get("mybatis_type_ref"), undefined);
+
+    // Corrupt mybatis_resource.facts on OtherMapper: editing an unrelated Java DTO must not decompress any mapper blob.
+    const savedOther = db.prepare("SELECT facts FROM mybatis_resource WHERE path=?").get(res("OtherMapper")) as { facts: Uint8Array } | undefined;
+    assert.ok(savedOther);
+    db.prepare("UPDATE mybatis_resource SET facts=? WHERE path=?").run(Buffer.from([0xff, 0x00, 0xfe]), res("OtherMapper"));
+
+    await write(java("demo/UnrelatedDto"), "package demo; public class UnrelatedDto {}");
+    const unrelatedDelta = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "refresh", changed: [java("demo/UnrelatedDto")] } });
+    assert.equal(unrelatedDelta.ok, true, unrelatedDelta.error);
+    assert.equal(unrelatedDelta.stages?.mode, "delta");
+
+    // Restore valid facts on OtherMapper before checking cold-build parity across add/rename/move/delete.
+    db.prepare("UPDATE mybatis_resource SET facts=? WHERE path=?").run(savedOther.facts, res("OtherMapper"));
+    await assertMatchesFull();
+
+    // Rename Dto -> RenamedDto (resultType FQN), move Row to otherpkg (resultMap simple name), and delete Param (parameterType FQN).
+    await write(java("demo/Dto"), "package demo; public class RenamedDto {}");
+    const renameDelta = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "refresh", changed: [java("demo/Dto")] } });
+    assert.equal(renameDelta.ok, true, renameDelta.error);
+    assert.equal(renameDelta.stages?.mode, "delta");
+    await assertMatchesFull();
+
+    await rm(path.join(repo, java("demo/Row")));
+    await write(java("otherpkg/Row"), "package otherpkg; public class Row {}");
+    const moveDelta = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "refresh", changed: [java("otherpkg/Row")], deleted: [java("demo/Row")] } });
+    assert.equal(moveDelta.ok, true, moveDelta.error);
+    assert.equal(moveDelta.stages?.mode, "delta");
+    await assertMatchesFull();
+
+    await rm(path.join(repo, java("demo/Param")));
+    const deleteTypeDelta = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "refresh", deleted: [java("demo/Param")] } });
+    assert.equal(deleteTypeDelta.ok, true, deleteTypeDelta.error);
+    assert.equal(deleteTypeDelta.stages?.mode, "delta");
+    await assertMatchesFull();
+
+    // Update Mapper.xml: diff-sync removes old refs and adds new refs without touching unchanged refs.
+    await write(res("Mapper"), '<mapper namespace="demo.Mapper"><select id="find" resultType="demo.RenamedDto">select 1</select></mapper>');
+    const updateXmlDelta = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "resources", changed: [res("Mapper")] } });
+    assert.equal(updateXmlDelta.ok, true, updateXmlDelta.error);
+    const updatedRefs = db.prepare("SELECT name FROM mybatis_type_ref WHERE path=? ORDER BY name").all(res("Mapper")) as Array<{ name: string }>;
+    assert.deepEqual(updatedRefs.map(r => r.name), ["RenamedDto", "demo.RenamedDto"]);
+    await assertMatchesFull();
+
+    // Delete Mapper.xml and verify ON DELETE CASCADE leaves zero orphaned mybatis_type_ref rows.
+    await rm(path.join(repo, res("Mapper")));
+    const deleteXmlDelta = await applyBuilderJob({ repoRoot: repo, db, job: { kind: "resources", deleted: [res("Mapper")] } });
+    assert.equal(deleteXmlDelta.ok, true, deleteXmlDelta.error);
+    const mapperRefs = db.prepare("SELECT count(*) AS n FROM mybatis_type_ref WHERE path=?").get(res("Mapper")) as { n: number };
+    assert.equal(mapperRefs.n, 0);
+    const orphans = db.prepare(
+      "SELECT count(*) AS n FROM mybatis_type_ref t WHERE NOT EXISTS (SELECT 1 FROM mybatis_resource r WHERE r.path=t.path)"
+    ).get() as { n: number };
+    assert.equal(orphans.n, 0);
+    await assertMatchesFull();
+
+    // clearIndexData must cascade-delete all remaining mybatis_type_ref rows.
+    clearIndexData(db);
+    const afterClear = db.prepare("SELECT count(*) AS n FROM mybatis_type_ref").get() as { n: number };
+    assert.equal(afterClear.n, 0);
+  } finally {
+    close(db);
+    await rm(repo, { recursive: true, force: true });
   }
 });

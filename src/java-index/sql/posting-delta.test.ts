@@ -3,10 +3,10 @@ import test from "node:test";
 import { searchDocumentId, type SearchDocument } from "../../discovery/search-document.js";
 import type { EntityRecord } from "../entity-search.js";
 import { close, openIndexDb, withTransaction, type IndexDatabase } from "./driver.js";
-import { replaceAllEntities, replaceEntitiesForPath, withEntitySearchDelta, writeEntityRecord } from "./entity-tokens.js";
+import { replaceAllEntities, replaceEntitiesForPath, withEntitySearchDelta, withEntitySearchDeltaBatch, writeEntityRecord, type EntitySearchDelta } from "./entity-tokens.js";
 import { SqlEntitySearch } from "./entity-search.js";
 import { ensureSchema } from "./schema.js";
-import { commitSearchDocStats, deleteSearchDocumentsForPath, rebuildSearchDocDf, replaceSearchDocuments, replaceSearchDocumentsForSource } from "./search-docs.js";
+import { commitSearchDocStats, deleteSearchDocumentsForPath, rebuildSearchDocDf, replaceSearchDocuments, replaceSearchDocumentsForSource, withSearchDocDeltaBatch } from "./search-docs.js";
 import { symId } from "./sym.js";
 
 function entity(name: string, tokens: string[]): EntityRecord {
@@ -180,5 +180,132 @@ test("per-file entity and document replacement writes only changed postings and 
     withEntitySearchDelta(db, [a.relativePath], () => replaceEntitiesForPath(db, a.relativePath, [nextA]));
     equivalent(db, [nextA, b], [{ ownerPath: a.relativePath, document: moved }]);
     assert.ok(changes() - before > 0);
+  } finally { close(db); }
+});
+
+test("batched single-pass deltas read each existing posting list at most once and flush meta once per batch", () => {
+  const db = database();
+  const statements: string[] = [];
+  const prepare = db.prepare.bind(db);
+  db.prepare = ((sql: string) => {
+    const statement = prepare(sql);
+    for (const method of ["all", "get", "run"] as const) {
+      const invoke = statement[method].bind(statement);
+      Object.defineProperty(statement, method, {
+        value: (...args: unknown[]) => {
+          statements.push(sql);
+          return Reflect.apply(invoke, statement, args);
+        }
+      });
+    }
+    return statement;
+  }) as typeof db.prepare;
+
+  const e1 = entity("File1A", ["orchid", "shared"]);
+  const e1b = { ...entity("File1B", ["azalea", "shared"]), relativePath: e1.relativePath };
+  const e2 = entity("File2A", ["violet", "shared"]);
+  const e2b = { ...entity("File2B", ["orchid", "violet"]), relativePath: e2.relativePath };
+  const e3 = entity("File3A", ["azalea", "tulip"]);
+  const d1 = doc(e1, e1.relativePath, "orchid shared");
+  const d1b = doc(e1b, e1.relativePath, "azalea shared");
+  const d2 = doc(e2, e2.relativePath, "violet shared");
+  const d2b = doc(e2b, e2.relativePath, "orchid violet");
+  const d3 = doc(e3, e3.relativePath, "azalea tulip");
+  try {
+    withEntitySearchDeltaBatch(db, (entityDelta: EntitySearchDelta) => {
+      withSearchDocDeltaBatch(db, docDelta => {
+        replaceEntitiesForPath(db, e1.relativePath, [e1, e1b], entityDelta);
+        replaceSearchDocuments(db, e1.relativePath, [d1, d1b], false, docDelta);
+        replaceEntitiesForPath(db, e2.relativePath, [e2, e2b], entityDelta);
+        replaceSearchDocuments(db, e2.relativePath, [d2, d2b], false, docDelta);
+        replaceEntitiesForPath(db, e3.relativePath, [e3], entityDelta);
+        replaceSearchDocuments(db, e3.relativePath, [d3], false, docDelta);
+      });
+    });
+    equivalent(db, [e1, e1b, e2, e2b, e3], [
+      { ownerPath: e1.relativePath, document: d1 },
+      { ownerPath: e1.relativePath, document: d1b },
+      { ownerPath: e2.relativePath, document: d2 },
+      { ownerPath: e2.relativePath, document: d2b },
+      { ownerPath: e3.relativePath, document: d3 }
+    ]);
+
+    // Update 3 files in one batch: modify e1/d1, delete e1b/d1b, insert e1c/d1c,
+    // modify e2/e2b/d2/d2b, and delete File3 entirely.
+    const nextE1 = entity("File1A", ["orchid", "orchid", "lotus"]);
+    const newE1c = { ...entity("File1C", ["jasmine", "shared"]), relativePath: e1.relativePath };
+    const nextD1 = doc(nextE1, e1.relativePath, "orchid orchid lotus");
+    const newD1c = doc(newE1c, e1.relativePath, "jasmine shared");
+    const nextE2 = entity("File2A", ["violet", "lotus"]);
+    const nextE2b = { ...entity("File2B", ["orchid", "jasmine"]), relativePath: e2.relativePath };
+    const nextD2 = doc(nextE2, e2.relativePath, "violet lotus");
+    const nextD2b = doc(nextE2b, e2.relativePath, "orchid jasmine");
+
+    statements.length = 0;
+    withEntitySearchDeltaBatch(db, entityDelta => {
+      withSearchDocDeltaBatch(db, docDelta => {
+        replaceEntitiesForPath(db, e1.relativePath, [nextE1, newE1c], entityDelta);
+        replaceSearchDocuments(db, e1.relativePath, [nextD1, newD1c], false, docDelta);
+        replaceEntitiesForPath(db, e2.relativePath, [nextE2, nextE2b], entityDelta);
+        replaceSearchDocuments(db, e2.relativePath, [nextD2, nextD2b], false, docDelta);
+        replaceEntitiesForPath(db, e3.relativePath, [], entityDelta);
+        deleteSearchDocumentsForPath(db, e3.relativePath, docDelta);
+      });
+    });
+
+    const entityTokenSelects = statements.filter(sql => /\bSELECT\b.*\bFROM entity_token\b/i.test(sql));
+    const docTokenSelects = statements.filter(sql => /\bSELECT\b.*\bFROM search_doc_token\b/i.test(sql));
+    const metaReads = statements.filter(sql => /\bSELECT\b.*\bFROM meta\b/i.test(sql));
+    const metaWrites = statements.filter(sql => /^(?:INSERT INTO|UPDATE)\s+meta\b/i.test(sql));
+
+    assert.equal(entityTokenSelects.length, 5, "at most one entity_token SELECT per existing entity (0 for inserted)");
+    assert.equal(docTokenSelects.length, 5, "at most one search_doc_token SELECT per existing document (0 for inserted)");
+    assert.equal(metaReads.length, 3, "meta stats read once per stat key per batch");
+    assert.equal(metaWrites.length, 3, "meta stats updated once per stat key per batch");
+
+    const finalEntities = [nextE1, newE1c, nextE2, nextE2b];
+    const finalDocs: OwnedDoc[] = [
+      { ownerPath: e1.relativePath, document: nextD1 },
+      { ownerPath: e1.relativePath, document: newD1c },
+      { ownerPath: e2.relativePath, document: nextD2 },
+      { ownerPath: e2.relativePath, document: nextD2b }
+    ];
+    equivalent(db, finalEntities, finalDocs);
+
+    // Unchanged batch writes nothing (0 total_changes).
+    const changes = () => Number((db.prepare("SELECT total_changes() AS n").get() as { n: number }).n);
+    const changesBefore = changes();
+    withEntitySearchDeltaBatch(db, entityDelta => {
+      withSearchDocDeltaBatch(db, docDelta => {
+        replaceEntitiesForPath(db, e1.relativePath, [nextE1, newE1c], entityDelta);
+        replaceSearchDocuments(db, e1.relativePath, [nextD1, newD1c], false, docDelta);
+      });
+    });
+    assert.equal(changes() - changesBefore, 0, "unchanged batch must produce zero SQLite row writes");
+
+    // Thrown error rolls back writes and discards unflushed deltas.
+    const snapshotBeforeError = state(db);
+    assert.throws(() => withEntitySearchDeltaBatch(db, entityDelta => {
+      withSearchDocDeltaBatch(db, docDelta => {
+        replaceEntitiesForPath(db, e1.relativePath, [], entityDelta);
+        deleteSearchDocumentsForPath(db, e1.relativePath, docDelta);
+        throw new Error("abort batch");
+      });
+    }), /abort batch/);
+    assert.deepEqual(state(db), snapshotBeforeError);
+
+    // Unparseable or absent meta stats fall back to full post-write stat commit.
+    db.exec("UPDATE meta SET value='corrupt' WHERE key IN ('entityStats:identifier','searchDocStats')");
+    withEntitySearchDeltaBatch(db, entityDelta => {
+      withSearchDocDeltaBatch(db, docDelta => {
+        replaceEntitiesForPath(db, e2.relativePath, [nextE2], entityDelta);
+        replaceSearchDocuments(db, e2.relativePath, [nextD2], false, docDelta);
+      });
+    });
+    equivalent(db, [nextE1, newE1c, nextE2], [
+      { ownerPath: e1.relativePath, document: nextD1 },
+      { ownerPath: e1.relativePath, document: newD1c },
+      { ownerPath: e2.relativePath, document: nextD2 }
+    ]);
   } finally { close(db); }
 });

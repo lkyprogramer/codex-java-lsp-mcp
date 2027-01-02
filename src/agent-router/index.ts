@@ -8,6 +8,7 @@ import { probeLayout, type LayoutContext } from "../layout-probe.js";
 import { resolveFamilyRankPolicy, resolveRoutingPolicy, type RoutingPolicy } from "../routing-policy.js";
 import { resolveAnchor } from "./anchor.js";
 import { buildReadPlan } from "./read-plan.js";
+import { isReadRangeTimeoutGap } from "./read-plan-ranges.js";
 import { evidenceGaps } from "./evidence-gaps.js";
 import {
   baselineReadPlanSafePaths,
@@ -33,6 +34,7 @@ import { runRgSection } from "./rg-execution.js";
 import { summaryFromSearchResult, type RgCommandSummary } from "./rg-plan.js";
 import { noteImpactStage, noteTelemetryHydratePhases, noteTelemetryRequest } from "../telemetry/impact-telemetry.js";
 import { DeadlineBudget } from "../runtime/deadline-budget.js";
+import type { Completion } from "../runtime/completion.js";
 import type { RequestContext } from "../runtime/request-context.js";
 import type { SourceRange } from "../runtime/source-range.js";
 import { GenerationRgCache } from "../search/rg-cache.js";
@@ -332,13 +334,18 @@ export class AgentRouter {
     const lombok = await timed(phaseMs, "lombokCompleteness", () =>
       inStage(providerInputBase, () => lombokCompleteness(lombokScopePaths, this.javaIndex, generation, enrichment)));
     if (enrichment.expired()) timedOut.push("lombok");
-    noteTelemetryRequest({
-      planDegraded: timedOut.length > 0 || readPlanResult.evidenceGapLedger.length > 0
-        || readPlanBound.gap !== undefined
-        || evidenceLedger.outcomes().some(outcome => outcome.completion !== "COMPLETE" || outcome.degradation !== undefined)
-        || anchors.some(anchor => anchor.factSource === "fallback")
-        || lombok.taskGapDetected
+    const outcomes = evidenceLedger.outcomes();
+    const { completion, planDegraded } = aggregateImpactCompletion({
+      timedOut,
+      rangeTimedOut: readPlanResult.evidenceGaps.some(isReadRangeTimeoutGap),
+      hasReadPlanGaps: readPlanResult.evidenceGapLedger.length > 0,
+      hasReadPlanBoundGap: readPlanBound.gap !== undefined,
+      outcomes,
+      lexicalCompletion: lexicalOutcome.completion,
+      hasFallbackAnchor: anchors.some(anchor => anchor.factSource === "fallback"),
+      lombokTaskGapDetected: lombok.taskGapDetected
     });
+    noteTelemetryRequest({ planDegraded });
     // Earlier request-scoped status consumers share sourceBefore. Force the
     // final probe after every request-time JavaIndex consumer (including
     // Lombok completeness) so generation/coverage changes remain observable.
@@ -355,6 +362,8 @@ export class AgentRouter {
       readPlan: readPlanResult,
       rgExecution: lexicalOutcome.rgExecution,
       suppressed,
+      completion,
+      planDegraded,
       evidenceGaps: [
         ...(timedOut.length ? [`${[...new Set(timedOut)].join(", ")} evidence partial; time reserved for the read plan.`] : []),
         ...(lexicalOutcome.completion === "FAILED" || lexicalOutcome.completion === "PARTIAL_LIMIT"
@@ -450,6 +459,41 @@ type RouterFreshness = {
 
 function coverageV6(coverage: "complete" | "partial" | "degraded"): "COMPLETE" | "PARTIAL" | "DEGRADED" {
   return coverage.toUpperCase() as "COMPLETE" | "PARTIAL" | "DEGRADED";
+}
+
+function aggregateImpactCompletion(input: {
+  readonly timedOut: readonly string[];
+  readonly rangeTimedOut: boolean;
+  readonly hasReadPlanGaps: boolean;
+  readonly hasReadPlanBoundGap: boolean;
+  readonly outcomes: readonly ProviderOutcome[];
+  readonly lexicalCompletion: Completion;
+  readonly hasFallbackAnchor: boolean;
+  readonly lombokTaskGapDetected: boolean;
+}): { completion: Completion; planDegraded: boolean } {
+  const hasIncompleteOutcome = input.outcomes.some(
+    outcome => outcome.completion !== "COMPLETE" || outcome.degradation !== undefined
+  );
+  const planDegraded = input.timedOut.length > 0
+    || input.hasReadPlanGaps
+    || input.hasReadPlanBoundGap
+    || hasIncompleteOutcome
+    || input.hasFallbackAnchor
+    || input.lombokTaskGapDetected;
+  if (!planDegraded) {
+    return { completion: "COMPLETE", planDegraded: false };
+  }
+  if (input.lexicalCompletion === "FAILED" || input.outcomes.some(outcome => outcome.completion === "FAILED")) {
+    return { completion: "FAILED", planDegraded: true };
+  }
+  if (
+    input.timedOut.length > 0
+    || input.rangeTimedOut
+    || input.outcomes.some(outcome => outcome.completion === "PARTIAL_TIMEOUT")
+  ) {
+    return { completion: "PARTIAL_TIMEOUT", planDegraded: true };
+  }
+  return { completion: "PARTIAL_LIMIT", planDegraded: true };
 }
 
 /** Type-reference reinforcement consumes the paths already nominated by the lexical phase. */

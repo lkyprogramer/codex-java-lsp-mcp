@@ -30,14 +30,16 @@ import type { MyBatisMapperResourceFacts } from "../java-index/mybatis-types.js"
 import { JavaNameResolver } from "../java-index/name-resolver.js";
 import { DEFAULT_PARSE_TREE_CACHE_OPTIONS, ParseTreeCache } from "../java-index/builder/parse-cache.js";
 import { bindChunks, inClause, prepareCached, withTransaction, withAsyncTransaction, indexDbPath, isMemoryPath, type IndexDatabase } from "../java-index/sql/driver.js";
-import { replaceEntitiesForPath, withEntitySearchDelta } from "../java-index/sql/entity-tokens.js";
+import { replaceEntitiesForPath, withEntitySearchDeltaBatch } from "../java-index/sql/entity-tokens.js";
 import {
   commitSearchDocStats,
   deleteSearchDocumentsForPath,
   rebuildSearchDocDf,
   myBatisBindingFilter,
   replaceSearchDocuments,
-  replaceSearchDocumentsForSource
+  replaceSearchDocumentsForSource,
+  withSearchDocDeltaBatch,
+  type SearchDocDelta
 } from "../java-index/sql/search-docs.js";
 import { buildMyBatisSearchDocuments, buildSearchDocuments, type SearchDocument } from "../discovery/search-document.js";
 import { SqlFactsStore } from "../java-index/sql/facts-store.js";
@@ -151,17 +153,28 @@ function xmlTypeDependentPaths(
   after: ReadonlyMap<string, string>,
   exclude: ReadonlySet<string>
 ): string[] {
-  const fqns = new Set<string>(), simpleNames = new Set<string>();
-  const add = (key: string, simpleName: string) => { fqns.add(key.slice(0, key.lastIndexOf("|"))); simpleNames.add(simpleName); };
+  const names = new Set<string>();
+  const add = (key: string, simpleName: string): void => {
+    const fqn = key.slice(0, key.lastIndexOf("|"));
+    if (fqn && !fqn.startsWith(LOCAL_DECLARATION)) names.add(fqn);
+    if (simpleName) names.add(simpleName);
+  };
   for (const [key, simpleName] of before) if (!after.has(key)) add(key, simpleName);
   for (const [key, simpleName] of after) if (!before.has(key)) add(key, simpleName);
-  if (fqns.size === 0) return [];
+  if (names.size === 0) return [];
   const namespaces = new Set<string>();
-  for (const row of db.prepare("SELECT path, namespace FROM mybatis_resource WHERE namespace IS NOT NULL").all() as Array<{ path: string; namespace: string }>) {
-    const resource = readMyBatisResource(db, row.path);
-    if (!resource) continue;
-    const names = [...resource.statements.flatMap(statement => [statement.resultType, statement.parameterType]), ...resource.resultMaps.map(map => map.type)];
-    if (names.some(name => name && (fqns.has(name) || simpleNames.has(name.slice(name.lastIndexOf(".") + 1))))) namespaces.add(row.namespace);
+  for (const chunk of bindChunks([...names], 0)) {
+    const statement = chunk.length === 1
+      ? prepareCached(
+        db,
+        "SELECT DISTINCT r.namespace AS namespace FROM mybatis_type_ref t JOIN mybatis_resource r ON r.path=t.path WHERE t.name=? AND r.namespace IS NOT NULL"
+      )
+      : db.prepare(
+        `SELECT DISTINCT r.namespace AS namespace FROM mybatis_type_ref t JOIN mybatis_resource r ON r.path=t.path WHERE t.name IN ${inClause(chunk.length)} AND r.namespace IS NOT NULL`
+      );
+    for (const row of statement.all(...chunk) as Array<{ namespace: string }>) {
+      namespaces.add(row.namespace);
+    }
   }
   const paths = new Set<string>();
   for (const namespace of namespaces) {
@@ -328,26 +341,34 @@ function rewriteGraphAndEntities(
     if (documents || !bundle) documented.set(relativePath, bundle);
   }
   graph.flushMeta();
-  withEntitySearchDelta(db,[...deleted,...documented.keys()],()=>{
-  for (const relativePath of deleted) {
-    replaceEntitiesForPath(db, relativePath, []);
-    deleteSearchDocumentsForPath(db, relativePath);
-  }
-  const namespaces = new Set<string>();
-  for (const bundle of documented.values()) {
-    for (const type of bundle?.types ?? []) if (type.fqn) namespaces.add(type.fqn);
-  }
-  const resources = readMyBatisResourcesByNamespace(db, namespaces);
-  const bindsMyBatis = myBatisBindingFilter(db);
-  for (const [relativePath, bundle] of documented) {
-    if (!bundle) {
-      replaceEntitiesForPath(db, relativePath, []);
-      continue;
-    }
-    replaceEntitiesForPath(db, relativePath, recordsFromBundle(bundle));
-    // Same-transaction document update keeps text and facts on one hash.
-    replaceSearchDocuments(db, bundle.file.relativePath, buildSearchDocuments({ bundle, myBatisResources: resources, bindsMyBatis }));
-  }
+  withEntitySearchDeltaBatch(db, entityDelta => {
+    withSearchDocDeltaBatch(db, docDelta => {
+      for (const relativePath of deleted) {
+        replaceEntitiesForPath(db, relativePath, [], entityDelta);
+        deleteSearchDocumentsForPath(db, relativePath, docDelta);
+      }
+      const namespaces = new Set<string>();
+      for (const bundle of documented.values()) {
+        for (const type of bundle?.types ?? []) if (type.fqn) namespaces.add(type.fqn);
+      }
+      const resources = readMyBatisResourcesByNamespace(db, namespaces);
+      const bindsMyBatis = myBatisBindingFilter(db);
+      for (const [relativePath, bundle] of documented) {
+        if (!bundle) {
+          replaceEntitiesForPath(db, relativePath, [], entityDelta);
+          continue;
+        }
+        replaceEntitiesForPath(db, relativePath, recordsFromBundle(bundle), entityDelta);
+        // Same-transaction document update keeps text and facts on one hash.
+        replaceSearchDocuments(
+          db,
+          bundle.file.relativePath,
+          buildSearchDocuments({ bundle, myBatisResources: resources, bindsMyBatis }),
+          false,
+          docDelta
+        );
+      }
+    });
   });
   return { graphFiles, documentFiles: documented.size };
 }
@@ -582,11 +603,19 @@ function rebindChangedNamespaces(db: IndexDatabase, before: ReadonlyMap<string, 
   const fqns = new Set<string>();
   for (const key of before.keys()) if (!after.has(key)) fqns.add(key.slice(0, key.lastIndexOf("|")));
   for (const key of after.keys()) if (!before.has(key)) fqns.add(key.slice(0, key.lastIndexOf("|")));
+  if (fqns.size === 0) return;
+  const paths: string[] = [];
   for (const fqn of fqns) {
     for (const row of prepareCached(db, "SELECT path FROM mybatis_resource WHERE namespace=?").all(fqn) as Array<{ path: string }>) {
-      replaceResourceDocuments(db, row.path, readMyBatisResource(db, row.path));
+      paths.push(row.path);
     }
   }
+  if (paths.length === 0) return;
+  withSearchDocDeltaBatch(db, docDelta => {
+    for (const resourcePath of paths) {
+      replaceResourceDocuments(db, resourcePath, readMyBatisResource(db, resourcePath), docDelta);
+    }
+  });
 }
 
 async function applyRefresh(
@@ -665,7 +694,12 @@ function resyncNamespace(db: IndexDatabase, generation: number, namespace: strin
  * new ones bind to every Java declaration of the (new) namespace, each with
  * the XML path/hash/range as source.
  */
-function replaceResourceDocuments(db: IndexDatabase, relativePath: string, resource: MyBatisMapperResourceFacts | undefined): void {
+function replaceResourceDocuments(
+  db: IndexDatabase,
+  relativePath: string,
+  resource: MyBatisMapperResourceFacts | undefined,
+  docDelta?: SearchDocDelta
+): void {
   const documents: Array<{ ownerPath: string; document: SearchDocument }> = [];
   if (resource?.namespace) {
     const store = new SqlFactsStore(db);
@@ -679,7 +713,7 @@ function replaceResourceDocuments(db: IndexDatabase, relativePath: string, resou
       }
     }
   }
-  replaceSearchDocumentsForSource(db, relativePath, documents);
+  replaceSearchDocumentsForSource(db, relativePath, documents, docDelta);
 }
 
 async function applyResources(
@@ -757,8 +791,12 @@ async function applyResources(
     // namespace resync below is what replaces or drops them.
     let affected=0;
     for (const namespace of namespaces) affected+=resyncNamespace(db, generation, namespace);
-    for (const relativePath of deletePaths) replaceResourceDocuments(db, relativePath, undefined);
-    for (const write of writes) replaceResourceDocuments(db, write.relativePath, write.facts);
+    if (deletePaths.length > 0 || writes.length > 0) {
+      withSearchDocDeltaBatch(db, docDelta => {
+        for (const relativePath of deletePaths) replaceResourceDocuments(db, relativePath, undefined, docDelta);
+        for (const write of writes) replaceResourceDocuments(db, write.relativePath, write.facts, docDelta);
+      });
+    }
     if (options.stages) {options.stages.graphSearch.files+=affected;options.stages.graphSearch.elapsedMs+=performance.now()-graphStarted;}
     if (options.publish !== false) finishIndex(db, generation, coverageRoots(layout));
   });
@@ -771,6 +809,63 @@ type IndexedFileRow = {
   contentHash: string;
   parseState: string | null;
 };
+
+type DiscoveredDeltaFile = {
+  absolutePath: string;
+  relativePath: string;
+};
+
+type DeltaCaptureResult = {
+  changed: string[];
+  deleted: string[];
+  stamps: StatRow[];
+  captures: Map<string, SourceCapture>;
+  discoveredFiles: number;
+};
+
+type DeltaCaptureOptions<TFile extends DiscoveredDeltaFile> = {
+  repoRoot: string;
+  discovered: readonly TFile[];
+  stats: ReadonlyMap<string, StatRow>;
+  known: Iterable<string>;
+  previousHash: (relativePath: string) => string | undefined;
+  skipCapture?: (relativePath: string) => boolean;
+  sizeMatches?: (relativePath: string, infoSize: bigint) => boolean;
+};
+
+async function captureDelta<TFile extends DiscoveredDeltaFile>(
+  options: DeltaCaptureOptions<TFile>
+): Promise<DeltaCaptureResult> {
+  const canonicalRoot = await realpath(options.repoRoot);
+  const observations = await mapPool(options.discovered, CAPTURE_IO_CONCURRENCY, async file => {
+    const { absolutePath, relativePath } = file;
+    if (options.skipCapture?.(relativePath)) return { changed: absolutePath };
+    const previous = options.previousHash(relativePath);
+    const info = await stat(absolutePath, { bigint: true });
+    const stamp = options.stats.get(relativePath);
+    // The stamp only stands in for hashing when it vouches for the hash the facts hold.
+    if (previous && stamp?.contentHash === previous && statUnchanged(stamp, info)) return {};
+    // git worktree add rewrites mtimes; an identical hash is restamped, not reparsed.
+    const capture = await captureSourceWithin(canonicalRoot, absolutePath);
+    const sizeMatches = options.sizeMatches ? options.sizeMatches(relativePath, info.size) : true;
+    if (previous !== undefined && sizeMatches && capture.contentHash === previous) {
+      return capture.observed ? { stamp: { path: relativePath, contentHash: previous, ...capture.observed } } : {};
+    }
+    return { changed: absolutePath, capture };
+  });
+  const captures = new Map<string, SourceCapture>();
+  const changed: string[] = [];
+  const stamps: StatRow[] = [];
+  for (const observation of observations) {
+    if (observation.stamp) stamps.push(observation.stamp);
+    if (!observation.changed) continue;
+    changed.push(observation.changed);
+    if (observation.capture) captures.set(observation.changed, observation.capture);
+  }
+  const seen = new Set(options.discovered.map(file => file.relativePath));
+  const deleted = [...options.known].filter(relativePath => !seen.has(relativePath));
+  return { changed, deleted, stamps, captures, discoveredFiles: seen.size };
+}
 
 /**
  * R08/K21: reconcile also covers resource XML. A worktree whose XML differs
@@ -794,33 +889,14 @@ export async function changedResources(
     ...scanned.keys(),
     ...(prepareCached(db, "SELECT path FROM mybatis_resource").all() as Array<{ path: string }>).map(row => row.path)
   ]);
-  const root = await realpath(repoRoot);
   const discovered = await discoverMyBatisResourceFiles(repoRoot, layout);
-  const observations = await mapPool(discovered, CAPTURE_IO_CONCURRENCY, async file => {
-    const { absolutePath, relativePath } = file;
-    const previous = scanned.get(relativePath);
-    const info = await stat(absolutePath, { bigint: true });
-    const stamp = stats.get(relativePath);
-    if (previous && stamp?.contentHash === previous && statUnchanged(stamp, info)) return {};
-    const capture = await captureSourceWithin(root, absolutePath);
-    if (previous === capture.contentHash) {
-      return capture.observed ? { stamp: { path: relativePath, contentHash: previous, ...capture.observed } } : {};
-    }
-    return { changed: absolutePath, capture };
+  return captureDelta({
+    repoRoot,
+    discovered,
+    stats,
+    known,
+    previousHash: relativePath => scanned.get(relativePath)
   });
-  const captures = new Map<string, SourceCapture>();
-  const changed: string[] = [];
-  const stamps: StatRow[] = [];
-  for (const observation of observations) {
-    if (observation.stamp) stamps.push(observation.stamp);
-    if (observation.changed && observation.capture) {
-      changed.push(observation.changed);
-      captures.set(observation.changed, observation.capture);
-    }
-  }
-  const seen = new Set(discovered.map(file => file.relativePath));
-  const deleted = [...known].filter(relativePath => !seen.has(relativePath));
-  return { changed, deleted, stamps, captures, discoveredFiles:seen.size };
 }
 
 async function applyReconcile(db: IndexDatabase, repoRoot: string, generation: number, stages?: PipelineMetrics, parallelism?: number): Promise<void> {
@@ -843,7 +919,7 @@ async function applyReconcile(db: IndexDatabase, repoRoot: string, generation: n
 }
 
 type JavaDeltaCapture = { discovered: Awaited<ReturnType<typeof discoverJavaFiles>>; changed:string[];deleted:string[];stamps:StatRow[];captures:Map<string,SourceCapture> };
-async function captureJavaDelta(db:IndexDatabase,repoRoot:string,layout:LayoutContext):Promise<JavaDeltaCapture> {
+export async function captureJavaDelta(db:IndexDatabase,repoRoot:string,layout:LayoutContext):Promise<JavaDeltaCapture> {
   const discovered = await discoverJavaFiles(repoRoot, layout);
   const indexed = new Map(
     (prepareCached(
@@ -852,33 +928,19 @@ async function captureJavaDelta(db:IndexDatabase,repoRoot:string,layout:LayoutCo
     ).all() as IndexedFileRow[]).map(row => [row.path, row])
   );
   const stats = readStats(db, "java");
-  const observations = await mapPool(discovered, CAPTURE_IO_CONCURRENCY, async file => {
-    const { absolutePath, relativePath } = file;
-    const previous = indexed.get(relativePath);
-    if (!previous || previous.parseState === "FAILED") return { changed: absolutePath };
-    const info = await stat(absolutePath, { bigint: true });
-    const stamp = stats.get(relativePath);
-    // The stamp only stands in for hashing when it vouches for the hash the facts hold.
-    if (stamp?.contentHash === previous.contentHash && statUnchanged(stamp, info)) return {};
-    // git worktree add rewrites mtimes; an identical hash is restamped, not reparsed.
-    const capture = await captureSourceWithin(repoRoot, absolutePath);
-    if (Number(previous.size) === Number(info.size) && capture.contentHash === previous.contentHash) {
-      return capture.observed ? { stamp: { path: relativePath, contentHash: previous.contentHash, ...capture.observed } } : {};
-    }
-    return { changed: absolutePath, capture };
+  const { changed, deleted, stamps, captures } = await captureDelta({
+    repoRoot,
+    discovered,
+    stats,
+    known: indexed.keys(),
+    previousHash: relativePath => indexed.get(relativePath)?.contentHash,
+    skipCapture: relativePath => {
+      const previous = indexed.get(relativePath);
+      return !previous || previous.parseState === "FAILED";
+    },
+    sizeMatches: (relativePath, infoSize) => Number(indexed.get(relativePath)?.size) === Number(infoSize)
   });
-  const captures = new Map<string, SourceCapture>();
-  const changed: string[] = [];
-  const stamps: StatRow[] = [];
-  for (const observation of observations) {
-    if (observation.stamp) stamps.push(observation.stamp);
-    if (!observation.changed) continue;
-    changed.push(observation.changed);
-    if (observation.capture) captures.set(observation.changed, observation.capture);
-  }
-  const seen = new Set(discovered.map(file => file.relativePath));
-  const deleted = [...indexed.keys()].filter(relativePath => !seen.has(relativePath));
-  return {discovered,changed,deleted,stamps,captures};
+  return { discovered, changed, deleted, stamps, captures };
 }
 
 async function applyJavaReconcile(

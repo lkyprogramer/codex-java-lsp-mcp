@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ImpactResult } from "../agent-types.js";
-import { applyVerbosity, projectImpactResultV6 } from "./format.js";
+import type { CandidateFile, ImpactOptions, ImpactResult, ResolvedAnchor } from "../agent-types.js";
+import { createImportGraphMetrics, createTypeReferenceMetrics } from "./impact-metrics.js";
+import { applyVerbosity, buildImpactResult, projectImpactResultV6 } from "./format.js";
 
 const LOMBOK_GAP = "Static analysis may miss Lombok-generated members on types in scope. Verify with a build before assuming a member is absent.";
 
@@ -116,4 +117,112 @@ test("one diagnostic canonical result projects to standard/compact without diagn
   for (const payload of [standard, compact, diagnostic]) {
     assert.equal(payload.cost.resultBytes, Buffer.byteLength(JSON.stringify(payload), "utf8"));
   }
+});
+
+test("buildImpactResult forwards completion and planDegraded across compact, standard, and diagnostic and prioritizes operational warnings", () => {
+  const anchor: ResolvedAnchor = {
+    id: "A1",
+    absolutePath: "/repo/src/main/java/demo/OrderService.java",
+    path: "src/main/java/demo/OrderService.java",
+    module: "demo",
+    sourceSet: "main",
+    line: 1,
+    column: 1,
+    profile: "service",
+    symbolName: "place",
+    className: "OrderService",
+    kind: "class"
+  };
+  const target: CandidateFile = {
+    absolutePath: anchor.absolutePath,
+    path: anchor.path,
+    module: "demo",
+    sourceSet: "main",
+    score: 1000,
+    matchCount: 1,
+    positions: [{ line: 1, column: 1 }],
+    categories: ["anchor"],
+    reasons: ["target"],
+    verifiedBy: ["anchor"]
+  };
+  const baseOptions: ImpactOptions = {
+    anchors: [{ file: "src/main/java/demo/OrderService.java", line: 1, column: 1 }],
+    mode: "balanced",
+    profile: "service",
+    semanticPolicy: "fast",
+    testReadMode: "defer",
+    focusModules: [],
+    excludeModules: [],
+    taskKeywords: [],
+    crossModulePolicy: "auto"
+  };
+  const gaps = [
+    "Run Gradle compile/test before claiming behavior.",
+    "Framework wiring (e.g. Spring injection/call paths) is covered by JavaIndex facts where resolvable; use rg/runtime evidence for SQL/XML/YAML, logs, external config, and DB state.",
+    "Tests are returned as lower-priority candidates; use testReadMode=priority when verification planning is the main task.",
+    LOMBOK_GAP,
+    "Optional read-range query exceeded its deadline; returning a file-only plan.",
+    "framework evidence partial; time reserved for the read plan."
+  ];
+  const baseInput: Omit<Parameters<typeof buildImpactResult>[0], "options"> = {
+    startedAt: Date.now(),
+    phaseMs: {},
+    anchors: [anchor],
+    ranked: [target],
+    readPlan: {
+      selectedPaths: [anchor.absolutePath],
+      items: [{
+        fileId: "P1",
+        priority: "P0",
+        reason: "anchor",
+        expectedEvidence: [],
+        estimatedBytes: 0,
+        ranges: []
+      }]
+    },
+    rgExecution: { files: [], evidenceMatches: [], sections: [], rawBytes: 0, totalMatches: 0, commandCount: 0, completion: "COMPLETE", suppressed: {} },
+    suppressed: {},
+    completion: "PARTIAL_TIMEOUT",
+    planDegraded: true,
+    evidenceGaps: gaps,
+    compactPositionGaps: new Map(),
+    freshness: { requestGeneration: 1, indexedGeneration: 1, coverage: "COMPLETE", changedDuringRequest: false },
+    metrics: {
+      typeReference: createTypeReferenceMetrics(),
+      importGraph: createImportGraphMetrics(),
+      rgCache: {},
+      sourceFacts: {},
+      javaIndex: {}
+    }
+  };
+
+  const summary = buildImpactResult({ ...baseInput, options: { ...baseOptions, verbosity: "standard" } });
+  const compact = buildImpactResult({ ...baseInput, options: { ...baseOptions, verbosity: "compact" } });
+  const diagnostic = buildImpactResult({ ...baseInput, options: { ...baseOptions, verbosity: "diagnostic" } });
+
+  assert.ok("contexts" in summary);
+  assert.ok("contexts" in compact);
+  assert.ok("readPlan" in diagnostic);
+
+  assert.equal(summary.semantic.completion, "PARTIAL_TIMEOUT");
+  assert.equal(summary.semantic.used, false);
+  assert.equal(summary.planDegraded, true);
+  assert.deepEqual(summary.unresolved, [
+    "framework evidence partial; time reserved for the read plan.",
+    "Optional read-range query exceeded its deadline; returning a file-only plan.",
+    "Static analysis may miss Lombok-generated members."
+  ]);
+  assert.equal(summary.omittedUnresolved, 3);
+  assert.equal(summary.cost.resultBytes, Buffer.byteLength(JSON.stringify(summary), "utf8"));
+
+  assert.equal(compact.semantic.completion, "PARTIAL_TIMEOUT");
+  assert.equal(compact.semantic.used, false);
+  assert.equal(compact.planDegraded, true);
+  assert.equal(Object.hasOwn(compact, "omittedUnresolved"), false);
+  assert.equal(compact.cost.resultBytes, Buffer.byteLength(JSON.stringify(compact), "utf8"));
+
+  assert.equal(diagnostic.semantic.completion, "PARTIAL_TIMEOUT");
+  assert.equal(diagnostic.semantic.used, false);
+  assert.equal(diagnostic.planDegraded, true);
+  assert.equal(diagnostic.cost.resultBytes, Buffer.byteLength(JSON.stringify(diagnostic), "utf8"));
 });

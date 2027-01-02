@@ -3,6 +3,7 @@
 // pos: JIN N0.5 serializer. Ranking/selection stay in format.ts / read-plan.ts.
 import type { Completion } from "../runtime/completion.js";
 import type { ImpactCostV6, ImpactFileV6, ImpactFreshnessV6, ImpactResult, ImpactResultV6, ReadPlanItemV6 } from "../agent-types.js";
+import { selectSummaryEvidenceGaps } from "./evidence-gaps.js";
 import { roleOf } from "./output-v6.js";
 import { withConvergedCostV6 } from "./output-v6.js";
 
@@ -39,6 +40,9 @@ export type CompactImpact = {
   /** Ranked candidates omitted from the explicit compact view. */
   omittedContexts?: number;
   unresolved: string[];
+  /** Lower-priority warnings clipped from the summary view. */
+  omittedUnresolved?: number;
+  planDegraded: boolean;
   cost: ImpactCostV6;
   /** Slim cold-nolsp proof; not files[]/readPlan[] dual expression. */
   freshness: Pick<ImpactFreshnessV6, "coverage" | "requestGeneration" | "indexedGeneration" | "changedDuringRequest">;
@@ -85,12 +89,15 @@ export function toCompactImpact(payload: ImpactResultV6, verbosity: "standard" |
   }));
   const slim = verbosity === "compact";
   const visibleContexts = slim ? selectCompactContexts(contexts, payload.files, selected) : contexts;
+  const summaryGaps = slim ? undefined : selectSummaryEvidenceGaps(payload.evidenceGaps, 3);
   const compact: CompactImpact = {
     version: COMPACT_IMPACT_VERSION,
     target: { file: payload.target.file, symbol: payload.target.symbol },
     contexts: visibleContexts,
     ...(slim ? { omittedContexts: contexts.length - visibleContexts.length } : {}),
-    unresolved: slim ? payload.evidenceGaps : compactUnresolved(payload.evidenceGaps),
+    unresolved: summaryGaps ? summaryGaps.gaps : payload.evidenceGaps,
+    ...(summaryGaps && summaryGaps.omitted > 0 ? { omittedUnresolved: summaryGaps.omitted } : {}),
+    planDegraded: payload.planDegraded ?? (payload.semantic.completion !== "COMPLETE"),
     cost: payload.cost,
     freshness: {
       coverage: payload.freshness.coverage,
@@ -139,12 +146,6 @@ export function compactRole(file: Pick<ImpactFileV6, "role" | "reasons">): strin
 export function compactProof(file: Pick<ImpactFileV6, "reasons">): string[] {
   const kinds = (file.reasons ?? []).filter(kind => kind !== "target" && kind !== "anchor");
   return [...new Set(kinds)].slice(0, 3);
-}
-
-function compactUnresolved(gaps: string[]): string[] {
-  const lombok = gaps.filter(gap => gap.includes("Lombok"));
-  const rest = gaps.filter(gap => !gap.includes("Lombok"));
-  return [...lombok, ...rest].slice(0, 3);
 }
 
 export function viewImpactFiles(result: ImpactResult | CompactImpact): string[] {

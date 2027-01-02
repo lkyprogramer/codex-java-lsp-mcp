@@ -151,7 +151,9 @@ function searchChecks(db: IndexDatabase): InvariantResult[] {
     count(db, "search-doc.token-has-document",
       "SELECT t.doc_id FROM search_doc_token t WHERE NOT EXISTS (SELECT 1 FROM search_doc d WHERE d.id=t.doc_id)"),
     count(db, "entity.token-has-entity",
-      "SELECT t.entity_sym FROM entity_token t WHERE NOT EXISTS (SELECT 1 FROM entity e WHERE e.sym=t.entity_sym)")
+      "SELECT t.entity_sym FROM entity_token t WHERE NOT EXISTS (SELECT 1 FROM entity e WHERE e.sym=t.entity_sym)"),
+    count(db, "mybatis.type-ref-has-resource",
+      "SELECT r.name, r.path FROM mybatis_type_ref r WHERE NOT EXISTS (SELECT 1 FROM mybatis_resource m WHERE m.path=r.path)")
   ];
 }
 

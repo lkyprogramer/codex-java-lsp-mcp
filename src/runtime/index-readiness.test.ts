@@ -42,10 +42,15 @@ test("unavailable and unstarted indexes do not invite endless status polling", (
   const unavailable = new IndexNotReadyError("/repo", { state: "UNAVAILABLE" }, new Error("owner failed"));
   assert.equal(unavailable.recovery.retryable, false);
   assert.equal(unavailable.recovery.retryAfterMs, undefined);
+  assert.equal("nextAction" in unavailable.recovery, false);
   assert.match(unavailable.recovery.instructions, /unavailable/);
   const unstarted = new IndexNotReadyError("/repo", { state: "NOT_STARTED" }, new Error("not started"));
   assert.equal(unstarted.recovery.retryable, false);
+  assert.equal(unstarted.recovery.retryAfterMs, undefined);
+  assert.equal("nextAction" in unstarted.recovery, false);
+  assert.match(unstarted.recovery.instructions, /java_symbol.*java_impact/);
   assert.match(unstarted.recovery.instructions, /does not start/);
+  assert.doesNotMatch(unstarted.recovery.instructions, /backend=static|semanticPolicy=fast/);
 });
 
 test("the request boundary reports a cold build and preserves cancellation, deadlines and non-readiness failures", async () => {

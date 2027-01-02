@@ -14,32 +14,64 @@ import { rethrowIfTerminal } from "./runtime/intelligence-error.js";
 import { checkoutPolicy, gitRead } from "./worktree-checkout.js";
 import { familyHashFromGitFiles, resolveWorktreeIdentity } from "./worktree-identity.js";
 import { registeredWorktree, worktreeNoticeSchema } from "./worktree-prewarm.js";
+import type { WorktreeCheckoutEvent, WorktreeCheckoutOperation } from "./worktree-prewarm-telemetry.js";
 import { removePrivateCheckout, TwigSession } from "./worktree-receipt.js";
 
 const ticket = z.string().regex(/^[a-f0-9]{64}$/);
-const prepare = z.object({
+const prepare = z.strictObject({
   operation: z.literal("prepare"), familyHash: worktreeNoticeSchema.shape.familyHash,
   commit: z.string().regex(/^[a-f0-9]{40}$/), policy: ticket
-}).strict();
+});
 export const checkoutRequest = z.discriminatedUnion("operation", [
-  prepare, z.object({ operation: z.literal("arm"), ticket, notice: worktreeNoticeSchema }).strict(),
-  z.object({ operation: z.literal("claim"), ticket, notice: worktreeNoticeSchema }).strict(),
-  z.object({ operation: z.literal("abandon"), ticket }).strict()
+  prepare, z.strictObject({ operation: z.literal("arm"), ticket, notice: worktreeNoticeSchema }),
+  z.strictObject({ operation: z.literal("claim"), ticket, notice: worktreeNoticeSchema }),
+  z.strictObject({ operation: z.literal("abandon"), ticket })
 ]);
 type Prepare = z.infer<typeof prepare>;
 type Guard = { target: string; slot: string; changed: boolean; source?: TrackerSource };
 type Pending = {
   guard?: Guard; inode: number; device: number;
   request: Prepare; expires: number; timer: NodeJS.Timeout; lease: SnapshotLease; directory: string;
-  owner: IndexOwner; proof: Awaited<ReturnType<TwigSession["prepare"]>>;
+  owner: CheckoutOwner; proof: Awaited<ReturnType<TwigSession["prepare"]>>;
 };
 const ttl = 30_000;
-const declined = (reason: string) => ({ accepted: false, reason });
+const declined = (reason: string) => ({ accepted: false as const, reason });
+
+type CheckoutOwner = {
+  store: {
+    cacheRoot: string;
+    boundWorkspaces(): ReadonlyArray<{
+      root: { canonicalRoot: string };
+      snapshotId: string;
+      buildKey: string;
+      contentManifestId: string;
+    }>;
+    isVerified(snapshotId: string): boolean;
+    acquire: IndexOwner["store"]["acquire"];
+  };
+  content(snapshotId: string): Promise<{ entries: Awaited<ReturnType<IndexOwner["content"]>>["entries"] }>;
+};
+
+function checkoutErrorCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" && error.code.length > 0) {
+    return error.code;
+  }
+  if (error instanceof Error && error.name && error.name !== "Error") return error.name;
+  return undefined;
+}
+
+type CheckoutAuthorityOptions = {
+  onEvent?: (event: WorktreeCheckoutEvent) => void;
+  openCache?: (base: string) => Promise<string>;
+  twig?: Pick<TwigSession, "restore" | "prepare" | "close">;
+};
 
 export class CheckoutAuthority {
   private readonly pending = new Map<string, Pending>();
   private readonly active = new Set<Promise<unknown>>();
-  private readonly twig = new TwigSession();
+  private readonly twig: Pick<TwigSession, "restore" | "prepare" | "close">;
+  private readonly onEvent?: (event: WorktreeCheckoutEvent) => void;
+  private readonly openCacheFn: (base: string) => Promise<string>;
   private closed = false;
   private cache?: Promise<string>;
 
@@ -59,29 +91,70 @@ export class CheckoutAuthority {
     return root;
   }
 
-  constructor(private readonly registry: AliasRegistry, private readonly runtimes: RepoRuntimeManager) {}
+  constructor(
+    private readonly registry: AliasRegistry,
+    private readonly runtimes: { openedOwner: () => Promise<CheckoutOwner | undefined>; prewarmRepo: RepoRuntimeManager["prewarmRepo"] },
+    options: CheckoutAuthorityOptions = {}
+  ) {
+    this.onEvent = options.onEvent;
+    this.twig = options.twig ?? new TwigSession();
+    this.openCacheFn = options.openCache ?? (base => this.openCache(base));
+  }
+
+  private recordDeclined(operation: WorktreeCheckoutOperation, reason: string, errorCode?: string): void {
+    try {
+      this.onEvent?.({ type: "worktree-checkout", operation, outcome: "declined", reason, errorCode });
+    } catch (error) {
+      rethrowIfTerminal(error);
+      // Telemetry failures must not affect managed checkout decisions.
+    }
+  }
 
   async handle(input: z.infer<typeof checkoutRequest>) {
-    if (this.closed) return declined("not-ready");
-    if (input.operation === "prepare" && this.pending.size + this.active.size >= 4) return declined("capacity");
+    if (this.closed) {
+      this.recordDeclined(input.operation, "not-ready");
+      return declined("not-ready");
+    }
+    if (input.operation === "prepare" && this.pending.size + this.active.size >= 4) {
+      this.recordDeclined(input.operation, "capacity");
+      return declined("capacity");
+    }
     const job = input.operation === "prepare" ? this.prepare(input) : input.operation === "arm" ? this.arm(input.ticket, input.notice)
       : this.consume(input.ticket, input.operation === "claim" ? input.notice : undefined);
     this.active.add(job);
     try {
-      return await job;
+      const reply = await job;
+      if (!reply.accepted) this.recordDeclined(input.operation, reply.reason);
+      return reply;
     } catch (error) {
       rethrowIfTerminal(error);
       // Keep the ordinary creator and full verification available when any proof is missing.
-      return declined(error instanceof Error && /^[a-z-]+$/.test(error.message) ? error.message : "checkout-unavailable");
+      const slug = error instanceof Error && /^[a-z-]+$/.test(error.message) ? error.message : undefined;
+      const reason = slug ?? "checkout-unavailable";
+      const errorCode = slug ? undefined : checkoutErrorCode(error);
+      if (!slug) {
+        const detail = error instanceof Error ? (errorCode ? `${errorCode}: ${error.message}` : error.message) : String(error);
+        console.error(`[codex-java-lsp] managed checkout ${input.operation} unavailable: ${detail}`);
+      }
+      this.recordDeclined(input.operation, reason, errorCode);
+      return declined(reason);
     } finally {
       this.active.delete(job);
     }
   }
 
-  private async baseline(owner: IndexOwner, source: string, tree: string) {
+  private async baseline(owner: CheckoutOwner, source: string, tree: string) {
     const binding = owner.store.boundWorkspaces().find(item => item.root.canonicalRoot === source);
     if (!binding || !owner.store.isVerified(binding.snapshotId)) throw new Error("no-verified-base");
-    const cache = await (this.cache ??= this.openCache(owner.store.cacheRoot));
+    const opening = this.cache ?? (this.cache = this.openCacheFn(owner.store.cacheRoot));
+    let cache: string;
+    try {
+      cache = await opening;
+    } catch (error) {
+      // Clear a rejected cache init promise so the next managed checkout can retry without a daemon restart.
+      if (this.cache === opening) this.cache = undefined;
+      throw error;
+    }
     const lease = owner.store.acquire(binding.snapshotId, "candidate-scan");
     let directory: string | undefined;
     try {
@@ -119,7 +192,7 @@ export class CheckoutAuthority {
     const timer = setTimeout(() => { void this.consume(id); }, ttl);
     timer.unref();
     this.pending.set(id, { ...prepared, owner, request, expires: performance.now() + ttl, timer });
-    return { accepted: true, ticket: id, directory: prepared.directory, tree, checked: prepared.proof.checked };
+    return { accepted: true as const, ticket: id, directory: prepared.directory, tree, checked: prepared.proof.checked };
   }
 
   // Cover publication before the final root exists. Only the two paths derived from a
@@ -150,7 +223,7 @@ export class CheckoutAuthority {
       return declined("expired");
     }
     guard.source = source;
-    return { accepted: true, reason: "armed" };
+    return { accepted: true as const, reason: "armed" };
   }
 
   private async consume(id: string, notice?: z.infer<typeof worktreeNoticeSchema>) {

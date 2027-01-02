@@ -902,3 +902,183 @@ test("a small path edit never enumerates the shared manifest during verification
   assert.deepEqual(verified.changed, [mapperRel]);
   assert.equal(values.mock.callCount(), 0, "a changed path must not force a flat digest");
 });
+
+test("single-file edits reuse cached inputs when envThrough is 0 and re-probe on build-file signals", async t => {
+  const ctx = await setup();
+  t.after(() => teardown(ctx));
+  const first = await cycle(ctx);
+  await writeFile(path.join(ctx.repo, serviceRel), `${await readFile(path.join(ctx.repo, serviceRel), "utf8")}// edit\n`);
+  ctx.source.emit(FILE_MODIFIED, serviceRel);
+  const fast = await cycle(ctx, { noop: false });
+  assert.equal(fast.round.mode, "paths");
+  assert.equal(fast.round.layout, first.round.layout, "fast path reuses the cached LayoutContext without re-probing");
+  assert.equal(fast.round.buildKey, first.round.buildKey);
+  assert.equal(fast.round.layoutFingerprint, first.round.layoutFingerprint);
+  assert.equal(fast.round.workspaceGeneration, first.round.workspaceGeneration);
+  assert.deepEqual(fast.verification.changed, [serviceRel]);
+  assert.equal(fast.status, "FRESH");
+
+  // Modify pom.xml without signaling it: a fast-path dispatch must skip computeInputFingerprints() and keep the cached buildKey.
+  const pomPath = path.join(ctx.repo, "pom.xml");
+  await writeFile(pomPath, `${await readFile(pomPath, "utf8")}<!-- un-signaled -->\n`);
+  ctx.source.emit(FILE_MODIFIED, serviceRel);
+  const skipped = await cycle(ctx, { noop: true });
+  assert.equal(skipped.round.mode, "paths");
+  assert.equal(skipped.round.layout, first.round.layout);
+  assert.equal(skipped.round.buildKey, first.round.buildKey, "fast path skips computeInputFingerprints()");
+  assert.equal(skipped.round.workspaceGeneration, first.round.workspaceGeneration);
+
+  // Once the build-file signal arrives (envThrough > 0), dispatch re-probes and detects the new buildKey.
+  ctx.source.emit(FILE_MODIFIED, "pom.xml");
+  const env = await cycle(ctx, { noop: false });
+  assert.equal(env.round.mode, "full-hash");
+  assert.notEqual(env.round.layout, first.round.layout);
+  assert.notEqual(env.round.buildKey, first.round.buildKey);
+  assert.equal(env.round.workspaceGeneration, first.round.workspaceGeneration + 1);
+  assert.equal(env.status, "FRESH");
+
+  // Fast path still checks root identity via checkRoot() and raises TrackerRootInvalid when the root is gone.
+  ctx.source.emit(FILE_MODIFIED, serviceRel);
+  await rename(ctx.repo, `${ctx.repo}.gone`);
+  await assert.rejects(ctx.tracker.dispatch({ bindingVersion: env.binding.bindingVersion }),
+    error => error instanceof TrackerRootInvalid);
+});
+
+test("an abandoned round invalidates cached inputs so retries observe un-signaled build-file changes", async t => {
+  const ctx = await setup();
+  t.after(() => teardown(ctx));
+  const first = await cycle(ctx);
+  await writeFile(path.join(ctx.repo, serviceRel), `${await readFile(path.join(ctx.repo, serviceRel), "utf8")}// edit\n`);
+  ctx.source.emit(FILE_MODIFIED, serviceRel);
+  const fast = await dispatch(ctx);
+  assert.equal(fast.mode, "paths");
+  assert.equal(fast.buildKey, first.round.buildKey);
+
+  // Simulate a builder refusal after pom.xml changed on disk without an FSEvents signal:
+  // abandoning the round must force the retry dispatch to re-probe inputs() even with envThrough === 0.
+  const pomPath = path.join(ctx.repo, "pom.xml");
+  await writeFile(pomPath, `${await readFile(pomPath, "utf8")}<!-- after dispatch -->\n`);
+  ctx.tracker.abandon(fast);
+  assert.equal(ctx.tracker.diagnostics().envThrough, 0);
+
+  const retry = await cycle(ctx, { noop: false });
+  assert.equal(retry.round.mode, "full-hash");
+  assert.notEqual(retry.round.layout, first.round.layout);
+  assert.notEqual(retry.round.buildKey, first.round.buildKey);
+  assert.equal(retry.round.workspaceGeneration, first.round.workspaceGeneration + 1);
+  assert.equal(retry.status, "FRESH");
+});
+
+test("1-file root edit stays on fast path while last-file deletion deactivates Java and XML roots", async t => {
+  const soloJava = "solo/src/main/java/Solo.java";
+  const soloXml = "docs/sql/SoloMapper.xml";
+  const ctx = await setup({}, async repo => {
+    await mkdir(path.dirname(path.join(repo, soloJava)), { recursive: true });
+    await writeFile(path.join(repo, soloJava), "public class Solo {}\n");
+    await mkdir(path.dirname(path.join(repo, soloXml)), { recursive: true });
+    await writeFile(path.join(repo, soloXml), '<mapper namespace="Solo"><select id="q">select 1</select></mapper>\n');
+  });
+  t.after(() => teardown(ctx));
+  const initial = await cycle(ctx);
+  assert.equal(initial.status, "FRESH");
+
+  // Editing the sole Java file in a 1-file root stays on the fast path after confirming the file still exists.
+  await writeFile(path.join(ctx.repo, soloJava), "public class Solo { int v; }\n");
+  ctx.source.emit(FILE_MODIFIED, soloJava);
+  const edited = await cycle(ctx, { noop: false });
+  assert.equal(edited.round.mode, "paths");
+  assert.equal(edited.round.layout, initial.round.layout, "editing a 1-file root stays on the fast path");
+  assert.equal(edited.round.buildKey, initial.round.buildKey);
+  assert.equal(edited.round.layoutFingerprint, initial.round.layoutFingerprint);
+  assert.equal(edited.round.workspaceGeneration, initial.round.workspaceGeneration);
+  assert.deepEqual(edited.verification.changed, [soloJava]);
+
+  // Deleting the sole Java file triggers inputs(), updates buildKey & layoutFingerprint, and runs full-hash.
+  await rm(path.join(ctx.repo, soloJava));
+  ctx.source.emit(FILE_MODIFIED, soloJava);
+  const javaDeactivated = await cycle(ctx, { noop: false });
+  assert.equal(javaDeactivated.round.mode, "full-hash");
+  assert.notEqual(javaDeactivated.round.buildKey, edited.round.buildKey);
+  assert.notEqual(javaDeactivated.round.layoutFingerprint, edited.round.layoutFingerprint);
+  assert.equal(javaDeactivated.round.workspaceGeneration, edited.round.workspaceGeneration + 1);
+  assert.deepEqual(javaDeactivated.verification.deleted, [soloJava]);
+
+  // Re-adding a Java file to the now-empty root reactivates it via inputs() and full-hash.
+  await writeFile(path.join(ctx.repo, soloJava), "public class Solo {}\n");
+  ctx.source.emit(FILE_MODIFIED, soloJava);
+  const javaReactivated = await cycle(ctx, { noop: false });
+  assert.equal(javaReactivated.round.mode, "full-hash");
+  assert.notEqual(javaReactivated.round.buildKey, javaDeactivated.round.buildKey);
+  assert.notEqual(javaReactivated.round.layoutFingerprint, javaDeactivated.round.layoutFingerprint);
+  assert.equal(javaReactivated.round.workspaceGeneration, javaDeactivated.round.workspaceGeneration + 1);
+  assert.deepEqual(javaReactivated.verification.changed, [soloJava]);
+
+  // Deleting the sole XML file in an active resource root triggers inputs() and deactivates the root.
+  await rm(path.join(ctx.repo, soloXml));
+  ctx.source.emit(FILE_MODIFIED, soloXml);
+  const xmlDeactivated = await cycle(ctx, { noop: false });
+  assert.equal(xmlDeactivated.round.mode, "full-hash");
+  assert.notEqual(xmlDeactivated.round.buildKey, javaReactivated.round.buildKey);
+  assert.notEqual(xmlDeactivated.round.layoutFingerprint, javaReactivated.round.layoutFingerprint);
+  assert.equal(xmlDeactivated.round.workspaceGeneration, javaReactivated.round.workspaceGeneration + 1);
+  assert.deepEqual(xmlDeactivated.verification.deleted, [soloXml]);
+  assert.equal(xmlDeactivated.status, "FRESH");
+});
+
+test("build markers inside resource roots and symlinked roots outside content roots invalidate cached inputs", async t => {
+  const ctx = await setup({}, async repo => {
+    await mkdir(path.join(repo, "docs/sql"), { recursive: true });
+    await writeFile(path.join(repo, "docs/sql/pom.xml"), "<project><artifactId>sql</artifactId></project>\n");
+  });
+  t.after(() => teardown(ctx));
+  const initial = await cycle(ctx);
+  assert.equal(initial.status, "FRESH");
+
+  // docs/sql/pom.xml is both a resource-root XML member and a Maven build marker.
+  await writeFile(path.join(ctx.repo, "docs/sql/pom.xml"), "<project><artifactId>sql-v2</artifactId></project>\n");
+  ctx.source.emit(FILE_MODIFIED, "docs/sql/pom.xml");
+  assert.ok(ctx.tracker.diagnostics().envThrough > initial.round.cut, "docs/sql/pom.xml must set envThrough");
+  const pomUpdated = await cycle(ctx, { noop: false });
+  assert.equal(pomUpdated.round.mode, "full-hash");
+  assert.notEqual(pomUpdated.round.buildKey, initial.round.buildKey);
+  assert.equal(pomUpdated.status, "FRESH");
+
+  // Creating a symlinked module/root outside existing content roots must also set envThrough.
+  const external = path.join(ctx.base, "linked-mod");
+  await mkdir(path.join(external, "src/main/java"), { recursive: true });
+  await symlink(external, path.join(ctx.repo, "linked-mod"));
+  ctx.source.emit(F.ItemIsSymlink | 0x100, "linked-mod");
+  assert.ok(ctx.tracker.diagnostics().envThrough > pomUpdated.round.cut, "symlink outside content roots must set envThrough");
+  const linked = await cycle(ctx, { noop: false });
+  assert.equal(linked.round.mode, "full-hash");
+  assert.notEqual(linked.round.layout, pomUpdated.round.layout);
+  assert.equal(linked.status, "FRESH");
+});
+
+for (const root of ["src/main/java", "src/main/resources", "docs/sql/src/main/java"]) {
+  test(`symlink replacement and restoration invalidate the existing root ${root}`, async t => {
+    const ctx = await setup({}, async repo => {
+      await mkdir(path.join(repo, root), { recursive: true });
+      await writeFile(path.join(repo, root, root.endsWith("java") ? "Sample.java" : "sample.xml"),
+        root.endsWith("java") ? "class Sample {}" : "<mapper namespace='sample'/>");
+    });
+    t.after(() => teardown(ctx));
+    const initial = await cycle(ctx);
+    const original = path.join(ctx.repo, root);
+    const saved = path.join(ctx.base, "原目录");
+    await rename(original, saved);
+    await symlink(saved, original);
+    ctx.source.emit(F.ItemIsSymlink | 0x100, root);
+    assert.ok(ctx.tracker.diagnostics().envThrough > initial.round.cut);
+    const linked = await cycle(ctx, { noop: false });
+    assert.ok(linked.round.layout.symlinkedRoots?.includes(root));
+    assert.notEqual(linked.round.buildKey, initial.round.buildKey);
+    await rm(original);
+    await rename(saved, original);
+    ctx.source.emit(F.ItemIsSymlink | 0x200, root);
+    const restored = await cycle(ctx, { noop: false });
+    assert.equal(restored.round.buildKey, initial.round.buildKey);
+    assert.equal(restored.verification.contentManifestId, initial.verification.contentManifestId);
+    assert.equal(restored.status, "FRESH");
+  });
+}

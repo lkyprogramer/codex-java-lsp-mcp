@@ -192,6 +192,9 @@ export class WorkspaceTracker {
   private layout?: LayoutContext;
   private layoutKey = "";
   private fingerprint = "";
+  private layoutFingerprint = "";
+  private readonly rootCounts = new Map<string, number>();
+  private rootCountsLayoutKey = "";
   private readonly cache = new Map<string, Cached>();
   /** The last verified content view of this epoch; partial rounds start from it. */
   private view?: ReadonlyMap<string, ContentEntry>;
@@ -240,6 +243,7 @@ export class WorkspaceTracker {
             tracker.layoutKey = JSON.stringify([view.layout.sourceRoots, view.layout.resourceRoots, view.layout.layout]);
           }
           tracker.view = view.entries;
+          if (view.layout) tracker.updateRootCounts(undefined, view.entries, view.layout, tracker.layoutKey);
           tracker.fullHashThrough = 0;
           tracker.lastFullHashAt = tracker.now();
         }
@@ -259,6 +263,9 @@ export class WorkspaceTracker {
     this.pending.clear();
     this.subtrees.clear();
     this.fullStatThrough = this.envThrough = 0;
+    this.layoutFingerprint = "";
+    this.rootCounts.clear();
+    this.rootCountsLayoutKey = "";
     this.view = undefined;
     this.inherited = undefined;
     this.inFlight = undefined;
@@ -403,16 +410,23 @@ export class WorkspaceTracker {
     if (relative === "") return seq;
     const layout = this.layout;
     if (!layout) { this.fullHashThrough = seq; return seq; }
-    if (memberKind(relative, layout)) this.pending.set(relative, seq);
-    else if (isBuildMarker(relative)) this.envThrough = seq;
-    if (flags & F.ItemIsDir || !(flags & (F.ItemIsFile | F.ItemIsSymlink))) {
-      if (underContentRoot(relative, layout)) this.subtrees.set(relative, seq);
-      else if (!relative.split("/").some(part => IGNORED_DIRECTORY_NAMES.has(part))) {
-        // A module or root directory came, went or moved: the layout is recomputed and walked.
+    const isMember = Boolean(memberKind(relative, layout));
+    const isMarker = isBuildMarker(relative);
+    if (isMember) this.pending.set(relative, seq);
+    if (isMarker) this.envThrough = seq;
+    const isDirOrUnknown = Boolean(flags & F.ItemIsDir) || !(flags & (F.ItemIsFile | F.ItemIsSymlink));
+    const isSymlink = Boolean(flags & F.ItemIsSymlink);
+    if (rootLinkChanged(relative, layout, isSymlink)) {
+      this.envThrough = this.fullStatThrough = seq;
+    } else if (isDirOrUnknown && underContentRoot(relative, layout)) {
+      this.subtrees.set(relative, seq);
+    } else if (isDirOrUnknown || (isSymlink && !isMember && !underContentRoot(relative, layout))) {
+      if (!relative.split("/").some(part => IGNORED_DIRECTORY_NAMES.has(part))) {
+        // A module or symlinked root came, went or moved outside the current census.
         this.envThrough = seq;
         if (aboveContentRoot(relative, layout)) this.fullStatThrough = seq;
       }
-    } else if (!memberKind(relative, layout) && !isBuildMarker(relative)) this.signalled.ignored += 1;
+    } else if (!isMember && !isMarker) this.signalled.ignored += 1;
     return seq;
   }
 
@@ -473,6 +487,66 @@ export class WorkspaceTracker {
     }
   }
 
+  private updateRootCounts(previous: ReadonlyMap<string, ContentEntry> | undefined, entries: ReadonlyMap<string, ContentEntry>,
+    layout: LayoutContext, layoutKey: string): void {
+    if (previous === entries && this.rootCountsLayoutKey === layoutKey) return;
+    const diff = previous && this.rootCountsLayoutKey === layoutKey && entries instanceof MemberManifest
+      ? entries.comparisonPaths(previous) : undefined;
+    if (diff && previous) {
+      for (const relative of diff) {
+        const delta = Number(entries.has(relative)) - Number(previous.has(relative));
+        if (delta === 0) continue;
+        const rootKey = memberRootKey(relative, layout);
+        if (!rootKey) continue;
+        const next = (this.rootCounts.get(rootKey) ?? 0) + delta;
+        if (next > 0) this.rootCounts.set(rootKey, next); else this.rootCounts.delete(rootKey);
+      }
+      return;
+    }
+    this.rootCounts.clear();
+    for (const relative of entries.keys()) {
+      const rootKey = memberRootKey(relative, layout);
+      if (rootKey) this.rootCounts.set(rootKey, (this.rootCounts.get(rootKey) ?? 0) + 1);
+    }
+    this.rootCountsLayoutKey = layoutKey;
+  }
+
+  private async mayChangeRootActivity(pending: ReadonlyMap<string, number>, layout: LayoutContext,
+    view: ReadonlyMap<string, ContentEntry>): Promise<boolean> {
+    if (pending.size === 0) return false;
+    const pendingByRoot = new Map<string, string[]>();
+    for (const relative of pending.keys()) {
+      const rootKey = memberRootKey(relative, layout);
+      if (!rootKey) continue;
+      if (!view.has(relative)) {
+        if ((this.rootCounts.get(rootKey) ?? 0) === 0) return true;
+        continue;
+      }
+      const list = pendingByRoot.get(rootKey);
+      if (list) list.push(relative); else pendingByRoot.set(rootKey, [relative]);
+    }
+    for (const [rootKey, paths] of pendingByRoot) {
+      if (paths.length < (this.rootCounts.get(rootKey) ?? 0)) continue;
+      for (const relative of paths) {
+        // Any stat failure or non-regular file conservatively falls back to full inputs().
+        const isFile = await lstat(path.join(this.root.canonicalRoot, relative)).then(info => info.isFile(), () => false);
+        if (!isFile) return true;
+      }
+    }
+    return false;
+  }
+
+  private async cachedInputsFor(pending: ReadonlyMap<string, number>, subtrees: ReadonlyMap<string, number>,
+    owedFullHash: boolean, owedFullStat: boolean, dueFullHash: boolean) {
+    const { layout, layoutKey, fingerprint, layoutFingerprint, view } = this;
+    if (!layout || !fingerprint || !layoutFingerprint || !view) return undefined;
+    if (this.inherited || this.envThrough > 0 || owedFullHash || owedFullStat || dueFullHash || subtrees.size > 0) return undefined;
+    if (this.rootCountsLayoutKey !== layoutKey) return undefined;
+    if (await this.mayChangeRootActivity(pending, layout, view)) return undefined;
+    await this.checkRoot();
+    return { layout, layoutKey, fingerprint, layoutFingerprint };
+  }
+
   /** Fence the stream, then freeze the cut, root/environment identity and the owed work (§2.4). */
   async dispatch(input: { bindingVersion: number; fenceTimeoutMs?: number }): Promise<TrackerRound> {
     if (this.invalid) throw this.invalid;
@@ -488,25 +562,39 @@ export class WorkspaceTracker {
     const owedFullHash = this.fullHashThrough > 0;
     const owedFullStat = this.fullStatThrough > 0;
     const dispatchedAt = this.now();
-    const { layout, layoutKey, fingerprint, layoutFingerprint } = await this.inputs();
+    const dueFullHash = dispatchedAt - this.lastFullHashAt >= this.fullHashIntervalMs;
+    const cached = await this.cachedInputsFor(pending, subtrees, owedFullHash, owedFullStat, dueFullHash);
     if (this.epoch !== epoch) throw new Error("event stream restarted during dispatch");
-    // A layout this round reads differently from the last one is walked in full by this round itself.
-    const layoutMoved = Boolean(this.layout) && layoutKey !== this.layoutKey;
-    // Owed until a full walk at or after this cut is confirmed, even if this round is abandoned.
-    if (layoutMoved) this.fullStatThrough = Math.max(this.fullStatThrough, cut);
-    // The input boundary moved: results dispatched under the old environment are refused.
-    const fingerprintMoved = this.inherited ? this.inherited.buildKey !== currentBuildKey(fingerprint)
-      : Boolean(this.fingerprint) && fingerprint !== this.fingerprint;
-    if (fingerprintMoved) {
-      this.generation += 1;
-      // A different build key can use a sibling base. Validate the entire census before comparing it.
-      this.fullHashThrough = Math.max(this.fullHashThrough, cut);
+    let layout: LayoutContext;
+    let fingerprint: string;
+    let layoutFingerprint: string;
+    let layoutMoved = false;
+    let fingerprintMoved = false;
+    if (cached) {
+      ({ layout, fingerprint, layoutFingerprint } = cached);
+    } else {
+      let layoutKey: string;
+      ({ layout, layoutKey, fingerprint, layoutFingerprint } = await this.inputs());
+      if (this.epoch !== epoch) throw new Error("event stream restarted during dispatch");
+      // A layout this round reads differently from the last one is walked in full by this round itself.
+      layoutMoved = Boolean(this.layout) && layoutKey !== this.layoutKey;
+      // Owed until a full walk at or after this cut is confirmed, even if this round is abandoned.
+      if (layoutMoved) this.fullStatThrough = Math.max(this.fullStatThrough, cut);
+      // The input boundary moved: results dispatched under the old environment are refused.
+      fingerprintMoved = this.inherited ? this.inherited.buildKey !== currentBuildKey(fingerprint)
+        : Boolean(this.fingerprint) && fingerprint !== this.fingerprint;
+      if (fingerprintMoved) {
+        this.generation += 1;
+        // A different build key can use a sibling base. Validate the entire census before comparing it.
+        this.fullHashThrough = Math.max(this.fullHashThrough, cut);
+      }
+      this.layout = layout;
+      this.layoutKey = layoutKey;
+      this.fingerprint = fingerprint;
+      this.layoutFingerprint = layoutFingerprint;
     }
-    this.layout = layout;
-    this.layoutKey = layoutKey;
-    this.fingerprint = fingerprint;
     // Many directory events (a branch switch) walk every root once instead of each subtree against the census.
-    const mode: RoundMode = owedFullHash || fingerprintMoved || !this.view || dispatchedAt - this.lastFullHashAt >= this.fullHashIntervalMs ? "full-hash"
+    const mode: RoundMode = owedFullHash || fingerprintMoved || !this.view || dueFullHash ? "full-hash"
       : owedFullStat || layoutMoved || subtrees.size > SUBTREE_PATHS_LIMIT ? "full-stat" : "paths";
     const round: TrackerRound = { epoch, cut, workspaceGeneration: this.generation, root: { ...this.root }, layout, buildKey: currentBuildKey(fingerprint), layoutFingerprint,
       bindingVersion: input.bindingVersion, captureId: `c-${randomUUID().replaceAll("-", "")}`, mode, dispatchedAt, pending, subtrees, workMark };
@@ -545,7 +633,12 @@ export class WorkspaceTracker {
   /** Abandon a round (job failed or was rejected): nothing is cleared, everything stays owed. */
   abandon(round: TrackerRound): void {
     if (this.deferred?.verification.round === round) this.deferred = undefined;
-    if (this.inFlight === round) this.inFlight = undefined;
+    if (this.inFlight === round) {
+      this.inFlight = undefined;
+      // An abandoned round may have failed because build inputs changed without a native signal;
+      // force the next dispatch to re-probe inputs() instead of reusing the cached snapshot.
+      this.layoutFingerprint = "";
+    }
     if (this.verified === round) this.verified = undefined;
   }
 
@@ -685,7 +778,9 @@ export class WorkspaceTracker {
     }
     const entries = draft.finish();
     if (this.epoch === round.epoch && this.inFlight === round) {
+      const previous = this.view;
       this.view = entries;
+      this.updateRootCounts(previous, entries, round.layout, this.layoutKey);
       this.verified = round;
     }
     return rebase({ round, get contentManifestId() { return entries.contentManifestId; }, entries, changed: [], deleted: [], noop: false, ...counts }, base);
@@ -712,7 +807,11 @@ export class WorkspaceTracker {
   completeNoop(verified: TrackerVerification, binding: WorkspaceBinding): TrackerStatus {
     if (!verified.noop || verified.contentManifestId !== binding.contentManifestId) throw new Error("unmatched noop binding");
     const status = this.complete(verified.round, binding);
-    if (verified.entries instanceof MemberManifest) this.view = verified.entries;
+    if (verified.entries instanceof MemberManifest) {
+      const previous = this.view;
+      this.view = verified.entries;
+      if (this.layout) this.updateRootCounts(previous, verified.entries, this.layout, this.layoutKey);
+    }
     return status;
   }
 
@@ -849,8 +948,19 @@ export function memberKind(relative: string, layout: LayoutContext): ContentEntr
   return resourceMemberRoot(relative, layout) ? "resource" : undefined;
 }
 
+function memberRootKey(relative: string, layout: LayoutContext): string | undefined {
+  const javaRoot = javaSourceRoot(relative, layout);
+  if (javaRoot !== undefined) return `java:${javaRoot}`;
+  const resourceRoot = resourceMemberRoot(relative, layout);
+  return resourceRoot !== undefined ? `resource:${resourceRoot}` : undefined;
+}
+
 function contentRoots(layout: LayoutContext): string[] {
   return [...layout.sourceRoots.map(root => root.relativePath), ...layout.resourceRoots];
+}
+function rootLinkChanged(relative: string, layout: LayoutContext, isSymlink: boolean): boolean {
+  // A restored root is absent from the census and can be nested inside another content root.
+  return (isSymlink && contentRoots(layout).includes(relative)) || layout.symlinkedRoots?.includes(relative) === true;
 }
 function underContentRoot(relative: string, layout: LayoutContext): boolean {
   return contentRoots(layout).some(root => relative === root || relative.startsWith(`${root}/`));
